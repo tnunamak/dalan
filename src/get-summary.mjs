@@ -1,3 +1,4 @@
+import { checkedHeld, heldNext } from './patch-parts.mjs';
 import { workerRunEvidenceLines } from './worker-runs.mjs';
 import { formatUseStates } from './owner-use.mjs';
 import { verificationLines, verificationSummary } from './forge-verification.mjs';
@@ -31,7 +32,7 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   else if (job.timing) lines.push('Work started: unknown (no start receipt observed)');
   if (job.timing?.ended_at) lines.push(`Job ended: ${job.timing.ended_at}`);
   // The line starts "Tests:" when Dalan has something of its own to say about them; a quote alone replaces nothing.
-  const tested = typeof job.test_summary === 'string' && job.test_summary.startsWith('Tests:');
+  const tested = typeof job.test_summary === 'string' && /(?:^|\. )Tests: /.test(job.test_summary);
   if (!tested && job.host_check_availability?.cause === 'job_execution_mode')
     lines.push(`Owner-host checks: not requested (execution=${job.host_check_availability.execution}). ${job.host_check_availability.owner_action}`);
   if (job.result_delivery?.delivery === 'unknown')
@@ -42,13 +43,14 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
     const {continue: turns, attention: notices} = wake.charged_cap;
     lines.push(`Wake cap charges for this job: ${turns.effects} continuation(s), ${turns.reserved_cost_units} reserved cost unit(s), ${notices.effects} notice(s). This is not a provider bill.`);
   }
+  if (typeof job.patch_incomplete === 'string') lines.push(job.patch_incomplete);
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
   if (report?.refusal_notice) lines.push(report.refusal_notice);
   if (report?.summary || report?.result) lines.push(REPORT_NOTICE_LINE);
   if (job.published_draft?.url) lines.push(`Draft pull request: ${job.published_draft.url}`);
   if (report?.summary) lines.push('Summary:', workerLines(report.summary));
   if (report?.result) lines.push('', workerLines(report.result));
-  if (typeof job.test_summary === 'string') lines.push('', job.test_summary);
+  if (typeof job.test_summary === 'string') lines.push('', typeof job.patch_incomplete === 'string' ? job.test_summary.replace(job.patch_incomplete, '').trim() : job.test_summary);
   const workerRuns = workerRunEvidenceLines(job);
   if (workerRuns.length) lines.push('', ...(platform === 'darwin' && job.worker_runs?.length ? ['The worker says it ran these commands:'] : []), ...workerRuns);
   const checked = verificationLines(job.verification_evidence).filter(line => !tested || line.startsWith('Published head:'));
@@ -79,7 +81,7 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
       'This records "applied"; you can still apply it to your own folder.');
   }
   if (partial) lines.push('', `Partial patch: ${partial.size} bytes (the build is still blocked; review before applying).`);
-  const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : completedUnappliedPatch(job) ? `${cli} apply ${id}` : state === 'finished' ? decisionCommand(job, { id, cli })
+  const next = correctionAction(job, cli) ?? heldAction(job, { id, cli }) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : completedUnappliedPatch(job) ? `${cli} apply ${id}` : state === 'finished' ? decisionCommand(job, { id, cli })
     : waiting.length ? waiting.map(q => q.human_only ? 'A human must take the required operator action.'
       : `${cli} answer ${id} ${q.question_id} "TEXT"`).join('\n      ')
     // Waiting alone does not move a job that Dalan has a word on: that word says what does.
@@ -146,6 +148,12 @@ function partialPatch(job) {
 }
 
 const correctionAction = (job, cli) => job?.revised_by?.request_id ? `${cli} get ${job.revised_by.request_id}` : null;
+// A patch with a held file is not applied as it is: the way on is its other files, and a correction for the held one.
+export const heldAction = (job, { id, cli }) => {
+  const held = checkedHeld(job?.patch_held), artifact = job?.report?.workspace_evidence?.patch_artifact?.artifact_id;
+  if (!held || job.superseded_by || job.revised_by) return null;
+  return `${held.other_files.length && artifact ? `${cli} artifact ${artifact} --output NEW_FILE gives the other files, if they apply without it. ` : ''}${heldNext(held, id)}`;
+};
 const hasSuccessfulReport = job => ['completed', 'done'].includes(job?.report?.outcome);
 
 // Only a nonempty, bridge-designated workspace patch is a change. A report or
@@ -169,6 +177,8 @@ export function decisionCommand(job, { id, cli }) {
 export function formatGetEndNote(job, { id, cli }) {
   const correction = correctionAction(job, cli);
   if (correction) return `Next: ${correction}`;
+  const held = heldAction(job, { id, cli });
+  if (held) return `${job.patch_incomplete}\nNext: ${held}`;
   if (partialPatch(job)) return `Partial patch (build still blocked): ${cli} apply ${id} --dir CHECKOUT`;
   const decide = job?.decision || job?.superseded_by ? null : `decide: ${decideLine(shellId(id), cli)}`;
   if (completedUnappliedPatch(job)) return `Next: ${cli} apply ${id}${decide ? `\nor ${decide}` : ''}`;

@@ -504,7 +504,7 @@ async function resultText(row, s, observeOnly = false) {
     return [text, ...(evidence.length ? [evidence.join('\n')] : []), decideHint(row.request_id)].join('\n\n');
   }
   const art = r?.workspace_evidence?.patch_artifact;
-  const patch = art?.artifact_id && art.size ? await adminArtifact(P.socket, art.artifact_id, tokenFor(row.request_id)) : null;
+  const patch = art?.artifact_id && art.size && !row.patch_held ? await adminArtifact(P.socket, art.artifact_id, tokenFor(row.request_id)) : null;
   const proseCheck = await runBuildProseCheck(row.assignment?.inputs?.[0]?.github_repo, patch);
   return materializeBuildResult(row, text, patch, proseCheck, {cwd:s.cwd,
     ledger:publicationLedgerOver((route,payload,{signal}={})=>call(route,row.request_id,{method:'POST',payload,signal})),

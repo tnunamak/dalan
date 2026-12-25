@@ -71,7 +71,7 @@ import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
 import { FORGE_FOLLOW_MAX_MS } from '../src/forge-follow.mjs';
 import {forgeObservationHttpErrorFields, readForgeChecksBounded, readJobVerificationWithRecovery, resolveOwnerJobVerification, verificationEvidence, forgeObservationRouteMissing} from '../src/forge-verification.mjs';
 import {readW2InboxViaOwner,readW2ReportViaOwner,readW2AdmissionViaOwner,formatW2Inbox,formatW2Admission} from '../src/w2-owner-inbox.mjs';
-import {adminRequest} from '../src/admin-http-client.mjs'; import {checkedHeld,heldText,HELD_NEXT} from '../src/patch-parts.mjs'; import {sendAfterClockStop} from '../src/w4-clock.mjs';
+import {adminRequest} from '../src/admin-http-client.mjs'; import {checkedHeld,heldNext,heldText,restText} from '../src/patch-parts.mjs'; import {sendAfterClockStop} from '../src/w4-clock.mjs';
 import {entryRouteHeader} from '../src/requester-route.mjs';
 import {w2ReturnStatement} from '../src/w2-return-journal.mjs';
 import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt,assertW2OrdinarySubmission} from '../src/w2-submit-consent.mjs';
@@ -367,6 +367,7 @@ async function sendArrived(id) {
   return false;
 }
 
+const jobOfArtifact=id=>{ try { return fs.readFileSync(path.join(root,'artifact-index',id),'utf8').trim(); } catch { return undefined; } };
 function download(id,output,ownerHeaders,part) {
   return new Promise((resolve,reject)=>{
     const socketPathError=adminSocketPathError(socket);
@@ -387,14 +388,14 @@ function download(id,output,ownerHeaders,part) {
         res.on('data',chunk=>{
           if(tooLarge) return;
           body+=chunk;
-          if(body.length>8192){ body=''; tooLarge=true; }
+          if(body.length>65536){ body=''; tooLarge=true; }
         });
         res.on('end',()=>{
           let error, code, held=null;
           try { const value=JSON.parse(body); ({error,code}=value); if(code==='artifact_secret_content') held=checkedHeld(value); } catch { /* status fallback */ }
-          fail(Object.assign(new Error(typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`),
+          fail(Object.assign(new Error((typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`)+(held?`. ${heldText(held)} Nothing was written.`:'')),
             ['artifact_integrity_failure','bridge_quiescing'].includes(code)?{local_code:code}:{},
-            held?{local_code:code,held_patch:held,fix:[...(held.rest_sha256?[`get the other files with: ${cli} artifact ${id} --output NEW_FILE`]:[]),HELD_NEXT]}:{}));
+            held?{local_code:code,held_patch:held,fix:[...(held.rest_sha256?[`get the other files with: ${cli} artifact ${id} --output NEW_FILE`]:[]),heldNext(held,jobOfArtifact(id))]}:{}));
         });
         return;
       }
@@ -417,16 +418,17 @@ function download(id,output,ownerHeaders,part) {
 // The whole artifact; or, when files of a patch are held back, the patch without them in a file of its own name, and a refusal
 // that names both. The exit code stays an error, so nobody takes a part for the whole.
 async function downloadOrRest(id,output) {
+  const part=output+'.INCOMPLETE.patch';
   try { return await download(id,output); }
   catch(error) {
     const held=error.held_patch;
     if(!held) throw error;
     let rest=null;
     if(held.rest_sha256) {
-      rest=await download(id,output+'.without-held.patch',undefined,'rest');
+      rest=await download(id,part,undefined,'rest');
       if(rest.sha256!==held.rest_sha256) { fs.unlinkSync(rest.output); throw Object.assign(new Error('artifact digest mismatch'),{local_code:'artifact_integrity_failure'}); }
     }
-    throw Object.assign(error,{message:`${heldText(held)}${rest?` The other files are in ${rest.output}.`:''}`,fix:[HELD_NEXT],
+    throw Object.assign(error,{message:`${heldText(held)} (artifact_secret_content) ${restText(held)}${rest?` It is in ${rest.output} (sha256 ${rest.sha256}), taken from artifact ${id} (sha256 ${held.from_sha256}).`:''}`,fix:[heldNext(held,jobOfArtifact(id))],
       held_patch:{...held,...(rest?{rest_output:rest.output,rest_bytes:rest.bytes}:{})}});
   }
 }

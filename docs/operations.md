@@ -292,6 +292,8 @@ A job no worker ever took is looked at after the same limit; Dalan looks every 1
 
 **A completed result that is not complete.** When a `completed` report's own summary begins with "Partial", `dalan get`, the MCP result, the inbox line and the wake message quote it as the worker's word. They show it apart from what Dalan's own checks saw of the tests (passed, failed, none ran, or unconfirmed). The outcome stays as the worker filed it.
 
+**A patch with a held file.** When one file of a finished patch looks like it holds a secret, Dalan keeps that file back. `dalan get`, the MCP result, the inbox line and the wake message then begin with `INCOMPLETE patch` (the inbox line shows it in brackets) and name the file, the line and the reason. `dalan artifact` and `dalan_artifact` give the other files as a smaller patch, but only when they apply to the base commit; it has its own sha256 and names the patch it comes from. A file that touches the same path as the held one stays out too. No check of the job counts for the smaller patch, and Dalan never publishes or applies it on its own: `dalan apply`, `dalan publish` and the steward refuse such a job. To get the whole change, ask for a correction that puts a made-up value in that place. The stored patch stays as it is.
+
 An example that enables all three for one worker: `{"worker_claim_silence_ms":{"helper":540000},"max_claim_expiries_per_job":2,"fair_requeue":true}`.
 
 ## Recovery and operation

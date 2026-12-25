@@ -55,7 +55,7 @@ test('a patch with a held file: the other files come back, marked as a part; a p
   const facts={files:2,held:1,held_files:[{file:'src/a.mjs',line:4,rule:'bearer_credential'}]};
   const ask=(more,flags={})=>fixture({failArtifact:Object.assign(new Error('held'),{kind:'http',http_status:422,code:'artifact_secret_content',held_patch:{...facts,...more}}),held:{bytes:rest},...flags}).dispatch().then(x=>x.result);
   const part=await ask({rest_sha256:digest});
-  assert.equal(part.isError,undefined,JSON.stringify(part));assert.equal(part.structuredContent.partial,true);assert.deepEqual(part.structuredContent.held_files,facts.held_files);
+  assert.equal(part.isError,undefined,JSON.stringify(part));assert.equal(part.structuredContent.incomplete,true);assert.equal(part.structuredContent.checks_cover_this_patch,false);assert.match(part.content[0].text,/^INCOMPLETE patch\./);assert.deepEqual(part.structuredContent.held_files,facts.held_files);
   assert.equal(part.structuredContent.subagent_id,handle);assert.match(part.content[0].text,/line 4 of src\/a\.mjs holds what looks like a login token/);
   assert.deepEqual(Buffer.from(part.content[1].resource.blob,'base64'),rest);
   const none=await ask({});assert.equal(none.isError,true);assert.equal(none.structuredContent.code,'artifact_held_files');

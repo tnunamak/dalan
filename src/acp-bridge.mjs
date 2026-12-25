@@ -1,3 +1,4 @@
+import { checkedHeld, heldText } from './patch-parts.mjs'; import { heldAction } from './get-summary.mjs';
 import { buildTestSummary } from './build-test-summary.mjs';
 import { decideLine } from './inbox.mjs';
 import { requesterVerification, verificationLines } from './forge-verification.mjs';
@@ -800,6 +801,8 @@ export const decideHint = rid => `decide: ${decideLine(rid)}`;
 export async function materializeBuildResult(row, text, patch, proseCheck, options, {materializeResult=materialize}={}) {
   if (isRequesterResultChecking(row)) return 'Result is still checking.';
   const {cwd, getCurrent, timeoutMs, ledger}=options;
+  // An incomplete patch is not published, in whole or in part.
+  if (row.patch_held) return buildResultText(row,text,null,proseCheck,{published:false,reason:'the patch is incomplete: Dalan holds a file of it back'});
   if (row.assignment?.publication === 'patch_only' || row.report?.delegated_result?.requirements?.publication === 'patch_only') {
     return buildResultText(row,text,patch,proseCheck);
   }
@@ -881,6 +884,11 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
     lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
   }
   if (publication?.cleanup_pending) lines.push('Temporary checkout cleanup is pending on the publication host.');
+  const held=checkedHeld(row.patch_held);
+  if (held) {
+    lines.push(heldText(held),`whole patch: ${art.size} bytes, sha256 ${art.sha256}, artifact ${art.artifact_id}`,`Next: ${heldAction(row,{id:rid,cli:'dalan'})}`);
+    return [heldText(held),'',...lines].join('\n');
+  }
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');
   else {
     const bytes = patch == null ? null : Buffer.from(patch);

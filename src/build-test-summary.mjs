@@ -48,15 +48,15 @@ function partialQuote(report) {
 // The one checks line `get`, the MCP result and ACP show: what Dalan itself saw of the tests, then, apart from it, the quote.
 export function buildTestSummary(job) {
   if(job?.status==='checking') return null;
-  const partial=partialQuote(job?.report);
-  return [testEvidence(job)?.line,partial&&`The worker's own summary calls this partial: ${partial}.`].filter(Boolean).join(' ')||null;
+  const partial=partialQuote(job?.report), tests=testEvidence(job)?.line, held=typeof job?.patch_incomplete==='string'?job.patch_incomplete:null;
+  return [held,tests,held&&tests&&'These checks ran on the whole patch, which nobody gets like this; no check covers a smaller one.',partial&&`The worker's own summary calls this partial: ${partial}.`].filter(Boolean).join(' ')||null;
 }
 
 // The same two facts in short, for a one-line listing. tests: passed, failed, none (no check ran) or unconfirmed, by Dalan's
 // own checks only; null when the job is not a finished code change.
 export function completionFacts(job) {
   const done=['completed','done'].includes(job?.report?.outcome);
-  return {tests:done&&job.assignment?.execution_scope==='implementation'?testEvidence(job)?.state??'none':null,partial:partialQuote(job?.report)};
+  return {...(job?.patch_held?{held:{files:job.patch_held.files,held:job.patch_held.held}}:{}),tests:done&&job.assignment?.execution_scope==='implementation'?testEvidence(job)?.state??'none':null,partial:partialQuote(job?.report)};
 }
 
 // Only bridge evidence on the exact report; never infer what ran from the
