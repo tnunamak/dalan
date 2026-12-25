@@ -310,7 +310,7 @@ export async function runWorker(options, deps = {}) {
     try { return await readConfined(call, args, { folder, mine, env: commandEnv(yours), userHome, signal: over.signal }); }
     finally { clearTimeout(timer); force.removeEventListener('abort', end); stop.removeEventListener('abort', soon); }
   };
-  const { ask, inspect, note, settle, unread } = folderKeeper({ mine, env: yours, report, confinedly });
+  const { again, ask, inspect, note, settle, unread } = folderKeeper({ mine, env: yours, report, confinedly });
   // In a trial, when the agent met its limit: another one that this computer has. Only its command is shown, because it would
   // use the person's own plan; running it is their yes. `free`: the limit was that of OpenCode's free models.
   const offerAnother = free => {
@@ -859,10 +859,14 @@ export async function runWorker(options, deps = {}) {
   };
 
   try {
-    // A fault with a folder of an earlier job must not keep the runner from its jobs.
+    // A fault with a folder of an earlier job must not keep the runner from its jobs. The next start looks again.
     const lookAt = async (record, fate) => {
       try { await settle(record, fate); }
-      catch (error) { report(`Dalan could not look at ${record.folder}: ${firstLine(error.message)}. The folder stays.`); }
+      catch (error) {
+        let next = ' The next start looks at it again.';
+        try { again(record, fate); } catch { next = ''; }
+        report(`Dalan could not look at ${record.folder}: ${firstLine(error.message)}. The folder stays.${next}`);
+      }
     };
     // First what an earlier run left: its command is stopped before anything else happens.
     const left = state, waiting = unread().filter(({ record }) => record.folder !== left?.folder);
