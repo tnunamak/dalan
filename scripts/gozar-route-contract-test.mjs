@@ -434,6 +434,12 @@ test('the question before a temporary address says who can read it, the cost and
     for (const line of describeDisclosure(candidate)) assert.ok(text.includes(line), line);
     for (const condition of candidate.properties.address.conditions) assert.ok(text.includes(condition), condition);
     for (const fact of [...candidate.properties.traffic.readers, `lifetimes: ${candidate.properties.lifetimes.join(', ')}`]) assert.ok(text.includes(fact), fact);
+    // Gozar asks its host to show every typed disclosure, so a new one has to be added to the text and to this list.
+    const terms = candidate.consent.disclosures;
+    assert.deepEqual(Object.keys(terms).sort(), ['address', 'cost', 'disclosure', 'lifetimes', 'ownership', 'protocols', 'reach', 'supervision', 'traffic', 'transport']);
+    for (const fact of [`connection details, such as times and amounts: ${terms.traffic.metadataVisibleTo.join(', ') || 'none listed'}`, `transport ${terms.transport}`,
+      `ports ${terms.address.ports?.join(', ') ?? 'chosen by the provider'}`, `supervision ${terms.supervision}`, `ownership ${terms.ownership}`,
+      ...Object.entries(terms.protocols).map(([name, has]) => `${name} ${has ? 'yes' : 'no'}`)]) assert.ok(text.includes(fact), fact);
     assert.ok(text.includes(`ends TLS at: ${candidate.properties.traffic.tlsTermination}`), 'the release walk looks for these words');
   }
   const [candidate] = candidates, traffic = candidate.properties.traffic;

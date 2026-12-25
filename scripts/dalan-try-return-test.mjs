@@ -143,6 +143,6 @@ test('a later trial keeps a repaired example, and then does not say that its tes
   const cart = path.join(home, 'example/src/cart.js');
   fs.writeFileSync(cart, 'export const repaired = true;\n');
   assert.doesNotMatch(steps(), /two of three tests fail/);
-  assert.match(steps(), /was changed in an earlier trial/);
+  assert.match(steps(), /is from an earlier trial/);
   assert.equal(fs.readFileSync(cart, 'utf8'), 'export const repaired = true;\n');
 });

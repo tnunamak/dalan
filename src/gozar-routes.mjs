@@ -140,9 +140,10 @@ export function describeDisclosure(candidate) {
 }
 
 // The question before a trial's temporary address. First what a person has to know to say yes or no, in plain words, then the
-// provider's own terms. Every consent fact and disclosure of Gozar is shown, and what only repeats one of them is left out.
+// provider's own terms. Every consent fact and typed disclosure of Gozar is
+// shown. Left out are what only repeats another line and Gozar's own record ids (`evidenceRef`, `revision`).
 export function describeTemporaryAddress(candidate, { ends }) {
-  const p = candidate.properties, cost = candidate.consent?.disclosures?.cost;
+  const p = candidate.properties, terms = candidate.consent?.disclosures, cost = terms?.cost;
   const readers = p.traffic.readers.length ? p.traffic.readers.join(', ') : 'the provider';
   const reads = p.traffic.providerCanReadPayload === false ? 'The provider cannot read what passes through it.'
     : `${p.traffic.providerCanReadPayload === true ? 'This service can read and change what passes through it' : 'It is not known whether this service can read what passes through it'}: ${readers}. Keep private code out of this trial.`;
@@ -153,6 +154,8 @@ export function describeTemporaryAddress(candidate, { ends }) {
     `- Cost: ${price}; ${account}.`, `- How to end it: ${ends}`,
     '', `The terms of ${candidate.display.label}:`,
     `Address: ${p.address.stability} (${p.address.scope}${p.address.conditions.length ? `; ${p.address.conditions.join('; ')}` : ''}); ends TLS at: ${p.traffic.tlsTermination}; lifetimes: ${p.lifetimes.join(', ')}${p.traffic.providerCanReadPayload === false && p.traffic.readers.length ? `; traffic readers: ${readers}` : ''}`,
+    `Who sees the connection details, such as times and amounts: ${p.traffic.metadataVisibleTo?.length ? p.traffic.metadataVisibleTo.join(', ') : 'none listed'}`,
+    `Technical: transport ${p.transport}; ports ${p.address.ports?.join(', ') ?? 'chosen by the provider'}${p.address.portNote ? ` (${p.address.portNote})` : ''}; supervision ${p.supervision}${terms?.ownership ? `; ownership ${terms.ownership}` : ''}; protocols ${Object.entries(p.protocols ?? {}).map(([name, has]) => `${name} ${yesNo(has)}`).join(', ')}`,
     ...describeDisclosure(candidate), ''];
 }
 

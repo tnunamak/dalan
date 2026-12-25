@@ -17,5 +17,5 @@ export function placeExample(home, source = SOURCE) {
 export function exampleLine(folder, source = SOURCE) {
   const read = dir => { try { return fs.readFileSync(path.join(dir, 'src/cart.js'), 'utf8'); } catch { return null; } };
   return read(folder) === read(source) ? 'Go to a small example project, where two of three tests fail:'
-    : 'Go to the example project. It was changed in an earlier trial, so its tests may pass now. For a new one, delete this folder and start the trial again:';
+    : 'The example project is from an earlier trial, so its tests may pass now. For a new one, delete its folder and start the trial again. To go on with this one:';
 }
