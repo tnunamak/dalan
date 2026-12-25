@@ -896,30 +896,39 @@ test('a folder that could not be settled is on the list of the next start, and l
     for (const broken of ['broken', 'null', '{"folder":5}']) {
       fs.writeFileSync(file, broken);
       await keeper.settle(record, { delivered: true });
-      assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { folder });
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { folder, start, have: null });
     }
     assert.deepEqual(keeper.unread(), []);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(mine, 'folders/job.json'), 'utf8')), { shut_in: shutIn });
   }
 });
 
-test('a folder that somebody worked in after it stayed for its ignored files is not removed by a later job', async () => {
-  for (const edited of [true, false]) {
-    const said = [], mine = scratchDir('wf-kept-'), keeper = folderKeeper({ mine, env, report: line => said.push(line), confinedly: (call, args) => folderCalls[call](...args, env) });
+test('a folder that stayed for its ignored files is removed by a later job only when nobody worked in it', async () => {
+  for (const shutIn of [true, false]) {
+    const said = [], mine = scratchDir('wf-kept-'), file = path.join(mine, 'ignored-kept.json');
+    // Another keeper for each job: the runner was stopped and started in between, and nothing looks at the folder then.
     const job = async name => {
+      const keeper = folderKeeper({ mine, env, report: line => said.push(line), confinedly: (call, args) => folderCalls[call](...args, env) });
       const folder = path.join(mine, 'jobs', name), start = await prepareFolder(assignment, folder, env);
-      fs.mkdirSync(path.join(folder, 'work/out')); fs.writeFileSync(path.join(folder, 'work/out/x'), 'K\n');
-      return { folder, start };
+      keeper.note(folder, shutIn);
+      fs.mkdirSync(path.join(folder, 'work/out')); fs.writeFileSync(path.join(folder, 'work/out/x'), 'K\n'); fs.appendFileSync(path.join(folder, 'work/README.md'), 'sent\n');
+      const { tree } = await folderPatch(folder, start, env);
+      said.length = 0; await keeper.settle({ folder, start }, { have: tree, delivered: true });
+      return folder;
     };
-    const first = await job('first'), second = await job('second'), readme = path.join(first.folder, 'work/README.md');
-    await keeper.settle(first, { delivered: true });
-    if (edited) fs.appendFileSync(readme, 'mine\n');
-    await keeper.settle(first, { delivered: true });
-    assert.equal(/The work is kept in .*first\n +Not sent: changed files: README\.md/.test(said.join('\n')), edited);
-    await keeper.settle(second, { delivered: true });
-    assert.equal(fs.existsSync(first.folder), edited);
-    if (edited) assert.match(fs.readFileSync(readme, 'utf8'), /mine\n$/);
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(mine, 'ignored-kept.json'), 'utf8')), { folder: second.folder });
+    const first = await job('first'), second = await job('second');
+    assert.equal(fs.existsSync(first), false, 'nobody worked in it');
+    const readme = path.join(second, 'work/README.md');
+    fs.appendFileSync(readme, 'mine\n');
+    const third = await job('third');
+    assert.match(said.join('\n'), /The work is kept in .*second\n +Not sent: changed files: README\.md/);
+    assert.match(fs.readFileSync(readme, 'utf8'), /sent\nmine\n$/);
+    // An entry that an older Dalan wrote says nothing about the start.
+    fs.writeFileSync(file, JSON.stringify({ folder: third }));
+    const fourth = await job('fourth');
+    assert.match(said.join('\n'), /third stays, because Dalan cannot tell whether you changed something in it/);
+    assert.deepEqual([second, third, fourth].map(folder => fs.existsSync(folder)), [true, true, true]);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).folder, fourth);
   }
 });
 

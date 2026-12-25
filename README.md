@@ -45,7 +45,7 @@ This installs opencode 2. `--allow-scripts` lets its package finish the installa
 
 If you already have opencode 1, the first line stops with `EEXIST`. Remove the old one with `npm uninstall -g opencode-ai` and run the line again. Or keep it, and use only the second line, without `--standalone`.
 
-Both terminals now show a code, so that you know who asks to be let in. If it is the same, type `y` in the first one. opencode does a small test job; type `y` again to accept its report. The free model has a usage limit, which everyone behind the same internet address shares. When it is reached, Dalan says so in both places. You can wait, or let another agent on your computer do the job: the second terminal shows the line for it.
+Both terminals now show a code, so that you know who asks to be let in. If it is the same, type `y` in the first one. opencode does a small test job; type `y` again to accept its report. The free model has a usage limit, which everyone behind the same internet address shares. When it is reached, the second terminal says so. You can wait, or let another agent on your computer do the job: that terminal shows the line for it.
 
 **3. Ask from Claude Code.** In a third terminal, go to the example project that Dalan has put on your computer. It is a small shop. In a new trial, two of its three tests fail.
 

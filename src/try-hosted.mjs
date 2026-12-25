@@ -229,7 +229,7 @@ export async function runHosted(args) {
 
 async function runHostedAttempt({ options, env, out, input, signal, errorContext, clock = { now: () => performance.now(), sleep }, deps = {}, helpers }, attempt) {
   attempt.retry = false;
-  const { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, sendingAgent, connectAgent, firstQuestion, removeFromClaude } = helpers;
+  const { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, sendingAgent, connectAgent, firstQuestion, removeFromClaude, orDeleted } = helpers;
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // With no --route, a route saved by `dalan setup` is used as a durable route; an explicit --route name is a session route for this trial.
   const saved = options.route === undefined ? readRouteSetting(env) : null;
@@ -669,11 +669,12 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     } });
     const askOnce = async question => { asking = true; try { return await ask(question); } finally { asking = false; } };
 
+    const demoJob = () => job().catch(orDeleted);
     while (!exited && !stopRequested() && !routeDied && !trialOver()) {
       if (!sdkPublished) { await Promise.race([publication.promise, untilStopRequested()]); continue; }
-      const current = await keepTrying(job);
-      if (current.status === 'cancelled') {
-        say(`\nThe demo job ${requestId} was cancelled, so your agent cannot do it any more. For a new one, press Ctrl-C and start the trial again.`);
+      const current = await keepTrying(demoJob);
+      if (current.status === 'cancelled' || current.status === 'deleted') {
+        say(`\nThe demo job ${requestId} was ${current.status}, so your agent cannot do it any more. For a new one, press Ctrl-C and start the trial again.`);
         await untilStopRequested();
         break;
       }

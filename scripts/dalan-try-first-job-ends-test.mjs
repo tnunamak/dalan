@@ -31,10 +31,11 @@ test('cancelled before a worker was let in: the example is there, the trial says
     assert.match(fs.readFileSync(path.join(run.home, 'example/package.json'), 'utf8'), /"name": "shop"/, 'the example is there before the first job is done');
     cli(run, 'cancel', id);
     await run.until(new RegExp(`The test job ${id} was cancelled, so no worker does it\\. The trial goes on without it\\. Your worker can still ask to be let in\\.`));
-    assert.doesNotMatch(run.fullOut, STAYS_UP);
+    await run.until(STAYS_UP); // before the worker is let in, which can also happen from another terminal
     await letIn(run);
-    await run.until(STAYS_UP);
+    await run.until(/Approved\.\n/);
     assert.equal(run.fullOut.match(/The trial goes on without it/g).length, 1);
+    assert.equal(run.fullOut.match(/The bridge stays up/g).length, 1);
     assert.doesNotMatch(run.fullOut, /Waiting for the worker to finish the job|Accept this result/);
   } finally { await run.close(); }
 });

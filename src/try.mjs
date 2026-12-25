@@ -847,9 +847,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       const keepTrying = patience({ clock, pause: () => Promise.race([clock.sleep(POLL_MS), untilStopRequested()]), endIfOver, say, logFile });
       const pendingSoon = () => keepTrying(pendingNow);
       const deadlines = new Map();
-      const stayUp = async () => { const sender = sendingAgent(env); claudeShown = sender?.program !== 'opencode'; say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent: sender, home, cli, ownCommand, example })}`); await untilStopRequested(); };
-      // A job is queued, claimed, finished or cancelled. Only a job that has ended can be deleted, and then there is nothing to read.
-      const firstJob = () => job(jobId).catch(error => { if (/"code":"deleted"/.test(error.message)) return { status: 'deleted' }; throw error; });
+      const showNext = () => { const sender = sendingAgent(env); claudeShown = sender?.program !== 'opencode'; say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent: sender, home, cli, ownCommand, example })}`); };
+      const firstJob = () => job(jobId).catch(orDeleted);
       while (!exited && !stopRequested()) {
         const current = await keepTrying(firstJob);
         if (current.status === 'finished') {
@@ -858,13 +857,13 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             exited: () => exited, stopRequested, ownCommand,
           });
           if (!reviewed) break;
-          if (!stopRequested()) await stayUp();
+          if (!stopRequested()) { showNext(); await untilStopRequested(); }
           break;
         }
         // Nobody does this job any more. The trial goes on without it, and a worker that is not let in yet still can be.
         if (current.status === 'cancelled' || current.status === 'deleted') {
-          if (!dropped) { dropped = true; say(`\nThe test job ${jobId} was ${current.status}, so no worker does it. The trial goes on without it.${approved ? '' : ' Your worker can still ask to be let in.'}`); }
-          if (approved) { await stayUp(); break; }
+          if (!dropped) { dropped = true; say(`\nThe test job ${jobId} was ${current.status}, so no worker does it. The trial goes on without it.${approved ? '' : ' Your worker can still ask to be let in.'}`); showNext(); } // at once: a worker can also be let in from another terminal
+          if (approved) { await untilStopRequested(); break; }
         }
         // Until the worker claims the job, a client can still retry (its sign-in can fail after the owner approved), and
         // a retry is a new attempt that needs its own approval.
@@ -954,8 +953,11 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 
 export { cliCommand };
 
+// A job is queued, claimed, finished or cancelled. Only a job that has ended can be deleted, and then there is nothing to read.
+function orDeleted(error) { if (/"code":"deleted"/.test(error.message)) return { status: 'deleted' }; throw error; }
+
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, sendingAgent, connectAgent, firstQuestion, removeFromClaude };
+export const tryInternals = { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, sendingAgent, connectAgent, firstQuestion, removeFromClaude, orDeleted };
 
 export async function main() {
   const controller = new AbortController();
