@@ -1,6 +1,6 @@
-"""Follow step 1 of README.md on a machine that has never had Dalan: step1.py [PACKAGE.tgz]
+"""Follow steps 1 and 2 of README.md on a machine that has never had Dalan: step1.py [PACKAGE.tgz]
 
-It runs the README's first command and the command of step 1, each in a terminal of its own, and answers y as the README
+It runs the README's first command and the worker command of step 2, each in a terminal of its own, and answers y as the README
 says. Only the agent is replaced, by one that prints the answer to the trial's first job, so no account is needed.
 Exit 0: the first job came back and was accepted.
 """
@@ -84,4 +84,4 @@ wait_for('Recorded as accepted', 120, "the agent's first job did not come back")
 for terminal in reversed(terminals):
     terminal.close()
 print(re.sub(r'https?://\S+', 'URL', terminals[1].text).strip()[-600:])
-print('README step 1 works')
+print('README steps 1 and 2 work')

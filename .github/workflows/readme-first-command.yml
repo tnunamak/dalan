@@ -29,5 +29,5 @@ jobs:
           set -o pipefail # a command that fails after its good news must fail here
           npm_config_yes=true bash -c "$first" < /dev/null 2>&1 | tee out.txt
           grep -q 'Self-check passed' out.txt
-      - name: Follow step 1, with a stand-in for the agent
+      - name: Follow steps 1 and 2, with a stand-in for the agent
         run: python3 .github/readme/step1.py

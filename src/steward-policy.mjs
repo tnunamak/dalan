@@ -11,6 +11,7 @@ const repoName = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const workerName = /^[a-z][a-z0-9_-]{0,31}$/;
 const excludePattern = /^[-\w*]{1,128}$/;
 const executions = ['host', 'worker', 'none'];
+const DEFAULT_MAX_OPEN = 5;
 
 const refuse = (field, problem, fix) => Object.assign(new Error(`steward policy: ${field} ${problem}. Fix: ${fix}`), { local_code: 'steward_policy_invalid', field });
 const isObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -38,7 +39,7 @@ export function validateStewardPolicy(parsed) {
     const at = `repos.${name}`;
     if (!repoName.test(name)) throw refuse(at, 'is not a repository name', 'use the form OWNER/REPO');
     if (!isObject(entry)) throw refuse(at, 'must be an object', 'give it "clone" and "publish"');
-    onlyKeys(at, entry, ['clone', 'publish', 'decide_merged', 'pr_base', 'base_advance', 'exclude', 'repair']);
+    onlyKeys(at, entry, ['clone', 'publish', 'decide_merged', 'pr_base', 'base_advance', 'exclude', 'repair', 'auto_draft']);
     if (typeof entry.clone !== 'string' || !path.isAbsolute(entry.clone) || entry.clone.includes('\0') || path.resolve(entry.clone) !== entry.clone) {
       throw refuse(`${at}.clone`, 'must be an absolute path to a clone of this repository', 'write the full path, for example "/home/me/code/repo"');
     }
@@ -53,6 +54,18 @@ export function validateStewardPolicy(parsed) {
         throw refuse(`${at}.exclude`, 'must be a list of up to 64 request-ID patterns of 1 to 128 letters, digits, - _ or *', 'write patterns like "draft-notes-*"');
       }
     }
+    let autoDraft;
+    if (entry.auto_draft !== undefined) {
+      const field = `${at}.auto_draft`;
+      if (!isObject(entry.auto_draft)) throw refuse(field, 'must be an object', 'write "auto_draft": { "branches": ["main"], "max_open": 5 }, or remove it so that a job that asks for no draft stays a patch');
+      onlyKeys(field, entry.auto_draft, ['branches', 'max_open']);
+      const { branches, max_open: maxOpen = DEFAULT_MAX_OPEN } = entry.auto_draft;
+      if (!Array.isArray(branches) || !branches.length || branches.length > 16 || !branches.every(validPrBase) || new Set(branches).size !== branches.length)
+        throw refuse(`${field}.branches`, 'must list 1 to 16 different branch names', 'name each branch these drafts may target, for example ["main"]; the first one is used for a job that names none');
+      if (!Number.isInteger(maxOpen) || maxOpen < 1 || maxOpen > 50) throw refuse(`${field}.max_open`, 'must be a whole number from 1 to 50', `write how many of these drafts may be open at one time, or remove it (default ${DEFAULT_MAX_OPEN})`);
+      if (entry.publish !== true) throw refuse(field, 'needs "publish": true', 'set "publish": true for this repository, or remove auto_draft');
+      autoDraft = { branches: [...branches], max_open: maxOpen };
+    }
     let repair;
     if (entry.repair !== undefined) {
       const field = `${at}.repair`;
@@ -65,7 +78,7 @@ export function validateStewardPolicy(parsed) {
       repair = { worker, execution, max_fix_attempts: attempts };
     }
     repos[name] = { clone: entry.clone, publish: entry.publish, decide_merged: entry.decide_merged ?? true,
-      ...(entry.pr_base !== undefined ? { pr_base: entry.pr_base } : {}), ...(entry.base_advance !== undefined ? { base_advance: entry.base_advance } : {}), exclude: entry.exclude ?? [], ...(repair ? { repair } : {}) };
+      ...(entry.pr_base !== undefined ? { pr_base: entry.pr_base } : {}), ...(entry.base_advance !== undefined ? { base_advance: entry.base_advance } : {}), exclude: entry.exclude ?? [], ...(repair ? { repair } : {}), ...(autoDraft ? { auto_draft: autoDraft } : {}) };
   }
   return { schema_version: 1, publish_since: since, repos };
 }
@@ -103,3 +116,10 @@ export const baseAdvanceOf = policy => repo => (policy ? repoPolicy(policy, repo
 // The owner's enrolled target branch for one repository (pr_base), read at admission so a job that must be published and names no
 // branch of its own is admitted only when the owner has bound one (v3:577, M-509). Publication still reads pr_base itself.
 export const prBaseOf = policy => repo => (policy ? repoPolicy(policy, repo)?.pr_base : undefined);
+// The branches for which the owner lets Dalan open a draft for a job that said nothing about publication, or null: none.
+// Read at admission and again before every write, so taking the key out stops the next write (publication-proof.mjs).
+export const autoDraftOf = policy => (repo, requestId) => {
+  const entry = policy ? repoPolicy(policy, repo) : null;
+  if (!entry?.publish || !entry.auto_draft || excludeMatcher(entry.exclude)(requestId)) return null;
+  return entry.auto_draft;
+};

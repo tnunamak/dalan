@@ -6,6 +6,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { OWNER_SETTING } from '../src/delegated-frozen-requirements.mjs';
+import { changedFilesTitle } from '../src/public-text.mjs';
 import { applyPatch, materializeDecision, publicationVerificationLine, ghLoginCount, checkReceiptProblem, w4DisclosureGate } from '../src/patch-apply.mjs';
 import { readPublicationTarget, judgeTarget, patternMatches } from '../src/publication-target.mjs';
 import { publicationBase } from '../src/publication-binding.mjs';
@@ -158,7 +160,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'patchEditedFiles', 'materializePatch', 'publicationError',
     'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationBar', 'addsLocalIdentity', 'publicTitle', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential', 'publisherAttestationProblem',
-    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'publicationBase', 'checkReceiptProblem', 'w4DisclosureGate', 'gitEnv', 'publisherProcessEnv',
+    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'publicationBase', 'checkReceiptProblem', 'w4DisclosureGate', 'gitEnv', 'publisherProcessEnv', 'OWNER_SETTING', 'changedFilesTitle',
     source.slice(start, end).replaceAll(/^export /gm, '') + '\nreturn materialize;',
   )(
     () => gates ? (gates.policy ? { ...gates.policy, revision: { id: 'fixture-1', digest: 'fixture' } } : gates.policy) : ({}),
@@ -184,6 +186,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     () => null,
     'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, publicationBase, checkReceiptProblem, (_got,{destinations})=>destinations.every(repo=>typeof repo==='string')?
       {label:'exact inert fixture class'}:{refusal:'w4_class_missing'}, ()=>({}), ()=>({}),
+    OWNER_SETTING, changedFilesTitle,
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({

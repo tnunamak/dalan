@@ -82,6 +82,7 @@ import { agentOf, agentStartLine, shownAgent, shownEarlierAgent, trialWorkerFor 
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { approvalAccess } from './client-approval.mjs';
 import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, ownWorkers, lenderRecord } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
+import { ableFirst, cannotRunWarning, needsCommands } from './worker-commands.mjs';
 import {resolveContinuingWorker,choosableWorkers,earlierWorkerRefusal,pickupWarningFor} from './workers.mjs';
 import {publicTitleWarnings} from './public-text.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
@@ -94,7 +95,7 @@ import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailure
 import { workerWakeBodyRefusal } from './webhook-events.mjs';
 import { pauseLength } from './operator-pause.mjs';
 import { stewardHealth, stewardStatus } from './steward-health.mjs';
-import { baseAdvanceOf, loadStewardPolicy, prBaseOf } from './steward-policy.mjs';
+import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf } from './steward-policy.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
@@ -116,7 +117,7 @@ import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
 import {openResultsNote} from './open-results.mjs';
-import {movedFinishReplay,lateRefusalReply,allowedNow,finishEnds,preferredWorkers,workerRecord as sameJobWorkerRecord} from './same-job-attempts.mjs';
+import {movedFinishReplay,lateRefusalReply,allowedNow,finishEnds,preferredWorkers,workerRecord as sameJobWorkerRecord,takeWaiting,handOverNote} from './same-job-attempts.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
@@ -396,6 +397,7 @@ const store = new Store(bridgeDb,{
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
   copyRepositoryPin:createPinCopier({ready:pinOffers.ready}),
   readOwnerVerificationConfig:ownerChecks,readBaseAdvance:repo=>baseAdvanceOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),readPrBase:repo=>prBaseOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),
+  readAutoDraft:(repo,requestId)=>autoDraftOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo,requestId),stewardOn:()=>stewardHealth({home}).enabled===true,
   publicationBar:(repo,effect)=>{try{return publicationBar({grant:readMaterializeGrant(path.join(configDir,'materialize.json')),repo,effect,standing:true});}catch(error){return {code:error.local_code,message:error.message};}},
   upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home,{adopt:true}),managedUpdate:pendingUpdate(home)?.phase==='switched',backupMigration:pendingBackupMigration(home)},
   onVerificationConfigWarning:(request_id,reason)=>log({kind:'optional_verification_plan_unavailable',request_id,reason}),
@@ -2776,6 +2778,16 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const handoff=w1Live()?handOffOnPoll(principal,connectionId,signal):await handOffOnPollLegacy(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
       const departed=!!signal?.aborted;
       const replayed=handoff?.replay?{handoff_replays:[handoff.replay]}:{};
+      // A worker that asks with a free place and nothing of its own to start may take one job that another has left unstarted.
+      if(!departed&&!handed&&!handoff?.replay&&a.free_slots!==0&&!quiescing()&&!store.paused()) {
+        const idle=()=>{
+          const room=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal));
+          return room.available>0&&!room.ready.length;
+        };
+        // A job that cannot be passed on must not keep the worker from its own list.
+        try { const taken=takeWaiting(store,worker,idle); if(taken) log({kind:'waiting_job_taken',request_id:taken,worker}); }
+        catch(error) { log({kind:'waiting_job_take_failed',worker,error:String(error?.message).slice(0,200)}); }
+      }
       const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal));
       const pickup=batchClaimProfile?batchRoom(principal,a.free_slots,handed||handoff?.replay?1:0):null;
       const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
@@ -3933,16 +3945,18 @@ const adminServer=http.createServer(async(req,res)=>{
       const unnamed=!continuingSelection&&redeliveryLimits.carryJobs&&body.worker===undefined&&body.relationship_id===undefined&&
         body.subagent_id===undefined&&subagentGrant===null&&revises===null&&follows===null&&supersedes===null&&
         !Object.hasOwn(payload,'protocol')&&!workers.legacy&&ownWorkers(workers).length>1;
+      // A worker that cannot run commands now gets no job that needs them while another one fits.
+      const lacksCommands=name=>needsCommands(executionFor(name).effective)?store.cannotRunCommands(name):null;
       const pickWorker=()=>{
         const names=choosableWorkers(workers,payload.execution_scope);
         const who={consumer:consumer??null,scope:payload.execution_scope};
         const ranked=preferredWorkers(store,names,who).map(w=>candidate(w,true)).filter(Boolean);
-        if(ranked.length) return resolveContinuingWorker({candidates:ranked,refusals});
+        if(ranked.length) return resolveContinuingWorker({candidates:ableFirst(ranked,c=>lacksCommands(c.worker)),refusals});
         // Nothing is connected yet: queue for a worker that is allowed, as a named submit would.
         const fits=preferredWorkers(store,names,who).filter(w=>!tooLongFor(redeliveryLimits.workerLongestStatedMinutes,w,statedMinutes)&&
           allowedNow(store,w,payload,{execution:executionFor(w).effective,requiredCapabilities}));
         // One whose relationship ended is picked only when no other fits; the send then says why it is refused.
-        const allowed=fits.find(w=>!relationshipEnded(w))??fits[0];
+        const allowed=ableFirst(fits.filter(w=>!relationshipEnded(w)),lacksCommands)[0]??fits[0];
         if(allowed) return allowed;
         const why=[...refusals].map(([w,m])=>`${w}: ${m}`).join('; ');
         throw new Error(`no worker is allowed for this job${why?` (${why})`:''}; allow one with dalan worker allow NAME OWNER/REPO, or name a worker with --worker NAME`);
@@ -3957,7 +3971,7 @@ const adminServer=http.createServer(async(req,res)=>{
         : continuingSelection&&!legacyContinuing
         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
-              autoAllowed?preferredWorkers(store,autoCandidates(),{consumer,scope:payload.execution_scope}).map(w=>candidate(w,true)).filter(Boolean):[],
+              autoAllowed?ableFirst(preferredWorkers(store,autoCandidates(),{consumer,scope:payload.execution_scope}).map(w=>candidate(w,true)).filter(Boolean),c=>lacksCommands(c.worker)):[],
             unavailableCandidate,
             pinnedEnded:!routingBinding&&body.worker!==undefined?pinnedEnded(body.worker):undefined,
             unnamed:autoImplementation&&!autoCandidates().length?unnamedChange():undefined})
@@ -3990,7 +4004,7 @@ const adminServer=http.createServer(async(req,res)=>{
       let howItStarts=null;
       if(!retry&&!continuingSelection&&!routingBinding&&!['push','poll'].includes(pickupEvidence?.mode.evidenced_mode))
         howItStarts=pickupEvidence?.mode.runner==='stopped'?stoppedLine(effectiveTarget):agent?.worker===effectiveTarget?agentStartLine(agent):startLine(effectiveTarget);
-      if(!retry) { assertTarget(workers,target??'dot'); refuseStatedMinutes(target??'dot',statedMinutes,payload); }
+      if(!retry) { for(const name of [target??'dot',...payload.attempts?.allow??[]]) assertTarget(workers,name); refuseStatedMinutes(target??'dot',statedMinutes,payload); }
       if(existingRequest) {
         assertRepoAllowed(storedTarget,existingRequest.assignment);
       }
@@ -4155,7 +4169,15 @@ const adminServer=http.createServer(async(req,res)=>{
       const submissionWarnings=[...(order?.warnings??[]),...publicTitleWarnings(payload),...implementationSubmissionWarnings(payload),
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
       const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);};
-      if(dryRun)warnUntested();
+      const warnNoCommands=()=>{
+        const state=!retry&&needsCommands(jobExecution)?store.cannotRunCommands(assignedWorker):null;
+        if(!state)return;
+        let other=null; // a name to offer; a failed look offers none
+        try { other=preferredWorkers(store,ownWorkers(workers).filter(w=>w!==assignedWorker&&!lacksCommands(w)),{consumer:consumer??null,scope:payload.execution_scope})
+          .map(w=>candidate(w,true,false)).find(c=>c&&['push','poll'].includes(c.evidenced_mode)&&c.free_lanes>0)?.worker??null; } catch {}
+        submissionWarnings.push(cannotRunWarning(assignedWorker,state,other));
+      };
+      if(dryRun){warnUntested();warnNoCommands();}
       if(dryRun) {
         // This request is still identified and authorized as an exact retry by
         // checkRetry above. A hypothetical preference is never stored or usable
@@ -4226,6 +4248,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const hostProposal=chooseImplicitHost();
       if(hostProposal){applyImplicitHost(hostProposal);readiness=order?.check_readiness??null;}
       else warnUntested();
+      warnNoCommands();
       mutationMayHaveCommitted=true;
       let result;
       try {
@@ -4274,13 +4297,16 @@ const adminServer=http.createServer(async(req,res)=>{
       const takesIt=store.db.prepare('SELECT target_worker FROM assignments WHERE request_id=?').get(payload.request_id)?.target_worker;
       const workerRecordNote=sameJobWorkerRecord(store,{worker:takesIt,
         consumer:stamped?.consumer??consumer,named:body.worker!==undefined,payload:stored});
-      let openResults=null;
+      let openResults=null, handOver=null;
       // The job is stored by now: a note that cannot be made must not fail the send.
       if(!result.duplicate) try { openResults=openResultsNote(store,stamped?.consumer??consumer,store.decisionStaleDays); }
       catch(error) { log({kind:'open_results_note_failed',error:String(error?.message).slice(0,200)}); }
+      if(!result.duplicate) try { handOver=handOverNote(store,payload.request_id); }
+      catch(error) { log({kind:'hand_over_note_failed',error:String(error?.message).slice(0,200)}); }
       const jobLengthNote=result.duplicate||!takesIt?null:lengthNote(takesIt,statedMinutes,stored);
+            const automaticDraft=store.automaticDraft(payload.request_id);
             const sentTo=!trialWorker?null:result.duplicate?takerOfJob(payload.request_id,agent):agent&&shownAgent(agent);
-            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(jobLengthNote?{job_length_note:jobLengthNote}:{}),...(openResults?{open_results:openResults}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
+            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(handOver?{hand_over:handOver}:{}),...(jobLengthNote?{job_length_note:jobLengthNote}:{}),...(openResults?{open_results:openResults}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...(automaticDraft?{automatic_draft:automaticDraft}:{}),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
@@ -4390,6 +4416,11 @@ const adminServer=http.createServer(async(req,res)=>{
       else if(got.progress_history)delete got.progress_history.next_before;
       got.status=requesterStatus(got.status,requestId);
       if(got.status==='finished') Object.assign(got,verificationFields(requestId));
+      if(got.status==='finished'&&['branch','draft'].includes(got.report?.delegated_result?.requirements?.publication)) {
+        // The newest publication record of this job, by its key: where the requester finds the draft that was opened for it.
+        const op=store.publication.latestForRequest(requestId);
+        if(op?.pr_url&&op.stage==='observed_draft') got.published_draft={url:op.pr_url,target_branch:op.intent_fields?.[6]?.replace('refs/heads/','')??null};
+      }
       if(!operatorPeek) {
         Object.assign(got,store.ownerQuestionFields(requestId));
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
@@ -4724,7 +4755,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/publication/proof'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
       if(!['branch','draft'].includes(body.effect)) throw new Error('effect must be branch or draft');
-      return json(res,200,store.publicationProof(requestId,body.effect));
+      return json(res,200,store.publicationProof(requestId,body.effect,{automatic:body.automatic===true}));
     }
     if(url.pathname==='/publication/reserve'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
@@ -4733,7 +4764,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(!/^[a-f0-9]{64}$/.test(patch??'')||body.binding.sealed_patch_sha256!==patch)
           return json(res,200,{ok:false,code:'sealed_patch_mismatch'});
       }
-      return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields,binding:body.binding,link:body.link,sealed_patch_sha256:body.sealed_patch_sha256}));
+      return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields,binding:body.binding,link:body.link,sealed_patch_sha256:body.sealed_patch_sha256,automatic:body.automatic===true}));
     }
     if(['/publication/check','/publication/settle','/publication/observe','/publication/complete','/publication/resolve','/publication/peek'].includes(url.pathname)&&req.method==='POST') {
       const opId=str(body.op_id,'op_id',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op_id');

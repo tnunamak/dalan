@@ -6,7 +6,7 @@ If you run Dalan jobs every day, you do the same chores after each one: open a p
 
 One pass (`dalan steward tick`) does three duties in order.
 
-In this version the publish duty opens no branch and no pull request: the steward does not ask for the proof that [publishing needs](publish-pr.md#which-jobs-can-be-published). It says why in its output. The other duties work.
+The publish duty follows every rule of [publishing](publish-pr.md#which-jobs-can-be-published), and asks for the same proof before each write. A job is published only when its requester asked for a branch or a draft, or when you turned on [drafts for jobs that ask for nothing](#drafts-for-jobs-that-ask-for-nothing).
 
 1. **Publish.** The steward reads every job receipt in the bridge home that was written at or after `publish_since` minus 48 hours, asks the bridge which of them are finished, and fetches each finished job about once. For each finished implementation job you own that has a sealed patch, in a repository you marked `publish`, finished after `publish_since`, it runs the same step as `dalan materialize ID --standing-only` and opens a draft pull request. It needs the standing grant in `materialize.json`. A per-pull-request grant never publishes from the steward. It publishes each job once. The branch is named `dalan/v1/<hash>` for the commit it holds, and a rerun that makes a different commit gets a new name; it never replaces a branch. The standing grant allows the branch push only. A draft pull request is opened only when the grant carries `"draft": true`; without it the steward records the branch as published with no pull request and decides it by the branch (below).
 2. **Repair** (only for repositories with a `repair` entry). For pull requests whose branch is a Dalan branch (`dalan/<id>` or `dalan/v1/<hash>`) and whose job this computer owns or published:
@@ -22,6 +22,56 @@ In this version the publish duty opens no branch and no pull request: the stewar
 Each fix job has a fixed request ID (`steward-fix-<owner>-<repo>-<hash8>-<pr>-<head12>`; the repository name is lowercased and clipped to fit the 128-character limit, and `<hash8>` is the first 8 hex digits of the SHA-256 of the exact `owner/repo`), and a retry sends the same bytes. Two repositories never share an ID, even when their clipped names match. A repeat pass cannot send a second job for the same head.
 
 The steward lists up to 1,000 open pull requests of a repository (newest first), and the 200 most recently closed and 200 most recently merged ones for decisions.
+
+### Drafts for jobs that ask for nothing
+
+A job that says nothing about publication comes back as a patch, and someone has to apply it. With `auto_draft`, the steward opens a draft pull request for it instead. It is off until you write it, for each repository, in `steward.json` on this computer. No worker, job text or agent can turn it on.
+
+- **Which jobs.** A code change that asks for no publication, is tested on your computer by your [owner check](check-setup.md), starts from one public GitHub repository, and does not continue an earlier job. Its target branch must be one of `branches`; a job that names no branch gets the first one. The permission in `materialize.json`, the publisher login and the worker's publication grant must already cover the repository. `auto_draft` adds no permission.
+- **The requester knows.** The answer to the hand-over says that a draft will be opened and against which branch (`automatic_draft`). To refuse it, send the job with `--publication patch_only`. A job handed over while the setting or the steward's timer was off stays a patch, also when you turn them on later.
+- **What the public sees.** The changed files, the base and head commits, and the result of your check. The title is made from the file names. The job's title, brief, ID, report and notes are not shown, because nobody wrote them for the public. A patch with a secret, or with a path or the name of this computer, is not published.
+- **What stays a patch.** A patch that changes anything under `.github` (also when the job asked for a draft by name), one whose check failed, and one whose worker was asked to push by itself.
+- **What runs on GitHub.** The branch is in your repository, not in a fork. As soon as it is pushed, before anyone reads the change, the workflows that run on `push` or `pull_request` run the code that the worker wrote, and they can get your repository's secrets. Refusing changes under `.github` does not prevent this: a test, a build script or `package.json` that a workflow runs is enough. [Check your workflows](#before-you-turn-it-on-check-your-workflows) before you turn the setting on. The same holds for a draft that a job asked for by name.
+- **Not too many.** At most `max_open` of these drafts are open at one time (default 5). The next job waits until you merge or close one, and after 3 days it stays a patch. When GitHub does not say how many are open, none is opened.
+- **To stop.** Take `auto_draft` out of `steward.json`. Dalan reads it again right before each write, so no further draft is opened. A job that waited stays a patch.
+- **By hand.** `dalan materialize` and `dalan_publish` do not publish a job that asked for nothing (`publication_intent_not_declared`); only the steward does, because it counts these drafts.
+
+### Before you turn it on: check your workflows
+
+1. In `.github/workflows`, find each workflow that starts on `pull_request`, on `pull_request_target`, on `workflow_run`, or on a `push` that is not limited to other branches. A Dalan branch is named `dalan/v1/<hash>`.
+2. For each one, write down its `permissions`, its secrets, and whether a release later reads a cache or a file that it makes. Without a `permissions` entry, the repository's default counts: `gh api repos/OWNER/REPO/actions/permissions/workflow`.
+3. If one of them has more than read rights, take that away, or run it only after an approval, before you turn on `auto_draft`.
+
+As an example, this is the answer for Dalan's own repository (25 December 2026). It holds no Actions secret, the default token can only read, and all runners belong to GitHub.
+
+| Workflow | Starts for a Dalan draft | Rights | What hostile code could do there before anyone reads it |
+|---|---|---|---|
+| Tests | Always (`pull_request`) | Read the code | Use GitHub's Linux machines with internet access, for up to 6 hours each: two jobs have no shorter limit, and the patch can change how many test machines are planned. Change the tests, so that they pass. It cannot fill the cache that `main` reads: a pull request's cache stays with that pull request. |
+| Public scan | Always (`pull_request`) | Read the code | The same on one machine, up to 10 minutes. The scan itself comes from the branch, so a pass proves nothing if the patch changes it. |
+| Stranger walk | When the patch changes one of the files it lists, such as `package.json` or `src/setup.mjs` | Read the code | The same on Linux and Mac machines, up to 15 minutes each. One job also opens a public address through a relay on the internet, without an account of the owner. |
+| README first command | When the patch changes `README.md` | Read the code | Run the first command block of the changed `README.md` on a Linux and a Mac machine, up to 5 minutes each. |
+| Publish | No. A pull request starts it only when it changes `publish.yml`, and the steward publishes no change under `.github` | Publish to npm | Nothing. |
+| Release | No. A person starts it, on `main` only | Read; it asks for a release login that can write | Nothing. It reads no cache and no file of another workflow. |
+
+Two things follow:
+
+- **A green check is not a review.** The tests and the scan run as the patch wrote them. Read changes to tests, scripts and `package.json` before you trust the result.
+- **The steward publishes no change under `.github`,** also when a job asked for a draft or a branch by name. It tells you once, with the command to publish it by hand after your review. When you do that, the changed workflow runs as soon as the branch is on GitHub. A publisher login without the permission for workflows makes GitHub refuse a branch that adds or changes a workflow file.
+
+### A result you already dealt with
+
+The steward never publishes a result whose latest decision is `applied`, `useful_no_change`, `useful_negative`, `not_useful` or `stale`. This also holds for a job that asked for a draft by name. Dalan reads the decision again right before each write, so it counts at any moment:
+
+- Before the branch is sent, the job stays a patch.
+- Between the branch and the draft, no draft is opened. The steward deletes nothing on GitHub, so the branch stays there. The pass names it once, under `needs_owner`; delete the branch if you do not want it.
+
+You can still publish by hand what a job asked for: `dalan materialize` or `dalan_publish` after a decision is your newer choice.
+
+### After a stop
+
+Dalan opens one draft for each result, also when the computer stops halfway: the next pass finishes what was not sent, within 15 minutes of its first step. After that it sends nothing more and lists the job for you. A job that was stopped before it sent anything starts again within an hour, when there is a free place. It never merges.
+
+Dalan 0.9.125 and earlier do not know `auto_draft`. If you go back to one of them, take it out first: they stop the steward and refuse jobs that ask for a draft without naming a branch until you do.
 
 ## The policy file
 
@@ -52,6 +102,7 @@ Put it at `~/.config/dot-bridge/steward.json` (next to `materialize.json`). It f
 | `decide_merged` | Record `applied` after a merge. Default `true`. |
 | `pr_base` | Optional. For a job that names no target branch at submit, open its pull request against this branch and compare its checks against it. A job that names a target uses that target for both, whatever `pr_base` says. Without it, such a job is not published (`publication_binding_unavailable`): Dalan never uses the repository's default branch on its own. Publication refuses a job whose base commit is not on that branch. |
 | `exclude` | Optional. Request-ID patterns the publish duty skips. Only `*` is a wildcard. A skipped job shows as `excluded` in the pass output and is not marked finished, so removing the pattern later publishes it. |
+| `auto_draft` | Optional. `branches` (1 to 16 branch names) and `max_open` (1 to 50, default 5). Opens a draft for a job that asked for no publication; see [above](#drafts-for-jobs-that-ask-for-nothing). Needs `"publish": true`. |
 | `repair` | Optional. `worker` and `execution` (`host`, `worker` or `none`) for fix jobs, and `max_fix_attempts` from 1 to 10. Without it, the steward does not repair that repository. |
 
 The steward refuses unknown keys, relative paths, a malformed repository name and out-of-range numbers. Each error names the field and the fix.

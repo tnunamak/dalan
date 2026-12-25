@@ -4,6 +4,8 @@
 import { excludeMatcher, repoPolicy } from './steward-policy.mjs';
 import { OWNER_DENIAL_CLASSIFICATION } from './owner-http-problems.mjs';
 import { OWNER_STATE_INVALID_RESPONSE } from './steward-receipts.mjs';
+import { OWNER_SETTING } from './delegated-frozen-requirements.mjs';
+import { dealtWith } from './publication-proof.mjs';
 import { sha256 } from './steward-record.mjs';
 import { encodePublicationRef, legacyRequestId } from './publication-ref.mjs';
 
@@ -11,11 +13,13 @@ const HOUR_MS = 3600 * 1000;
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
 // The base branch moved and the change no longer fits it, or is already in it: nothing was pushed and the owner decides.
 // A refusal that cannot change; the others can change when the owner edits a grant or the policy.
-const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed', 'check_failed', 'check_receipt_absent', 'publication_intent_not_declared', 'publication_not_requested', 'draft_not_requested']);
+const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed', 'check_failed', 'check_receipt_absent', 'publication_intent_not_declared', 'publication_not_requested', 'draft_not_requested', 'github_files_changed', 'result_already_decided']);
 // Final refusals only the owner can act on: the pass lists each job once, when it ends, and the bridge pages the owner with it.
-const OWNER_ALERT_REASONS = new Set(['check_receipt_absent', 'check_failed']);
+const OWNER_ALERT_REASONS = new Set(['check_receipt_absent', 'check_failed', 'github_files_changed']);
 const MAX_PUBLISH_ERROR_ATTEMPTS = 5;
 const PREPARED_READBACK_GRACE_MS = 15 * 60_000; // Match the core reconciliation horizon; never retry from absence.
+// A draft that only the owner's setting asks for waits this long for a free place (or for anything else), then stays a patch.
+const OWNER_DRAFT_WAIT_MS = 3 * 24 * HOUR_MS;
 const NO_EVIDENCE = 'no_failure_evidence';
 const MAX_NO_EVIDENCE_PASSES = 3;
 const LEGACY_OWNER_DENIALS_PER_PASS = 32;
@@ -25,7 +29,7 @@ const OMISSION_REPORT_INTERVAL = 5;
 const MAX_SCOPE_RETRIES = 24;
 const MAX_APPLY_ERROR_ATTEMPTS = 5;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
-const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
+const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable', 'automatic_draft_off']);
 // An apply that cannot work however often it is tried: the patch itself.
 const APPLY_REFUSALS = new Set(['patch_does_not_apply', 'patch_empty']);
 // A publisher setting only the owner can change. The owner is told with the repair; the apply is tried again when the retry is due
@@ -80,6 +84,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   const settleRetry = (key, reason, extra = {}, options) => record.settle(key, 'retry', JSON.stringify({ reason, fingerprint, ...extra }), options);
   // Reset the row's attempt counter in the same write; the independent retry budgets live in detail.
   const waitRetry = (key, reason, extra = {}) => settleRetry(key, reason, extra, { resetAttempts:true });
+  const pullOpen = new Map(); // One answer of GitHub per recorded draft and pass.
   const pullsByRepo = new Map(), baseFailuresByRepo = new Map(), baseTips = new Map();
   const pullsOf = async repo => { if (!pullsByRepo.has(repo)) pullsByRepo.set(repo, await ops.listPulls(repo)); return pullsByRepo.get(repo); };
   const baseFailures = async (repo, branch) => {
@@ -215,6 +220,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     for (const job of jobs) {
       if (legacyIds.has(job.id)) write(() => record.forget(`ineligible:${job.id}`));
       if (job.status === 'cancelled') { ineligible(job.id, 'cancelled'); continue; }
+      // The owner's check takes a few minutes at most: look again on the next pass.
+      if (job.status === 'checking') continue;
       if (job.status !== 'finished') { deferUntilNextPass(job.id, 'not_finished'); continue; }
       const finishedAt = job.finished_at == null ? NaN : Date.parse(job.finished_at);
       if (Number.isFinite(finishedAt) && finishedAt < publishSince) {
@@ -233,7 +240,74 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason, ...evidence, ...(policyBound ? { policy: policy.policy_sha256 } : {}), ...(classification ? { classification } : {}) })));
   }
 
-  async function recoverPrepared(id) {
+  // How many drafts opened by the owner's setting may be open in this repository now, and the most the owner allows. null: GitHub did not
+  // say, so none is opened. Every such publication left a prepared record before its first write; one still under way counts as open.
+  // `except` is the job that asks: it does not stand in its own way.
+  async function ownerDraftsOpen(repo, except) {
+    let open = 0;
+    for (const row of record.byAction('publication_prepared')) {
+      const { authority, repo: at, branch } = parse(row.detail);
+      if (row.object === except || !authority?.owner_setting || String(at).toLowerCase() !== repo.toLowerCase() || record.get(`owner_draft_closed:${row.object}`)) continue;
+      const publish = record.get(`publish:${row.object}`);
+      // Under way it holds its place. One that never settled is past the publication bound, so GitHub alone can say whether it is there.
+      const settled = ['done', 'terminal'].includes(publish?.state);
+      const lastStart = Math.max(Date.parse(row.created_at), Date.parse(publish?.updated_at) || 0);
+      if (!settled && now().getTime() - lastStart < 2 * PREPARED_READBACK_GRACE_MS) { open++; continue; }
+      if (!pullOpen.has(row.object)) {
+        const { pr } = parse(publish.detail);
+        try {
+          const pull = pr ? await ops.getRecordedPull(repo, pr) : null;
+          const state = pr ? (pull?.number === pr && ['open', 'closed', 'merged'].includes(pull.state) ? pull.state === 'open' : null)
+            : (await ops.openPullsOfBranch(repo, branch)).length > 0;
+          pullOpen.set(row.object, state);
+        } catch { pullOpen.set(row.object, null); }
+      }
+      const state = pullOpen.get(row.object);
+      if (state === null) return null;
+      if (state) open++; else if (settled) write(() => record.note(`owner_draft_closed:${row.object}`, row.object, 'owner_draft_closed', at));
+    }
+    return open;
+  }
+  // The one gate for a draft nobody asked for by name. Returns true when it may start now.
+  async function ownerDraftMayStart(id, entry) {
+    const key = `publish:${id}`, waitKey = `owner_draft_wait:${id}`;
+    if (!record.get(waitKey)) record.note(waitKey, id, 'owner_draft_wait', JSON.stringify({ repo: entry.name }));
+    const open = await ownerDraftsOpen(entry.name, id);
+    const reason = open === null ? 'open_drafts_unknown' : open >= entry.auto_draft.max_open ? 'max_open_drafts_reached' : null;
+    if (now().getTime() - Date.parse(record.get(waitKey).created_at) >= OWNER_DRAFT_WAIT_MS) {
+      stayPatch(id, reason ?? parse(record.get(key)?.detail).reason ?? 'waited_too_long', 'waited 3 days; ');
+      return false;
+    }
+    if (reason) act(id, 'publish', key, `waiting: ${reason}`, 'waiting');
+    return !reason;
+  }
+  function stayPatch(id, reason, why = '') {
+    const key = `publish:${id}`;
+    if (!record.get(key)) record.begin({ key, object: id, action: 'publish', input: id });
+    record.settle(key, 'terminal', JSON.stringify({ reason }));
+    act(id, 'publish', key, `stays a patch: ${why}${reason}`);
+  }
+
+  // A pass stopped between two steps of one publication. The same materialize run is entered again with the same candidate: the publication
+  // record decides what was already sent, adopts it, and allows only a step that was never sent. Another candidate never takes its place.
+  async function resumePrepared(id, prepared) {
+    const key = `publish:${id}`, entry = repoPolicy(policy, prepared.repo);
+    if (!entry?.publish || excludeMatcher(entry.exclude)(id)) return { said: 'this repository or job is not published now' };
+    record.begin({ key, object: id, action: 'publish', input: prepared.authority?.patch ?? prepared.operation });
+    pullOpen.delete(id);
+    const recordPrepared = next => {
+      for (const field of Object.keys(next)) if (next[field] !== prepared[field]) throw new Error('steward publication candidate already frozen; review the original prepared record');
+    };
+    let said;
+    try {
+      const result = await ops.materialize({ id, clone: entry.clone, prBase: entry.pr_base ?? null, recordPrepared });
+      said = result?.published ? null : result?.reason ?? result?.decision?.reason ?? 'not_published';
+    } catch (error) { said = first(error?.message ?? error); }
+    settleRetry(key, 'resumed', { ...(said ? { message: said } : {}) });
+    return { said };
+  }
+
+  async function recoverPrepared(id, resumed = null) {
     const key='publish:'+id,row=record.get(key);
     if (row?.state==='done'||row?.state==='terminal') return;
     const checkpoint=record.get('publication_prepared:'+id), prepared=parse(checkpoint?.detail);
@@ -248,6 +322,19 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     let receipt;
     try { receipt=await ops.readPublicationReceipt?.(id,prepared.operation); }
     catch { return owner('publication_readback_unavailable'); }
+    // No receipt at all: the pass stopped before it reserved anything, so nothing was ever sent.
+    if (receipt === null && row) {
+      if (resumed && (TERMINAL_REASONS.has(resumed.said) || resumed.said === 'automatic_draft_off')) return stayPatch(id, resumed.said);
+      if (row.attempts >= MAX_PUBLISH_ERROR_ATTEMPTS && retryDue(row)) return owner('publication_readback_unavailable', true);
+      if (!resumed && retryDue(row)) {
+        // It may have lost its place while it was stopped, so it asks for one again like a job that starts.
+        const entry = repoPolicy(policy, prepared.repo ?? '');
+        if (prepared.authority?.owner_setting && entry?.auto_draft && !(await ownerDraftMayStart(id, entry))) return;
+        return recoverPrepared(id, await resumePrepared(id, prepared));
+      }
+      act(id, 'publish', key, `publication_readback_pending: nothing was sent yet; tried again within an hour${resumed?.said ? ` (${resumed.said})` : ''}`, 'waiting');
+      return;
+    }
     if (!receipt) {
       const recorded=Date.parse(checkpoint?.created_at);
       if (!Number.isFinite(recorded)||now().getTime()-recorded>=PREPARED_READBACK_GRACE_MS) return owner('publication_readback_unavailable');
@@ -306,15 +393,30 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       } else if (receipt.terminal==='published') return owner(selected==='draft'?'original_draft_not_confirmed':'publication_receipt_mismatch',true);
       return;
     }
+    // The requester dealt with the result after the branch was reserved and before the draft was: the draft is never opened. The steward
+    // deletes nothing on GitHub, so the branch stays and the owner is told once.
+    const branchSent=['dispatched_branch','observed_branch'].includes(receipt.stage);
+    const branchUnknown=receipt.stage==='reserved_branch'||receipt.stage==='dispatch_uncertain'&&receipt.uncertain_stage==='branch';
+    if (!receipt.terminal && selected==='draft' && (branchSent||branchUnknown) && dealtWith(got.decision?.decision)) {
+      if (!row) record.begin({key,object:id,action:'publish',input:art.sha256});
+      record.settle(key,'terminal',JSON.stringify({reason:'result_already_decided',branch:prepared.branch}));
+      act(id,'publish',key,`no draft: the result was already decided. Its branch ${prepared.branch} ${branchSent?'stays on GitHub; delete it':'may be on GitHub; look, and delete it'} if you do not want it`,'needs_owner');
+      return;
+    }
     if (receipt.terminal || receipt.stage==='dispatch_uncertain' && Number.isFinite(receipt.reconcile_deadline_ms) &&
       now().getTime()>=receipt.reconcile_deadline_ms) return owner(receipt.terminal??'publication_indeterminate',true);
-    act(id,'publish',key,'publication_readback_pending: no new publication attempted','waiting');
+    // Not ended and inside its bound: finish the steps that were never sent.
+    if (!resumed && Number.isFinite(receipt.reconcile_deadline_ms) && now().getTime()<receipt.reconcile_deadline_ms) return recoverPrepared(id, await resumePrepared(id, prepared));
+    act(id,'publish',key,`publication_readback_pending: no new publication attempted${resumed?.said?` (${resumed.said})`:''}`,'waiting');
   }
 
   async function publishOne(id) {
     const key = `publish:${id}`, row = record.get(key);
     if (row && (row.state === 'done' || row.state === 'terminal')) return;
     if (!retryDue(row)) { act(id, 'publish', key, 'waiting_to_retry', 'waiting'); return; }
+    // One that waits for a free place is not read again until there is one.
+    const waits = repoPolicy(policy, parse(record.get(`owner_draft_wait:${id}`)?.detail).repo ?? '');
+    if (!dryRun && waits?.auto_draft && !(await ownerDraftMayStart(id, waits))) return;
     const excluded = record.get(`excluded:${id}`);
     if (excluded && stillExcluded(excluded, id)) return;
     const got = await ops.getJob(id);
@@ -329,6 +431,13 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const finishedAt = Date.parse(got.report?.created_at);
     if (!(finishedAt >= Date.parse(policy.publish_since))) { ineligible(id, 'finished_before_publish_since', { policyBound: true, evidence: Number.isFinite(finishedAt) ? { finishedAt } : {} }); return; }
 
+    const asked = got.report?.delegated_result?.requirements, ownerSetting = asked?.publication_by === OWNER_SETTING;
+    if (ownerSetting && got.worker_push) { ineligible(id, 'worker_pushes'); return; }
+    // The proof refuses this too, before every write; here it only saves the attempt.
+    if (dealtWith(got.decision?.decision)) { ineligible(id, 'already_decided'); return; }
+    // The owner's check still runs. Its result decides; writing the job off now would lose the draft for good.
+    if (got.report?.delegated_result?.verification?.reason === 'verification_pending') { act(id, 'publish', key, 'waiting: the owner check is still running', 'waiting'); return; }
+
     const pattern = entry.exclude.find(item => excludeMatcher([item])(id));
     if (pattern) {
       write(() => record.note(`excluded:${id}`, id, 'excluded', JSON.stringify({ pattern, repo: entry.name })));
@@ -336,8 +445,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       return;
     }
     if (dryRun) { act(id, 'publish', key, 'would_publish'); return; }
+    if (ownerSetting) {
+      if (!entry.auto_draft?.branches.includes(asked.pr_base)) { stayPatch(id, 'automatic_draft_off'); return; }
+      if (!(await ownerDraftMayStart(id, entry))) return;
+    }
     const preparedKey=`publication_prepared:${id}`;
-    const authority={patch:art.sha256,policy:policy.policy_sha256,entry:entry.name,clone:entry.clone,prBase:entry.pr_base??null,grant:ops.grantFingerprint?.()??''};
+    const authority={patch:art.sha256,policy:policy.policy_sha256,entry:entry.name,clone:entry.clone,prBase:entry.pr_base??null,grant:ops.grantFingerprint?.()??'',...(ownerSetting?{owner_setting:true}:{})};
     const recordPrepared=next=>{
       if(!next.operation||typeof next.repo!=='string'||next.repo.toLowerCase()!==entry.name.toLowerCase()||!fullHead(next.head))
         throw new Error('steward could not record exact publication candidate');
@@ -354,6 +467,11 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     let result;
     try { result = await ops.materialize({ id, clone: entry.clone, prBase: entry.pr_base ?? null, recordPrepared }); }
     catch (error) {
+      // Decided while this pass was publishing: that is no error, and what was already sent decides how it ends.
+      if (dealtWith((await ops.getJob(id).catch(() => null))?.decision?.decision)) {
+        if (record.get(preparedKey)) return recoverPrepared(id);
+        if (!branchExists(error)) return stayPatch(id, 'result_already_decided');
+      }
       // The base commit is not on the pull request base yet, or could not be fetched: the branch or the network can change that.
       if (WAITING_CODES.has(error?.local_code)) { waitRetry(key, error.local_code, { message: first(error.message) }); act(id, 'publish', key, `waiting: ${first(error.message)}`, 'waiting'); return; }
       if (branchExists(error) && !record.get(preparedKey)) { record.settle(key, 'terminal', JSON.stringify({ reason: 'branch_pushed_draft_unconfirmed', message: first(error.message) })); act(id, 'publish', key, 'branch_pushed_draft_unconfirmed', 'needs_owner'); return; }
@@ -400,7 +518,9 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const reason = result?.decision?.reason ?? result?.reason ?? 'not_published';
     if (TERMINAL_REASONS.has(reason)) {
       record.settle(key, 'terminal', JSON.stringify({ reason })); act(id, 'publish', key, `refused: ${reason}`);
-      if (OWNER_ALERT_REASONS.has(reason)) { refused.push({ object: id, reason }); counts.needs_owner++; }
+      // A job that asked for no publication and failed its check is an ordinary patch result, not something to page the owner about.
+      const silent = asked && (ownerSetting || !['branch', 'draft'].includes(asked.publication));
+      if (OWNER_ALERT_REASONS.has(reason) && !silent) { refused.push({ object: id, reason }); counts.needs_owner++; }
       return;
     }
     waitRetry(key, reason);

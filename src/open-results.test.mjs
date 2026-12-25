@@ -113,7 +113,9 @@ test('the filing as stale says that nobody decided, so a held notice stays deliv
   w.add(1, 8);
   w.store.db.prepare("INSERT INTO notifications(id,kind,request_id,state,held_kind,created_at) VALUES('held-old','wait',?,'pending','t3',?)").run(id(1), new Date(w.now).toISOString());
   const held = () => w.store.db.prepare("SELECT state,held_kind FROM notifications WHERE id='held-old'").get();
+  assert.equal(w.store.heldWakes(), 1);
   assert.deepEqual(w.store.sweepStaleDecisions(7, { now: w.now }), [id(1)]);
+  assert.equal(w.store.heldWakes(), 0, 'the status does not ask anybody to look at it');
   assert.deepEqual({ ...held() }, { state: 'pending', held_kind: 't3' });
   const file = w.store.db.prepare('PRAGMA database_list').all().find(r => r.name === 'main').file;
   w.store.db.close();

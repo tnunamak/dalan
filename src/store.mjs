@@ -1,8 +1,9 @@
+import { cannotRunCommands } from './worker-commands.mjs';
 import {openBridgeDatabase} from './restore-start-fence.mjs';
 import { DEFAULT_PAUSE_MS, pauseInterval, storedPause } from './operator-pause.mjs';
 import { validStatedMinutes } from './stated-minutes.mjs';
 import { migrateStatusAssignmentCounts, readStatusAssignmentCounts, statusAssignmentWorkers } from './status-assignment-counts.mjs';
-import {assertNamedFinishPatch,assertPatchEvidenceBinding} from './patch-evidence-binding.mjs';
+import {assertNamedFinishPatch,assertPatchEvidenceBinding,endedUnchanged} from './patch-evidence-binding.mjs';
 import { refuseEmptyLimits } from './limits.mjs';
 import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
@@ -112,7 +113,7 @@ import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResul
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
-import { evaluateFrozenAdmission, freezePublication, publicationScopeDigest, publicationSourceWitness, requirePublicationRoute, requirePublicationTarget, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPlanUnavailable, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
+import { OWNER_SETTING, evaluateFrozenAdmission, freezePublication, ownerSettingDraftTarget, publicationScopeDigest, publicationSourceWitness, requirePublicationRoute, requirePublicationTarget, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPlanUnavailable, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
 
 function deliveryColumns(value) {
@@ -801,6 +802,10 @@ export class Store {
     this.readPrBase=options.readPrBase??(()=>undefined);
     // Why this repository and effect cannot be published now, or null (publicationBar). undefined: this Store admits no publication.
     this.publicationBar=options.publicationBar;
+    // The owner's auto_draft setting for one repository and job, read now (steward.json); null when it is off. And whether the steward,
+    // which opens those drafts, runs on this installation: without it none is promised.
+    this.readAutoDraft=options.readAutoDraft??(()=>null);
+    this.stewardOn=options.stewardOn??(()=>false);
     this.onVerificationConfigWarning=options.onVerificationConfigWarning??(()=>{});
     this.admissionOpen=options.admissionOpen??(()=>true);
     // Server-side diagnostic only: receives the raw configuration error that destinationConfigurationError hides from callers.
@@ -976,12 +981,12 @@ export class Store {
     return this.publicationLedger??=createPublicationOperations({db:this.db,clock:()=>this.nowMs(),transaction:fn=>this.inTransaction(fn),readSealedPatch:id=>readPublicationSealedPatch(this.db,id),verifyOwner:(id,capability)=>this.owner(id,capability),
       // Amendment 15: the Store issues the proof itself, in the same transaction as the reserve or the check. A request's owner
       // token grants inspection and reconciliation, not this proof. Never accept a caller-supplied replacement.
-      writeRefusal:write=>this.publicationProof(write.request_id,write.effect,write).code??null});
+      writeRefusal:({automatic,...write})=>this.publicationProof(write.request_id,write.effect,{write,automatic}).code??null});
   }
   // May this job be published now, and with what proof? {proof} or {code}. A Store without the owner's rule never issues one.
-  publicationProof(id,effect,write=null) {
+  publicationProof(id,effect,{write=null,automatic=false}={}) {
     if(typeof this.publicationBar!=='function') return {code:'w4_class_missing'};
-    try { return this.inTransaction(()=>issuePublicationProof({db:this.db,got:this.get(id),effect,bar:this.publicationBar,write})); }
+    try { return this.inTransaction(()=>issuePublicationProof({db:this.db,got:this.get(id),effect,bar:this.publicationBar,write,autoDraft:this.readAutoDraft,decision:this.latestDecision(id)?.decision,automatic})); }
     catch { return {code:'w4_class_missing'}; }
   }
   // The one W2 action ledger (v3:347). The root of a chain and the readiness of an event are read here, never taken from a caller.
@@ -3248,6 +3253,26 @@ export class Store {
     if(repo===undefined) return undefined;
     try { return this.readPrBase(repo); } catch { return undefined; }
   }
+  // The branch a silent job's draft will target because the owner's setting asks for it, or null. Any doubt is null: the job is admitted
+  // as the patch it would have been without the setting.
+  ownerSettingDraft(payload,{relationship,...job}) {
+    try {
+      const repo=payload.inputs?.[0]?.github_repo;
+      if(typeof repo!=='string') return null;
+      const setting=this.readAutoDraft(repo,payload.request_id);
+      const target=setting?ownerSettingDraftTarget(payload,{...job,setting,bar:this.publicationBar}):null;
+      if(!target||!this.stewardOn()) return null;
+      const row=relationship&&this.db.prepare('SELECT relationship_id,ended_at,publish_grant FROM relationships WHERE relationship_id=?').get(relationship.relationship_id);
+      const authority=row&&{relationship_id:row.relationship_id,ended:row.ended_at!=null,publish_grant:row.publish_grant==null?null:JSON.parse(row.publish_grant)};
+      return workGrantProblem(authority,repo)?null:target;
+    } catch { return null; }
+  }
+  // What the hand-over answer says about it, or null: which branch, what the draft shows, and how to refuse it.
+  automaticDraft(requestId) {
+    const frozen=readFrozenPublication(this.db,requestId);
+    if(frozen?.publication_by!==OWNER_SETTING||this.workerPushAsk(requestId)) return null;
+    return {target_branch:frozen.base_ref,note:`By the owner's setting, Dalan opens a public draft pull request against ${frozen.base_ref} when this job finishes and passes the owner's check. It shows the changed files and nothing from this request. To keep a job a patch, send it with publication patch_only (CLI: --publication patch_only).`};
+  }
   // The target branch the requester selected for this job, frozen at admission (pr_base), or null when it named none.
   publicationTarget(requestId) {
     return readFrozenPublication(this.db,requestId)?.base_ref??null;
@@ -3394,7 +3419,8 @@ export class Store {
     // the branch the work was made on, and the owner's base_advance choice as it stands now (W3-09, W3-11, W3-37).
     const originalSource=payload.inputs?.length===1?payload.inputs[0]:null;
     const publication=freezePublication(payload,{baseAdvance:this.baseAdvanceAtAdmission(payload),ownerPrBase:this.ownerPrBaseAtAdmission(payload)});
-    recordFrozenPublication(this.db,id,{...publication,source:{version:1,work_id:id,owner_hash:ownerHash,
+    const ownerDraft=this.ownerSettingDraft(payload,{continues,execution:execution??defaultExecution,requirements,relationship});
+    recordFrozenPublication(this.db,id,{...publication,...(ownerDraft?{owner_setting_draft:{base_ref:ownerDraft}}:{}),source:{version:1,work_id:id,owner_hash:ownerHash,
       relationship_id:relationship?.relationship_id??null,request_digest:payloadHash,revision:m.revision,
       repository:originalSource?{name:originalSource.github_repo,oid:originalSource.base_sha}:null,
       scope_sha256:publicationScopeDigest(payload),
@@ -4004,6 +4030,8 @@ export class Store {
   // Advice only: a verified pickup route, recent call, or an active held
   // claim suppresses the warning. Do not mutate claims; the mode's record
   // option retains the existing real-send versus preview behavior.
+  // {at, reason} while this worker's own computer has no room to run a command, else null.
+  cannotRunCommands(worker) { return cannotRunCommands(this.db,worker,this.nowMs()); }
   workerPickupEvidence(worker,{mode=null,record=false}={}) {
     mode??=this.workerMode(worker,{record});
     if(['push','poll'].includes(mode.evidenced_mode))return {mode,recent:false,holding:false,last_seen_at:null};
@@ -9956,6 +9984,11 @@ export class Store {
       ? this.db.prepare(`${base} AND (created_at,id)>(?,?) ORDER BY created_at,id LIMIT ?`).all(after.created_at,after.id,limit)
       : this.db.prepare(`${base} ORDER BY created_at,id LIMIT ?`).all(limit);
   }
+  /** Held messages that can still matter. A result that somebody decided, or that was filed as old, waits for nobody. */
+  heldWakes() {
+    return this.db.prepare(`SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
+      AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=notifications.request_id)`).get().n;
+  }
   // Back to the original kind, pending and due now. A waiter that already took the row (state 'waiting') is not touched.
   releaseHeld(id) {
     return this.db.prepare("UPDATE notifications SET kind=held_kind,held_kind=NULL,state='pending',next_at=0,last_error='' WHERE id=? AND held_kind IS NOT NULL AND state IN ('pending','quiet')").run(id).changes===1;
@@ -10412,7 +10445,7 @@ export class Store {
       let evidence;
       try {
         evidence=JSON.parse(report.workspace_evidence??'null');
-        assertPatchEvidenceBinding({workspace_evidence:evidence});
+        if(!endedUnchanged(evidence)) assertPatchEvidenceBinding({workspace_evidence:evidence});
       } catch { return null; }
       // A bound report (including a receipt declaring no patch) must not
       // borrow the digest of a later file carrying the same request id.
@@ -10438,7 +10471,8 @@ export class Store {
       evidence=JSON.parse(report.workspace_evidence??'null');
       bound=report.body===null?null:JSON.parse(report.body)?.candidate;
     }catch{return null;}
-    const patch=evidence?.patch_artifact;
+    // Without this, reading such a result left no receipt, and its reader was told about it again.
+    const patch=endedUnchanged(evidence)?null:evidence?.patch_artifact;
     if(evidence?.patch_association_note?.code==='ambiguous_sealed_patches')return null;
     if(patch==null) {
       if(report.body!==null&&bound!=='none')return null;
@@ -11196,7 +11230,8 @@ export class Store {
         last:history.get(worker),lastExpiry:expiry.get(worker,iso(statusNow)).at,
         lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker),
         signalPoll:!!this.signalPollSubject?.(worker)});
-      return [worker,{scope:'worker',...deadlines,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},wake_mode:this.workerMode(worker),...(stoppedAsking.get('worker_silent:'+worker)?{stopped_asking:true}:{}),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
+      const noCommands=this.cannotRunCommands(worker);
+      return [worker,{scope:'worker',...deadlines,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},wake_mode:this.workerMode(worker),...(stoppedAsking.get('worker_silent:'+worker)?{stopped_asking:true}:{}),...(noCommands?{cannot_run_commands:noCommands}:{}),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
     }));
     // rel91: name a worker that leaves claimable work unclaimed past the threshold with lanes free.
     const stallMs=this.workerStallMs(limits);
@@ -11209,7 +11244,7 @@ export class Store {
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {release_fill:this.releaseFillEvidence(iso(statusNow)),...(limits.dotLivenessLadder?{dot_liveness:dotLivenessStatus(this.db)}:{}),lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause,pause_reason:pause?.reason??null,paused_until:pause?.until?iso(pause.until):null,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
+    return {release_fill:this.releaseFillEvidence(iso(statusNow)),...(limits.dotLivenessLadder?{dot_liveness:dotLivenessStatus(this.db)}:{}),lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.heldWakes(),dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause,pause_reason:pause?.reason??null,paused_until:pause?.until?iso(pause.until):null,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler

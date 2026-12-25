@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {cpSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -58,6 +59,9 @@ function world(t,{quiet=[]}={}) {
   store.transaction(()=>sealOwnerPolicy(store.db,{owner:W2_OWNER,timeZone:'UTC',quiet,presenceRequired:false,now}));
   return w;
 }
+/** What the bridge records when a worker with a workspace ends: the captured change, which may be empty. */
+const sha=size=>createHash('sha256').update('x'.repeat(size)).digest('hex');
+const evidence=size=>({base_sha:'a'.repeat(40),diff_bytes:size,diff_sha256:sha(size),patch_artifact:{artifact_id:'fixture-patch',size,sha256:sha(size)}});
 const decide=(w,id)=>w.store.transaction(()=>w.store.recordDecision(id,'accepted',{actor:'owner',via:'fixture'}));
 const done=(w,thread)=>w.finish(w.submit(thread));
 
@@ -387,4 +391,17 @@ test('what a message would do in a thread now',()=>{
   const asks=(secretStatus,status='running')=>threadView({thread:{id:A,providerInstanceId:'acc'},runs:[run(status)],messages:[],turnItems:[{type:'secret_request',runId:'r1',secretStatus}]}).state;
   assert.deepEqual([asks('pending'),asks('saved'),asks('pending','completed')],['held','open','open'],'a message would close the card for the secret');
   for(const field of ['deletedAt','archivedAt','settledAt']) assert.equal(view([run('completed')],{[field]:'2026-01-01T00:00:00Z'}),'gone');
+});
+
+test('a result that ended without a change is told once: its reader is recorded, also when Dalan sealed an empty patch',async t=>{
+  const w=world(t); w.part.on(); w.at(1);
+  const ended=(outcome,size)=>{ const id=w.submit(); w.store.finish(id,w.claim(id),outcome,'WORKER WORDS','WORKER WORDS',subject,size===null?null:evidence(size)); return id; };
+  const consumer=id=>w.store.db.prepare('SELECT consumer FROM assignments WHERE request_id=?').get(id).consumer;
+  for(const outcome of ['blocked','completed']) for(const size of [0,null]) {
+    const id=ended(outcome,size); w.store.db.prepare("UPDATE assignments SET consumer='session:claude:fixture' WHERE request_id=?").run(id); w.at(1000);
+    w.store.recordConsumed(id,'get',[consumer(id)]);
+    const receipt=w.store.consumptionFor(id); assert.equal(receipt.length,1,`${outcome}, empty patch: ${size}`);
+    assert.equal(receipt[0].result_digest,w.store.resultDigest(id),'the status compares the two');
+  }
+  await w.look(HOUR); assert.equal(w.texts(A).length,0,'it was read, so nothing is told');
 });

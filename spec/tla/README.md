@@ -27,6 +27,49 @@ npx -y everystate@0.4.2 -config PublicationProof.cfg PublicationProof.tla
 | `PublicationProofBlindRetry`, `PublicationProofForgeNotUnique` | `OneOfEach` violated: a retry without a read-back, or a paused publisher, on a forge that accepts a second pull request |
 | `PublicationProofPublishedWitness`, `PublicationProofHalfwayWitness` | violated on purpose: the model reaches a draft, and a branch whose draft was withdrawn |
 
+### The steward's record on top of it
+
+`StewardPublication.tla` models one finished job that the steward publishes by the owner's `auto_draft` setting: the steward's own record, a computer that can stop between any two steps (at most three times), an owner who takes the setting out and puts it back, and a requester who decides on the result at any moment. Run it the same way with `StewardPublication.cfg`.
+
+| Configuration | Expected |
+| --- | --- |
+| `StewardPublication`, `StewardPublicationForgeNotUnique`, `StewardPublicationNamed` | no error: 714, 714 and 707 distinct states. One branch, one draft, the setting and the decision read before every write, and every job ends |
+| `StewardPublicationBlindResume` | `OneOfEach` violated: a later pass sends again without looking |
+| `StewardPublicationLateFreeze` | `PatchIsSilent` violated: the candidate is recorded after the push, so a branch is left behind for a job called a patch |
+| `StewardPublicationNoResume` | `CanFinish` violated: a stop between the branch and the draft is never finished |
+| `StewardPublicationTrustAdmission` | `SettingAtEveryWrite` violated: the setting is not read again |
+| `StewardPublicationDecisionAtStart` | `NoWriteAfterDecision` violated: the decision is read when a publication starts and not before each write |
+| `StewardPublicationResumedWitness`, `StewardPublicationHalfwayWitness`, `StewardPublicationLeftWitness` | violated on purpose: the model reaches a resumed draft, a branch without its draft, and a branch that stays after a decision |
+
+`StewardPlaces.tla` models `max_open` for three jobs and two places.
+
+| Configuration | Expected |
+| --- | --- |
+| `StewardPlaces` | no error: 189 distinct states. Never more open drafts than allowed, and no two stopped jobs block each other |
+| `StewardPlacesResumeUncounted` | `NotTooMany` violated: a stopped job starts again without counting the others |
+| `StewardPlacesAgeFromFirstStart` | `NotTooMany` violated: a job that started again loses its place too early |
+| `StewardPlacesWitness` | violated on purpose: a stopped job beside an open draft |
+
+## Taking a waiting job (Amendment 13)
+
+`Takes.tla` models one unstarted job, the worker it waits for, and two others that ask for work and may never claim what they took. The first worker may be too busy to ask; the regular pass (`GiveBack`) then returns the job to it. A claim and a take each look first and commit later. Run both configurations with Everystate 0.4.2:
+
+```sh
+npx -y everystate@0.4.2 -config Takes.cfg Takes.tla
+npx -y everystate@0.4.2 -config TakesNamed.cfg Takes.tla
+```
+
+Both must report no error (9,072 and 16 distinct states). Set `Fault` to see each rule at work:
+
+| `Fault` | Expected |
+| --- | --- |
+| `claim-trusts-look`, `take-trusts-look` | `HolderIsTarget` violated: the commit does not read the job again |
+| `no-bound` | `ListIsBounded` violated: a worker may leave the same job again and again |
+| `no-way-back` | `SomebodyStarts` violated: without the regular pass the job stays with a worker that only looks |
+| `named-moves` with `Movable = FALSE` | `NamedStays` violated |
+
+The same rules are walked on the real Store in `src/same-job-attempts.test.mjs` (the worlds that take waiting jobs).
+
 ## Current status
 
 This directory records which authority rules hold in the code and which are known limits. Run the Node suites and the TLC configs below to check it. Nothing here depends on an earlier baseline.

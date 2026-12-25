@@ -189,15 +189,17 @@ async function dispatchDeadlineAlerts(store,status,send) {
       });
   }
 }
-// A job the steward ended because its owner checks are absent or failed. The pass lists it once, so it pages at once (no 30-minute
-// episode), one page per job for good: the alert_episodes row for steward_refused:<job> remembers that it was sent.
+// A job the steward ended for good and only the owner can take further (steward-health.mjs#cleanRefused). The pass lists it once, so it
+// pages at once (no 30-minute episode), one page per job for good: the alert_episodes row for steward_refused:<job> remembers that it was sent.
 async function stewardRefusedAlerts(store,steward,send) {
   for(const {object:job,reason} of steward.refused??[]) {
     const condition=`steward_refused:${job}`;
     if(store.db.prepare('SELECT attention_sent_at FROM alert_episodes WHERE condition=?').get(condition)?.attention_sent_at)continue;
     const why=reason==='check_failed'?'its owner host checks failed':'no passed owner host check is recorded for it';
-    const published=await send('Dalan attention',`steward_publication_refused: the steward will not publish job ${job}: ${why}. Run dalan get ${job}; ${process.platform==='darwin'?'owner host checks need Linux, so':'turn on owner checks with dalan checks enable OWNER/REPO and submit the work again, or'} apply it yourself with dalan apply ${job} --dir DIR.`,
-      `alert:steward-refused:${job}`);
+    const text=reason==='github_files_changed'
+      ?`its patch changes files under .github, which decide what runs on GitHub. Run dalan get ${job} and review it; then publish it yourself with dalan materialize ${job} --dir DIR, or apply it with dalan apply ${job} --dir DIR.`
+      :`${why}. Run dalan get ${job}; ${process.platform==='darwin'?'owner host checks need Linux, so':'turn on owner checks with dalan checks enable OWNER/REPO and submit the work again, or'} apply it yourself with dalan apply ${job} --dir DIR.`;
+    const published=await send('Dalan attention',`steward_publication_refused: the steward will not publish job ${job}: ${text}`,`alert:steward-refused:${job}`);
     if(published)store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,0,NULL,?,?) ON CONFLICT(condition) DO UPDATE SET attention_sent_at=excluded.attention_sent_at').run(condition,store.stamp(),store.stamp());
   }
 }

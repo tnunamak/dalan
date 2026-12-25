@@ -1,6 +1,6 @@
 // Apply a worker build patch to a checkout, or observe a matching tree. Used by `dalan apply` and by the ACP
 // adapter's read-only check. Nothing here talks to the bridge.
-import { publicationScopeDigest } from './delegated-frozen-requirements.mjs';
+import { OWNER_SETTING, publicationScopeDigest } from './delegated-frozen-requirements.mjs';
 import { spawnSync } from 'node:child_process';
 import { publisherAttestationProblem, publisherGhEnv, publisherCommitIdentity, publisherGitEnv, publisherRemote, publisherExecutable, publisherProcessEnv, readPublisherCredential } from './publisher-credential.mjs';
 import { gitEnv } from './git-env.mjs';
@@ -20,7 +20,7 @@ import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteReceipt } from '../qualification/publication-routes.mjs';
 import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, bindingMismatch, buildPublicationBinding, publicationBase, publicationEffectChange, publicationEffectRefusals, sameRevision, plainBranchName as validPrBase } from './publication-binding.mjs';
 import { checkReceiptProblem } from './owner-check-receipt.mjs';
-import { addsLocalIdentity, publicTitle } from './public-text.mjs';
+import { addsLocalIdentity, changedFilesTitle, publicTitle } from './public-text.mjs';
 import { DRAFT_ROUTE, REFUSED_BEFORE_WRITE, draftRouteQualified, grantCovers, grantError, materializeRepo, publicationBar, readMaterializeGrant, refusedBeforeWrite } from './publication-permission.mjs';
 export { checkReceiptProblem, BASE_ADVANCE, validPrBase, DRAFT_ROUTE, REFUSED_BEFORE_WRITE, draftRouteQualified, publicationBar, readMaterializeGrant };
 
@@ -96,6 +96,9 @@ const reasonHelp = {
   w4_class_missing: ['this job has no qualified W4 publication class for this exact source and destination, so nothing was pushed', id => 'recover or apply the sealed patch locally with dalan apply ' + id + ' --dir DIR; copying it to the input repository does not grant publication authority'],
   publication_intent_not_declared: ['the requester did not say at submit what to do with this patch, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR, or submit the work again with dalan submit --publication branch (or draft), or with "publication": "branch" (or "draft") in the assignment or the dalan_submit tool'],
   publication_not_requested: ['the requester asked for the patch only, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
+  automatic_draft_off: ['the job asked for no publication, and the owner\'s auto_draft setting does not (or no longer) open a draft for it, so it stays a patch', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
+  result_already_decided: ['the result was already applied, declined or filed as stale, so Dalan does not publish it on its own', id => 'if you still want it, publish it by hand with dalan materialize ' + id + ' --dir DIR, or apply it with dalan apply ' + id + ' --dir DIR'],
+  github_files_changed: ['its patch changes files under .github, which decide what runs on GitHub, so Dalan never publishes it on its own', id => 'review it; then publish it by hand with dalan materialize ' + id + ' --dir DIR if the job asked for that, or apply it with dalan apply ' + id + ' --dir DIR'],
   draft_not_requested: ['the requester asked for a branch only, not a draft pull request', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
   publisher_credential_missing: ['the owner has no dedicated publisher login installed in single custody, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner installs the publisher login in the publisher-gh folder beside materialize.json with GH_CONFIG_DIR=<that folder> gh auth login --insecure-storage --with-token < TOKEN_FILE (folder 0700, hosts.yml 0600 holding the token) and records it in publisher.json'],
   publisher_attestation_invalid: ['publisher.json does not hold every field this version requires (the decision names the first field that fails), so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner corrects publisher.json: schema, service, custody, principal, credential_kind, credential_id, generation, repositories, permissions and reserved_namespace are required, commit_email is optional, and nothing else is allowed'],
@@ -238,7 +241,7 @@ export function w4DisclosureGate(got,{inputRepo,destinations,verify=null}={}) {
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export const OWNER_BRANCH_ONLY_NOTE='owner chose branch-only; the requester asked for a draft';
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), routeQualified=undefined, routeRecordFile=undefined, ledger=null, recordPrepared=null, fetchBase=undefined, quietFetch=undefined}, {verifyW4=null}={}) {
+  dryRun=false, approve=false, standingOnly=false, automatic=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), routeQualified=undefined, routeRecordFile=undefined, ledger=null, recordPrepared=null, fetchBase=undefined, quietFetch=undefined}, {verifyW4=null}={}) {
   // R-006: these two options were removed when the base fetch moved into Dalan's private repository (it always fetches there and never writes the
   // checkout's FETCH_HEAD). A caller that still passes one must hear that it does nothing, not have it silently ignored.
   if(fetchBase!==undefined||quietFetch!==undefined) throw new TypeError('materialize: fetchBase and quietFetch are no longer options; the base is always fetched into the private repository and the checkout is left alone');
@@ -321,10 +324,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(checkState!=='passed' && couldWrite) return refused(result,decision,checkState==='failed'?'check_failed':'check_receipt_absent');
   if(couldWrite && checkReceiptProblem(got,{id,sha256:art.sha256,baseSha:base_sha})) return refused(result,decision,'check_receipt_absent');
   // W3-09: publish only what the requester declared at admission and the bridge froze with the check plan (v3:551).
-  // Nothing declared publishes nothing; patch_only never pushes; branch never opens a pull request; draft needs a draft.
+  // Nothing declared publishes nothing, unless the owner's auto_draft setting was frozen with the job (publication_by); patch_only never pushes; branch never opens a pull request; draft needs a draft.
   const frozen=got.report?.delegated_result?.requirements;
   const intent=frozen?.publication;
-  if(couldWrite && intent===undefined) return refused(result,decision,'publication_intent_not_declared');
+  // Only the steward (automatic) acts on that setting and counts its drafts. For everyone else such a job asked for nothing.
+  if(couldWrite && (intent===undefined || frozen.publication_by===OWNER_SETTING && !automatic)) return refused(result,decision,'publication_intent_not_declared');
   if(couldWrite && intent==='patch_only') return refused(result,decision,'publication_not_requested');
   if(couldWrite && intent==='branch' && requireDraft && !branchOnly) return refused(result,decision,'draft_not_requested');
   // W3-17: the owner may choose branch-only for a requested draft, but never silently: it is recorded as consent and shown in the result.
@@ -359,6 +363,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     const inScope=got.assignment?.execution_scope?writableScope(got.assignment):null;
     const edited=inScope?patchEditedFiles(body.toString('utf8')):null,outside=inScope?result.files.filter(file=>!inScope(file,edited)):[];
     if(outside.length) return refused(result,decision,'patch_outside_scope',{outside_scope:outside});
+    // What decides what runs on GitHub is not published without a person, also not for a job that asked for a branch or a draft by name.
+    // This does not make the branch harmless: it lies in the same repository, so the workflows that are already there run the changed code
+    // before anyone reads it, with whatever secrets they get (docs/features/steward.md, "What runs on GitHub").
+    const byOwnerSetting=frozen?.publication_by===OWNER_SETTING;
+    if(couldWrite && automatic && result.files.some(file=>/^\.github\//i.test(file))) return refused(result,decision,'github_files_changed');
     if(couldWrite && addsLocalIdentity(body.toString('utf8'),result.files)) return refused(result,decision,'private_content');
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       // Custody is for the actual, already-approved publication only. Preview
@@ -371,12 +380,21 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       if(!publisher.covers(repo)) return refused(result,decision,'publisher_credential_scope');
 
       // The title is the requester's own assignment title, bounded. Worker text never reaches a title or a body.
-      const title=publicTitle(got.assignment?.title,id);
-      const introduction='The requester can review the changes a worker made and decide whether to merge them.';
+      // A job published by the owner's setting has no words written for the public: nothing of the request, the report or the job's
+      // names goes into the title, the body or the commit, only the changed files, the commits and the check result.
+      const title=byOwnerSetting?changedFilesTitle(result.files):publicTitle(got.assignment?.title,id);
+      const introduction=byOwnerSetting?'Dalan opened this draft because the owner of the repository lets it do so for finished work that passed the owner\'s check. Review the changes before you decide whether to merge them.'
+        :'The requester can review the changes a worker made and decide whether to merge them.';
       const unverified='Dalan has not verified this change on this head; merge only after the repository\'s own required checks pass on this exact head.';
       // Only these facts, each one a value Dalan holds itself: ids, digests, commits and the verification state.
       const bridgeVerified=['passed','failed'].includes(got.report?.delegated_result?.verification?.state);
-      const evidence=headSha=>[
+      const shownFiles=result.files.filter(file=>/^[\w@+./-]{1,200}$/.test(file)).slice(0,20);
+      const evidence=headSha=>byOwnerSetting?[
+        '## Facts',
+        'Changed files ('+result.files.length+'): '+[...shownFiles.map(file=>'`'+file+'`'),...(shownFiles.length<result.files.length?[(result.files.length-shownFiles.length)+' more']:[])].join(', '),
+        'Base: `'+base_sha+'`',
+        ...(headSha?['Head: `'+headSha+'`']:[]),
+      ]:[
         '## Facts',
         'Job: `'+id+'`',
         ...(typeof got.report?.receipt_id==='string' && /^[-\w]+$/u.test(got.report.receipt_id)?['Result receipt: `'+got.report.receipt_id+'`']:[]),

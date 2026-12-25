@@ -1,6 +1,7 @@
 // The short, plain `dalan status` output. Pure: it reads the /status document and returns text. `dalan status --json`
 // prints the full document instead, so nothing here is a contract for scripts.
 
+import { cannotRunWords } from './worker-commands.mjs';
 import path from 'node:path';
 import { docsUrl } from './docs-url.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
@@ -170,6 +171,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const mode = w.wake_mode;
     if (mode) lines.push(`Worker ${terminalSafeLine(name)} wake mode: ${terminalSafeLine(mode.evidenced_mode)}${mode.declared_mode ? ` (owner declared ${terminalSafeLine(mode.declared_mode)})` : ''}${mode.unattended ? '' : ', not unattended'}. ${terminalSafeLine(mode.evidence)}`);
   }
+  for(const [name,w] of byWorker) if(w.cannot_run_commands) lines.push(`Worker ${terminalSafeLine(cannotRunWords(name,w.cannot_run_commands))}. Jobs that need them go to another worker if one is allowed.`);
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
@@ -192,9 +194,9 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   if(decisions?.undecided>0||decisions?.filed_as_stale>0) lines.push(undecidedWords(decisions));
   const use = status?.use_states;
   if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}${countedAt(use.computed_at)}`);
-  // A wake held because its parent stopped is invisible in the queue counts: it left the send queue and waits for the parent.
+  // A held wake is invisible in the queue counts: it left the send queue. Its agent stopped, or this bridge has no way to start it.
   const held = Number.isInteger(status?.held_wakes) ? status.held_wakes : 0;
-  if (held > 0) lines.push(`${held} held wake${held === 1 ? '' : 's'}: the parent thread stopped, so the wake waits until it runs again (see: ${cli} inbox --all)`);
+  if (held > 0) lines.push(`${plural(held, 'message')} not sent: Dalan could not start the agent that asked (read the results, and why: ${cli} inbox --all)`);
   if (status?.trust) lines.push(...trustLines(status.trust));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push(cancelled);
@@ -243,7 +245,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
       sinceCall: Number.isFinite(last) ? Math.max(0, now - last) : null, stalled: w.stall?.state === 'stalled',
       waitingTurn:w.pickup?.waiting_turn??0,
       capacityFull:w.pickup?.capacity_full===true,
-      push: w.wake_mode?.evidenced_mode === 'push', stopped: w.wake_mode?.runner === 'stopped', silent: w.stopped_asking === true };
+      push: w.wake_mode?.evidenced_mode === 'push', stopped: w.wake_mode?.runner === 'stopped', silent: w.stopped_asking === true, noCommands: w.cannot_run_commands ?? null };
   });
   const paused = status?.paused === true, holding = status?.recovery_point?.code === 'recovery_point_unverified' && status.recovery_point.enforced !== false;
   const oldestMs = status?.oldest_queue_age_ms ?? null;
@@ -296,7 +298,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
     ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),
     ...(!(decisions?.undecided > 0) && unread > 0 ? [plural(unread, 'finished result') + ' nobody has read'] : []),
     ...(decisions?.undecided > 0 ? [undecidedWords(decisions)] : []),
-    ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' held because the asking thread stopped'] : []),
+    ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' not sent, because Dalan could not start the agent that asked'] : []),
   ];
   if (state === 'Dalan is working.' && forYou.length) todo = `look at what waits for you: ${cli} inbox --all`;
 
@@ -305,6 +307,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   if (workers.length) lines.push('', 'Workers', ...workers.map(w => `  ${w.name.padEnd(width)}  ${[
     w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${waitingDetail(w.queued && waiting.length === 1 ? oldestMs : null, w.waitingTurn)}`,
     `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
+  for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push('', cancelled);
   // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
