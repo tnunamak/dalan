@@ -482,7 +482,8 @@ export function backupCheckReason(code) {
     : 'The cause of the backup check failure is unknown.';
 }
 
-export function createRecoveryPointGate(options,{required,enforced=true,canCheck,check=runIsolatedRecoveryCheck,
+// `mayStart`: false while an update of this service runs. A check that has begun may end; only a new one waits.
+export function createRecoveryPointGate(options,{required,enforced=true,canCheck,mayStart=()=>true,check=runIsolatedRecoveryCheck,
   confirm=proof=>enforced?confirmServiceRecoveryPoint(options,proof):confirmReportedRecoveryPoint(options,proof),
   schedule=(fn,ms)=>setTimeout(fn,ms).unref(),onState=()=>{},
 }={}) {
@@ -513,7 +514,7 @@ export function createRecoveryPointGate(options,{required,enforced=true,canCheck
   };
   function attempt(){
     if(!unresolved()||flight||scheduled)return flight;
-    if(!canCheck()){
+    if(!canCheck()||!mayStart()){
       waitingSince??=new Date().toISOString();
       retry(enforced?250:30_000);
       return null;

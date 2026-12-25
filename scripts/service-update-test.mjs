@@ -778,9 +778,16 @@ test('a new service that needs longer to answer is kept while one process stays 
   assert.equal(await run({ servicePid: async () => null }), 'rolled_back', 'a stopped process gets no extra time');
   let next = 1;
   assert.equal(await run({ servicePid: async () => next++ }), 'rolled_back', 'a process that is started again and again gets no extra time');
+  assert.equal(await run({ servicePid: async () => 4242, answersAfter: Infinity }), 'rolled_back', 'a service that never answers goes back, also when its process stays up');
   assert.equal(await run({ servicePid: undefined }), 'rolled_back', 'without a process to ask about, the window is as before');
   assert.equal(await run({ servicePid: async () => 4242, restartTook: updateModule.UPDATE_DEADLINE_MS - 60_000 }), 'rolled_back',
     'the time that going back needs is never used for waiting');
+});
+
+test('a service that answers after 60 seconds is inside the time that an update gives it', () => {
+  // The test above runs the same steps in tenths of a second; these are the times that a real update uses.
+  assert.ok(updateModule.SLOW_START_MS >= 90_000);
+  assert.ok(updateModule.UPDATE_DEADLINE_MS > updateModule.SLOW_START_MS + 60_000, 'time is left to go back');
 });
 
 test('the process of the service is read from the service manager, and an unclear answer names none', async () => {

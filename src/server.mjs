@@ -54,7 +54,7 @@ import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import {fixtureClockOptions, fixtureOAuthHttpAllowed, readEnv, readFixtureEnv, t3DeliveryDryRun} from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
-import { acquirePrivateLock } from './service-update-lock.mjs';
+import { acquirePrivateLock, privateLockHeld } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
 import { pollGeneration, requirePollGeneration, hintGeneration, grantCredential } from './w4-returning-poll.mjs';
 import { archiveReaderQualified, boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
@@ -415,6 +415,7 @@ const acceptedRecoveryReplay=createAcceptedRecoveryReplay();
 const recoveryPoint=createRecoveryPointGate(recoveryPointHome,{
   required:managedRecoveryPoint,
   enforced:MANAGED_RECOVERY_POINT_ENFORCED,
+  mayStart:()=>{ try { return !privateLockHeld(path.join(home,'update-lock.sqlite')); } catch { return true; /* no update has run in this home */ } },
   canCheck:()=>!updateWindowOpen()&&!quiescing()&&!fs.existsSync(path.join(configDir,'service-catalog.json')),
   onState:state=>log({kind:'managed_recovery_point',...state}),
 });
