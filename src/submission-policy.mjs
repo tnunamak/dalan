@@ -1072,15 +1072,17 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       throw error;
     }
     // A changed file whose part of the pinned diff holds secret content refuses the job, naming the file, line and rule.
-    // A job that only reads leaves such files out instead and reviews the rest.
+    // A job that only reads leaves such files out instead and reviews the rest, unless the scope names the file itself or no
+    // changed file is left.
     const diffSecrets=diffSecretLocations(scan.diff,scan.diffFiles);
     const secretDropped=new Set();
     if(diffSecrets.length&&narrowSensitive&&rendered.execution_scope!=='implementation') {
       for(const hit of diffSecrets) {
-        if(hit.path===null) throw secretPatchRefusal(hit);
+        if(hit.path===null||(!excludeSensitive&&scope.includes(hit.path)&&!added.includes(hit.path))) throw secretPatchRefusal(hit);
         secretDropped.add(hit.path);
         if(!dropped.some(d=>d.path===hit.path)) dropped.push({path:hit.path,reason:`secret content in this change (${describeSecretHit(hit)})`});
       }
+      if(scan.diffFiles.every(file=>secretDropped.has(file))) throw secretPatchRefusal(diffSecrets[0]);
     }
     // Implementation scopes keep their directory grants and physically withhold unnamed
     // sensitive files. Read-only directory scopes are narrowed to exclude them.

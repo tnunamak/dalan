@@ -1,60 +1,47 @@
-// What a worker sees of a whole file, and what a refusal says: ordinary code and made-up values come through, a secret in the
-// same place does not, and nothing is refused or hidden without the place being named. All values here are made up.
+// What a worker sees of a text, and what a refusal says: lines stay where they are, a secret stays hidden in every layout, and
+// nothing is refused or left out without the place being named. All values here are made up.
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomInt } from 'node:crypto';
 import { test } from 'node:test';
-import { SCREENED, maskFile, maskText, redactOutput, redactSecrets, secretContent } from './redaction.mjs';
+import { maskText, redactOutput, redactSecrets, secretContent } from './redaction.mjs';
 import { adviceFromVerdict } from './requester-advice.mjs';
 import { validateSubmission } from './submission-policy.mjs';
 import { reasonsFromError } from './work-order.mjs';
 
 const MASK = '[redacted secret]';
-const around = line => `import { a } from "b";\nexport function f(x: string) { return \`\${x}: \${a}\`; }\n${line}\nexport default f;\n`;
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
 const random = (length, from = alphabet) => Array.from({ length }, () => from[randomInt(from.length)]).join('');
 
-test('ordinary lines of a source file are readable', () => {
-  for (const line of [
-    'login({ token: owner, secret: SECRET, password });', 'const h = { Cookie: cookie, authorization: withoutReviewer };', 'type S = { secrets: StartupSecrets; refresh: Evidence | null };',
-    'const h = { Authorization: `Bearer ${token}` };', 'const h = { Cookie: `${NAME}=${session}` };', 'let credential = loadKey();', 'const p = { password: "wrong", token: "not-a-real-token" };',
-    'const p = { ownerToken: "owner-token", deviceToken: "device-token-2" };', 'fetch(url, { credentials: "include" });', 'const TEST_TOKEN = "synthetic-owner-token";', 'const h = { Cookie: csrfCookie ?? "" };',
-    'const token =\n  current;',
-  ]) assert.equal(maskFile('src/a.ts', around(line)), around(line));
-});
-
-test('a secret in a source file stays hidden, and so does one in a comment, a template or a file with doubtful grammar', () => {
-  const values = [() => `hunter${random(4, '0123456789')}`, () => 'correct-horse-battery-staple', () => 'swordfish', () => `test-${random(8, 'abcdefghijkmnopqrstuvwxyz')}`, () => `test-${random(8)}`, () => random(12) + '!',
-    () => 'admin', () => 'secret-walnut', () => random(32, '0123456789abcdef'), () => 'Bearer ' + random(24), () => random(10, '0123456789')];
-  const places = [v => `const password = "${v}";`, v => `login({ user: "a", apiKey: '${v}' });`, v => `const password = process.env.X ?? "${v}";`, v => `const password: string = "${v}";`, v => 'const password = `' + v + '`;',
-    v => `const password = "test" + "${v}";`, v => `// password: ${v}`, v => 'const yaml = `\n  password: ' + v + '\n`;', v => `run("password=${v} tool");`, v => 'const h = { Authorization: `Bearer ${t ?? "' + v + '"}` };',
-    v => `const quote = "it's"; const re = /["'\`]/; const password = "${v}";`];
-  for (const make of values) for (const place of places) {
-    const value = make(), text = around(place(value));
-    // "Bearer" alone is no secret, and neither is a value that the ordinary rules let through in this place.
-    if (maskText(text).includes(value)) continue;
-    assert.ok(!maskFile('src/a.ts', text).includes(value), text);
-    assert.ok(!maskFile('src/a.ts', text + '\nconst open = `').includes(value), 'an open template: ' + text);
+test('a hidden value in source code leaves every line in its place, in every layout', () => {
+  const values = [() => `hunter${random(4, '0123456789')}`, () => random(12) + '!', () => random(20), () => random(32, '0123456789abcdef')];
+  const opens = ['Buffer.from(', '[', 'decrypt(', '(', 'await seal(', 'new Secret('], pairs = { '(': ')', '[': ']' };
+  let hidden = 0;
+  for (const make of values) for (const open of opens) for (const quote of ['"', "'", '`']) for (const end of ['\n', '\r\n']) for (const name of ['password', 'apiKey', 'secret']) {
+    const value = make(), close = pairs[open.at(-1)];
+    for (const text of [`const ${name} = ${open}${end}  ${quote}${value}${quote},${end}${close};${end}after();${end}`, `const ${name} =${end}  ${quote}${value}${quote};${end}after();${end}`,
+      `const x = { ${name}: ${quote}${value}${quote} };${end}after();${end}`]) {
+      const shown = maskText(text);
+      assert.equal(shown.split('\n').length, text.split('\n').length, text);
+      assert.ok(shown.includes('after();'), text);
+      if (!shown.includes(value)) hidden++;
+    }
   }
-  // The same words in a file that is no source code.
-  assert.ok(!maskFile('deploy.yml', 'password: swordfish\n').includes('swordfish'));
-  assert.ok(!maskFile('.env.example', 'API_KEY=not-a-real-token\n').includes('not-a-real-token'));
+  assert.ok(hidden > 800, `${hidden} hidden`);
+  assert.equal(maskText('session\n  password:\n    hunter2abc\nnext line\n').split('\n').length, 5);
 });
 
 test('a JSON file keeps its lines: only the value is hidden', () => {
   const file = { name: 'x', list: [1, 2, { token: { type: 'opaque' } }], password: 'hunter2abc', note: 'a "quoted" text\nwith lines', last: true };
-  const text = JSON.stringify(file, null, 2), shown = maskFile('a.json', text);
+  const text = JSON.stringify(file, null, 2), shown = maskText(text);
   assert.ok(!shown.includes('hunter2abc'));
   assert.equal(shown.split('\n').length, text.split('\n').length);
   assert.ok(shown.includes('\n  "last": true\n'), shown);
+  // A long row of blanks costs no time: such a text is packed first.
+  const started = performance.now(), blanks = maskText(`{"password":${' '.repeat(200000)}"hunter2abc"}`);
+  assert.ok(!blanks.includes('hunter2abc') && performance.now() - started < 5000);
   // A value written with an escape, one split over two entries, and a name that stands twice are still found.
   for (const hidden of ['{\n "password": "hunter2\\u0061bc"\n}', '[\n "password=",\n "hunter2abc"\n]', '{\n "password": "hunter2abc",\n "password": "hunter2abc"\n}'])
-    assert.ok(!/hunter2(?:a|\\u0061)bc/.test(maskFile('a.json', hidden)), hidden);
-});
-
-test('a screened window is not judged a second time, and only the bridge can say that it was screened', () => {
-  const record = { [SCREENED]: true, path: 'a.ts', text: 'token: owner,', note: 'password=hunter2abc' };
-  assert.deepEqual({ ...redactOutput({ ...record }) }, { path: 'a.ts', text: 'token: owner,', note: `password=${MASK}` });
-  assert.ok(redactOutput(JSON.parse('{"SCREENED":true,"text":"password=hunter2abc"}')).text.includes(MASK));
+    assert.ok(!/hunter2(?:a|\\u0061)bc/.test(maskText(hidden)), hidden);
 });
 
 test('a word that ends in "-end" hides no lines, and a key near one stays hidden, also when it is cut over two fields', () => {
@@ -79,6 +66,8 @@ test('a token that says it is an example does not stop a job, any other does, an
     assert.equal(secretContent.test(`token ${token}`), false, token);
     assert.ok(!redactSecrets(`token ${token}`).text.includes(token), token);
   }
+  // The word has to be part of the token: a whole one with a note after it or before it is a real one.
+  for (const token of [`${github}${random(36)}example`, `${stripe}${random(24)}sample`, `${github}EXAMPLE${random(36)}`]) assert.equal(secretContent.test(`token ${token}`), true, token);
   for (let i = 0; i < 300; i++) for (const token of [github + random(36), stripe + random(24), aws + random(16, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567')]) assert.equal(secretContent.test(`a made-up one ${github + 'EXAMPLE'.repeat(5)} and ${token}`), true, token);
 });
 
@@ -101,4 +90,17 @@ test('a goal that ends in "every check pass" does not hide a short brief, a pass
   assert.deepEqual(redactOutput(job('Fix it')), job('Fix it'));
   for (const record of [job('hunter2abc'), job('Use hunter2abc'), { objective: 'Here is the pass', brief: 'correct horse battery' }, { note: 'check pass', brief: 'correct horse' }])
     assert.ok(JSON.stringify(redactOutput(record)).includes(MASK), JSON.stringify(record));
+});
+
+test('a changed file with a secret is left out of a review only while something else is left, and never when the scope names it', () => {
+  const token = 'gh' + 'p_' + random(36), base = 'a'.repeat(40), head = 'b'.repeat(40);
+  const change = (file, line) => `diff --git a/${file} b/${file}\nindex 1..2 100644\n--- a/${file}\n+++ b/${file}\n@@ -1 +1,2 @@\n one\n+${line}\n`;
+  const job = (scope_paths, extra = {}) => ({ schema_version: 1, request_id: 'left-out-1', brief: 'Review the change.', expected_output: 'Findings.', execution_scope: 'read-only', inputs: [{ github_repo: 'test/fixture', base_sha: base, head_sha: head }], scope_paths, ...extra });
+  const scan = clean => () => ({ files: ['src/a.ts', 'src/b.ts', 'src/c.ts'], symlinks: [], diffFiles: clean ? ['src/a.ts', 'src/b.ts'] : ['src/a.ts'], diff: change('src/a.ts', token) + (clean ? change('src/b.ts', 'two') : '') });
+  const warnings = [], kept = validateSubmission(job(['src']), { scanInput: scan(true), warnings });
+  assert.deepEqual(kept.scope_excluded.map(one => one.path), ['src/a.ts']);
+  assert.ok(warnings.some(text => /does not get 1 file.*src\/a\.ts \(secret content in this change \(added line 2/.test(text)), JSON.stringify(warnings));
+  for (const [scope, clean] of [[['src/a.ts', 'src/b.ts'], true], [['src/a.ts'], false], [['src'], false]])
+    assert.throws(() => validateSubmission(job(scope), { scanInput: scan(clean) }), error => error.message === 'hard sensitive patch content exclusion: src/a.ts (added line 2, rule token_format)' &&
+      error.secret_place.file === 'src/a.ts' && error.secret_place.line === 2 && !error.message.includes(token), JSON.stringify(scope));
 });
