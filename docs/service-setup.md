@@ -2,7 +2,7 @@
 
 Install Dalan once to keep your MCP agent connected to your Mac or Linux computer. You do not need to run the trial first.
 
-Before you begin, [install the CLI and check its version](getting-started.md#install-the-cli). Your agent's account must allow custom MCP connectors. Run the commands below in an interactive shell under the account that will own the bridge.
+Before you begin, [install the CLI and check its version](getting-started.md#install-the-cli). A service needs that installation (`npm install -g @tnunamak/dalan`): `npx` keeps Dalan in a temporary folder, so `dalan service install` refuses to run from there. Your agent's account must allow custom MCP connectors. Run the commands below in an interactive shell under the account that will own the bridge.
 
 <a id="owner-setup"></a>
 
@@ -32,10 +32,12 @@ Install prints only the path of the file that holds the private connector URL (t
 dalan connect pending
 ```
 
-Compare the pending code with the code in your client. If they match, replace `CODE` with that code:
+Compare the pending code with the code in your client. Only if they match, run the line that `pending` prints after `APPROVE`. For a hosted agent it is this command, with your code:
 ```sh
 dalan connect approve CODE --worker assistant
 ```
+
+For a program on this computer (Codex CLI, for example) the line also has `--confirm-redirect` with the address that the code goes back to. Dalan refuses the short form there.
 
 Do not approve a code you did not request, and do not share the connector URL or codes.
 

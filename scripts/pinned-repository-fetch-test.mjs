@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFileSync,spawn,spawnSync} from 'node:child_process';
 import {prepareGithubRepo,mirrorPath,hostGitEnv,githubCloneOverrideKey,pinnedMirrorReady} from '../src/projects.mjs';
+import {docsUrl} from '../src/docs-url.mjs';
 import {every,until} from '../src/test-support/until.mjs';
 import {fetchMirror} from '../src/mirror-fetch.mjs';
 const root=fs.mkdtempSync(path.join(os.homedir(),'.tmp','pinned-fetch-'));
@@ -76,6 +77,42 @@ try {
  try { assert.equal(pinnedMirrorReady({inputs:[input],execution_scope:'read-only'},'test'),true,'a commit that is there stays there while the mirror grows'); }
  finally { process.env.PATH=realPath; }
  assert(fs.existsSync(path.join(writer,'done')),'the mirror did change during the check');
+
+ // A first download that hits the time limit is thrown away, so the refusal says that a retry does not help and where the way out is.
+ await test('a first download that takes too long says what to do, a later fetch only that it timed out',()=>{
+   const late=path.join(root,'late');fs.mkdirSync(late);
+   // It stands in for the supervisor: the check for Python passes, and each fetch ends as one that ran out of time.
+   fs.writeFileSync(path.join(late,'python3'),`#!/bin/sh\n[ "$2" = --check ] && exit 0\necho 'mirror fetch timed out' >&2\nexit 1\n`,{mode:0o700});
+   const refusal=worker=>{try{prepareGithubRepo(input,{worker});}catch(error){return error;}assert.fail('the fetch cannot succeed');};
+   process.env.PATH=late+':'+realPath;
+   try {
+     const page=docsUrl('docs/mirror-fetch.md','first-download');
+     const check=error=>{
+       assert.equal(error.code,'DOT_BRIDGE_INFRASTRUCTURE');
+       assert.match(error.message,/^The first download of this repository took longer than two minutes and was stopped\. Sending the job again will most likely fail the same way\./);
+       assert.ok(error.message.endsWith(page),error.message);
+       assert.ok(error.message.length<=300,'the server cuts a longer reason');
+     };
+     check(refusal('late'));
+     // What a stopped first download leaves: a copy without any content.
+     const empty=mirrorPath('fixture/repo',{worker:'empty'});fs.mkdirSync(path.dirname(empty),{recursive:true});git('init','-q','--bare',empty);
+     check(refusal('empty'));
+     assert.equal(refusal('test').message,'mirror fetch timed out','a copy with content fetches only what is new');
+   } finally { process.env.PATH=realPath; }
+   // The way that the page gives: fill the empty copy once by hand. The next job then finds its commit there.
+   const guide=fs.readFileSync(new URL('../docs/mirror-fetch.md',import.meta.url),'utf8');
+   assert.match(guide,/^## First download$/m);
+   assert.match(guide,/^git --git-dir="[^"]*\/mirrors\/workers\/WORKER\/OWNER\/NAME\.git" fetch \S+ '\+refs\/heads\/\*:refs\/heads\/\*'$/m);
+   const filled=mirrorPath('fixture/repo',{worker:'empty'});
+   // Every download then stays a pack of its own, also in Dalan's own attempt, so a second one would be seen.
+   git('--git-dir='+filled,'config','fetch.unpackLimit','1');
+   git('--git-dir='+filled,'fetch','-q','file://'+fixture,'+refs/heads/*:refs/heads/*');
+   const packs=()=>fs.readdirSync(path.join(filled,'objects/pack')).sort(), before=packs();
+   assert.ok(before.length);
+   assert.equal(prepareGithubRepo(input,{worker:'empty'}),filled);
+   assert.deepEqual(packs(),before,'nothing is downloaded a second time');
+ });
+
  const missing='f'.repeat(40);
  const invalidPin=label=>error=>error.code==='DOT_BRIDGE_INVALID_INPUT'&&error.pinnedSourceUnavailable===true&&error.message.includes(`${label} SHA`);
  assert.throws(()=>prepareGithubRepo({github_repo:'fixture/repo',base_sha:missing},{worker:'test'}),invalidPin('base'));

@@ -171,12 +171,21 @@ test('a command names the bridge home when a bare one would act on another, and 
     // Every command that any help page names is one that works. ("the dalan entry" and "the dalan program" are not commands.)
     const pages = [['help'], ['help', '--all'], ['help', '--internal'], ['submit', '--help', '--all'], ...COMMANDS.map(({ name }) => [name, '--help'])].map(args => resolveHelp(args, { freeTextCommandHelp: true }).text);
     const under = pages.map(page => ownCommands(page, { HOME: home, DALAN_HOME: trial, ...npx }, npxScript));
-    assert.deepEqual(under.flatMap(page => page.split('\n')).filter(line => /(?<![\w@/.-])(?!(?<=\bthe )dalan (?:entry|program)\b)dalan [a-z<-]/.test(line)), [], 'plain commands in the help');
+    const installFirst = 'npm install -g @tnunamak/dalan && dalan service install';
+    assert.ok(under.some(page => page.includes(`Install: ${installFirst} --worker NAME`)), 'a service needs an installed Dalan');
+    assert.deepEqual(under.flatMap(page => page.replaceAll(installFirst, '').split('\n')).filter(line => /(?<![\w@/.-])(?!(?<=\bthe )dalan (?:entry|program)\b)dalan [a-z<-]/.test(line)), [], 'plain commands in the help');
     assert.match(under[0], /\n.*npx @tnunamak\/dalan <command> --help/);
     assert.doesNotMatch(under[0], /DALAN_HOME='[^']*' npx @tnunamak\/dalan (help|--version|<command>)/);
     assert.equal(ownCommands('dalan --versions, dalan help2', { HOME: home, ...npx }, npxScript), 'dalan --versions, dalan help2');
     const typedHelp = spawnSync(process.execPath, [path.join(npxBin, 'dalan'), 'help'], { env: { HOME: home, ...npx }, encoding: 'utf8' }).stdout;
     assert.match(typedHelp, /npx @tnunamak\/dalan <command> --help/);
+
+    // An npx copy refuses to install a service, so that advice installs Dalan first, once.
+    const forNpx = text => ownCommands(text, { HOME: home, DALAN_HOME: trial, ...npx }, npxScript);
+    assert.equal(forNpx('Run `dalan service install --worker w` again.'), `Run \`${installFirst} --worker w\` again.`);
+    const told = 'Run:\n  npm install -g @tnunamak/dalan\n  dalan service install --worker w';
+    assert.equal(forNpx(told), told);
+    assert.equal(forNpx('use dalan service install|uninstall'), 'use npx @tnunamak/dalan service install|uninstall');
 
     const advice = 'Start it: `npx @tnunamak/dalan try --local`. Look with `dalan service status`, or run dalan get ID. The dalan word stays.';
     assert.equal(ownCommands(advice, { HOME: home, PATH: installed }, bin), advice);
@@ -340,12 +349,13 @@ async function ownBridge(t, { worker = {}, extraEnv = {} } = {}) {
   const stop = async (signal = 'SIGTERM') => { server.kill(signal); await ended(); };
   t.after(async () => { if (server && server.exitCode === null && server.signalCode === null) await stop('SIGKILL'); fs.rmSync(home, { recursive: true, force: true }); });
   const secret = () => fs.readFileSync(path.join(config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
-  const signIn = async () => {
-    const mcp = `${origin}/${secret()}/mcp`, oauth = `${origin}/${secret()}/oauth`, redirect = 'http://127.0.0.1:43210/callback';
+  // With `approve: false` it stops at the page that waits for the owner.
+  const signIn = async ({ redirect = 'http://127.0.0.1:43210/callback', approve = true } = {}) => {
+    const mcp = `${origin}/${secret()}/mcp`, oauth = `${origin}/${secret()}/oauth`;
     dalan('connect', 'stop');
     dalan('connect', 'start', '--worker', 'assistant');
     const client = await (await fetch(`${oauth}/reg`, { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ redirect_uris: [redirect], token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], application_type: 'native', client_name: 'Some App' }) })).json();
+      body: JSON.stringify({ redirect_uris: [redirect], token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], application_type: redirect.startsWith('https:') ? 'web' : 'native', client_name: 'Some App' }) })).json();
     const verifier = 'v'.repeat(43), jar = new Map();
     const send = async url => {
       const reply = await fetch(new URL(url, origin), { redirect: 'manual', headers: { connection: 'close', cookie: [...jar].map(pair => pair.join('=')).join('; ') } });
@@ -357,6 +367,7 @@ async function ownBridge(t, { worker = {}, extraEnv = {} } = {}) {
     const interaction = auth.headers.get('location');
     const waiting = await send(interaction), page = await waiting.text();
     const code = /class="code">([A-Z0-9-]+)</.exec(page)[1];
+    if (!approve) return { page, code };
     dalan('connect', 'approve', code, '--worker', 'assistant', '--confirm-redirect', redirect);
     const done = await send(interaction);
     const back = await send(done.headers.get('location'));
@@ -420,9 +431,13 @@ test('the sign-in page of a trial sends the person to the terminal, that of a se
 
   // The setting alone does not make a trial; the home must be one too.
   await bridge.start(TRIAL);
+  const hosted = await bridge.signIn({ redirect: 'https://app.example.invalid/callback', approve: false });
+  assert.ok(hosted.page.includes(`check that <code>dalan connect pending</code> shows this code. Then run:</p><pre>dalan connect approve ${hosted.code} --worker assistant</pre>`), hosted.page);
+  // For a program on this computer Dalan refuses that short command, so the page must not show it.
   const service = await bridge.signIn();
   details(service);
-  assert.ok(service.page.includes(`check that <code>dalan connect pending</code> shows this code. Then run:</p><pre>dalan connect approve ${service.code} --worker assistant</pre>`), service.page);
+  assert.ok(service.page.includes('run <code>dalan connect pending</code>. If it shows this code, run the line that it prints after <strong>APPROVE</strong>.'), service.page);
+  assert.doesNotMatch(service.page, /<pre>|dalan connect approve/);
   assert.doesNotMatch(service.page, /trial/i);
   assert.match(await refusal(service), /<code>dalan connect start --worker NAME<\/code>/);
   await bridge.stop();

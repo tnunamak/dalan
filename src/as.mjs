@@ -506,6 +506,8 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     const factList = `<dl>${[...facts, ...(planShort ? [['Plan digest', planShort], ['Window ends', new Date(window.expires_at).toISOString()]] : [])].map(([label, value]) => `<dt>${html(label)}</dt><dd>${html(value)}</dd>`).join('')}</dl>`;
     const check = trial
       ? '<p>Look at the terminal where the trial runs. Wait a few seconds until it asks about this code, then answer <strong>y</strong> there. If it asks about another code, answer <strong>N</strong> and wait for this one. Close this page only if this code does not come.</p>'
+      // For a program on the same computer the short command is refused: the line that `pending` prints also confirms the redirect.
+      : native ? '<p>On the computer where Dalan runs, run <code>dalan connect pending</code>. If it shows this code, run the line that it prints after <strong>APPROVE</strong>.</p>'
       : `<p>On the computer where Dalan runs, check that <code>dalan connect pending</code> shows this code. Then run:</p><pre>dalan connect approve ${html(code)} --worker ${html(pairing.worker)}</pre>`;
     const caution = native
       ? '<p>Native client, identity not verified: host and name prove nothing. The owner approves only the code that the person at this browser reads from this page. The redirect confirmation is only a typo check, not proof of identity.</p>'

@@ -22,6 +22,10 @@ You can try Dalan with the agent that you have, install it with two commands, an
 - **When another run holds a job, Dalan says since when and until when,** and how to free the job. Cancelling a job a second time no longer says that nothing was running while an agent may still be at work.
 - **`dalan delete` takes one job at a time.** With two IDs it used to delete the first and say nothing about the second. Now it refuses and deletes nothing.
 - **`dalan apply` can put in a change that turns a file into a folder, or a folder into a file.**
+- **Jobs on your own private repository work with your normal GitHub sign-in.** Sign in once with `gh auth login`; Dalan finds that login, also when it is in the Mac Keychain. Before, such a job was refused unless you signed in a second time for Dalan. An SSH key alone is not enough. A separate login for the service still comes first.
+- **The sign-in page of an agent on your own computer names a command that works.** It tells you to run the line that `dalan connect pending` prints after `APPROVE`. Before, it showed a shorter command, which Dalan then refused.
+- **`npx @tnunamak/dalan service install` no longer makes a service that can break by itself.** npx keeps Dalan in a temporary folder that can change or go away. Now nothing is installed, and you read the two commands to use: `npm install -g @tnunamak/dalan`, then the same `dalan service install`. A service that you installed this way before still runs, updates and uninstalls; its next update moves it out of that folder.
+- **When the first download of a large repository takes too long, Dalan says so.** It stops after two minutes, and sending the job again most likely fails the same way. The message now says this and links to a way that works today: download the repository once yourself. Before, you read only `mirror fetch timed out`.
 
 ## 0.9.119
 

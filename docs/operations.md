@@ -904,7 +904,14 @@ The bridge fetches repositories for workspace tools with the GitHub credential o
 
 ### Service GitHub access
 
-The shell login used to clone this repository does not authenticate the generated service. The service runs with its own `HOME` and `PATH`; Git askpass calls `gh auth token` inside that environment. Give the service a separate GitHub CLI login in the private home selected by the install (the service home). Install does not copy a caller's token.
+A private repository needs the GitHub CLI (`gh`), signed in with `gh auth login` by the user that runs the bridge. An SSH key alone is not enough. The service runs with its own `HOME` and `PATH`. When Git asks for the github.com password, Git askpass calls `gh auth token`. It uses the first login that exists in this order:
+
+1. A login chosen for the service: `GH_TOKEN`, `GITHUB_TOKEN`, `GH_CONFIG_DIR` or `XDG_CONFIG_HOME` in the service environment, or a `gh` login in the service home.
+2. The normal `gh` login of the user that runs the service. It stays where it is; nothing is copied. It is used only for github.com, not for another host that a clone URL setting names.
+
+`dalan try` does not pass `GH_TOKEN` or the other variables on: there, use the normal login.
+
+Your normal login can often read more repositories than your workers need. To limit what the bridge can read, give the service a separate login in the private home selected by the install (the service home), as follows. It then comes first.
 
 Run the following as the same Unix user who runs the bridge.
 
@@ -934,7 +941,7 @@ Choose GitHub.com and HTTPS. Status should identify the intended account and a s
 
 Worker repository policy is not a credential boundary: the bridge host credential can read any repository that credential permits, even though each worker is admitted only for exact repository grants. Prefer a fine-grained, read-only credential limited to the intended repositories. Grant Contents: read; add Pull requests: read only if pinned PR inputs need it. Set `dalan worker allow NAME OWNER/REPO` for each exact worker grant after its profile is ready.
 
-If repository fetch reports that `gh` is missing, check the service's `PATH`. If it reports authentication failure, run `gh auth status` with the service `HOME` and `PATH`, then complete `gh auth login` in that same environment. These diagnostics do not print credential contents.
+If repository fetch reports that `gh` is missing, check the service's `PATH`. If it reports authentication failure, run `gh auth status` with the service `HOME` and `PATH`, then complete `gh auth login` in that same environment, or as the user that runs the service. These diagnostics do not print credential contents.
 
 Each implementation request names a GitHub repository as `owner/name` and a full base commit SHA. The bridge uses the host's GitHub authentication to fetch that commit into a bare-mirror cache isolated by the resolved worker and a detached per-request worktree under `<home>/.tmp/dalan/worktrees/<request_id>`. A previously validated claim-bound workspace keeps its saved legacy common directory until it finishes; cleanup does not move or purge it while active. For configured workers, only exact repositories in that worker's `repos` list are eligible. A missing policy on a fresh host denies repository work; upgraded legacy hosts use their one-time exact history seed. `dalan worker list` reports the effective policy. Policy checks precede every fresh HTTP repository claim; an exact live retry of the holding grant is not re-checked, as a live grant may still finish after revocation. Queued rows stay durable and blocked. Existing valid grants may finish under unchanged lease, check, epoch and cancellation guards. The Git askpass still uses the full host `gh`/`GH_TOKEN` credential, which is not narrowed by this policy; a fine-grained read-only PAT limited to the allowed-repository union is recommended (Contents: read; Pull requests: read only when PR inputs require it). Clone URLs with embedded credentials are rejected, and the sandbox gets no GitHub token, `.git` data, host home, credential helpers, or sockets. A new revision needs a new request ID. The owner retrieves sealed evidence with `dalan get ID --json` then `dalan artifact ARTIFACT_ID --output PATH` (a new file in an existing directory). Artifacts are kept for 14 days. A finished job's worktree is removed when its finish commits; whatever that call cannot take (an active check, a failed removal) is removed by the hourly sweep, which otherwise evicts a terminal checkout after 6 hours, sooner once the owner has read the result or when disk space is low. The bridge never pushes, merges, or deploys.
 

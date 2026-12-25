@@ -21,7 +21,7 @@ Limits: no background push, so a finished job waits until the agent calls `dalan
 
 ## Setup
 
-1. Have Dalan on the computer that runs OpenCode: install it with `npm install -g @tnunamak/dalan`, or put `npx @tnunamak/dalan` in the place of `dalan` in the commands on this page. Then have a bridge: either a service made by `dalan service install`, or a trial started by `dalan try` (note the Home it prints). Connect a worker first; see the [README](../../README.md).
+1. Have Dalan on the computer that runs OpenCode: install it with `npm install -g @tnunamak/dalan`, or put `npx @tnunamak/dalan` in the place of `dalan` in the commands on this page. Only `dalan service install` needs the npm install: Dalan refuses to install a service from `npx`. Then have a bridge: either a service made by `dalan service install`, or a trial started by `dalan try` (note the Home it prints). Connect a worker first; see the [README](../../README.md).
 2. Give OpenCode the Dalan server. Either run:
 
    ```sh

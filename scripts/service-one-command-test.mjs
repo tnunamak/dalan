@@ -557,6 +557,25 @@ try {
       await assert.rejects(installService(options(box, { workers: [] }), box.seams), /pass --worker NAME/);
       untouched(box, home, 'no worker profile');
     }
+    // A package in the npx cache can change or go away, so no new service is made from it. Its real place counts, not the name that leads to it.
+    {
+      const box = seamsFor('npx', 'linux'), home = options(box).home, out = [];
+      const cached = path.join(box.userHome, '.npm/_npx/0a1b/node_modules/@tnunamak/dalan'), link = path.join(box.userHome, 'linked');
+      fs.mkdirSync(cached, { recursive: true }); fs.symlinkSync(cached, link);
+      let asked = 0;
+      const install = repo => serviceMain(['install', '--worker', 'muse', '--route', 'work'], { ...box.seams, repo, out: line => out.push(line), sameUidOptIn: async () => { asked++; return false; } });
+      for (const repo of [cached, link]) await assert.rejects(install(repo), error => {
+        assert.match(error.message, /started with npx.*nothing was installed/);
+        assert.deepEqual(error.message.split('\n').slice(1), ['  npm install -g @tnunamak/dalan', '  dalan service install --worker muse --route work']);
+        return true;
+      });
+      assert.deepEqual([asked, out], [0, []], 'refused before the first question');
+      untouched(box, home, 'a package in the npx cache');
+      // A service that was installed this way before can still be installed again: an installed `dalan` hands its runs to this very package.
+      fs.mkdirSync(home, { recursive: true }); fs.symlinkSync(cached, path.join(home, 'current'));
+      await assert.rejects(install(cached), /Pass --accept-same-uid/);
+      assert.equal(asked, 1);
+    }
     {
       const box = seamsFor('clash', 'linux'), home = options(box).home;
       const unit = `dalan-${createHash('sha256').update(home).digest('hex').slice(0, 10)}.service`;

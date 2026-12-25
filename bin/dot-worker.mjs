@@ -76,7 +76,7 @@ import {entryRouteHeader} from '../src/requester-route.mjs';
 import {w2ReturnStatement} from '../src/w2-return-journal.mjs';
 import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt,assertW2OrdinarySubmission} from '../src/w2-submit-consent.mjs';
 import { parseDelivery, routeQualification } from '../src/destinations/index.mjs';
-import { cliCommand } from '../src/cli-name.mjs'; import { isDiskFull,plainDiskFull } from '../src/disk-full.mjs';
+import { cliCommand, serviceInstallCommand } from '../src/cli-name.mjs'; import { isDiskFull,plainDiskFull } from '../src/disk-full.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
 import {REFUSED_BEFORE_WRITE, applyConflict, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
@@ -443,7 +443,7 @@ function writeReceipt(id, token, body, delivery, review=false, background=false,
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   return receipt(id);
 }
-function notInstalled() { return Object.assign(new Error(`Dalan is not installed here: there is no bridge in ${home}`),{code:'ENOENT',fix:[`install it: ${cli} service install --worker NAME`,`or try it first, without an installation: ${cli} try`,`if your bridge is in another folder, name it: export DALAN_HOME=DIR`]}); } function operator() { const file=defaultPath(home,'.config/dot-bridge/operator.key'); let mode; try { mode=fs.statSync(file).mode&0o777; } catch(error) { if(error.code==='ENOENT'&&!hasInstallation(home)) throw notInstalled(); throw error; } if(mode!==0o600) throw new Error('operator key must be mode 0600'); const value=fs.readFileSync(file,'utf8').trim(); if(!value) throw new Error(`operator key file is empty: ${file}`); return value; }
+function notInstalled() { return Object.assign(new Error(`Dalan is not installed here: there is no bridge in ${home}`),{code:'ENOENT',fix:[`install it: ${serviceInstallCommand(cli)} --worker NAME`,`or try it first, without an installation: ${cli} try`,`if your bridge is in another folder, name it: export DALAN_HOME=DIR`]}); } function operator() { const file=defaultPath(home,'.config/dot-bridge/operator.key'); let mode; try { mode=fs.statSync(file).mode&0o777; } catch(error) { if(error.code==='ENOENT'&&!hasInstallation(home)) throw notInstalled(); throw error; } if(mode!==0o600) throw new Error('operator key must be mode 0600'); const value=fs.readFileSync(file,'utf8').trim(); if(!value) throw new Error(`operator key file is empty: ${file}`); return value; }
 // Only local operator reads can recover facade handles without copying its host's secret.
 // A saved receipt always keeps its own authority; this never applies to writes or waits.
 function getReadHeaders(id) {
