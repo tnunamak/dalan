@@ -22,8 +22,9 @@ function checkText(label,exit,count) {
 // The word as a statement about the work: alone, in capitals, before a colon or a dash, or with a word for the work. "Partial
 // refunds are now supported" is a finished change.
 const PARTIAL_WORK=/^partial(?:ly)?\**(?:\s*(?:$|[:;,.(–—/[]|-\s)|\s+(?:slice|patch|results?|work|change|implementation|delivery|review|report|answer|solution|fix(?:es)?|progress|completion|success|coverage|only|done|complete|completed|implemented|finished|reviewed|tested|verified|fixed|addressed|resolved|working|still)\b)/i;
-// "Partial progress is now shown": what follows says that something partial is there now, so the change itself is finished.
-const NOW_THERE=/^[^:;,.(–—/[]*\b(?:(?:is|are|can) now|(?:was|were) already)\b(?!\s+(?:not|blocked|broken|failing|incomplete|missing|pending|stuck|waiting|behind)\b)/i;
+// "Partial progress is now shown": the sentence says that something is there for the user, so "partial" names a thing. Only these
+// words count; anything else after "now" or "already" may still speak of unfinished work and keeps the mark.
+const NOW_THERE=/^[^:;,.(–—/[]*\b(?:can now|(?:is|are) now (?:shown|listed|supported|available|handled|possible)|(?:was|were) already (?:there|in place|supported|available))\b/i;
 const saysPartial=line=>{ const text=line.replace(/^[-+*# \t]+/,''); return !NOW_THERE.test(text)&&(/^PARTIAL(?:LY)?\b/.test(text)||PARTIAL_WORK.test(text)); };
 
 // A worker may summarize completed parts before naming the part still missing.
