@@ -15,10 +15,16 @@ const REPO = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 // A commit, a pull request (#N) or a branch or tag name. The name goes into a GitHub API path, where "#" has to be encoded.
 const REF = /^(?:#\d{1,9}|[A-Za-z0-9_][A-Za-z0-9._\/+@#-]{0,199})$/;
 
-function run(file, args, timeout = 20000) {
+// What gh and git print when the network, not the name, is the problem. A lookup that ran out of time is the same case.
+const NO_NETWORK = /could not resolve host|error connecting to|failed to connect|couldn't connect|connection (?:refused|reset|timed out)|network is unreachable|no route to host|temporary failure in name resolution|no such host/i;
+// `failures` collects, per command, whether the network failed.
+function run(file, args, failures = [], timeout = 20000) {
   return new Promise(resolve => {
     execFile(file, args, { timeout, encoding: 'utf8', maxBuffer: 1024 * 1024, env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' } },
-      (error, stdout) => resolve(error ? null : String(stdout)));
+      (error, stdout, stderr) => {
+        if (error) failures.push(error.killed === true || NO_NETWORK.test(String(stderr ?? '')));
+        resolve(error ? null : String(stdout));
+      });
   });
 }
 
@@ -174,6 +180,9 @@ function exactGitRef(stdout, { head, tag }) {
 }
 
 
+// The code stays base_unresolved for the programs that read it; `unreachable` says that the name was never checked.
+const offlineError = (ref, repo) => Object.assign(new Error(`could not reach GitHub from this computer, so Dalan could not look up ${ref ?? 'the default branch'} of ${repo}`), { code: 'base_unresolved', unreachable: true });
+
 // Resolve a branch, tag, short SHA or the default branch (ref undefined) to the
 // full pushed commit SHA. GitHub's API resolves all of these; plain git can
 // resolve only names, so it is the fallback for hosts without the gh CLI.
@@ -187,25 +196,30 @@ export async function resolveGithubCommit(repo, ref, { cwd } = {}) {
   // A PR name (short or full) denotes its current head, never its merge ref.
   const pr = /^(?:#|pull\/)(\d{1,9})$/.exec(ref ?? '')?.[1] ??
     /^refs\/pull\/(\d{1,9})\/head$/.exec(ref ?? '')?.[1];
+  // The last lookup decides: git still answers where gh is missing, not signed in or blocked.
+  let failures = [], unreachable = false;
   if (!offline) {
-    const viaApi = await run('gh', pr ? ['api', `repos/${repo}/pulls/${pr}`, '--jq', '.head.sha'] : ['api', `repos/${repo}/commits/${(ref ?? 'HEAD').replaceAll('#', '%23')}`, '--jq', '.sha']);
+    const viaApi = await run('gh', pr ? ['api', `repos/${repo}/pulls/${pr}`, '--jq', '.head.sha'] : ['api', `repos/${repo}/commits/${(ref ?? 'HEAD').replaceAll('#', '%23')}`, '--jq', '.sha'], failures);
     const sha = viaApi?.trim();
     if (fullShaAnyCase(sha)) return sha.toLowerCase();
     const targets = gitFallbackTargets(ref, pr);
     if (targets) {
       const { head, tag } = targets;
       const patterns = [head, tag, tag && `${tag}^{}`].filter(Boolean);
-      const remote = await run('git', ['ls-remote', `https://github.com/${repo}.git`, ...patterns]);
+      const remote = await run('git', ['ls-remote', `https://github.com/${repo}.git`, ...patterns], failures = []);
       const found = exactGitRef(remote, targets);
       if (found !== null) return found;
     }
+    unreachable = failures.at(-1) === true;
   }
   if (short) {
     // Plain git cannot complete a short name over the network; the sender's own checkout of this repository can.
     const local = await completeShortCommit(repo, ref, { cwd });
     if (local?.sha) return local.sha;
+    if (unreachable) throw offlineError(ref, repo);
     throw unresolved(`could not resolve ${ref} of ${repo} to a pushed commit${local?.problem ? ` (${local.problem})` : ''}: send the full 40-character commit, or a branch name`);
   }
+  if (unreachable) throw offlineError(ref, repo);
   throw unresolved(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit`);
 }
 

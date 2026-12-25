@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { cliCommand } from '../src/try.mjs';
+import { serviceInstallCommand } from '../src/cli-name.mjs';
 import { npxLayout } from '../src/test-support/npx-layout.mjs';
 
 const bin = path.resolve('bin/dalan.mjs');
@@ -42,6 +43,12 @@ test('under npx the CLI is named npx @tnunamak/dalan, because npx puts its tempo
     fs.symlinkSync(bin, path.join(dir, 'dalan'));
     assert.equal(cliCommand(path.join(dir, 'dalan'), { PATH: dir, npm_command: 'run-script' }), 'dalan');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the command that installs the service never runs from the npx cache', () => {
+  assert.equal(serviceInstallCommand('dalan'), 'dalan service install');
+  assert.equal(serviceInstallCommand('npx @tnunamak/dalan'), 'npm install -g @tnunamak/dalan && dalan service install');
+  assert.equal(serviceInstallCommand("DALAN_HOME='/a b' npx @tnunamak/dalan"), "npm install -g @tnunamak/dalan && DALAN_HOME='/a b' dalan service install");
 });
 
 for (const executable of [true, false]) {

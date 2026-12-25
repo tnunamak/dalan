@@ -5,8 +5,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { requesterErrorFields, adviceFor } from './requester-advice.mjs';
+import { retryWord } from './refusal-acceptability.mjs';
 import { adminRequest } from './admin-http-client.mjs';
-import { handleFrame } from './mcp-stdio.mjs';
+import { applyNext, handleFrame } from './mcp-stdio.mjs';
 
 function adviceCodeEndingIn(ending) {
   const code = /\b([a-z0-9]+_metadata_timeout)\b/.exec(fs.readFileSync(new URL('./admin-http-client.mjs', import.meta.url), 'utf8'))?.[1];
@@ -81,7 +82,9 @@ test('every code a send can be refused with has a plain cause and a next step', 
     assert.doesNotMatch(JSON.stringify(reply), /raw bridge text/, code);
     if (NOT_CONFIRMED.has(code)) { assert.equal(reply.request_certainty, 'unconfirmed', code); continue; }
     assert.equal(reply.request_certainty, 'declined', code);
-    if (!(reply.requester_advice?.[0]?.fix ?? reply.error) || /without a supported reason|no text for|No supported refusal detail/.test(reply.error)) empty.push(code);
+    // `refused` is the code for a cause that has none, so its own text says that no reason can be shown, and what to do then.
+    if (code === 'refused') assert.deepEqual([reply.cause_code, reply.error, reply.requester_advice[0].fix], [code, adviceFor(code).cause, adviceFor(code).fix]);
+    else if (!(reply.requester_advice?.[0]?.fix ?? reply.error) || /gave no reason|no text for/.test(reply.error)) empty.push(code);
     // The same code among the reasons of a verdict reads as well.
     if (status === 400 && !read400({ verdict: 'reject', reasons: [{ code }] }).requester_advice?.[0]?.fix) empty.push(code);
   }
@@ -120,7 +123,7 @@ test('a code with no text is named, whole or not at all', async t => {
   assert.doesNotMatch(JSON.stringify(named), /No job/);
   const long = await replyTo(t, 400, { code: 'a'.repeat(80), request_certainty: 'declined' });
   assert.doesNotMatch(JSON.stringify(long), /aaaa/);
-  assert.match(long.error, /without a supported reason/);
+  assert.match(long.error, /gave no reason/);
 });
 
 test('an unknown worker name: the fix names the configured workers', () => {
@@ -163,4 +166,49 @@ test('the tool text allows working-tree only when the user asked for it, and the
   const usage = read('../docs/usage.md');
   assert.match(usage, /Untracked files are never sent/);
   assert.match(usage, /A script without a session that reads such a job marks it as taken in by the owner\./);
+});
+
+// Every text of the catalog, whoever reads it: it ends in something to do, and uses none of the inner words that it had before.
+const INNER_WORDS = /\b(bridge|lease|lane|claimed|eligible|operator|adapter|work identity|owner context|new right|principal|intake|offer)\b/i;
+const SOMETHING_TO_DO = /\b(add|ask|call|check|compare|correct|include|leave|let|limit|look|name|narrow|pin|put|read|remove|reword|run|select|send|set|shorten|start|submit|supply|take|tell|use|wait|write|upload|prepare)\b/i;
+test('every refusal text has a next action and no inner word', () => {
+  const codes = [...read('./requester-advice.mjs').matchAll(/^  ([a-z0-9_]+):\['(?:admission|activation|runner|delivery|response)'/gm)].map(match => match[1]);
+  assert.ok(codes.length > 140, `only ${codes.length} texts were found`);
+  const wrong = codes.map(code => [code, adviceFor(code)]).filter(([, text]) => !text.cause || !SOMETHING_TO_DO.test(text.fix) ||
+    INNER_WORDS.test(`${text.cause} ${text.fix}`.replace(/`[^`]*`|\S*\/\S*/g, '')));
+  assert.deepEqual(wrong.map(([code, text]) => `${code}: ${text.cause} ${text.fix}`), []);
+});
+
+// Commands that change what a worker may do, how Dalan is set up, or the person's own files. An agent never runs these by itself.
+const USERS_COMMAND = /dalan (?:worker|approve|connect|service (?!status)|settlement|resume|pause|checks|tool save|apply|decide|accept|reject)\b/;
+test('every refusal text that names a command about rights or settings says "your user"', () => {
+  const codes = [...read('./requester-advice.mjs').matchAll(/^  ([a-z0-9_]+):\['(?:admission|activation|runner|delivery|response)'/gm)].map(match => match[1]);
+  const named = codes.map(code => [code, adviceFor(code).fix]).filter(([, fix]) => USERS_COMMAND.test(fix));
+  assert.ok(named.length >= 10, `only ${named.length} texts were found`);
+  assert.deepEqual(named.filter(([, fix]) => !/\byour user\b/i.test(fix)), []);
+});
+
+test('the text beside apply_command asks the user first, and says first when the job or a check of it failed', () => {
+  const completed = [{ report: { outcome: 'completed' } }, { outcome: 'completed' }, { delegated_result: { legacy_projection: { outcome: 'completed' }, verification: { state: 'passed' } } }, {},
+    { checks: [{ phase: 'check', diff_relation: 'earlier', exit_code: 1 }, { phase: 'check', diff_relation: 'delivered', exit_code: 0 }] }];
+  const incomplete = [...['failed', 'blocked', 'refused_by_provider'].map(outcome => ({ report: { outcome } })), { delegated_result: { legacy_projection: { outcome: 'failed' } } }];
+  const failedChecks = [{ report: { outcome: 'completed', delegated_result: { verification: { state: 'failed' } } } }, { delegated_result: { legacy_projection: { outcome: 'completed' }, verification: { state: 'failed' } } },
+    { report: { outcome: 'completed' }, checks: [{ phase: 'check', diff_relation: 'delivered', exit_code: 1 }] }];
+  for (const [jobs, start] of [[completed, /^apply_command writes this change into a checkout and records it as applied for your user\./],
+    [incomplete, /^This job did not complete: tell your user that first\. apply_command writes /], [failedChecks, /^A check of this change failed: tell your user that first\. apply_command writes /]]) for (const job of jobs) {
+    const text = applyNext(job);
+    assert.match(text, start, JSON.stringify(job));
+    assert.match(text, /Show your user what changed and ask first; if they have already asked you to apply it, that counts\. With --dry-run it lists the files and writes nothing\./);
+    assert.doesNotMatch(text, /\bRun apply_command\b/);
+  }
+});
+
+test('a send refused for a cause without its own code still says the cause, under the same code', () => {
+  const reply = read400({ verdict: 'reject', reasons: [{ code: 'refused', field: 'assignment', message: 'clock_unverified: raw bridge text' }] });
+  assert.equal(reply.cause_code, 'refused');
+  assert.equal(reply.request_certainty, 'declined');
+  assert.match(reply.error, /cannot be sure of the time yet/);
+  assert.match(reply.requester_advice[0].fix, /^Wait 90 seconds, then make the same request, with the same request_id/);
+  assert.doesNotMatch(reply.requester_advice[0].fix, retryWord);
+  assert.doesNotMatch(JSON.stringify(reply), /raw bridge text/);
 });

@@ -8,6 +8,7 @@ import {handleFrame} from './mcp-stdio.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {runInNewContext} from 'node:vm';
 import {buildTestSummary} from './build-test-summary.mjs';
+import {holdsWorkerWords,REPORT_NOTICE} from './owner-report-return.mjs';
 import {requesterWaitDisposition} from './requester-result-view.mjs';
 import {describeHostCheckObservations} from './delegated-result-fields.mjs';
 import {attemptWork,migrateSameJobAttempts} from './same-job-attempts.mjs';
@@ -47,6 +48,20 @@ test('the authenticated wait serializer joins original request and sealed receip
   assert.equal(Object.hasOwn(cancelled,'receipt_id'),false);
   assert.equal(Object.hasOwn(cancelled,'delegated_result'),false);
   assert.equal(Object.hasOwn(cancelled,'checks_summary'),false);
+});
+
+test('a reminder of an open question is Dalan\'s own text; the question itself is marked as the worker\'s',()=>{
+  const source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
+  const i=source.indexOf('function waitSummary('),j=source.indexOf('function notifyAttachedWaiter(',i);
+  const context={store:{get:()=>({status:'claimed'}),verificationSettling:()=>false,failureFields:()=>({}),continuingAttribution:()=>({}),ownerQuestionFields:()=>({}),requesterResultStatus:(_id,status)=>status},
+    requesterWaitDisposition,buildTestSummary,PROVIDER_REFUSAL:'refused_by_provider',REPORT_NOTICE,lifecycleAdvice:()=>[],artifactIdsFor:()=>[],artifactHostProjection:{}};
+  const reply=body=>runInNewContext(source.slice(i,j)+'\nwaitSummary("job",attention)',{...context,attention:{body:JSON.stringify({epoch:1,owner_note_seq:0,...body})}});
+  const reminder=reply({note:'Question q on job job has been waiting.',question_id:'q',question_reminder:true});
+  assert.equal(reminder.blocker_text,'Question q on job job has been waiting.');
+  assert.equal(holdsWorkerWords(reminder),false,JSON.stringify(reminder));
+  const question=reply({note:'QUESTION: Which folder?',question_id:'q'});
+  assert.equal(question.blocker_text_is,REPORT_NOTICE);
+  assert.equal(holdsWorkerWords(question),true);
 });
 
 test('wait check provenance uses the sealed diff and observed check input, not attempt or install metadata',()=>{

@@ -257,12 +257,15 @@ export function hostChecksStep({ platform = process.platform, home = os.homedir(
   }
   const toolPath = trustedToolPath(env.PATH ?? '');
   const wanted = `[Service]\nEnvironment=DALAN_HOST_CHECKS=1\n${toolPath ? `Environment=DALAN_TOOL_PATH=${toolPath}\n` : ''}`;
-  if (fs.existsSync(dropIn) && fs.readFileSync(dropIn, 'utf8') === wanted) return { state: 'on', message: 'host checks are set to on for the installed service; dalan doctor shows whether the running service uses that setting', wrote: null, restart: null };
-  fs.mkdirSync(path.dirname(dropIn), { recursive: true, mode: 0o755 });
-  const { backup } = backupThenWrite(dropIn, wanted);
+  // The setting can be on disk while the running service does not use it yet, so an unchanged file still restarts when asked.
+  const unchanged = fs.existsSync(dropIn) && fs.readFileSync(dropIn, 'utf8') === wanted;
+  if (!unchanged) fs.mkdirSync(path.dirname(dropIn), { recursive: true, mode: 0o755 });
+  const { backup } = unchanged ? {} : backupThenWrite(dropIn, wanted);
   const command = `systemctl --user daemon-reload && systemctl --user restart ${unit}.service`;
   let restarted = false;
   if (restart) restarted = run('systemctl', ['--user', 'daemon-reload']).status === 0 && run('systemctl', ['--user', 'restart', `${unit}.service`]).status === 0;
+  if (unchanged) return { state: 'on', wrote: null, restarted, restart: restarted ? null : command,
+    message: `host checks are set to on for the installed service; ${restarted ? 'the restarted service uses that setting' : 'dalan doctor shows whether the running service uses that setting. If it does not, restart the service'}` };
   return { state: 'enabled', wrote: dropIn, backup, tool_path: toolPath, restarted, message: `${restarted ? 'turned host checks on for the service' : 'wrote the setting that turns host checks on; it counts after the restart below'} (${dropIn})`, restart: restarted ? null : command };
 }
 

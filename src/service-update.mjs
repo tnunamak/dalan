@@ -1129,22 +1129,17 @@ function actualWorkers(home) {
   return workers;
 }
 // update-result.json is an optional record. If it cannot be written the outcome stands; the failure is reported as a warning.
-// Each write carries the started-at stamp of the operation that produced it, and a write whose stamp is older than
-// the stamp already in the file is refused: it is a stale result from an operation that started before a newer one
-// finished. Callers must hold the update lock while calling this, so the stamp read and the write cannot interleave
-// with another writer.
-function readResultStamp(file) {
-  try {
-    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return typeof value?.started_at_ms === 'number' && Number.isFinite(value.started_at_ms) ? value.started_at_ms : null;
-  } catch { return null; }
+// The update lock orders the writers, never the clock: start times can be equal or go backwards. An update and a go-back
+// hold the lock from before their work until after this write, so the last one to write is the last one that ran, and it
+// always replaces the record. A check waits for the registry without the lock, so it passes the record it saw when it
+// started, and is refused if another run has written one since. Callers must hold the lock, so read and write cannot
+// interleave with another writer. started_at_ms stays in the record because installed releases order their writes by it.
+function readRecord(file) {
+  try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
 }
-function recordResult(file, result, startedAtMs) {
+function recordResult(file, result, startedAtMs, seenAtStart) {
   try {
-    if (typeof startedAtMs === 'number') {
-      const existing = readResultStamp(file);
-      if (existing !== null && existing >= startedAtMs) return false;
-    }
+    if (seenAtStart !== undefined && readRecord(file) !== seenAtStart) return false;
     atomic(file, JSON.stringify({ ...result, started_at_ms: startedAtMs, timestamp: new Date().toISOString() }));
     return true;
   }
@@ -1250,7 +1245,6 @@ function failedUpdate(error, phase) {
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false, rehearsalTimeoutSeconds }, seams = {}) {
-  // The stamp this operation started at orders its status write against a newer operation's.
   const now = seams.now ?? Date.now, startedAtMs = now();
   const deadline = startedAtMs + UPDATE_DEADLINE_MS;
   rehearsalTimeoutMs(0, rehearsalTimeoutSeconds);
@@ -1264,7 +1258,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
   const healthTimeoutMs = seams.healthTimeoutMs ?? HEALTH_TIMEOUT_MS;
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) fail('healthTimeoutMs must be a positive finite duration');
   if (check) {
-    const checkFile = path.join(home, 'update-result.json');
+    const checkFile = path.join(home, 'update-result.json'), seenAtStart = readRecord(checkFile);
     let checked, phase = 'read_install';
     try {
       const receipt = adoptInstall(readReceipt(home).value, home), active = fs.existsSync(path.join(home, 'current')) ? fs.realpathSync(path.join(home, 'current')) : receipt.repo;
@@ -1285,7 +1279,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     } finally {
       if (checked) {
         // The check holds no lock while it waits on the registry, so an update may finish first. Take the
-        // update lock for this write, so the stamp read and the write cannot interleave with the update's write.
+        // update lock for this write, so the read of the record and the write cannot interleave with the update's write.
         // When an update is already running, its own result supersedes this check, so the write is skipped.
         let releaseCheckLock = null;
         try { releaseCheckLock = acquireUpdateLock(home); } catch (error) {
@@ -1294,7 +1288,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
             (checked.warnings ??= []).push('could not write the optional update-result.json record');
           }
         }
-        try { if (releaseCheckLock) recordResult(checkFile, checked, startedAtMs); }
+        try { if (releaseCheckLock) recordResult(checkFile, checked, startedAtMs, seenAtStart); }
         finally { releaseCheckLock?.(); }
       }
     }

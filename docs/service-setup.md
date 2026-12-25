@@ -2,7 +2,7 @@
 
 Install Dalan once to keep your MCP agent connected to your Mac or Linux computer. You do not need to run the trial first.
 
-Before you begin, [install the CLI and check its version](getting-started.md#install-the-cli). Your agent's account must allow custom MCP connectors. Run the commands below in an interactive shell under the account that will own the bridge.
+Before you begin, [install the CLI and check its version](getting-started.md#install-the-cli). A service needs that installation (`npm install -g @tnunamak/dalan`): `npx` keeps Dalan in a temporary folder, so `dalan service install` refuses to run from there. Your agent's account must allow custom MCP connectors. Run the commands below in an interactive shell under the account that will own the bridge.
 
 <a id="owner-setup"></a>
 
@@ -14,14 +14,14 @@ Before you begin, [install the CLI and check its version](getting-started.md#ins
 
 This example names your worker `assistant`. Choose another lowercase name if you prefer, and use it in every command.
 
-For an agent on this computer (Claude Code, Codex CLI, opencode), add `--local` to the install command. The bridge then answers only on this computer: no route, no public address, no account. The install prints the command that adds it to each of these agents. A hosted agent cannot reach a local-only service; give it a second one with its own `--home DIR`.
+For an agent on this computer (Claude Code, Codex CLI, opencode), add `--local` to the install command. The bridge then answers only on this computer: no route, no public address, no account. The install then prints the one command that starts your agent for each job, `dalan worker run`; it signs in by itself, so skip `dalan connect start` below. Codex CLI signs in itself: see [local worker clients](worker-clients.md). A hosted agent cannot reach a local-only service; give it a second one with its own `--home DIR`.
 
 ```sh
 dalan service install --worker assistant
 dalan connect start --worker assistant
 ```
 
-The install first says that tools running as your user account can reach the bridge's owner key, and asks you to accept that; answer `y`, or pass `--accept-same-uid` when no terminal can answer. Dalan then chooses a free port and asks Gozar which routes meet its requirements. [How your bridge gets a public address](#how-your-bridge-gets-a-public-address) explains what Gozar is and what each route needs. Review the setup steps and approve the route in the terminal. Dalan installs the background service and writes the connector URL after Gozar verifies the route.
+The install first says that every program that runs under your account can use Dalan as you, because it can read the owner key, and asks you to accept that; answer `y`, or pass `--accept-same-uid` when no terminal can answer. Dalan then chooses a free port and asks Gozar which routes meet its requirements. [How your bridge gets a public address](#how-your-bridge-gets-a-public-address) explains what Gozar is and what each route needs. Review the setup steps and approve the route in the terminal. Dalan installs the background service and writes the connector URL after Gozar verifies the route.
 
 Run `dalan doctor --readiness` (or add `--json`) to inspect the selected bridge home's local install record without contacting the service. It distinguishes prepared setup, setup the installer recorded as complete, pending enrollment, older records without a completion milestone, and an unknown state. It does not read the connector URL, open the jobs database, or check whether the bridge is running. The installer records completion only after its existing setup steps succeed and it writes the local connector file. The installer checks that the same local setup plan is still recorded before publishing the connector file. If a bound record no longer matches its plan, the diagnostic reports an unknown state. New and re-confirmed installations also retain a local witness for the owner and the actual home and configuration directories. Copying the install record into a replacement directory does not make it the same install; the diagnostic reports unknown and an install retry refuses to adopt that bound record. Older unbound records can still be inspected. This witness is not a backup or a restore procedure. This is a local consistency check, not proof of current readiness or a new permission. Use `DALAN_HOME` to select a different bridge home.
 
@@ -32,10 +32,12 @@ Install prints only the path of the file that holds the private connector URL (t
 dalan connect pending
 ```
 
-Compare the pending code with the code in your client. If they match, replace `CODE` with that code:
+Compare the pending code with the code in your client. Only if they match, run the line that `pending` prints after `APPROVE`. For a hosted agent it is this command, with your code:
 ```sh
 dalan connect approve CODE --worker assistant
 ```
+
+For a program on this computer (Codex CLI, for example) the line also has `--confirm-redirect` with the address that the code goes back to. Dalan refuses the short form there.
 
 Do not approve a code you did not request, and do not share the connector URL or codes.
 

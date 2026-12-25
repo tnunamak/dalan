@@ -4,14 +4,17 @@ import { buildTestSummary } from './build-test-summary.mjs';
 import { quoted, REPORT_NOTICE, workerLines } from './terminal-safe.mjs';
 
 // The one line shown above a worker's report wherever a person or a model reads it as text.
-// Machine output (--json, structuredContent) never carries it.
+// Output of --json never carries it; an MCP structured value names it in a field ending with _is.
 export { quoted, REPORT_NOTICE, workerLines };
 export const REPORT_NOTICE_LINE = `It is ${REPORT_NOTICE}.`;
 
+// Notes that Dalan writes whole, with no words of a worker. Any other note keeps the mark, also one that starts with
+// "[bridge]": Dalan's longer notes can repeat a worker's words, and an old one can be a worker's that starts so.
+const OWN_NOTE = /^\[bridge\] (?:run resumed: epoch \d+ lease expired after \d+s without activity; epoch \d+ continues under a new claim|run returned after its lease expired; epoch \d+ holds this job again|the run's final report arrived after its deadline; it was kept, but its change was not applied or checked)$/;
 // Words of a worker follow in this value as sent: a report (nested, or flat as `wait` returns it), its notes or its questions.
 export const hasReportText = value => value !== null && typeof value === 'object' && !Array.isArray(value) &&
   (value.report!=null||value.report_result!=null||value.report_summary!=null||value.delegated_result!=null||
-  (Array.isArray(value.progress)&&value.progress.length>0)||(Array.isArray(value.questions)&&value.questions.length>0));
+  (Array.isArray(value.progress)&&value.progress.some(entry=>!OWN_NOTE.test(entry?.note)))||(Array.isArray(value.questions)&&value.questions.length>0));
 // The same anywhere in a reply, or a field or a line that already says so beside the words (a blocker, an inbox row).
 export function holdsWorkerWords(value) {
   if (typeof value === 'string') return value.includes(`(${REPORT_NOTICE})`);

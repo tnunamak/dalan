@@ -195,7 +195,7 @@ test('ACP selection decline preserves its safe advice, including when a verdict 
     assert.equal(definite.info.code,'no_eligible_worker');
     assert.equal(definite.info.action,'submit');
     assert.equal(definite.info.request_certainty,'declined');
-    assert.match(definite.info.requester_advice[0].fix,/approved workers/);
+    assert.match(definite.info.requester_advice[0].fix,/dalan worker allow NAME OWNER\/REPO/);
     const uncertain=nativeSelectionDisposition(reply,{priorSubmitUncertain:true});
     assert.equal(uncertain.clearPending,false);
     assert.equal(uncertain.info.code,'owner_result_unconfirmed');
@@ -367,7 +367,7 @@ test('sensitive path advice explains a whole-repository read-only review and a b
   const {fix}=adviceFor('sensitive_path');
   assert.doesNotMatch(fix,/\bexclusion\b/);
   assert.match(fix,/read-only review of a whole repository, leave scope_paths out/);
-  assert.match(fix,/bridge withholds secret files automatically/);
+  assert.match(fix,/Dalan withholds secret files automatically/);
   assert.match(fix,/For a build, name only permitted files in scope_paths/);
 });
 
@@ -410,6 +410,6 @@ test('a shared text-job limit names itself and says when to try again', async ()
     assert.equal(out.request_certainty, 'declined');
     assert.equal(out.retry_after_seconds, 7);
     assert.match(out.error, /All agents without the owner key share that limit/);
-    assert.doesNotMatch(JSON.stringify(out), /without a supported reason|private/);
+    assert.doesNotMatch(JSON.stringify(out), /gave no reason|private/);
   }
 });

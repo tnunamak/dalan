@@ -437,7 +437,7 @@ registerCase(10, async () => {
 registerCase(11, async () => fixture(async f => {
   const rid = 'review_question';
   let answer, answered = false;
-  questionFixture(f, rid, () => answered ? [] : [{question_id:'format',text:'Which format?',purpose:'clarification'}], {
+  questionFixture(f, rid, () => answered ? [] : [{question_id:'format',text:'Which\u202e format\u001b[2J?',purpose:'clarification'}], {
     onAnswer: async ({res, json, body}) => {
       answer = body; answered = true;
       const journal = JSON.parse(await readFile(join(f.home,'state','answers',`${rid}.answers`,'format.json'),'utf8'));
@@ -454,6 +454,8 @@ registerCase(11, async () => fixture(async f => {
   assert.equal(req.method,'elicitation/create');
   assert.equal(req.params.mode,'form');
   assert.deepEqual(req.params.requestedSchema.required,['answer']);
+  assert.ok(req.params.message.endsWith('\n  | Which\\u202e format\\x1b[2J?'),req.params.message);
+  assert.doesNotMatch(req.params.requestedSchema.properties.answer.description,/[\u001b\u202e]/);
   assert.match(req.params.message,/"work_id":"review_question".*"question_id":"format".*"expected_respondent":"parent_agent"/);
   assert.equal(settled,false);
   assert.match(a.rawText('agent_message_chunk'),/^Work review_question\. Admission:/);
@@ -560,7 +562,7 @@ registerCase(16, async () => fixture(async f => {
   f.hook(async({url,res,json})=>{
     if(url.pathname !== '/wait')return false;
     await sleep(20);
-    json(res,++polls===1?{status:'progress',note:'Working now'}:polls===2?{status:'ack_message',text:'Read your brief'}:{status:'timeout'});return true;
+    json(res,++polls===1?{status:'progress',note:'Working now \u001b]0;title\u0007\u202eend'}:polls===2?{status:'ack_message',text:'Read your brief'}:{status:'timeout'});return true;
   });
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
   // Fake T3 host: session updates extend the child transcript; only end_turn wakes its parent.
@@ -582,7 +584,10 @@ registerCase(16, async () => fixture(async f => {
   await waitFor(()=>a.rawText('agent_message_chunk').includes('Stored progress'),'stored progress relay');
   const storedProgressPoll=polls;
   await waitFor(()=>polls>storedProgressPoll,'child polls again after stored progress receipt');
-  f.hook(async()=>false);f.finish('review_progress','DONE');await bounded(p);
+  assert.ok(a.rawText('agent_message_chunk').includes('  | Working now \\x1b]0;title\\x07\\u202eend\n'),a.rawText('agent_message_chunk'));
+  f.hook(async()=>false);f.finish('review_progress','DONE\r\n\tsecond\u001b[31m line');await bounded(p);
+  assert.ok(a.rawText('agent_message_chunk').includes('DONE\n\tsecond\\x1b[31m line'),'line ends and tabs stay, control characters are spelled out');
+  assert.doesNotMatch(a.rawText('agent_message_chunk'),/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202e]/);
   assert.equal(a.rawText('agent_message_chunk').match(/Stored progress/g)?.length,1,'one durable progress receipt across the completed child turn');
   if(host.childRunning){host.childRunning=false;host.parentWakeCount++;}
   assert.equal(host.childRunning,false);assert.equal(host.parentWakeCount,1,'completion creates exactly one parent wake');
@@ -1123,7 +1128,8 @@ registerCase(41, async () => fixture(async f => {
     Object.assign(f.rows.get(id), {request_id:id, status:'finished', report:{outcome, result:refusal, summary:'summary'}});
     assert.equal((await bounded(p)).result.stopReason, 'end_turn');
     const message = a.updates.at(-1).content.text;
-    if (outcome === 'refused_by_provider') assert.equal(message, `[worker outcome: refused_by_provider]\n${refusal}`);
+    // The provider's words, whole. Only the line ends are the chat's: a bare carriage return could hide the line before it.
+    if (outcome === 'refused_by_provider') assert.equal(message, `[worker outcome: refused_by_provider]\n${refusal.replaceAll('\r\n', '\n')}`);
     else assert.match(message, /^\[worker outcome: blocked\]/);
   }
 }));

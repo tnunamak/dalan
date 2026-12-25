@@ -1,7 +1,9 @@
 import { defaultPath,workspaceRoot } from './paths.mjs';
 import { normalizeFirstPartyBuild } from './delegated-build-output-cache.mjs';
+import { docsUrl } from './docs-url.mjs';
 import { readEnv } from './env.mjs';
 import { fetchMirror } from './mirror-fetch.mjs';
+import { ghLoginHome } from './gh-env.mjs';
 import { gitEnv } from './git-env.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { redactSinkText } from './redaction.mjs';
@@ -143,11 +145,24 @@ function cloneUrl(repo) {
   return value;
 }
 
-export function hostGitEnv() {
+// Git asks this script for the password. The bridge runs with its own HOME, where gh knows no login, so for github.com
+// that one gh call gets the home of the real user (a login in the Mac Keychain is found by HOME, not by GH_CONFIG_DIR).
+// Any other host is asked for as before: a clone override must never receive the user's GitHub login.
+const ASKPASS = `#!/bin/sh
+case "$1" in
+  *Username*) printf "x-access-token\\n" ;;
+  "Password for 'https://x-access-token@github.com'"*)
+    if [ -n "$DALAN_GH_HOME" ]; then HOME="$DALAN_GH_HOME"; GH_HOST=github.com; export HOME GH_HOST; fi
+    exec gh auth token ;;
+  *Password*) exec gh auth token ;;
+esac
+`;
+export function hostGitEnv(base = process.env, userHome) {
   const askpass = path.join(workspaceRoot(), 'github-askpass');
   fs.mkdirSync(workspaceRoot(), { recursive: true, mode: 0o700 });
-  writeAtomic(askpass, '#!/bin/sh\ncase "$1" in\n  *Username*) printf "x-access-token\\n" ;;\n  *Password*) exec gh auth token ;;\nesac\n', { mode: 0o700 });
-  return { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: askpass };
+  writeAtomic(askpass, ASKPASS, { mode: 0o700 });
+  // Always set, so that an inherited value is never used. It is a path, never a login.
+  return { ...base, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: askpass, DALAN_GH_HOME: ghLoginHome(base, userHome) ?? '' };
 }
 
 export function mirrorPath(repo,{worker}={}) {
@@ -263,6 +278,10 @@ export function pinnedMirrorReady(assignment,worker) {
   }
 }
 
+const hasRefs = mirror => { try { return runGit(['-C', mirror, 'for-each-ref', '--count=1']) !== ''; } catch { return false; } };
+// A stopped attempt is thrown away, so the next one starts from nothing again. The server shows at most 300 characters.
+const FIRST_DOWNLOAD_TOO_LONG = `The first download of this repository took longer than two minutes and was stopped. Sending the job again will most likely fail the same way. Download it once yourself, without a time limit: ${docsUrl('docs/mirror-fetch.md', 'first-download')}`;
+
 export function prepareGithubRepo(input,{worker}={}) {
   requireGithubAvailable();
   const mirror = mirrorPath(input.github_repo,{worker});
@@ -305,6 +324,7 @@ export function prepareGithubRepo(input,{worker}={}) {
         'fetch writers still settling',
         'Mirror fetch requires Python 3.8+ on Linux or macOS',
       ].find(message => lines.some(line => line.includes(message)));
+      if (reason === 'mirror fetch timed out' && !hasRefs(mirror)) throw Object.assign(new Error(FIRST_DOWNLOAD_TOO_LONG), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
       throw Object.assign(new Error(reason || 'GitHub mirror fetch failed. Check that the bridge service can read the repository and retry.'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
     }
   };

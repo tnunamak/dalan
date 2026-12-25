@@ -30,12 +30,12 @@ const readyFetch = async (input, options) => {
   return new Response('', { status: 404 });
 };
 
-test('public trial ends after two quiet-route identity failures and preserves the first origin', async () => {
+test('public trial ends after two answers from somebody else at its address and preserves the first origin', async () => {
   let unavailable = false, active = 0, maxActive = 0, probes = 0;
   const fetchImpl = async (...args) => {
     active++; maxActive = Math.max(maxActive, active); probes++;
     try {
-      if (unavailable) return new Response('no tunnel', { status: 502 });
+      if (unavailable) return new Response('no such address', { status: 404 });
       return await readyFetch(...args);
     } finally { active--; }
   };
@@ -45,7 +45,7 @@ test('public trial ends after two quiet-route identity failures and preserves th
     await watcher.ready;
     const before = probes;
     unavailable = true;
-    const loss = await withTimeout(watcher.lost, 1000, 'watcher did not stop after repeated 502 responses');
+    const loss = await withTimeout(watcher.lost, 1000, 'watcher did not stop after repeated 404 responses');
     assert.equal(loss.reason, 'unresponsive');
     assert.equal(loss.origin, origin);
     assert.ok(probes - before >= 2, 'the route was checked twice after its first failure');

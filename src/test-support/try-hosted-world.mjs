@@ -73,11 +73,11 @@ export async function withTrialPort(home, start) {
 }
 
 // ---- a hosted run ------------------------------------------------------------------------------------------------------
-export async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, route: savedRoute, trialMs, noHome, consentAnswer = 'y\n', watchPublicIdentity: watchIdentity, revokeWorkerAccess, spawnServer, probeMs, lookup, env = {} } = {}) {
+export async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, route: savedRoute, trialMs, noHome, consentAnswer = 'y\n', watchPublicIdentity: watchIdentity, revokeWorkerAccess, spawnServer, beforeCommand, probeMs, lookup, cli, env = {} } = {}) {
   const home = path.join(tmp, name);
   const route = fakeRoute();
   if (savedRoute) writeRouteSetting(savedRoute, { XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`) });
-  const run = { out: '', input: new PassThrough(), controller: new AbortController(), home, route: route.record, errorContext: { started: false, shellCli: `'${path.join(repo, 'bin/dalan.mjs')}'` } };
+  const run = { out: '', input: new PassThrough(), controller: new AbortController(), home, route: route.record, errorContext: { started: false, shellCli: `'${path.join(repo, 'bin/dalan.mjs')}'`, ...(cli ? { cli } : {}) } };
   const out = { write: text => {
     run.out += text;
     if (consentAnswer !== null && /Use this route\? \[y\/N\]/.test(text)) setImmediate(() => run.input.write(consentAnswer));
@@ -85,7 +85,7 @@ export async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetch
   run.finished = withTrialPort(home, port => runTry({
     argv: ['--public', ...(noHome ? [] : ['--home', home]), '--port', String(port), ...argv], env: { PATH: process.env.PATH, XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`), XDG_STATE_HOME: path.join(tmp, `state-${name}`), ...env },
     out, input: run.input, signal: run.controller.signal, errorContext: run.errorContext, clock,
-    hosted: { interactive: true, gozar: gozar ?? gozarFor?.(route.gozar) ?? route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' }, fetchImpl, ...(watchIdentity ? { watchPublicIdentity: watchIdentity } : {}), ...(revokeWorkerAccess ? { revokeWorkerAccess } : {}), ...(spawnServer ? { spawnServer } : {}), ...(trialMs ? { trialMs } : {}), ...(probeMs ? { probeMs, lookup } : {}) },
+    hosted: { interactive: true, gozar: gozar ?? gozarFor?.(route.gozar) ?? route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' }, fetchImpl, ...(watchIdentity ? { watchPublicIdentity: watchIdentity } : {}), ...(revokeWorkerAccess ? { revokeWorkerAccess } : {}), ...(spawnServer ? { spawnServer } : {}), ...(beforeCommand ? { beforeCommand } : {}), ...(trialMs ? { trialMs } : {}), ...(probeMs ? { probeMs, lookup } : {}) },
   })).then(() => ({}), error => ({ error })).finally(() => route.closeAll());
   run.gozar = route.gozar;
   run.until = async (pattern, ms = 60_000) => {

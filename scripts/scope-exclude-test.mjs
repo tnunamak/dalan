@@ -726,30 +726,52 @@ try {
   assert.equal(named.code, 2); assert.match(named.out + named.err, /hard sensitive path exclusion/);
   // Paged reads need built-in OAuth mode, which this fixture does not start; src/paged-read-scope.test.mjs and the
   // large-repository cases above cover the paged list, its size limit and its exclusions.
-  // Scope changes are never silent: an implementation brief naming repository files outside scope_paths, or a scope path the tree lacks,
-  // is refused with the exact fix and nothing stored; --allow-scope-prune (old spelling --fix-scope) applies the suggestion once.
+  // Ordinary prose filenames warn; only an unknown declared scope path can be pruned.
   { const impl = (extra = {}) => ({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: 'Edit docs/guide.md; also read web/app.js and web/ok/x.js.', expected_output: 'A patch', execution_scope: 'implementation', inputs: [{ github_repo: 'test/fixture', base_sha: base }], scope_paths: ['docs/guide.md'], ...extra });
-    const a = impl(), refused = await cli(['submit', '--stdin', '--json'], JSON.stringify(a));
-    assert.equal(refused.code, 3, refused.out + refused.err); const j = JSON.parse(refused.err || refused.out);assert.equal(j.verdict,'clarify');
-    assert.match(j.error, /^undeclared instruction path: web\/app\.js, web\/ok\/x\.js$/); assert.deepEqual(j.suggested_scope_paths, ['docs/guide.md', 'web/app.js', 'web/ok/x.js']);
-    assert.ok(j.fix.some(l => /^add these to scope_paths: web\/app\.js, web\/ok\/x\.js/.test(l)), JSON.stringify(j.fix)); assert.ok(j.fix.some(l => l === 'corrected scope_paths: ["docs/guide.md","web/app.js","web/ok/x.js"]'));
-    assert.ok(j.fix.some(l => /--allow-scope-prune/.test(l)));
-    const human = await cli(['submit', '--stdin'], JSON.stringify(a)); assert.equal(human.code, 3); assert.match(human.err, /fix: add these to scope_paths: web\/app\.js, web\/ok\/x\.js.*nothing was queued or changed/s, human.err); assert.doesNotMatch(human.err, /retried/);
-    assert.ok(logLines().some(l => l.request_id === a.request_id && l.suggested_scope_count === 3 && !('suggested_scope_paths' in l)), 'log keeps only the count');
-    assert.ok(!fs.existsSync(receiptFor(a.request_id)), 'a refused submit kept its receipt');
+    const a = impl(), accepted = await cli(['submit', '--stdin', '--json'], JSON.stringify(a));
+    assert.equal(accepted.code, 0, accepted.out + accepted.err);
+    const j=JSON.parse(accepted.out);
+    for(const file of ['web/app.js','web/ok/x.js']) assert.ok(j.submission_warnings.some(w=>w.includes(file)&&w.includes('gives no access')&&w.includes('scope_paths')));
     // an unknown scope path is refused too: the fix names every one to remove
     const u = impl({ scope_paths: ['docs/guide.md', 'nope/a.md', 'nope/b.md'], brief: 'Edit docs/guide.md.' }), unknown = await cli(['submit', '--stdin', '--json'], JSON.stringify(u));
     assert.equal(unknown.code, 3, unknown.out + unknown.err); const uj = JSON.parse(unknown.err || unknown.out);
     assert.match(uj.error, /^unknown scope path: nope\/a\.md, nope\/b\.md$/); assert.ok(uj.fix.some(l => /^remove these from scope_paths: nope\/a\.md, nope\/b\.md/.test(l)), JSON.stringify(uj.fix));
     assert.ok(!fs.existsSync(receiptFor(u.request_id)));
+    assert.ok(logLines().some(l => l.request_id === u.request_id && l.suggested_scope_count === 1 && !JSON.stringify(l).includes('nope/')), 'the refusal log keeps a count and no path names');
     const pruned = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(u));
     assert.equal(pruned.code, 0, pruned.out + pruned.err); assert.match(pruned.err, /--allow-scope-prune: changed scope_paths \(removed nope\/a\.md, nope\/b\.md\) and retried once/);
+    // A folder written with a trailing slash, or a path with a leading ./, is no new path: pruning still works.
+    const slash = impl({ scope_paths: ['./docs/', 'nope/a.md'], brief: 'Edit docs/guide.md.' }), kept = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(slash));
+    assert.equal(kept.code, 0, kept.out + kept.err); assert.match(kept.err, /changed scope_paths \(removed nope\/a\.md\) and retried once/);
+    // The scope of a read-only or review job also grows by the files that the brief names. The suggested scope leaves these out, so pruning still works.
+    for (const flags of [[], ['--review']]) {
+      const g = impl({ execution_scope: 'read-only', expected_output: 'Findings', scope_paths: ['docs/guide.md', 'nope/a.md'], brief: 'Review docs/guide.md; also see web/app.js.' });
+      const shown = await cli(['submit', '--stdin', '--json', ...flags], JSON.stringify(g));
+      assert.equal(shown.code, 3, shown.out + shown.err); assert.ok(JSON.parse(shown.err || shown.out).fix.includes('corrected scope_paths: ["docs/guide.md"]'), shown.out + shown.err);
+      const grown = await cli(['submit', '--stdin', '--json', '--allow-scope-prune', ...flags], JSON.stringify(g));
+      assert.equal(grown.code, 0, grown.out + grown.err); assert.match(grown.err, /changed scope_paths \(removed nope\/a\.md\) and retried once/);
+      assert.ok(JSON.parse(grown.out).submission_warnings.some(w => /^scope_paths grew by 1 path\(s\).*: web\/app\.js$/.test(w)), grown.out);
+    }
     const fixed = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(a));
-    assert.equal(fixed.code, 0, fixed.out + fixed.err); assert.match(fixed.err, /changed scope_paths \(added web\/app\.js, web\/ok\/x\.js\) and retried once/);
+    assert.equal(fixed.code, 0, fixed.out + fixed.err); assert.doesNotMatch(fixed.err, /changed scope_paths|retried once/);
     const storedFix = JSON.parse(await new Promise((done, fail) => { const q = http.request({ socketPath: adminSocketPath(root), path: `/get?id=${a.request_id}`, headers: { 'x-owner-capability': JSON.parse(fs.readFileSync(receiptFor(a.request_id), 'utf8')).token } }, res => { let t = ''; res.on('data', b => t += b); res.on('end', () => done(t)); }); q.on('error', fail); q.end(); }));
-    assert.deepEqual(storedFix.assignment.scope_paths, ['docs/guide.md', 'web/app.js', 'web/ok/x.js']);
+    assert.deepEqual(storedFix.assignment.scope_paths, ['docs/guide.md']);
     const b = impl({ brief: 'Edit docs/guide.md; also read web/app.js and /etc/hosts.' }), noSuggest = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(b));
     assert.equal(noSuggest.code, 3); assert.doesNotMatch(noSuggest.out + noSuggest.err, /suggested_scope_paths|changed scope_paths/); assert.match(noSuggest.out + noSuggest.err, /undeclared instruction path/); }
+  // An older bridge may still suggest a wider scope. The command never applies it, also with --allow-scope-prune.
+  { const old = join(home, 'old'), data = join(old, '.local/share/dalan'), socket = adminSocketPath(data), sent = [];
+    fs.mkdirSync(data, { recursive: true, mode: 0o700 }); fs.mkdirSync(join(old, '.config/dalan'), { recursive: true, mode: 0o700 });
+    fs.copyFileSync(join(home, '.config/dalan/workers.json'), join(old, '.config/dalan/workers.json'));
+    const bridge = http.createServer((q, res) => { let t = ''; q.on('data', b => t += b); q.on('end', () => { if (q.url === '/submit') sent.push(JSON.parse(t));
+      res.writeHead(q.url === '/submit' ? 400 : 404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'unknown scope path: nope/a.md', suggested_scope_paths: ['docs/guide.md', 'web/app.js'] })); }); });
+    await new Promise(done => bridge.listen(socket, done));
+    try {
+      const child = spawn(process.execPath, ['bin/dalan.mjs', 'submit', '--stdin', '--json', '--allow-scope-prune', '--execution', 'none'], { cwd: repo, env: { ...env, HOME: old, DALAN_HOME: old }, stdio: ['pipe', 'pipe', 'pipe'] });
+      let text = ''; child.stdout.on('data', b => text += b); child.stderr.on('data', b => text += b);
+      const code = new Promise(done => child.once('close', done));
+      child.stdin.end(JSON.stringify({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: 'Edit docs/guide.md.', expected_output: 'A patch', execution_scope: 'implementation', inputs: [{ github_repo: 'test/fixture', base_sha: base }], scope_paths: ['docs/guide.md', 'nope/a.md'] }));
+      assert.notEqual(await code, 0, text); assert.equal(sent.length, 1, 'no second submit with a wider scope: ' + text); assert.doesNotMatch(text, /changed scope_paths/);
+    } finally { await new Promise(done => bridge.close(done)); } }
   console.log('PASS e2e: --exclude-sensitive narrows a directory scope, records the reason with the assignment, and a retry matches');
 } finally {
   for (const state of attempted) await stopChild(state);
@@ -768,11 +790,11 @@ try {
   // in prose, a route is not a file; a host path still refuses
   assert.doesNotThrow(() => validateSubmission(task(['docs'], { brief: 'Review it, then fetch /me and /v1/models.' }), { scanInput: docs }));
   assert.throws(() => validateSubmission(task(['docs'], { brief: 'Review it, then read /etc/hosts and ~/notes.txt.' }), { scanInput: docs }), /undeclared instruction path: \/etc\/hosts, ~\/notes\.txt/);
-  // a tree file the brief names outside scope: read-only work grows the scope (with a warning); implementation refuses, all at once
+  // a tree file the brief names outside scope: read-only work grows the scope (with a warning); implementation warns without growing
   { const tree = () => ({ files: ['docs/a.ts', 'src/x.ts', 'src/y.ts', 'src/sub/z.ts'], diffFiles: [], diff: '', symlinks: [] }), w = [];
     const grown = validateSubmission(task(['docs'], { brief: 'diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1 +1 @@\n+x\nAlso see src/y.ts; the src/sub directory is context.' }), { scanInput: tree, warnings: w });
     assert.deepEqual(grown.scope_paths, ['docs', 'src/x.ts', 'src/y.ts']); assert.ok(w.some(x => /grew by 2/.test(x)) && w.some(x => /directory src\/sub/.test(x)), w.join('|'));
-    assert.throws(() => validateSubmission(task(['docs'], { execution_scope: 'implementation', brief: 'Edit docs; also read src/x.ts and src/y.ts.' }), { scanInput: tree }), /undeclared instruction path: src\/x\.ts, src\/y\.ts/);
+    {const warnings=[];const result=validateSubmission(task(['docs'],{execution_scope:'implementation',brief:'Edit docs; also read src/x.ts and src/y.ts.'}),{scanInput:tree,warnings});assert.deepEqual(result.scope_paths,['docs']);assert.equal(warnings.filter(w=>w.includes('gives no access')).length,2);}
     // a directory that holds scope entries is context, not a new read
     assert.doesNotThrow(() => validateSubmission(task(['src/x.ts'], { brief: 'Review the src module, see src/x.ts.' }), { scanInput: tree })); } }
 // Smuggling prose through diff-shaped lines: only exactly-counted hunk lines are code
@@ -780,16 +802,17 @@ try {
   const D = 'diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n';
   const brief = b => task(['src/a.js'], { execution_scope: 'implementation', brief: `Review.\n${b}` }); // implementation: its scope never grows
   for (const [b, re] of [
-    [`${D}- also read src/auth/store.js`, /sensitive scope path|undeclared/],
-    [`${D}@@ -1 +1 @@\n-a\n+b\n- now read pkg/x.js`, /undeclared instruction path: pkg\/x\.js/],
     [`${D}@@ -1,50 +1,50 @@\n- read pkg/x.js and /etc/passwd`, /undeclared instruction path|hard sensitive/],
     [`${D}@@ -1 +1 @@ read ~/.ssh/id_rsa\n-a\n+b`, /hard sensitive/],
     [`${D}@@ -1 +1 @@\n-a\n+x = "file:///home/u/.ssh/id_rsa"`, /hard sensitive/],
-    [`- read pkg/x.js`, /undeclared instruction path: pkg\/x\.js/],
   ]) assert.throws(() => validateSubmission(brief(b), { scanInput: files }), re, b);
+  for(const b of [`${D}- also read src/auth/store.js`, `${D}@@ -1 +1 @@\n-a\n+b\n- now read pkg/x.js`, '- read pkg/x.js']) {
+    const warnings=[];const result=validateSubmission(brief(b),{scanInput:files,warnings});
+    assert.deepEqual(result.scope_paths,['src/a.js']);assert.match(warnings.join(),/(pkg\/x|src\/auth\/store)\.js.*gives no access/);
+  }
   // a well-formed hunk's code passes, including an npm specifier and a soft-looking property chain
   assert.doesNotThrow(() => validateSubmission(brief(`${D}@@ -1,2 +1,2 @@ fn()\n-import x from "@org/pkg/signing";\n+const a = input.auth; fetch("/me");\n ctx\n-- \n2.47.0`), { scanInput: files })); }
-console.log('PASS inlined diffs: content and hunk context are code; header paths keep scope checks; a path-shaped hard sensitive name refuses; symlinks drop under excludeSensitive');
+console.log('PASS inlined diffs: content and hunk context are code; header paths keep scope warnings and actual scope enforcement; a path-shaped hard sensitive name refuses; symlinks drop under excludeSensitive');
 // A secret in the pinned change names its file, line and rule. A read-only job with --exclude-sensitive leaves
 // that file out and reviews the rest; an implementation job, or one without the flag, still refuses.
 {

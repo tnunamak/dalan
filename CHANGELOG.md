@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.9.120
+
+You can try Dalan with the agent that you have, install it with two commands, and read in plain words what to do when something is refused.
+
+### Changes
+
+- **The trial shows the command for your own agent.** `dalan try` looks for Claude Code, then opencode, and prints the line that starts it. An agent on this computer is now the first choice and the default; ChatGPT, Claude or Muse in the cloud is the second. For those, the trial says where to click.
+- **After the demo you can send real jobs into the same trial,** from the agent that you work in, until you stop the trial or its time ends. If you added the trial to Claude Code, remove it there afterwards, in the same project: `claude mcp remove dalan --scope local`. Until then it wins over an installed Dalan.
+- **An installation on your own computer takes two commands:** one installs Dalan, the next starts your agent and signs it in. The question before the install says in plain words who can use Dalan on your computer. If a sign-in window is open already, `dalan worker run` asks you in the same terminal.
+- **Your coding agent sees eleven Dalan tools, where it saw twenty-seven.** `DALAN_TOOLS=full` in the settings of `dalan mcp` shows all.
+- **If you installed an agent package of Dalan earlier, it needs that setting** to keep the tools for work in several rounds. For Codex, run `dalan service update`, then update the plugin in Codex. For Amp, Copilot, Cursor, Factory, Goose, Kiro, OpenCode and Pi, add `DALAN_TOOLS=full` to the `dalan` entry yourself: `dalan service update` does not change them. An installed Claude Code plugin keeps all tools; an entry that you added to Claude Code by hand needs the setting for `dalan_delegate`. See [the short list](docs/local-agent-mcp.md#the-short-list).
+- **A refusal says whether the job was sent, what is wrong and what to do next.** Where the next step changes rights, settings or your own files, your agent is told to ask you first. This includes putting a finished change into your checkout.
+- **Extra words in a job brief are refused before sending it,** and `dalan wait` accepts one job ID at a time.
+- **When your installed Dalan is not running,** the error tells you to check its service status.
+- **Ctrl-C at the trial's first question stops the trial before it starts.**
+- **A job that you send just after your computer slept or restarted waits for up to 90 seconds and then goes out.** Before, it was refused.
+- **Closing your laptop during a job no longer counts toward the time limit of `dalan worker run`.** Before, it stopped the agent at that limit as soon as the computer woke up.
+- **An agent that prints only its usage-limit message has not answered the job.** At the start of a job, the job goes back to wait for the same worker, and you read what the agent said. Later, the job is reported as blocked.
+- **When a finished change does not fit your files, `dalan apply` says why.** It names your own files that are in the way, also those that git ignores. If you made other commits since, it gives you one command that applies the change in a new folder and one that brings it back as a commit.
+- **When another run holds a job, Dalan says since when and until when,** and how to free the job. Cancelling a job a second time no longer says that nothing was running while an agent may still be at work.
+- **`dalan delete` takes one job at a time.** With two IDs it used to delete the first and say nothing about the second. Now it refuses and deletes nothing.
+- **`dalan apply` can put in a change that turns a file into a folder, or a folder into a file.**
+- **Jobs on your own private repository work with your normal GitHub sign-in.** Sign in once with `gh auth login`. Before, such a job was refused unless you signed in a second time for Dalan. An SSH key alone is not enough. A separate login for the service still comes first.
+- **The sign-in page of an agent on your own computer names a command that works.** It tells you to run the line that `dalan connect pending` prints after `APPROVE`. Before, it showed a shorter command, which Dalan then refused.
+- **`npx @tnunamak/dalan service install` no longer makes a service that can break by itself.** npx keeps Dalan in a temporary folder that can change or go away. Now nothing is installed, and you read the two commands to use: `npm install -g @tnunamak/dalan`, then the same `dalan service install`. A service that you installed this way before still runs, updates and uninstalls; its next update moves it out of that folder.
+- **When the first download of a large repository takes too long, Dalan says so.** It stops after two minutes, and sending the job again most likely fails the same way. The message now says this and links to a way that works today: download the repository once yourself. Before, you read only `mirror fetch timed out`.
+- **A pause ends by itself.** `dalan pause` lasts 60 minutes, or as long as you say with `--for 30m` or `--until`, at most 24 hours. Then jobs go out again, also after a restart. `dalan status` shows when. Before, a forgotten pause held all jobs until somebody ran `dalan resume`. A pause that is already set when you update ends 60 minutes after the new version starts.
+- **A worker that is asked for a change is told that it may make it.** When you do not say where tests run and your computer has no approved check, the worker may run them on its own machine. With `--execution none` it hands in the change untested and says so; say it again when you correct or follow up that job. The setting `default_execution: none` no longer covers a job that asks for a change. Before, some workers read such a job as a ban and returned nothing.
+- **A file name in the text of a job no longer stops it.** "Fix the login test. Do not touch CHANGELOG.md." was refused, because that file is not among the files the job may change. Now the job is sent, with a warning that naming a file gives no access to it. For a job that changes code, `scope_paths` and `output_paths` alone decide what it may change. A job that only reads can still get the files that you name in its text. Names of secret files and paths outside the repository are refused as before.
+- **A second installation with `--home` leaves the first one in use.** Before, every plain `dalan` command went to the new one, and your jobs and connections seemed to be gone. Now the install says which one plain commands use, and each command that it prints names the new one.
+- **`dalan checks enable --yes` restarts the service also when the setting was already there.** Before, a setting that the running service did not use yet stayed without effect.
+- **On a Mac, uninstalling stops the background programs before it gives up the public address.**
+- **A failed `dalan service ... --json` prints its error as JSON.**
+
 ## 0.9.119
 
 A worker that gives up on a job says so, and a cancelled job gives its place back.

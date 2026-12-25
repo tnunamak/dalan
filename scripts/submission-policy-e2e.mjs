@@ -196,16 +196,26 @@ try {
     assert.equal(throughCli.code,0,throughCli.stderr);
     assert.deepEqual(JSON.parse(throughCli.stdout).repository_scope,expected);
     const outsideBrief=scoped({read_paths:['safe.txt'],brief:'Read src/a.ts'});
-    const refusePrune=await cli(['submit','--stdin','--json','--allow-scope-prune'],JSON.stringify(outsideBrief));
-    assert.notEqual(refusePrune.code,0);
-    assert.match(refusePrune.stderr,/undeclared instruction path: src\/a\.ts/);
-    assert.doesNotMatch(refusePrune.stderr,/changed scope_paths|retried once/);
+    const warnedPrune=await cli(['submit','--stdin','--json','--allow-scope-prune'],JSON.stringify(outsideBrief));
+    assert.equal(warnedPrune.code,0,warnedPrune.stderr);
+    const warning=JSON.parse(warnedPrune.stdout);
+    assert.deepEqual(warning.repository_scope,expected);
+    assert.match(warning.submission_warnings.join(),/src\/a\.ts.*gives no access.*scope_paths/);
+    assert.doesNotMatch(warnedPrune.stderr,/changed scope_paths|retried once/);
     console.log('PASS pinned read scope receipts match preview, submit, CLI, retry and owner recovery');
   }
   await denied(scoped({brief:'Read auth-config.json'}),/sensitive scope/);
-  // A bare filename that predicts a broken job is refused with the fix: one the tree lacks, or one that names several files.
-  await denied(scoped({brief:'Read other.txt'}),/unknown bare filename "other\.txt": it is not in the repository tree\. Write the full repository path.*attach.*external:other\.txt/);
-  await denied(scoped({brief:'Read dup.txt'}),/ambiguous bare filename "dup\.txt": it matches 2 repository paths outside scope_paths \(.*dup\.txt.*dup\.txt\)\. Write the full path of the one you mean, for example \S+dup\.txt instead of dup\.txt/);
+  // Unresolved names warn, without granting access.
+  for(const [brief,pattern] of [['Read other.txt',/unknown bare filename "other\.txt"/],['Read dup.txt',/ambiguous bare filename "dup\.txt".*dup\.txt.*dup\.txt/]]) {
+    const r=await submit(scoped({brief}));assert.equal(r.code,200,JSON.stringify(r));assert.match(r.body.submission_warnings.join(),pattern);
+    assert.match(r.body.submission_warnings.join(),/gives no access.*scope_paths/);
+  }
+  // A job that several workers may take gives the same warning, in the preview and in the answer.
+  for(const route of ['/submit-preview','/submit']) {
+    const r=await admin(route,{delivery:'none',assignment:scoped({brief:'Read other.txt'}),owner_token:'policy-test-owner',execution:'none',routing:{version:1,allowed_workers:['dot'],fan_out:1,deadline_at:new Date(Date.now()+3600000).toISOString()}});
+    assert.equal(r.code,200,JSON.stringify(r));
+    assert.equal(r.body.submission_warnings?.filter(w=>/unknown bare filename "other\.txt".*gives no access/.test(w)).length,1,JSON.stringify(r.body));
+  }
   // Real admission (no tool call): an owner-attached snapshot carries already redacted uploaded bytes.
   {
     const uploaded='fictional redacted report\n';
@@ -215,20 +225,17 @@ try {
     const body=await submit(scoped({brief:'Read report.json and inspect safe.txt.'}),{tools:[tool]},{'x-operator-key':operatorFixture});
     assert.equal(body.code,200,JSON.stringify(body.body));
     const unbound=await submit(scoped({brief:'Read report.json and inspect safe.txt.'}));
-    assert.equal(unbound.code,400,JSON.stringify(unbound.body));
-    const reason=unbound.body.reasons?.find(r=>r.code==='unknown_path');
-    assert.equal(reason?.field,'brief');
-    assert.match(reason?.fix??'',/attach|external:/u);
+    assert.equal(unbound.code,200,JSON.stringify(unbound.body));
+    assert.match(unbound.body.submission_warnings.join(),/unknown bare filename "report\.json"/);
   }
-  // every offender is listed in one refusal, not only the first
-  {const r=await submit(scoped({brief:'Read dup.txt, other.txt and x/util.txt'}));assert.equal(r.code,400,JSON.stringify(r));for(const part of [/ambiguous bare filename "dup\.txt"/,/unknown bare filename "other\.txt"/,/ambiguous abbreviated path "x\/util\.txt": it matches 2 repository paths/]) assert.match(r.body.error,part);assert.equal(r.body.suggested_scope_paths,undefined,'no scope suggestion can fix an ambiguous mention');}
+  {const r=await submit(scoped({brief:'Read dup.txt, other.txt and x/util.txt'}));assert.equal(r.code,200,JSON.stringify(r));for(const part of [/ambiguous bare filename "dup\.txt"/,/unknown bare filename "other\.txt"/,/ambiguous abbreviated path "x\/util\.txt": it matches 2 repository paths/]) assert.match(r.body.submission_warnings.join(),part);assert.equal(r.body.suggested_scope_paths,undefined);}
   // a full path fixes the refusal; a harmless warning (a host directory named in prose) still queues, with the warning
   {const r=await submit(scoped({brief:'Read src/dup.txt. Scratch output goes in /tmp, not in the repository.'}));assert.equal(r.code,200,JSON.stringify(r));assert.ok(r.body.submission_warnings.some(w=>/host directory \/tmp/.test(w)),JSON.stringify(r.body.submission_warnings));}
   // a bare filename inside scope is fine, and a retry of an accepted request matches without being linted again
   {const a=scoped({brief:'Read safe.txt'});assert.equal((await submit(a)).code,200);assert.equal((await submit(a)).body.duplicate,true);}
-  // read-only work grows its scope by a tree file its brief names; implementation work refuses it
+  // read-only work grows its scope by a tree file its brief names; implementation work warns without growing
   {const r=await submit(scoped({brief:'Read a.ts'}));assert.equal(r.code,200,JSON.stringify(r));assert.match(r.body.submission_warnings.join(),/grew by 1 path\(s\).*src\/a\.ts/);}
-  await denied(scoped({execution_scope:'implementation',brief:'Read a.ts'}),/undeclared instruction path: src\/a\.ts \(the brief names it as "a\.ts"; write the full path\)/);
+  {const r=await submit(scoped({execution_scope:'implementation',brief:'Read a.ts'}));assert.equal(r.code,200,JSON.stringify(r));assert.match(r.body.submission_warnings.join(),/src\/a\.ts.*gives no access.*scope_paths/);}
   await denied(scoped({inputs:[{github_repo:'test/fixture',base_sha:'0'.repeat(40)}]}),/base SHA/);
   await denied(scoped({inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:'0'.repeat(40)}]}),/head SHA/);
   assert.equal((await submit(scoped({inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:head}]}))).code,200);
@@ -319,8 +326,8 @@ try {
   for(const filename of ['_Makefile_','under_score.ts']) {
     const knownScan=()=>({files:['safe.txt',filename],diffFiles:[],diff:'',symlinks:[]});
     assert.doesNotThrow(()=>validateSubmission(scoped({scope_paths:[filename],brief:`Inspect ${filename}`}),{scanInput:knownScan}),'exact underscore filename preserved');
-    // A bare word without an extension (_Makefile_) is prose and only warns; a bare filename found once outside scope is refused.
-    if(filename.includes('.')) assert.throws(()=>validateSubmission(scoped({execution_scope:'implementation',brief:`Inspect ${filename}.`}),{scanInput:knownScan}),/undeclared/);
+    // A bare word without an extension (_Makefile_) is prose and only warns; a bare filename found once outside scope warns without growing.
+    if(filename.includes('.')) {const warnings=[];const result=validateSubmission(scoped({execution_scope:'implementation',brief:`Inspect ${filename}.`}),{scanInput:knownScan,warnings});assert.deepEqual(result.scope_paths,['safe.txt']);assert.match(warnings.join(),/gives no access.*scope_paths/);}
     else { const warnings=[]; assert.doesNotThrow(()=>validateSubmission(scoped({brief:`Inspect ${filename}.`}),{scanInput:knownScan,warnings})); assert.match(warnings.join(),/bare word/); }
   }
   for(const reference of referenceContexts('.env')) assert.throws(()=>validateSubmission(scoped({brief:`Inspect ${reference}`}),{scanInput:plainScan}),/hard sensitive/);

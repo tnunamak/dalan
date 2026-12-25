@@ -1,6 +1,7 @@
 import { withAnswerReceipt, ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
 import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import { quoted, REPORT_NOTICE_LINE, workerLines } from '../src/owner-report-return.mjs';
+import { terminalSafe } from '../src/terminal-safe.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,6 +13,8 @@ const src = await readFile(new URL('../bin/dot-acp-agent.mjs', import.meta.url),
 const start = src.indexOf('async function handleQuestions(');
 const end = src.indexOf('async function readRowOrThrow(', start);
 assert.ok(start >= 0 && end > start, 'expected the production requester handler');
+const chatSafe = /^const chatSafe = .*?\)\);/m.exec(src)?.[0];
+assert.ok(chatSafe, 'the adapter defines chatSafe');
 const stateDir = await mkdtemp(path.join(tmpdir(), 'dalan-acp-answer-'));
 try {
   const rid = 'fixture-clarification-job';
@@ -29,10 +32,10 @@ try {
     question.answered_at = new Date().toISOString();
     return withAnswerReceipt({request_id:rid,question_id:question.question_id,answered:true},options.payload);
   };
-  const handler = compileFunction('let elicitationUnsupported = false;\n' + src.slice(start, end) + '\nreturn handleQuestions;',
-    ['path','P','call','readRowOrThrow','readJournal','journalPath','answerThroughJournal','acp','liveClaimQuestions','ownerQuestionReadback','quoted','REPORT_NOTICE_LINE','workerLines'])(
+  const handler = compileFunction(chatSafe + '\nlet elicitationUnsupported = false;\n' + src.slice(start, end) + '\nreturn handleQuestions;',
+    ['path','P','call','readRowOrThrow','readJournal','journalPath','answerThroughJournal','acp','liveClaimQuestions','ownerQuestionReadback','quoted','REPORT_NOTICE_LINE','workerLines','terminalSafe'])(
     path, { stateDir }, call, async () => row, readJournal, journalPath, answerThroughJournal,
-    { methods: { client: { elicitation: { create: 'fixture-ask' } } } }, liveClaimQuestions,ownerQuestionReadback, quoted, REPORT_NOTICE_LINE, workerLines);
+    { methods: { client: { elicitation: { create: 'fixture-ask' } } } }, liveClaimQuestions,ownerQuestionReadback, quoted, REPORT_NOTICE_LINE, workerLines, terminalSafe);
   const responses = [{ action: 'accept', content: { answer: '   ' } }, { action: 'accept', content: { answer: 'valid' } }];
   const client = { request: async () => responses.shift() };
   const ctl = { pending: { rid } };

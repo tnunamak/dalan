@@ -107,7 +107,7 @@ async function main() {
   const cap = await stored(typed.requestId);
   assert.equal(cap.report.failure_type,'usage_cap');
   assert.equal(cap.failure_type_source,'worker_reported_structured');
-  assert.ok(cap.requester_advice?.some(a=>a.code==='usage_cap'&&/reset/.test(a.fix)));
+  assert.ok(cap.requester_advice?.some(a=>a.code==='usage_cap'&&/allowance is renewed/.test(a.fix)));
 
   const reporter = await newClaim('structured provider refusal advice');
   const actual = await sendTyped(reporter,{failure_type:'provider_refusal'});

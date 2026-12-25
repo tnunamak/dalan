@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.mjs';
 import { checkAlerts } from '../src/alerts.mjs';
-import { W4_CLOCK_REQUALIFY_MS, W4_INCIDENT_ACK_MS, W4_INCIDENT_ESCALATE_MS, W4_VERSION_SKEW_BURST } from '../src/w4-clock.mjs';
+import { W4_CLOCK_REQUALIFY_MS, W4_INCIDENT_ACK_MS, W4_INCIDENT_ESCALATE_MS, W4_VERSION_SKEW_BURST, sendAfterClockStop } from '../src/w4-clock.mjs';
 
 const SEC = 1000, MIN = 60 * SEC, U = 2000;
 const home = mkdtempSync(join(tmpdir(), 'dalan-w4-clock-'));
@@ -763,4 +763,34 @@ test('corrupt persisted clock range is unverified without minting another cutoff
     assert.deepEqual(store.settlement.drain().ended,[]);
     assert.equal(env(store,'corrupt-anchor').state,'open');
   } finally {store.db.close();}
+});
+
+test('a send after a sleep waits and then goes through once, without a second job', async () => {
+  const { store, c } = open({}, { c: { mono: 1_000_000, wall: Date.now(), boot: 'boot-a', susp: 5_000_000 } });
+  try {
+    store.settlement.drain();
+    submit(store, 'due-while-asleep');
+    c.wall += 60 * MIN; c.susp += 60 * MIN; store.settlement.drain();
+    const refused = [], said = [];
+    const send = async () => { try { return submit(store, 'after-sleep'); } catch (error) { refused.push(error.message); throw error; } };
+    const pause = async () => { advance(c, 2 * SEC); store.settlement.drain(); };
+    await sendAfterClockStop(send, { tell: line => said.push(line), now: () => c.mono, pause });
+    assert.match(refused[0], /clock_unverified: .*\(suspend_explained\)/);
+    assert.equal(said.length, 1);
+    await sendAfterClockStop(send, { now: () => c.mono, pause });
+    assert.equal(store.db.prepare("SELECT count(*) n FROM assignments WHERE request_id='after-sleep'").get().n, 1);
+  } finally { store.db.close(); }
+});
+
+test('a send waits only for a stop that ends by itself, and not for ever', async () => {
+  let time = 0, sends = 0;
+  const clock = { now: () => time, pause: async ms => { time += ms; } };
+  const refuse = (message, more) => sendAfterClockStop(async () => { sends++; throw Object.assign(new Error(message), more); }, clock);
+  await assert.rejects(refuse('clock_unverified: The bridge clock was re-verified (overdue_draining) and overdue jobs are still being ended'), /overdue_draining/);
+  assert.equal(time, 90 * SEC); assert.ok(sends > 40);
+  for (const [message, more] of [['clock_unverified: The bridge cannot bound the current time (wall_unreadable)'], ['not allowed'],
+    ['settlement_service_unverified: The bridge cannot show it (heartbeat-unverified; last drain error: disk full)'],
+    ['clock_unverified: The bridge cannot bound the current time (boot_changed)', { request_certainty: 'unconfirmed' }]]) {
+    sends = 0; await assert.rejects(refuse(message, more)); assert.equal(sends, 1, message);
+  }
 });

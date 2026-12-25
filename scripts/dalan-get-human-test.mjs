@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
+import { REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -57,6 +58,7 @@ test('on a terminal, get prints a human view with the result and the next comman
     assert.doesNotMatch(human.stdout, /"status"|"report"|[{}]/, 'a terminal shows no JSON');
     const asJson = await tty(['get', ID, '--json'], b.env);
     assert.equal(JSON.parse(asJson.stdout.split('\n').find(line => line.startsWith('{'))).report.result, 'The answer is 42.'); // a terminal shows stderr too
+    assert.ok(asJson.stdout.indexOf(REPORT_NOTICE_LINE) >= 0 && asJson.stdout.indexOf(REPORT_NOTICE_LINE) < asJson.stdout.indexOf('{'), `the notice stands before the words it is about: ${asJson.stdout}`);
     const pipedOut = await piped(['get', ID], b.env);
     assert.equal(pipedOut.code, 0, pipedOut.stderr);
     // The bridge's record byte for byte, plus the two fields the CLI adds for a finished job: the command that records

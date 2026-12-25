@@ -24,7 +24,7 @@ See the [plugin notes](../../integrations/harnesses/claude/README.md).
 
 Ask Claude in plain words, for example: "Use Dalan to have assistant review src/session.js for missed error paths, then show me its report."
 
-- **In the background (push).** On Claude Code 2.1.332 or newer, Claude uses `dalan_delegate`. The job appears in `/tasks`, and Claude starts a turn with the result when it finishes. Press `x` on the task to cancel it.
+- **In the background (push).** On Claude Code 2.1.332 or newer, Claude uses `dalan_delegate`. [The short list](../local-agent-mcp.md#the-short-list) does not show that tool: use the plugin, or add `--env DALAN_TOOLS=full` before `--` in the command above. The job appears in `/tasks`, and Claude starts a turn with the result when it finishes. Press `x` on the task to cancel it.
 - **In the foreground (wait).** Claude uses `dalan_submit`, then `dalan_wait` until the job stops, then `dalan_result`.
 
 When the worker asks a question, Claude shows it to you and sends your answer with `dalan_answer`. It should not invent an answer.
@@ -55,7 +55,7 @@ The resumed turn runs without a terminal, so your settings must already allow th
 
 Wake counts only settings you own. Enable the Dalan plugin, or add the Dalan server, at user scope (`~/.claude/settings.json`, `claude mcp add --scope user`), and put the allow rule there too. Turning Dalan on or granting the tool only in a project's `.claude/settings.json`, `.claude/settings.local.json` or `.mcp.json` does not count, and the wake refuses with `resume_tools_not_permitted`. A project server whose name matches or looks like the Dalan server refuses with `resume_tool_server_unknown`.
 
-Do not add `DALAN_TOOLS=short` to this entry if you use wake: the resumed turn calls `dalan_work_recover`, which [the short list](../local-agent-mcp.md#the-short-list) does not show.
+The resumed turn calls `dalan_work_recover`, which [the short list](../local-agent-mcp.md#the-short-list) does not show, so Dalan starts that turn with the full list. Do not add `DALAN_TOOLS=short` to this entry if you use wake: a setting in the entry wins.
 
 Notes and worker messages are MCP tools too: `dalan_note`, `dalan_tell`, `dalan_untell` ([messages](../features/messaging.md)).
 

@@ -40,7 +40,7 @@ function workerLine(name, w, { now, oldestMs }) {
   const stallReason={no_claims:'no claims',polls_with_free_lanes_without_claiming:'polls with free lanes but claims nothing'};
   const stall=w.stall?.state==='stalled'?`stalled ${age(w.stall.stalled_for_ms)}, ${stallReason[w.stall.reason]??w.stall.reason}, since ${w.stall.since}`:w.stall?.state==='unknown'?'stall evidence unknown':null;
   const handbacks=w.unworked_handbacks;
-  const parts = [connection, `${queued} queued${queued && oldestMs != null ? ` (oldest ${age(oldestMs)})` : ''}`,
+  const parts = [connection, `${queued} queued${waitingDetail(queued && oldestMs != null ? oldestMs : null, w.pickup?.waiting_turn)}`,
     ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[]),...(stall?[stall]:[]),
     ...(handbacks?.last_24h>0?[`hand-backs without work: ${handbacks.last_hour} in 1 h, ${handbacks.last_24h} in 24 h`]:[]),
     ...(w.pickup&&w.start?[`pickup: ${w.pickup.open} open, ${w.pickup.lapsed} lapsed, ${w.pickup.eligible_not_woken} eligible not woken`,
@@ -65,7 +65,7 @@ export function ownerAttentionLine(attention) {
   const state=attention.state==='unknown'?`not observed: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state==='unresolved'?`unresolved: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state;
   return `Owner alerts: ${route} (${state})`;
 }
-const UNSEEN_LABELS={blocked_notes:['blocked note','blocked notes'],blocked_results:['blocked result','blocked results'],open_questions:['question','questions'],held:['job on hold','jobs on hold'],unresolved_alerts:['alert that could not be sent','alerts that could not be sent'],parked_effects:['automatic step that could not start','automatic steps that could not start'],refused_notes:['refused note','refused notes']};
+const UNSEEN_LABELS={blocked_notes:['blocked note','blocked notes'],blocked_results:['blocked result','blocked results'],open_questions:['question','questions'],held:['job on hold','jobs on hold'],unresolved_alerts:['alert that could not be sent','alerts that could not be sent'],parked_effects:['automatic step that could not start','automatic steps that could not start'],refused_notes:['refused note','refused notes'],failed_commands:['job whose command failed at once','jobs whose command failed at once']};
 const UNSEEN_WHY={no_owner_thread:'no alert channel set',suppressed:'alerts were suppressed',unread:'not yet read'};
 // One short line when the owner has alerts they have not seen, whether or not anything was sent. Null when there are none.
 export function ownerUnseenLine(unseen,{cli='dalan'}={}) {
@@ -81,9 +81,9 @@ export function ownerUnseenLine(unseen,{cli='dalan'}={}) {
 }
 const shortAge=age=>age<3600?Math.max(1,Math.round(age/60))+'m':age<172800?Math.round(age/3600)+'h':Math.round(age/86400)+'d';
 // Results that nobody has decided, and apart from them those Dalan filed as stale because nobody did.
-// `unread` counts every finished result that nobody read; the decision count leaves out those of the last hours.
+// The all-age unread count is used only when no decision count is shown; mixed counts come from one read.
 const unreadTotal=status=>Object.entries(status?.unconsumed_results??{}).reduce((n,[reader,kind])=>n+(reader!=='unnamed-legacy'&&Number.isFinite(kind?.count)?kind.count:0),0);
-const undecidedWords=(d,unread=0)=>`${d.undecided} result${d.undecided===1?'':'s'} without a decision${d.undecided>0&&d.unread>0?`, ${d.unread} of them unread`:''}${d.filed_as_stale>0?` (and ${d.filed_as_stale} filed as stale in ${d.window_days} days)`:''}${d.undecided>0&&unread>(d.unread??0)?`; ${unread-(d.unread??0)} newer unread`:''}`;
+const undecidedWords=d=>`${d.undecided} result${d.undecided===1?'':'s'} without a decision${d.undecided>0&&d.unread>0?`, ${d.unread} of them unread`:''}${d.filed_as_stale>0?` (and ${d.filed_as_stale} filed as stale in ${d.window_days} days)`:''}${d.undecided>0&&d.fresh_unread>0?`; ${d.fresh_unread} other unread`:''}`;
 // One line naming whose finished results nobody has taken in yet, most first. Null when every result was taken in.
 export function unreadByReaderLine(byReader) {
   const readers=byReader?.readers??[];
@@ -95,6 +95,10 @@ export function unreadByReaderLine(byReader) {
 // One plain line per delivery route: how far it is proven and what it can read back.
 export const routeLine=route=>`Route ${terminalSafeLine(route.name)}: ${route.qualification==='qualified'?'qualified route':'compatibility route'}, ${terminalSafeLine(route.summary)}`;
 
+// When a pause ends by itself, in words; a service older than 0.9.120 reports no end.
+const pauseEnds = status => Number.isNaN(Date.parse(status?.paused_until)) ? ''
+  : ` until ${new Date(status.paused_until).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+
 export function formatStatusSummary(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', envHome = null } = {}) {
   const byWorker = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b));
   // The bridge reports the oldest queued age for all workers together, so it is shown only when one worker has queued work.
@@ -102,7 +106,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const oldestMs = queuedWorkers.length === 1 ? status?.oldest_queue_age_ms ?? null : null;
   const workers = byWorker.map(([name, w]) => workerLine(name, w, { now, oldestMs: queuedWorkers[0]?.[0] === name ? oldestMs : null }));
   const paused = status?.paused === true;
-  const lines = [`Bridge: ${paused ? 'running, paused' : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
+  const lines = [`Bridge: ${paused ? `running, paused${pauseEnds(status)}` : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
   const point=status?.recovery_point;
   if(point?.enforced===false&&['checking','held'].includes(point.state))
@@ -156,7 +160,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const decisions=status?.result_decisions;
   const unreadLine=decisions?.undecided>0 ? null : unreadByReaderLine(status?.unconsumed_by_reader);
   if(unreadLine) lines.push(unreadLine+countedAt(status?.unconsumed_results_computed_at));
-  if(decisions?.undecided>0||decisions?.filed_as_stale>0) lines.push(undecidedWords(decisions,unreadTotal(status)));
+  if(decisions?.undecided>0||decisions?.filed_as_stale>0) lines.push(undecidedWords(decisions));
   const use = status?.use_states;
   if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}${countedAt(use.computed_at)}`);
   // A wake held because its parent stopped is invisible in the queue counts: it left the send queue and waits for the parent.
@@ -179,6 +183,12 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
 
 // Queued work that no worker has come for in this long is worth the owner's attention.
 const WAITING_TOO_LONG_MS = 15 * 60_000;
+
+// Background jobs waiting their turn are part of the waiting count, so they are named inside it, not as a further number.
+function waitingDetail(oldestMs, background) {
+  const parts = [...(oldestMs !== null ? [`oldest ${age(oldestMs)}`] : []), ...(background > 0 ? [`${background} background, waiting ${background === 1 ? 'its' : 'their'} turn`] : [])];
+  return parts.length ? ` (${parts.join('; ')})` : '';
+}
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 // Places that cancelled jobs still take: how many, for which workers, and what frees the ones that do not come free by themselves.
 function cancelledPlacesLine(status, cli) {
@@ -199,20 +209,31 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
     const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
     return { name: terminalSafeLine(name), queued: countOf(w.counts, 'queued'), claimed: countOf(w.counts, 'claimed'), finished: countOf(w.counts, 'finished'),
       sinceCall: Number.isFinite(last) ? Math.max(0, now - last) : null, stalled: w.stall?.state === 'stalled',
-      push: w.wake_mode?.evidenced_mode === 'push' };
+      waitingTurn:w.pickup?.waiting_turn??0,
+      capacityFull:w.pickup?.capacity_full===true,
+      push: w.wake_mode?.evidenced_mode === 'push', stopped: w.wake_mode?.runner === 'stopped' };
   });
   const paused = status?.paused === true, holding = status?.recovery_point?.code === 'recovery_point_unverified' && status.recovery_point.enforced !== false;
   const oldestMs = status?.oldest_queue_age_ms ?? null;
   const never = workers.filter(w => w.sinceCall === null);
   // The bridge reports one oldest queued age for all workers, so a single late worker is named only when it alone has queued work.
   const waiting = workers.filter(w => w.queued > 0);
-  const late = oldestMs !== null && oldestMs > WAITING_TOO_LONG_MS ? waiting.filter(w => w.sinceCall === null || w.sinceCall > WAITING_TOO_LONG_MS || w.stalled) : [];
+  // Full places explain a wait only while the worker still calls: one that went silent holding every place is late too.
+  const late = oldestMs !== null && oldestMs > WAITING_TOO_LONG_MS ? waiting.filter(w => w.sinceCall === null || w.sinceCall > WAITING_TOO_LONG_MS || (w.stalled && !w.capacityFull)) : [];
 
   let state = 'Dalan is working.', todo = 'nothing. To send a job: ' + `${cli} submit --help`;
-  if (paused) { state = `Dalan is running but paused, so no job is handed out${status.pause_reason ? ` (${terminalSafeLine(status.pause_reason)})` : ''}.`; todo = `${cli} resume`; }
+  if (paused) { state = `Dalan is running but paused${pauseEnds(status)}, so no job is handed out${status.pause_reason ? ` (${terminalSafeLine(status.pause_reason)})` : ''}.`; todo = `${cli} resume`; }
   else if (holding) { state = 'Dalan is running, but new jobs wait until a backup is verified.'; todo = `${cli} backup`; }
   else if (!workers.length) { state = 'Dalan is running, but it has no worker yet.'; todo = `${cli} worker add NAME, then ${cli} connect start --worker NAME`; }
   else if (never.length === workers.length) { state = `Dalan is running, but no worker has connected yet.`; todo = `connect one: ${cli} connect start --worker ${never[0].name} (steps: ${CONNECT_URL})`; }
+  // Known at once, without any waiting: nobody takes these jobs until a person starts the runner again.
+  else if (waiting.some(w => w.stopped)) {
+    const down = waiting.filter(w => w.stopped), n = down.reduce((sum, w) => sum + w.queued, 0);
+    state = `Dalan is running, but ${plural(n, 'job')} wait${n === 1 ? 's' : ''} for ${down.map(w => w.name).join(', ')}, whose runner (dalan worker run) is not running.`;
+    todo = `start it again: ${elsewhere} worker run ${down[0].name} -- COMMAND`;
+    // The runner would take the job whose command failed again, so the person sees first why it failed.
+    if (status?.owner_attention?.unseen?.counts?.failed_commands > 0) todo = `see why the command failed: ${cli} inbox --all. Then ${todo}`;
+  }
   else if (late.length) {
     const names = late.map(w => w.name).join(', ');
     state = `Dalan is running, but ${plural(late.reduce((n, w) => n + w.queued, 0), 'job')} wait${late.reduce((n, w) => n + w.queued, 0) === 1 ? 's' : ''} for ${names}, which ${late.length === 1 ? 'has' : 'have'} not come for work.`;
@@ -234,10 +255,10 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   const decisions = status?.result_decisions;
   const forYou = [
     ...[['open_questions', 'question from a worker', 'questions from workers'], ['blocked_notes', 'note that a worker is blocked', 'notes that a worker is blocked'],
-      ['refused_notes', 'refused note', 'refused notes'], ['held', 'job on hold', 'jobs on hold'], ['unresolved_alerts', 'alert that could not be sent', 'alerts that could not be sent'], ['parked_effects', 'automatic step that could not start', 'automatic steps that could not start']].filter(([kind]) => counts[kind] > 0).map(([kind, one, many]) => plural(counts[kind], one, many)),
+      ['failed_commands', 'job whose command failed at once', 'jobs whose command failed at once'], ['refused_notes', 'refused note', 'refused notes'], ['held', 'job on hold', 'jobs on hold'], ['unresolved_alerts', 'alert that could not be sent', 'alerts that could not be sent'], ['parked_effects', 'automatic step that could not start', 'automatic steps that could not start']].filter(([kind]) => counts[kind] > 0).map(([kind, one, many]) => plural(counts[kind], one, many)),
     ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),
     ...(!(decisions?.undecided > 0) && unread > 0 ? [plural(unread, 'finished result') + ' nobody has read'] : []),
-    ...(decisions?.undecided > 0 ? [undecidedWords(decisions, unread)] : []),
+    ...(decisions?.undecided > 0 ? [undecidedWords(decisions)] : []),
     ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' held because the asking thread stopped'] : []),
   ];
   if (state === 'Dalan is working.' && forYou.length) todo = `look at what waits for you: ${cli} inbox --all`;
@@ -245,7 +266,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   const width = Math.max(0, ...workers.map(w => w.name.length));
   const lines = [state, `Address: ${url ?? 'unknown'}${/^http:\/\/127\.0\.0\.1[:/]/.test(`${url ?? ''}/`) ? ' (this computer only)' : ''}`, `Home:    ${home}${trial ? ' (trial)' : ''}`];
   if (workers.length) lines.push('', 'Workers', ...workers.map(w => `  ${w.name.padEnd(width)}  ${[
-    w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${w.queued && waiting.length === 1 && oldestMs !== null ? ` (oldest ${age(oldestMs)})` : ''}`,
+    w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${waitingDetail(w.queued && waiting.length === 1 ? oldestMs : null, w.waitingTurn)}`,
     `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push('', cancelled);
@@ -265,14 +286,16 @@ export function statusVerdict(status, { now = Date.now(), cli = 'dalan' } = {}) 
   const agent = status?.trial_agent;
   const connected = byWorker.filter(([name, w]) => {
     const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
+    // A runner that has ended made its last call a moment ago, and nobody is there.
+    if (w.wake_mode?.runner === 'stopped') return false;
     // The agent of a trial works when its user tells it to, so between jobs its sign-in is what shows that it is there.
     return name === agent?.worker || (w.subscriptions_active ?? 0) > 0 || w.event_subscription?.state === 'signal_poll' || (Number.isFinite(last) && now - last <= CONNECTED_WITHIN_MS);
   }).map(([name]) => name);
   const paused = status?.paused === true;
   const healthy = !paused && connected.length > 0;
-  const summary = paused ? `Not healthy: the bridge is paused, so no job is handed to a worker${status.pause_reason ? ` (${status.pause_reason})` : ''}.`
+  const summary = paused ? `Not healthy: the bridge is paused${pauseEnds(status)}, so no job is handed to a worker${status.pause_reason ? ` (${status.pause_reason})` : ''}.`
     : !byWorker.length ? 'Not healthy: the bridge is running, but no worker is set up, so a job you queue will wait.'
-      : !connected.length ? `Not healthy: the bridge is running, but no worker is connected (${byWorker.map(([name]) => name).join(', ')} has not called in the last 10 minutes), so a job you queue will wait.`
+      : !connected.length ? `Not healthy: the bridge is running, but no worker is connected (${byWorker.map(([name, w]) => w.wake_mode?.runner === 'stopped' ? `the runner of ${name} is not running` : `${name} has not called in the last 10 minutes`).join(', ')}), so a job you queue will wait.`
         : agent ? `Healthy: the bridge is running and ${agent.agent} is connected, signed in from ${agent.signed_in_from}. In this trial its worker name is "${agent.worker}"${agent.name_not_accepted ? `. ${agent.name_not_accepted}` : ", and dalan_submit also takes the agent's own name."}`
         : `Healthy: the bridge is running and ${connected.join(', ')} ${connected.length === 1 ? 'is' : 'are'} connected.`;
   const next = paused ? `resume handing out jobs: ${cli} resume`

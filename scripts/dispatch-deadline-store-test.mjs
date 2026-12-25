@@ -41,7 +41,7 @@ test('a lane held by a job whose start cannot be observed counts as busy, so the
   assert.equal(start.started_at,null);
   assert.equal(store.allDeadlineLanesStarted('dot'),true);
   store.db.prepare("UPDATE start_deadlines SET observable=1 WHERE request_id='held-job-01'").run();
-  assert.equal(store.allDeadlineLanesStarted('dot'),false,'an observable claim that has not started keeps the clock running');
+  assert.equal(store.allDeadlineLanesStarted('dot'),true,'an observable claim that has not started still holds its place; start has a separate deadline');
 }));
 
 test('a woken job that stops being eligible closes its pickup deadline; an eligible one stays open',()=>withStore(store=>{

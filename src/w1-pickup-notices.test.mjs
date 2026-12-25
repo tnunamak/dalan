@@ -32,6 +32,36 @@ function fixture(t) {
   return h;
 }
 
+test('two claimed normal places stop the pickup clock even before their start is observed; worker limits stay distinct',t=>{
+  const h=fixture(t); h.wake('background-1'); h.wake('background-2');
+  const claims={dot:[{observable:1,started_at:null},{observable:1,started_at:null}],other:[{observable:1,started_at:null}]};
+  const capacities={dot:{state:'known',free_lanes:0,lane_capacity:2,scope:'worker'},other:{state:'known',free_lanes:1,lane_capacity:2,scope:'worker'}};
+  const store={deadlineCapacity:worker=>capacities[worker],db:{prepare:()=>({all:worker=>claims[worker]})},leaseExpired:()=>false};
+  const full=worker=>Store.prototype.allDeadlineLanesStarted.call(store,worker);
+  assert.equal(full('dot'),true,'two claimed places pause pickup before their start is observed');
+  assert.equal(full('other'),false,'another worker still has a place');
+  h.advance(60*S); h.d.clock('dot',h.at(),full('dot')); h.state.value='held'; h.scan();
+  h.advance(600*S); h.scan();
+  assert.equal(h.A('background-1'),60*S); assert.equal(h.episodes().length,0);
+  claims.dot.pop(); capacities.dot.free_lanes=1; h.d.clock('dot',h.at(),full('dot')); h.state.value='eligible'; h.scan();
+  h.advance(119*S); h.scan(); assert.equal(h.episodes().length,0);
+  h.advance(S); h.scan(); assert.equal(h.episodes().length,2,'only cumulative eligible time reaches 180 s');
+});
+
+test('a previously lapsed deadline still pauses eligible and confirmed wait, and a full poll cannot renew capacity',t=>{
+  const h=fixture(t); h.wake(); h.poll(2); h.advance(60*S);
+  h.db.prepare('UPDATE pickup_deadlines SET lapsed_at=? WHERE id=?').run(h.at(),h.row().id);
+  h.d.clock('dot',h.at(),true); h.state.value='held'; h.scan();
+  assert.equal(h.A(),60*S); assert.equal(h.B(),60*S);
+  h.advance(600*S); h.poll(2); h.scan();
+  assert.equal(h.A(),60*S); assert.equal(h.B(),60*S);
+  assert.ok(h.row().lapsed_at,'recorded earlier lapse is not erased');
+  h.d.clock('dot',h.at(),false); h.state.value='eligible'; h.scan();
+  h.advance(119*S); h.scan(); assert.equal(h.A(),179*S); assert.equal(h.B(),60*S);
+  assert.equal(h.episodes().length,0);
+  h.advance(S); h.scan(); assert.equal(h.episodes().length,1);
+});
+
 test('A pauses while ineligible and survives reconnect and zero capacity',t=>{
   const h=fixture(t);
   h.wake();h.advance(60*S);h.scan();

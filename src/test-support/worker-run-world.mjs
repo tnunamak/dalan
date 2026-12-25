@@ -27,7 +27,7 @@ const text = process.argv.at(-1), mode = /mode:([a-z]+)/.exec(text)?.[1], seen =
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 1 << 26 });
 const edit = () => fs.appendFileSync('README.md', '${PATCHED}\\n');
 const summary = () => console.log('# tests 2\\n# pass 2\\n# fail 0\\n# skipped 0');
-if (!mode) console.log('The trial job is done.');
+if (!mode) console.log('The trial job is done. bridge first report'); // the words that the trial's job asks for
 if (mode === 'edit') { edit(); console.log('I added a line.'); }
 // Agents find their folder in different ways. Each of these edits where it believes the work is.
 if (mode === 'place') {
@@ -42,6 +42,8 @@ if (mode === 'echo') console.log(text);
 if (mode === 'hold') { fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => { if (fs.existsSync(seen + '/go')) { console.log('Done holding.'); process.exit(0); } }, 50); }
 if (mode === 'keep') { edit(); fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => { if (fs.existsSync(seen + '/go')) { console.log('I added a line.'); process.exit(0); } }, 50); }
 if (mode === 'nothing') console.log('I looked and did nothing.');
+if (mode === 'limit') console.log("You've hit your session limit · resets 3:45pm");
+if (mode === 'quota') console.log('The free quota of this account is used up.');
 if (mode === 'fail') { console.error('You have used up your free quota.'); process.exit(3); }
 if (mode === 'crash') setTimeout(() => { console.error('It broke half way.'); process.exit(3); }, 3500);
 if (mode === 'wait') { console.log('working on it'); fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => {}, 1000); }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Evidence record of a host check: what the bridge observed (candidate tree, definition source, changed paths, backend, digests),
-// the package.json counterexample (an unchanged command label must not read as "the original tests ran"), mutation refusal while a
+// the rewritten test program (an unchanged command label must not read as "the original tests ran"), mutation refusal while a
 // check runs, tree_mutated_by_check, omissions for oversized or unreadable untracked files, and capability_not_available.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -158,7 +158,13 @@ process.on('exit', () => fs.rmSync(home, { recursive: true, force: true }));
   }
 }
 process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
-await import('./require-host-checks.mjs');
+await import('./require-host-sandbox.mjs');
+const { writeOwnerHostChecks } = await import('./lib/owner-host-checks.mjs');
+// The commands are the owner's: a host check runs nothing that only the repository or the worker defines.
+writeOwnerHostChecks(home, 'example-owner/fixture', {
+  default: { argv: NPM, timeout_ms: 30000, output_bytes: 65536 },
+  slow: { argv: [NODE, '-e', 'require("fs").writeFileSync("made-by-check.txt","x");setTimeout(()=>{},2500)'], timeout_ms: 30000, output_bytes: 65536 },
+});
 const { Store } = await import('../src/store.mjs');
 const store = new Store(path.join(home, 'db.sqlite'));
 const ws = new Workspace(store);
@@ -173,6 +179,7 @@ function assignment(execution = null) {
 }
 async function check(a) {
   let r = await ws.check(a.id, a.claim, 'subject', 'default');
+  assert(r.check_run_id, `the check did not start: ${JSON.stringify(r)}`);
   for (let i = 0; i < 1200 && r.status === 'running'; i++) { await sleep(100); const j = store.db.prepare('SELECT status FROM check_jobs WHERE id=?').get(r.check_run_id); if (j.status !== 'running') r = { ...r, status: j.status }; }
   const row = store.db.prepare('SELECT * FROM check_runs WHERE id=?').get(r.check_run_id);
   return { r, row, evidence: row ? JSON.parse(row.evidence) : null, text: row ? ws.artifact(row.output_artifact_id, a.id).bytes.toString() : '' };
@@ -194,9 +201,9 @@ try {
   assert.equal(c.evidence.input_tree_sha256, c.evidence.base_tree_sha256, 'git tree of the candidate source equals the base tree');
   assert(c.evidence.not_identified.startsWith('Ignored files'), 'every receipt says what it does not identify');
   assert.doesNotMatch(JSON.stringify(c.evidence), /exact executed input|immutable snapshot of the executed/i);
-  assert.equal(c.evidence.definition.source, 'base'); assert.match(c.evidence.definition.sha256, /^[0-9a-f]{64}$/);
+  assert.equal(c.evidence.definition.source, 'owner_config'); assert.match(c.evidence.definition.sha256, /^[0-9a-f]{64}$/);
   assert.deepEqual(c.evidence.argv, NPM);
-  assert.equal(c.evidence.backend.name, 'linux-bwrap-pasta'); assert.equal(typeof c.evidence.backend.version, 'string'); assert.equal(c.evidence.backend.capabilities.private_loopback, 'verified');
+  assert.equal(c.evidence.backend.name, 'linux-bwrap-systemd'); assert.equal(typeof c.evidence.backend.version, 'string'); assert.equal(c.evidence.backend.capabilities.private_loopback, 'verified');
   assert.equal(c.evidence.exit_code, 0); assert.equal(c.evidence.timed_out, false); assert.equal(c.evidence.output_truncated, false);
   assert.equal(c.evidence.output_sha256, c.row.output_sha256); assert(c.text.includes('REAL_TESTS_RAN'));
   assert.equal(c.evidence.input_diff_sha256, c.row.diff_sha256);
@@ -207,40 +214,50 @@ try {
   assert.equal(ws.result(clean.id, clean.claim, 'subject').not_identified, c.evidence.not_identified, 'workspace_result carries not_identified');
   const got = store.get(clean.id); assert.equal(got.execution, 'host');
 
-  // 2. The counterexample: .dot-bridge.json and the command (`npm test`) are unchanged, but the worker rewrote package.json's test script.
+  // 2. The counterexample: the owner's definition, the command (`npm test`) and package.json are unchanged, but the worker rewrote the
+  // program that the test script starts.
   const tampered = assignment();
-  setPackage(tampered, 'node -e "console.log(\'FAKE_TESTS_PASSED\')"');
+  ws.apply(tampered.id, tampered.claim, 'subject', 'diff --git a/real-test.mjs b/real-test.mjs\n--- a/real-test.mjs\n+++ b/real-test.mjs\n@@ -1 +1 @@\n-console.log("REAL_TESTS_RAN");\n+console.log("FAKE_TESTS_PASSED");\n');
   const t = await check(tampered);
   assert(t.text.includes('FAKE_TESTS_PASSED') && !t.text.includes('REAL_TESTS_RAN'), 'a different program ran under the same command');
   assert.equal(t.evidence.exit_code, 0);
   assert.equal(t.evidence.candidate_differs_from_base, true);
-  assert(t.evidence.changed_paths.preview.includes('package.json'), JSON.stringify(t.evidence.changed_paths));
-  assert.equal(t.evidence.definition.source, 'base', 'the definition file is unchanged from base');
+  assert(t.evidence.changed_paths.preview.includes('real-test.mjs'), JSON.stringify(t.evidence.changed_paths));
+  assert.equal(t.evidence.definition.source, 'owner_config', 'the definition is the owner\'s');
   assert.equal(t.evidence.definition.sha256, c.evidence.definition.sha256, 'same definition hash as the clean run');
   assert.deepEqual(t.evidence.argv, NPM, 'same command label');
   assert.notEqual(t.evidence.input_tree_sha256, c.evidence.input_tree_sha256, 'but not the same candidate tree');
   assert.doesNotMatch(t.evidence.observed, /original|base tests|same tests|tests (?:ran|passed)|unmodified/i, 'the receipt claims nothing about which program ran');
-  assert.match(t.evidence.observed, /candidate source differs from base in 1 path\(s\): package\.json/);
+  assert.match(t.evidence.observed, /candidate source differs from base in 1 path\(s\): "real-test\.mjs"/);
   assert.match(t.evidence.observed, /Not identified:/);
   assert.match(t.evidence.observed, /does not show which program the command ran/);
 
-  // 3. A worker-edited definition file is flagged as modified.
+  // 2b. A rewritten package.json never gets as far as a run: the check uses dependencies of the base commit's manifest only.
+  const manifest = assignment();
+  setPackage(manifest, 'node -e "console.log(\'FAKE_TESTS_PASSED\')"');
+  const m = await check(manifest);
+  assert.equal(m.row, undefined, 'no receipt: nothing ran');
+  const refused = store.db.prepare('SELECT status,error FROM check_jobs WHERE id=?').get(m.r.check_run_id);
+  assert.equal(refused.status, 'failed'); assert.match(refused.error, /^dependencies_changed_by_job: package\.json differs from the base commit/);
+
+  // 3. A definition file that the worker edited is a change like any other: the owner's command runs, not the worker's.
   const redefined = assignment();
   fs.writeFileSync(path.join(redefined.dir, '.dot-bridge.json'), JSON.stringify({ checks: { default: { argv: [NODE, '-e', 'console.log("OTHER")'], timeout_ms: 30000, output_bytes: 65536 } } }));
   const rd = await check(redefined);
-  assert.equal(rd.evidence.definition.source, 'modified'); assert.notEqual(rd.evidence.definition.sha256, c.evidence.definition.sha256);
+  assert(rd.text.includes('REAL_TESTS_RAN') && !rd.text.includes('OTHER'), 'the owner\'s command ran');
+  assert.equal(rd.evidence.definition.source, 'owner_config'); assert.equal(rd.evidence.definition.sha256, c.evidence.definition.sha256);
   assert(rd.evidence.changed_paths.preview.includes('.dot-bridge.json'));
 
-  // 4. Mutations are refused while a check runs, and a command that changes the tree is flagged.
+  // 4. Mutations are refused while a check runs, and what the command writes stays in its private copy.
   const busy = assignment();
-  fs.writeFileSync(path.join(busy.dir, '.dot-bridge.json'), JSON.stringify({ checks: { default: { argv: [NODE, '-e', 'require("fs").writeFileSync("made-by-check.txt","x");setTimeout(()=>{},2500)'], timeout_ms: 30000, output_bytes: 65536 } } }));
-  const started = ws.check(busy.id, busy.claim, 'subject', 'default');
+  const started = ws.check(busy.id, busy.claim, 'subject', 'slow');
   await sleep(300);
   assert.throws(() => setPackage(busy, 'true'), /check still running/, 'apply_patch is refused while a check runs');
   const done = await started;
   for (let i = 0; i < 100 && store.db.prepare('SELECT status FROM check_jobs WHERE id=?').get(done.check_run_id).status === 'running'; i++) await sleep(100);
   const bRow = store.db.prepare('SELECT * FROM check_runs WHERE id=?').get(done.check_run_id), bEv = JSON.parse(bRow.evidence);
   assert.equal(bEv.tree_mutated_by_check, null); assert.equal(bEv.post_run_tree_sha256, null); assert.equal(bEv.post_run_tree_unavailable, 'private_execution_copy_not_exported'); assert.equal(bEv.tree_mutated_paths, null);
+  assert.equal(bEv.exit_code, 0); assert.equal(fs.existsSync(path.join(busy.dir, 'made-by-check.txt')), false, 'the job\'s folder did not get the command\'s file');
   assert.doesNotMatch(bEv.observed, /The command changed the candidate source/); assert.match(bEv.observed, /private tmpfs copy; phase and post-run hashes of that copy are unavailable/);
   assert.equal(ws.result(busy.id, busy.claim, 'subject').checks[0].applies_to_current_diff, true, 'writes stayed in the private copy, so the host diff the evidence describes is unchanged');
   setPackage(busy, 'true');
@@ -248,10 +265,10 @@ try {
 
   // 5. Oversized and unreadable untracked files: omitted with evidence, the result row is stored, the diff stays bounded.
   const big = assignment();
-  fs.writeFileSync(path.join(big.dir, '.dot-bridge.json'), JSON.stringify({ checks: { default: { argv: [NODE, '-e', 'const fs=require("fs");const fd=fs.openSync("big.bin","w");const b=Buffer.alloc(1<<20,65);for(let i=0;i<13;i++)fs.writeSync(fd,b);fs.closeSync(fd);fs.writeFileSync("small.txt","ok\\n")'], timeout_ms: 30000, output_bytes: 65536 } } }));
+  fs.writeFileSync(path.join(big.dir, 'big.bin'), Buffer.alloc(13 << 20, 65)); fs.writeFileSync(path.join(big.dir, 'small.txt'), 'ok\n');
   const bg = await check(big);
   assert(bg.row, 'the check result row is stored'); assert.equal(bg.evidence.exit_code, 0);
-  assert.deepEqual(bg.evidence.post_run_diff_omissions.preview, [{ path: 'big.bin', size: 13 << 20, reason: 'too_large' }]);
+  assert.deepEqual(bg.evidence.diff_omissions.preview, [{ path: 'big.bin', size: 13 << 20, reason: 'too_large' }]);
   const res = ws.result(big.id, big.claim, 'subject');
   assert.deepEqual(res.diff_omissions, [{ path: 'big.bin', size: 13 << 20, reason: 'too_large' }]);
   assert(res.diff_bytes < 100000 && res.diff_preview.includes('small.txt') && !res.diff_preview.includes('AAAA'), 'bounded; the small file is still in the diff');
@@ -267,7 +284,9 @@ try {
     const r = await ws.check(n.id, n.claim, 'subject', 'default');
     assert.equal(r.status, 'capability_not_available'); assert.equal(r.capability, 'host_execution'); assert.match(r.reason, new RegExp(`execution=${execution}`));
     assert.equal(store.db.prepare('SELECT count(*) n FROM check_jobs WHERE request_id=?').get(n.id).n, 0, 'no job row');
-    assert.equal(store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type LIKE 'check_%'").get(n.id).n, 0, 'no check lifecycle events');
+    // The refusal is recorded once, as skipped with its reason, so that the sender reads why no check ran. No start, pass or failure is.
+    const events = store.db.prepare("SELECT type,reason FROM lifecycle_events WHERE request_id=? AND type LIKE 'check_%'").all(n.id).map(row => ({ ...row }));
+    assert.deepEqual(events, [{ type: 'check_skipped', reason: `check_id=default;${r.reason}` }], 'one skipped check, and no check that ran');
     assert.equal(fs.existsSync(path.join(home, 'work/caches', n.id)), false, 'no sandbox was prepared');
   }
   // A host job on a host with no executor behaves the same way and never falls back to an unconfined run.

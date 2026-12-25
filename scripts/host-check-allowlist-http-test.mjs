@@ -135,10 +135,10 @@ try {
     assert.equal(ran.evidence.host_budget.stop.verified,true,'the same limits and isolation as for a job that asks for host');
     assert.deepEqual(approved.started(),['default']);
     await approved.stop();
-    // No approved check for this repository: the job is what it was before, and nothing runs on this computer.
+    // No approved check for this repository: the worker may use its own machine, and nothing runs on this computer.
     fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:[{repo:'example-owner/another',check_id:'default'}]}),{mode:0o600});
     const without=await unnamed();
-    assert.equal(without.execution,'none');
+    assert.equal(without.execution,'worker');
     for(const id of ['default','extra'])assert.equal((await without.run(id)).status,'capability_not_available');
     assert.deepEqual(without.started(),[]);
     await without.stop();

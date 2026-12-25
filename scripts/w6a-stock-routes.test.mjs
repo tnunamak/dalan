@@ -28,7 +28,7 @@ const assertNoClaim = (where, value) => assert.doesNotMatch(text(value), DIRECT_
 
 // A `dalan mcp` stdio server: send the frames, collect the replies by id, stop it by its own PID.
 async function stdioServer(home, args, clientInfo, capabilities = {}, extension = null) {
-  const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp', ...args], { cwd: repo, env: { PATH: process.env.PATH, HOME: home }, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp', ...args], { cwd: repo, env: { PATH: process.env.PATH, HOME: home, DALAN_TOOLS: 'full' }, stdio: ['pipe', 'pipe', 'pipe'] });
   const replies = new Map(); let buffer = '';
   child.stdout.on('data', chunk => { buffer += chunk; for (let i; (i = buffer.indexOf('\n')) >= 0;) { const line = buffer.slice(0, i); buffer = buffer.slice(i + 1); if (line.trim()) { const m = JSON.parse(line); if (m.id !== undefined) replies.set(m.id, m); } } });
   const send = message => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
@@ -43,7 +43,7 @@ async function stdioServer(home, args, clientInfo, capabilities = {}, extension 
 }
 // A request in the 2026-07-28 form, which is where Tasks are negotiated: with or without the Tasks extension in the client's own frame.
 async function modernTools(home, args, extensions) {
-  const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp', ...args], { cwd: repo, env: { PATH: process.env.PATH, HOME: home }, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp', ...args], { cwd: repo, env: { PATH: process.env.PATH, HOME: home, DALAN_TOOLS: 'full' }, stdio: ['pipe', 'pipe', 'pipe'] });
   let buffer = '';
   child.stdout.on('data', chunk => { buffer += chunk; });
   try {

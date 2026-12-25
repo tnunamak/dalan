@@ -175,3 +175,16 @@ test('unqualified local attachment status preserves receipt metadata but not byt
   assert.equal(Object.hasOwn(status,'bytes'),false);
   assert.throws(()=>route.validateSubmission({}),{code:'attachment_host_unqualified'});
 });
+
+test('a sealed file counts as changed only when its own bytes differ, not when Dalan\'s folder moved', t => {
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sealed-artifact-'))); t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const id = 'art_fixture_1', file = path.join(directory, id), bytes = Buffer.from('a patch\n');
+  fs.writeFileSync(file, bytes);
+  const row = { id, path: file, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  assert.deepEqual(confined.readSealedArtifact(directory, row, 100), bytes);
+  const code = changed => { try { confined.readSealedArtifact(directory, { ...row, ...changed }, 100); } catch (error) { return [error.message, error.code]; } };
+  assert.notEqual(code({ path: path.join('/moved', id) })[1], 'artifact_integrity_failure');
+  assert.equal(code({ sha256: '0'.repeat(64) })[1], 'artifact_integrity_failure');
+  fs.writeFileSync(file, 'another\n');
+  assert.equal(code({})[1], 'artifact_integrity_failure');
+});

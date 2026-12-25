@@ -51,7 +51,7 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 - **Agent shell.** Claude Desktop is the one row whose agent has no terminal. It cannot install Dalan, check `dalan status` or run the CLI-only features, so it names those steps for you to run. Its entry holds absolute paths because the app starts the command without a shell.
 - **Push.** No local client has a completion push from Dalan today. The agent keeps the request ID and calls `dalan_wait` or `dalan_result`.
 - **Elicitation.** Several of these clients document elicitation, but Dalan does not rely on it. Worker questions go through `dalan_questions` and `dalan_answer` in every client.
-- **Tool limit.** Dalan advertises 19 tools without `dalan_delegate`. A test keeps that under each documented limit.
+- **Tool limit.** Dalan shows 11 tools, or 27 with `DALAN_TOOLS=full` (`dalan_delegate` not counted). A test keeps that under each documented limit.
 - **`--write`.** For plain JSON, this adds the `dalan` entry, leaves an identical entry alone, and preserves other servers and settings. `--path FILE` selects a different file. A differing `dalan` entry is left untouched unless you explicitly use `--write --replace-existing`.
 - **Switching bridges.** First run `dalan setup --client NAME --home ABSOLUTE_BRIDGE_HOME` to print just the proposed entry. Keep the same `--command` if you set one. If you mean to switch that settings file to the other bridge, rerun with `--write --replace-existing` and your original `--path` if you used one. The old entry and its environment are never printed. TOML remains print-only. No row has been run against a live client session; each guide says what its source checked.
 

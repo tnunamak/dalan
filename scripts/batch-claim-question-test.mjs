@@ -69,6 +69,15 @@ try {
   const asked = await adapter.mcp('W1', 'ask_question', { request_id: id, claim_id: grant.claim_id, question_id: 'Q', text: 'Which option?' });
   assert.equal(asked.value?.question_id, 'Q', JSON.stringify(asked));
   assert.equal(adapter.q1('SELECT state FROM question_parks WHERE request_id=? AND question_id=?', id, 'Q')?.state, 'parked');
+  // The reply was lost: the same ID with the same text gets the same answer, now and in every later state. Another text is refused.
+  const askAgain = text => adapter.mcp('W1', 'ask_question', { request_id: id, claim_id: grant.claim_id, question_id: 'Q', text });
+  const sameAnswer = async state => {
+    const again = await askAgain('Which option?');
+    assert.equal(again.value?.duplicate, true, JSON.stringify(again));
+    assert.deepEqual([again.value.recorded, again.value.question_id, again.value.parked.expires_at, again.value.parked.state], [true, 'Q', asked.value.parked.expires_at, state]);
+    assert.ok((await askAgain('Which other option?')).error, 'another text under the same ID is refused');
+  };
+  await sameAnswer('parked');
   assert.equal(adapter.q1('SELECT count(*) n FROM job_questions WHERE request_id=? AND question_id=?', id, 'Q').n, 1);
 
   // 3. The requester lists and answers the question; the park is input_ready.
@@ -92,13 +101,16 @@ try {
   // 4. The asking run releases; the next batch claim gets the answer and consumes it.
   const released = await adapter.mcp('W1', 'release', { request_id: id, claim_id: grant.claim_id, epoch: grant.epoch });
   assert.equal(released.value?.released, true, JSON.stringify(released));
+  await sameAnswer('input_ready');
   const nextBatch = await adapter.mcp('W1', 'claim', { next: 1, claimant: 'W1', acquisition_id: 'batch-question-2' });
   const next = nextBatch.value?.claims?.[0];
   assert.ok(next?.claim_id, JSON.stringify(nextBatch));
   assert.equal(next.request_id, id);
   assert.equal(next.parked_answer?.answer, 'Use option B.', JSON.stringify(next.parked_answer));
+  await sameAnswer('input_ready');
   const consumed = await adapter.mcp('W1', 'consume_answer', { request_id: id, claim_id: next.claim_id, question_id: 'Q' });
   assert.equal(consumed.value?.answer, 'Use option B.', JSON.stringify(consumed));
+  await sameAnswer('consumed');
   console.log('PASS batch-claim-v1 direct question parks, requester answers, next claim consumes');
 } finally { await adapter.close(); }
 

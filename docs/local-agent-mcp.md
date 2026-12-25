@@ -18,7 +18,7 @@
 | `dalan_untell` | Withdraw an unacknowledged message, like `dalan untell`. Pass the `message_id` from `dalan_tell`, optionally with `worker`. It does not cancel a job. | no |
 | `dalan_wait` | Waits for a finished report, question, blocker, cancellation, worker break or timeout. The MCP tool’s `timeout_seconds` defaults to 120 and is capped at 1,800. If your client stops the call earlier, use a shorter wait or `dalan_result` with the same request ID. A timeout returns `status: timeout` and does not cancel the job. | yes |
 | `dalan_result` | Returns the job state and, once finished, the report. Secrets are redacted. Output over 32 KiB is cut at 32 KiB and ends with a note on how to read the rest. | yes |
-| `dalan_artifact` | Returns the exact sealed bytes of one artifact listed in a job's result. Pass `request_id` and `artifact_id`. The bytes are checked against the listed sha256; an artifact that is not listed is refused, and one over 512 KiB is refused with the `dalan artifact` command to fetch it as a file. | yes |
+| `dalan_artifact` | Returns the exact sealed bytes of one artifact listed in a job's result. Pass `request_id` and `artifact_id`. The bytes are checked against the listed sha256; an artifact that is not listed is refused, and one over 512 KiB is refused with the `dalan artifact` command to fetch it as a file. For a listed artifact, a refusal says whether Dalan was too slow (call again) or the file is no longer the sealed one (do not use it). | yes |
 | `dalan_questions` | Lists identified questions for a job. Pass `id` (the request_id). Human-only questions require operator action. | yes |
 | `dalan_answer` | Answers a question through the answer journal. Pass `id`, `question_id` and `text`. Exact retries reuse the saved attempt; different text is refused. Cannot answer human-only questions with owner authority alone. | no |
 | `dalan_note` | Adds context to a job you submitted in this bridge home. Pass `request_id` and `text`; the bridge uses the saved owner receipt. A note does not answer a question. If a reply is uncertain, read the job’s notes before trying another write. | no |
@@ -34,13 +34,19 @@ On the CLI, use `dalan submit --follows REQUEST_ID` for the same link. It cannot
 
 ## The short list
 
-With `DALAN_TOOLS=short` in the environment of `dalan mcp`, your agent sees eleven tools: `dalan_submit`, `dalan_wait`, `dalan_result`, `dalan_questions`, `dalan_answer`, `dalan_inbox`, `dalan_jobs`, `dalan_cancel`, `dalan_publish`, `dalan_status` and `dalan_more`. `dalan setup --client NAME` writes it into a new entry; to change an entry that already exists, add the variable or use `--replace-existing`. Without it you get the full list below.
+Your agent sees eleven tools: `dalan_submit`, `dalan_wait`, `dalan_result`, `dalan_questions`, `dalan_answer`, `dalan_inbox`, `dalan_jobs`, `dalan_cancel`, `dalan_publish`, `dalan_status` and `dalan_more`. To show all the tools below, set `DALAN_TOOLS` to `full` in the environment of `dalan mcp`, in your agent's settings, and restart the agent. Up to version 0.9.119 an entry without the setting showed all tools.
 
 `dalan_more` lists the other tools, says how to use one, and runs one with the same checks as a direct call. It reads, or adds a note or a message to a job (a message only with the job's `request_id`). It does not send or cancel a job, answer a question, remove a message or record a verdict: it says which tool or command does that, and for a verdict it tells the agent to ask you.
 
-`dalan setup --client` leaves the setting out for OpenCode and VS Code Copilot when the packaged `@dalan` agent is in your user agents folder, because that agent needs the full list. `DALAN_TOOLS=full` says the same by hand.
+The packaged `@dalan` agents need the full list, and the settings that come with them ask for it. `dalan setup --client` does the same for OpenCode and VS Code Copilot when the packaged agent is in your user agents folder.
 
-[Claude Code](clients/claude-code.md) entries typed by hand keep the full list, because a session that `dalan wake` resumes calls a tool that the short list does not show.
+**If you installed an agent package of Dalan before version 0.9.120,** its `dalan` entry has no `DALAN_TOOLS`, so the agent loses the tools for work in several rounds until you renew it:
+
+- **Codex.** `dalan service update` renews the plugin's source when Codex uses it from a `requester-integrations` folder in your home. Then update the plugin in Codex. `dalan status` shows the installed version and the version of the source. If you added the entry to Codex's settings yourself, add `DALAN_TOOLS = "full"` to its `env`.
+- **Amp, Copilot, Cursor, Factory, Goose, Kiro, OpenCode and Pi.** `dalan service update` does not change these. Add `DALAN_TOOLS=full` to the environment of the `dalan` entry yourself, and restart the agent.
+- **Claude Code.** A plugin that is installed already keeps the full list. An entry that you added by hand with `claude mcp add` shows the short list; `dalan_delegate` needs `DALAN_TOOLS=full` in it.
+
+A session that `dalan wake` resumes gets the full list.
 
 ## Results after you close the session
 
@@ -56,7 +62,7 @@ An assignment (the job you submit) carries `schema_version`. This bridge accepts
 - the `dalan_status` tool, or `dalan status --json`, or `GET /status` on the admin socket: `supported_assignment_versions` and `version` (the Dalan release);
 - `dalan --version --json`: `{"supported_assignment_versions":[1,2],"version":"..."}`.
 
-If you send another version, the bridge refuses the job, queues nothing and returns code `assignment_version_unsupported` with `supported_versions`, `sent_version`, `dalan_version` and a `fix`. For a version older than the bridge accepts, or a missing one, the fix is to send a supported version. For a newer version, the fix is to update the bridge with `dalan update`, or to send a supported version. The refusal is HTTP 400 on `/submit` and the policy submit route, and an error result on `dalan_work_offer`, `dalan_work_follow`, `dalan_work_correct` and `dalan_submit`. A client should branch on `code`, not on the message text.
+If you send another version, the bridge refuses the job, queues nothing and returns code `assignment_version_unsupported` with `supported_versions`, `sent_version`, `dalan_version` and a `fix`. For a version older than the bridge accepts, or a missing one, the fix is to send a supported version. For a newer version, the fix is to update the bridge with `dalan service update`, or to send a supported version. The refusal is HTTP 400 on `/submit` and the policy submit route, and an error result on `dalan_work_offer`, `dalan_work_follow`, `dalan_work_correct` and `dalan_submit`. A client should branch on `code`, not on the message text.
 
 This version is Dalan's job format. It is not the MCP protocol version, which the MCP `initialize` handshake negotiates on its own.
 

@@ -29,7 +29,7 @@ These are real gaps that are not fixed. Each has a test that pins today's behavi
 
 `dalan try` with a hosted agent gives your computer a public address for the time it runs. What that address allows:
 
-- **Without the private link, nothing.** Every request without the link's secret part gets an error. A stranger can still send many requests and keep the trial busy.
+- **Without the private link, nothing.** Every request without the link's secret part gets an error. A stranger can still send many requests and keep the trial busy. Dalan serves 128 connections at a time. When they are all in use, a new connection takes the place of the oldest one that has not shown the secret part, so slow requests from strangers do not keep your agent out. Someone who has the link can use up all the places.
 - **With the link, an app can ask to connect.** It gets jobs only after you approve its code in your terminal. Compare the code with the one your own browser shows; if it differs, answer no. Keep the link private.
 - **Your own commands are not on it.** Sending, reading, cancelling and approving jobs go through a socket on your computer that only your user can open.
 - **The tunnel service can see and change what passes.** It ends the encryption and starts it again. So can the hosted agent's provider, for the jobs it gets.

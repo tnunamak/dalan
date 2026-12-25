@@ -11,6 +11,7 @@
 // never supplies expiry authority. An incident opened under another boot, or on a Store with no elapsed witness, has
 // no verified monitor: it is reported as settlement_monitor_unverified / clock_monitor_unverified and escalated at
 // once without asserting an elapsed time.
+import { setTimeout as delay } from 'node:timers/promises';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { CLOCK_TOLERANCE_MS } from './allocator-holds.mjs';
@@ -34,6 +35,31 @@ const NOT_ATTESTABLE = new Set(['clock_sample_unreadable', 'wall_unreadable', 'h
 // What ends a stop with this reason: 'wait' (it ends by itself), 'attest' (the command can help) or 'repair'.
 export const clockStopRemedy = reason => SELF_RECOVERING.has(reason) || reason === 'suspend_explained' ? 'wait'
   : NOT_ATTESTABLE.has(reason) ? 'repair' : 'attest';
+
+// Whether a refused send or claim can go through by itself: the bridge watches the clock for a steady minute after a sleep or a
+// restart, ends what became due meanwhile, or has not yet run its first round. A drain that reports an error does not pass.
+export function passingStop(error) {
+  if (error?.request_certainty === 'unconfirmed') return false;
+  const reason = /\bclock_unverified: [^(]*\(([a-z_]+)\)/.exec(error?.message)?.[1];
+  if (reason) return reason === 'overdue_draining' || clockStopRemedy(reason) === 'wait';
+  return /\bsettlement_service_unverified\b/.test(error?.message) && !error.message.includes('last drain error');
+}
+export const SEND_WAIT_MS = 90_000;
+export const SEND_WAIT_NOTICE = 'Dalan checks the clock first. It does this after the computer slept or restarted, and it can take about a minute. The job is not sent yet; it is sent when that is done.';
+// Sends a job, and sends the same request again while the bridge refuses it for such a stop. The bridge refuses before it
+// stores anything, and it answers a request ID that it already holds with that job, so this never makes a second job. The
+// guard itself stays as it is: only the sender waits. After SEND_WAIT_MS the last refusal is the answer.
+export async function sendAfterClockStop(send, { tell = () => {}, now = () => performance.now(), pause = delay } = {}) {
+  const giveUp = now() + SEND_WAIT_MS;
+  for (let told = false; ; await pause(2000)) {
+    try { return await send(); }
+    catch (error) {
+      if (!passingStop(error) || now() >= giveUp) throw error;
+      if (!told) tell(SEND_WAIT_NOTICE);
+      told = true;
+    }
+  }
+}
 // v3 W4.1 "5m acknowledgement and 15m escalation are illustrative only".
 export const W4_INCIDENT_ACK_MS = 5 * 60_000;
 export const W4_INCIDENT_ESCALATE_MS = 15 * 60_000;
@@ -316,7 +342,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
   function refuseUnverified(v, what) {
     if (v.status !== 'verified') {
       throw Object.assign(new Error(refusalText('clock_unverified', v.status === 'draining'
-        ? `The bridge clock was re-verified and overdue jobs are still being ended, so it ${what}. This is an early gate refusal, not expiry; no deadline moved.`
+        ? `The bridge clock was re-verified (overdue_draining) and overdue jobs are still being ended, so it ${what}. This is an early gate refusal, not expiry; no deadline moved.`
         : `The bridge cannot bound the current time (${v.reason}), so it ${what}. This is an early gate refusal, not expiry; no deadline moved.`)),
       { code: 'clock_unverified', reason: v.reason, gate: 'early_refusal' });
     }
@@ -386,7 +412,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
           refuseUnverified({ status:'unverified',reason:'elapsed_or_wall_unreadable' }, 'cannot re-anchor');
         }
         if (belowHighWater(row, s)) {
-          throw Object.assign(new Error(refusalText('clock_unverified', `Wall time ${new Date(s.wall).toISOString()} is below the protected high-water ${new Date(row.high_water_ms).toISOString()}; the bridge never moves trusted time back. Correct the host clock first.`)), { code: 'clock_unverified' });
+          throw Object.assign(new Error(`clock_unverified: Wall time ${new Date(s.wall).toISOString()} is below the protected high-water ${new Date(row.high_water_ms).toISOString()}; the bridge never moves trusted time back. Correct the host clock, then run \`dalan settlement attest-clock\` again.`), { code: 'clock_unverified' });
         }
         const L = reanchorInTransaction(row, s, `attested:${by}`, row.incident_id);
         return { status: 'draining', restored_cutoff: new Date(L).toISOString() };

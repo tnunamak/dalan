@@ -8,6 +8,20 @@ export const IMPLEMENTATION_NO_PUSH_GUIDANCE="Return the sealed patch and do not
 export const IMPLEMENTATION_PATCH_GUIDANCE=IMPLEMENTATION_SEALED_PATCH_GUIDANCE+" "+IMPLEMENTATION_NO_PUSH_GUIDANCE;
 export const SPLIT_IMPLEMENTATION_BRIEF_BYTES=70*1024;
 
+// What a job that asks for a change lets its worker do, said in plain words. The settings of a job (execution none, delivery none,
+// no output_paths) read like a ban to a worker that sees only the names, so each is explained. This text grants nothing: the
+// workspace still enforces scope_paths, output_paths and scope_excluded, and a check on the owner's computer still needs `host`.
+const CHANGE_RIGHTS='This job asks for a change: you may change files and hand in a patch.';
+const CHANGE_PLACES='You may edit files and add new ones inside scope_paths, except what scope_excluded lists. output_paths only names more new files, which may lie outside scope_paths; if it is empty or missing, you may still add new files inside scope_paths.';
+const DELIVERY_NONE='If the job shows delivery none, that only means that Dalan sends no notice; your patch is still wanted.';
+const COMMANDS=Object.freeze({
+  none:'execution none is only about tests: you cannot run tests through Dalan for this job. It does not limit your edits. An untested patch is accepted: finish completed and say that no tests ran.',
+  worker:'execution worker means that you may run commands and tests on your own machine; Dalan runs none on the owner\'s computer. If you cannot run them, an untested patch is still accepted: finish completed and say what did not run.',
+});
+export function changeRights(assignment,execution) {
+  return [CHANGE_RIGHTS,...(assignment?.scope_paths?.length?[CHANGE_PLACES]:[]),DELIVERY_NONE,...(Object.hasOwn(COMMANDS,execution??'')?[COMMANDS[execution]]:[])].join(' ');
+}
+
 // A read-only job on a pinned repository has that revision checked out by the bridge. A worker that clones the
 // repository itself can be stopped by its own sandbox and end with no verdict, so it is told the route that works.
 export const REPOSITORY_READ_GUIDANCE="The bridge has checked out this job's repository at the pinned revision (the head, for a review). Read it with list_files and read_file; workspace_result shows the change against the base. Do not clone or download the repository yourself.";
@@ -34,8 +48,10 @@ export function workerPushGuidance(branch,baseRef=null) {
   return IMPLEMENTATION_SEALED_PATCH_GUIDANCE+` The owner allows this worker to push for this job. Once the patch is sealed, you may use your own existing GitHub access to push a new branch named ${branch} from this job's pinned base commit ${pullRequestTarget(baseRef)} Put each branch or pull request you create at the very top of the report, one per line, as Branch: <name> or PR: <url>. You still return the sealed patch. Never push to the base or any existing branch, never use a branch under dalan/v1/, never force-push, and never merge. Do not publish private inputs. Dalan labels what you report as worker published, outside its publication checks. If GitHub access cannot be verified, return the sealed patch and the specific blocker instead. This preference grants no permission.`;
 }
 
-export function implementationGuidance(base,assignment,{workspaceReads=false,workerPush}={}) {
+// `execution` is the stored mode of the job. A review has implementation scope but takes no edits, so it is told of none.
+export function implementationGuidance(base,assignment,{workspaceReads=false,workerPush,execution=null,review=false}={}) {
   if(assignment?.execution_scope==='implementation') {
+    if(!review) base+=' '+changeRights(assignment,execution);
     const branch=workerPush?.branch;
     const push=typeof branch==='string'&&branch&&!(`refs/heads/${branch}/`).startsWith(RESERVED_PUBLISHER_NAMESPACE);
     return base+' '+(push?workerPushGuidance(branch,inputBaseRef(assignment)):IMPLEMENTATION_PATCH_GUIDANCE);

@@ -350,7 +350,7 @@ test('quiet hours hold messages; the morning brings one',async t=>{
 });
 
 test('paused, stopping or without an owner policy nothing is sent',async t=>{
-  const w=world(t); w.part.on(); w.at(1); done(w); w.store.setPause('fixture'); await w.look(HOUR); assert.equal(w.t3.sends,0); w.store.setPause(null);
+  const w=world(t); w.part.on(); w.at(1); done(w); w.store.setPause('fixture',2*HOUR); await w.look(HOUR); assert.equal(w.t3.sends,0); w.store.setPause(null);
   w.restart({stopping:()=>true}); await w.look(HOUR); assert.equal(w.t3.sends,0);
   w.store.db.exec('DELETE FROM w2_owner_policy'); assert.equal(w.restart().on().reason,'policy_missing');
 });

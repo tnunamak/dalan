@@ -1,14 +1,12 @@
 #!/usr/bin/env node
+// The static imports here must load on an old Node: a module that reaches node:sqlite makes Node 20 stop before this file runs.
 // `dalan try` runs before the CLI loads: it picks its own trial home. For every other command, DALAN_HOME names the
 // bridge home. Setting HOME here, after Node has started, keeps version-manager shims working.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { READ_API_COMMANDS, READ_API_SCHEMA_VERSION } from '../src/read-api.mjs';
 import { fileURLToPath } from 'node:url';
 import { unsupportedRuntime } from '../src/runtime-check.mjs';
-import { followTarget, handOver } from '../src/follow-current.mjs';
-import { readDefaultHome } from '../src/default-home.mjs';
 import { contractDiscovery, workContractVersionRefusal } from '../src/contract-versions.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
 import { onlyThroughNpx } from '../src/cli-name.mjs';
@@ -25,6 +23,20 @@ if(process.argv[2]===versionFlag || process.argv[2]?.startsWith(versionFlag+'=')
   }
   process.argv.splice(2,separate?2:1);
 }
+const versionAsked = ['--version', '-v'].includes(process.argv[2]);
+const printVersion = () => {
+  const discovery = contractDiscovery();
+  process.stdout.write(process.argv.slice(3).includes('--json') ? `${JSON.stringify(discovery)}\n` : `${discovery.version}\n`);
+  process.exit(0);
+};
+// Before any import that needs Node 24 (node:sqlite): an unsupported Node or platform gets one line, not a stack trace.
+// The version is still printed there: somebody asks for it to report the problem.
+const unsupported = unsupportedRuntime();
+if (unsupported && versionAsked) printVersion();
+if (unsupported) { process.stderr.write(`dalan: ${unsupported}\n`); process.exit(1); }
+const { READ_API_COMMANDS, READ_API_SCHEMA_VERSION } = await import('../src/read-api.mjs');
+const { followTarget, handOver } = await import('../src/follow-current.mjs');
+const { readDefaultHome } = await import('../src/default-home.mjs');
 // These local-only modes must not hand off to an installed program.
 const localReadiness = process.argv[2] === 'doctor' && process.argv.slice(3).includes('--readiness');
 const localUnitPreparation = process.argv[2] === 'service' && process.argv[3] === 'install'
@@ -40,14 +52,7 @@ catch (error) {
 if (followed) handOver(followed);
 else {
 if (!process.env.DALAN_HOME && !['try', 'service', 'setup'].includes(process.argv[2])) { const recorded = readDefaultHome(); if (recorded) process.env.DALAN_HOME = recorded; }
-if (['--version', '-v'].includes(process.argv[2])) {
-  const discovery = contractDiscovery();
-  process.stdout.write(process.argv.slice(3).includes('--json') ? `${JSON.stringify(discovery)}\n` : `${discovery.version}\n`);
-  process.exit(0);
-}
-// Before any import that needs Node 24 (node:sqlite): an unsupported Node or platform gets one line, not a stack trace.
-const unsupported = unsupportedRuntime();
-if (unsupported) { process.stderr.write(`dalan: ${unsupported}\n`); process.exit(1); }
+if (versionAsked) printVersion();
 // Help requests, no command and unknown commands are answered here, before the trial-home guard and the CLI load.
 const help = resolveHelp(process.argv.slice(2), { freeTextCommandHelp: true });
 if (help) {
@@ -110,7 +115,9 @@ if (help) {
     const { explainRouteError } = await import('../src/gozar-routes.mjs');
     const { fix } = explainRouteError(error);
     const { ownCommands } = await import('../src/connect-cli.mjs');
-    process.stderr.write(ownCommands(`dalan: service: ${error.message}\n${fix ? `Next: ${fix}\n` : ''}`));
+    const { plainDiskFull } = await import('../src/disk-full.mjs');
+    process.stderr.write(process.argv.slice(4).includes('--json') ? `${JSON.stringify({ error: plainDiskFull(error.message), kind: 'local', ...(fix ? { fix: [fix] } : {}) })}\n`
+      : ownCommands(`dalan: service: ${plainDiskFull(error.message)}\n${fix ? `Next: ${fix}\n` : ''}`));
     process.exitCode = automaticRecovery ? RECOVERY_FAILED_EXIT : 1;
   }
 } else if (process.argv[2] === 'try') {

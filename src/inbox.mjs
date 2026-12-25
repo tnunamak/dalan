@@ -57,12 +57,16 @@ function ownerItem(state,v) {
   if (v.waiting_on_answer) {
     const q=v.waiting_on_answer, waiting=v.waiting_on_answers??[q];
     return {group:'question',...base,status:'waiting_on_answer',question_id:q.question_id,
-      // The wait notice leads; the first line of the question itself still follows it, as the inbox always showed it.
-      text:v.unanswered_blocker?`${q.message}: ${quoted(firstLine(v.unanswered_blocker.text))}`:q.message,...(v.unanswered_blocker?{text_is:REPORT_NOTICE}:{}),updated_at:q.since,waiting_on_answer:q,waiting_on_answers:waiting,
+      // The wait notice leads; the first line of the question itself still follows it, as the inbox always showed it. The
+      // mark stands behind the quoted words in the text; text_is would call Dalan's own words the worker's too.
+      text:v.unanswered_blocker?`${q.message}: ${quoted(firstLine(v.unanswered_blocker.text))}`:q.message,updated_at:q.since,waiting_on_answer:q,waiting_on_answers:waiting,
       next:[`dalan questions ${state.request_id} --json`,...waiting.map(question=>question.human_only
         ? 'A human must take the required operator action.'
         : `dalan answer ${state.request_id} ${question.question_id} "..." --json`)]};
   }
+  // Dalan's own words, with those of the command quoted in them. The job waits until a person does one of the two.
+  if(v.command_failed) return {group:'question',...base,status:'blocker',text:v.command_failed.text,updated_at:v.command_failed.at,
+    next:[`start the runner again: dalan worker run ${v.target_worker} -- COMMAND`,`drop the job: dalan cancel ${state.request_id}`]};
   if(!['finished','cancelled','checking'].includes(state.status)&&v.unanswered_blocker) {
     const question=/^\s*QUESTION:/im.test(v.unanswered_blocker.text);
     const next=question?[

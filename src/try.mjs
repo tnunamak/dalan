@@ -12,7 +12,8 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
-import { cliCommand } from './cli-name.mjs';
+import { isDiskFull } from './disk-full.mjs';
+import { cliCommand, NPX_DALAN, ownPathFolders } from './cli-name.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
 import { approveIfShown, pendingSummary, shownName } from './client-approval.mjs';
 import { docsUrl } from './docs-url.mjs';
@@ -34,7 +35,8 @@ const BRIEF = 'Report the exact phrase: bridge first report. Do not read files, 
 const REPORT = 'bridge first report';
 const MARKER = '.dalan-trial';
 const DEFAULT_CALLBACKS = ['http://127.0.0.1/callback', 'http://localhost/callback'];
-const USAGE = 'usage: dalan try [--local | --public [--route NAME]] [--home DIR] [--port N] [--callback PATTERN]...';
+const USAGE = 'usage: dalan try [--local | --public [--route NAME]] [--home DIR] [--port N] [--callback PATTERN]... [--verbose]';
+const RUNNER_NAME = 'Dalan worker runner'; // what `dalan worker run` signs in as (worker-run.mjs)
 const DEMO_REPO = 'dalan-demo/hello';
 const DENIED_REPO = 'dalan-demo/other';
 const DEMO_TITLE = 'Hello from the Dalan demo repository';
@@ -42,6 +44,8 @@ const DIAGNOSE_AFTER_MS = 60_000; // no worker has claimed the job after this lo
 const DIAGNOSE_EVERY_MS = 300_000;
 const DIAGNOSE_LIMIT = 3;
 const POLL_MS = 1500;
+const COMMAND_MS = 30_000; // the longest that one command of the trial may take
+const TELL_AFTER_MS = 60_000; // commands have failed for this long: say so once
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
@@ -83,11 +87,74 @@ async function openSignIn({ dalan, worker, say, clock }) {
   }
 }
 
+// Once a person has the link, a command that fails does not end the trial: the bridge that holds the link is another process.
+// An attempt is made again until it works, or until `endIfOver` throws why the trial is over. So an attempt holds only reads, or
+// a change that is safe to repeat because it first finds out what the one before it did. An attempt counts for no longer than
+// a command may take: a computer that slept meanwhile was not slow.
+export const SLOW_NOTICE = "This computer is very slow right now, so Dalan's own checks get no answer. The trial goes on with the same link, and Dalan keeps trying.";
+// The reason stands here too: some never pass by themselves (a result that was corrected meanwhile, a full disk), and a full disk has no log.
+export const failingNotice = (logFile, reason) => `Dalan's own checks have failed for about a minute. The trial goes on with the same link, and Dalan keeps trying. The last reason: ${safeDiagnostic(reason.replace(/\s+/g, ' '), 300)}\nMore is in ${logFile}`;
+function patience({ clock, pause, endIfOver, say, logFile }) {
+  let failing = 0, told = false, logged = null;
+  return async attempt => {
+    for (;;) {
+      const began = clock.now();
+      try {
+        const value = await attempt();
+        failing = 0; told = false; logged = null;
+        return value;
+      } catch (error) {
+        if (!error.commandFailed) throw error; // an answer that Dalan does not understand is not a slow one
+        endIfOver();
+        const took = clock.now() - began;
+        failing += Math.min(took, COMMAND_MS) + POLL_MS;
+        if (logged !== error.message) {
+          logged = error.message;
+          try { fs.appendFileSync(logFile, `trial ${new Date().toISOString()}: ${safeDiagnostic(logged.replace(/\s+/g, ' '), 1000)}; trying again\n`); } catch { /* the trial goes on */ }
+        }
+        if (failing >= TELL_AFTER_MS && !told) { told = true; say(took >= COMMAND_MS / 2 ? SLOW_NOTICE : failingNotice(logFile, error.message)); }
+        await pause();
+        endIfOver();
+      }
+    }
+  };
+}
+
+// Approves the code that the owner said yes to. The bridge makes one connection for one code and answers the same approval with
+// that connection again. So after a lost answer the code is read first, and the command is repeated only while the code still
+// waits as the owner saw it, or, when it waits no more, to learn what the first one did. Resolves to the bridge's
+// answer, or to a word: 'changed' (read it again), 'held' (`mayApprove` says not now) or 'gone'.
+function approveCode({ keepTrying, pendingNow, approve, shown, mayApprove = () => true }) {
+  let sent = false;
+  return keepTrying(async () => {
+    const waiting = (await pendingNow()).pending.find(p => p.code === shown.code);
+    if (waiting && !sameApproval(waiting, shown)) return 'changed';
+    if (waiting && !mayApprove()) return 'held';
+    if (!waiting && !sent) return 'gone';
+    sent = true;
+    try { return JSON.parse(await approve()); }
+    catch (error) { if (/No pending pairing matches this code/.test(error.message)) return 'gone'; throw error; }
+  });
+}
+
+// A bridge that ran out of space may not even have room to log it, so a disk with no space left counts too.
+function bridgeDiskFull(logFile) {
+  try { if (isDiskFull(fs.readFileSync(logFile, 'utf8'))) return true; } catch { /* no log to read */ }
+  try { const disk = fs.statfsSync(path.dirname(logFile)); return disk.bavail * disk.bsize < 64 * 1024; } catch { return false; }
+}
+
 function formatTryError(error, context, alternate = null) {
   const cause = safeDiagnostic(error?.message ?? String(error), 4000);
   const cli = context.cli ?? `node ${context.shellCli}`;
   const flags = context.tryFlags ?? ''; // a public trial restarts as a public trial
   if (error?.tryKind === 'shared_folder') return cause; // it already holds the commands to run
+  // Before the general advice: another try, or a new home on the same disk, fails the same way until there is space.
+  if (context.shellHome && (isDiskFull(cause) || (['startup', 'unexpected'].includes(error?.tryKind) && bridgeDiskFull(context.logFile)))) {
+    return [`the disk that holds ${context.shellHome} is full, so the trial ${context.started ? 'stopped' : 'could not start'}. Your files there are kept.`,
+      commandBlock('Free some space on that disk (20 MB is enough), then run:', `${cli} try${flags} --home ${context.shellHome}`),
+      commandBlock('Or use a folder on another disk:', `${cli} try${flags} --home FOLDER`),
+      ...(fs.existsSync(context.logFile ?? '') ? [`Server log: ${context.logFile}`] : [])].join('\n');
+  }
   const newHome = label => alternate && commandBlock(label, `${cli} try${flags} --home ${shellQuote(alternate.home)}${alternate.port ? ` --port ${alternate.port}` : ''}`);
   // Two tries, no link handed out: nothing old to remove, and no log to read before starting again.
   if (error?.tryKind === 'unconfirmed') return [cause, commandBlock('Start again with:', context.freshTrialCommand ?? `${cli} try${flags}`),
@@ -136,6 +203,7 @@ export function parseTryArgs(argv) {
       out.mode = mode;
       continue;
     }
+    if (flag === '--verbose') { out.verbose = true; continue; }
     if (!['--home', '--port', '--callback', '--route'].includes(flag)) throw new Error(`unknown option ${JSON.stringify(flag)}\n${USAGE}`);
     if (!value || value.startsWith('--')) throw new Error(`${flag} needs a value\n${USAGE}`);
     if (flag !== '--callback' && seen.has(flag) && seen.get(flag) !== value) throw new Error(`conflicting ${flag} values\n${USAGE}`);
@@ -176,6 +244,15 @@ export function parsePending(result) {
 
 // Said before the question as soon as a second code asks. Nothing here says which one is the owner's: only their own page or terminal does.
 export const SEVERAL_SIGN_INS = "More than one sign-in has asked for this worker. Approve only the code that your own browser page or \"dalan worker run\" terminal, or your teammate's, shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, answer N and stop this trial.";
+
+// Said once each time the window fills up. The refused app only shows an error in its own browser page, and its code never appears here.
+export function fullWindowNotice(say, resetCommand) {
+  let told = false;
+  return window => {
+    if (window?.full && !told) say(`\nThe sign-in window is full, so Dalan refuses any new sign-in. If your app was refused, run this in another terminal, then start the sign-in again in your app. It drops every sign-in you have not approved.\n${commandLine(resetCommand)}`);
+    told = Boolean(window?.full);
+  };
+}
 
 // A trial's own last lines: what stopping it does, in place of the sign-in lifetime.
 export const trialEnding = (limit = '') => [`It can reach Dalan only while this trial runs${limit}.`, 'Undo: stop the trial (Ctrl-C).'];
@@ -298,13 +375,13 @@ function acquireTrialHome(home) {
 }
 
 // A one-commit repository that lives in the trial home. The commit time is fixed, so the revision is the same on every run.
-// Returns the bare repository path and the full revision, or null with a reason when git or python3 (which the mirror
-// fetch needs) is missing.
+// Returns the bare repository path and the full revision, or `skipped` with what to say when git or python3 (which the mirror
+// fetch needs) is missing. That is no failure of the trial: a job without a repository needs neither.
 async function prepareDemoRepository(home, signal, tryAgain) {
   const run = (cmd, args, options = {}) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: 30_000, signal, ...options },
     (error, stdout, stderr) => error ? reject(new Error(`${cmd} ${args.join(' ')} failed: ${safeDiagnostic((stderr || error.message).trim(), 4000)}`)) : resolve(stdout.trim())));
   for (const [tool, arg, fix] of [['git', '--version', 'install Git'], ['python3', '--version', 'install Python 3.8 or newer']]) {
-    try { await run(tool, [arg]); } catch (error) { if (signal?.aborted) throw error; return { reason: `${tool} was not found on PATH; ${fix}, then run this command again to see the repository step:\n${commandLine(tryAgain)}` }; }
+    try { await run(tool, [arg]); } catch (error) { if (signal?.aborted) throw error; return { skipped: `Skipped one check: ${tool} is not installed, or does not start. Questions work without it. For jobs about code, ${fix}, then start the trial again.` }; }
   }
   const dir = path.join(home, 'demo'), bare = path.join(dir, 'hello.git');
   if (fs.existsSync(dir) && (fs.lstatSync(dir).isSymbolicLink() || !fs.lstatSync(dir).isDirectory())) throw new Error(`${dir} is not a plain directory; remove it, then run this command again:\n${commandLine(tryAgain)}`);
@@ -334,8 +411,12 @@ export function finishedNotice(jobId, job) {
   if (job.report?.outcome !== 'completed') {
     return terminalSafe(`\nYour worker did not complete ${jobId}. Outcome: ${job.report?.outcome ?? 'unknown'}. Summary:\n${workerLines(job.report?.summary ?? job.report?.result ?? '(empty)')}`);
   }
-  return terminalSafe(`\n✔ Your worker finished ${jobId}. Report:\n${workerLines(job.report?.result ?? '(empty)')}`);
+  const report = workerLines(job.report?.result || '(empty)');
+  // The job asks for an exact phrase, so that this can be seen without judging the answer.
+  return terminalSafe(hasPhrase(job) ? `\n✔ Your worker finished ${jobId}. Report:\n${report}`
+    : `\nYour worker finished ${jobId}, but the job asked for the exact phrase "${REPORT}", and it is not in the report:\n${report}`);
 }
+const hasPhrase = job => String(job.report?.result ?? '').includes(REPORT);
 
 // Shared by runTry and its no-network regression: no non-completed report reaches ask or accept.
 export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, stopRequested, ownCommand }) {
@@ -344,32 +425,43 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
   const answer = await ask('Accept this result? [y/N] ');
   if (exited() && !stopRequested()) return false;
   if (answer?.trim().toLowerCase() === 'y') { await accept(); say('Recorded as accepted.'); }
-  else say(stopRequested() ? '\nNot recorded.' : `Not recorded. Decide later while the bridge runs:\n${commandLine(ownCommand('decide', jobId, 'accepted'))}`);
+  else say(stopRequested() ? '\nNot recorded.' : `Not recorded. Decide later while the bridge runs:\n${commandLine(ownCommand('decide', jobId, hasPhrase(job) ? 'accepted' : 'not_useful'))}`);
   return true;
 }
 
-// After the first job, when the worker is proved: what is left before the agent that a person works in can send it a real job.
-export const nextSteps = ownCommand => `
-Next, send it real work from the agent you work in:
-1. Give that agent Dalan. For OpenCode:
-${commandLine(ownCommand('setup', '--client', 'opencode', '--write'))}
-   Other agents: ${docsUrl('docs/clients/README.md')}
-2. Let jobs use a repository of yours on GitHub:
-${commandLine(ownCommand('worker', 'allow', WORKER, 'OWNER/REPO'))}
-3. Tell that agent, in a checkout of the repository: "Use Dalan to make this change: ..."
-Leave this terminal and the worker's terminal open.`;
-
-// The line that starts the user's agent for each job. OpenCode 2 runs `run` in a background program unless it is told
-// `--standalone`, and OpenCode 1 does not know that flag. When the version cannot be read, the form for 1.x is given:
-// that is what `npm install -g opencode-ai` installs today.
-export async function openCodeRun(env) {
-  const major = await new Promise(resolve => {
-    const child = execFile('opencode', ['--version'], { env: { PATH: env.PATH, HOME: env.DALAN_CALLER_HOME ?? env.HOME }, timeout: 10_000 },
-      (error, stdout) => resolve(error ? null : Number(/(\d+)\.\d+\.\d+/.exec(stdout)?.[1]) || null));
-    child.stdin?.end();
-  });
-  return { words: major >= 2 ? 'opencode run --standalone --auto' : 'opencode run --auto', known: major !== null };
+// The agents that `dalan try` has a command for, best known first. `run` is the README's command for the agent that does the jobs.
+const AGENTS = [
+  { program: 'claude', name: 'Claude Code', run: 'claude -p --permission-mode acceptEdits' },
+  { program: 'opencode', name: 'opencode', run: 'opencode run --standalone --auto', older: { name: 'opencode 1', run: 'opencode run --auto' } },
+];
+// The first of them on the person's own PATH, or null. The program is only looked up: starting somebody's agent to ask its
+// version can update it, sign it in or take seconds, so the lines for both versions of opencode are printed.
+export function installedAgent(env) {
+  const executable = file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
+  return AGENTS.find(({ program }) => ownPathFolders(env).some(dir => executable(path.join(dir, program)))) ?? null;
 }
+
+// How the agent that a person works in gets Dalan's tools, with this trial's home.
+export function connectAgent({ agent, home, cli, ownCommand }) {
+  if (agent?.program === 'opencode') return commandBlock('For opencode:', ownCommand('setup', '--client', 'opencode', '--write'));
+  return commandBlock('For Claude Code, in your project:', `claude mcp add dalan --env DALAN_HOME=${shellQuote(home)} -- ${cli === NPX_DALAN ? 'npx -y @tnunamak/dalan' : cli} mcp`);
+}
+// For the end of a trial that printed the Claude Code line. Claude Code keeps that entry for the one project, and there it comes
+// before the entry of an installed Dalan.
+export const removeFromClaude = 'If you added this trial to Claude Code, remove it there when you no longer use the trial, also if you install Dalan. In that project, run:\n  claude mcp remove dalan --scope local';
+// A first real job that needs no repository. `who` does it.
+export const firstQuestion = who => `"Use Dalan to have ${who} explain what a database index does, in two sentences. Show me its answer."`;
+
+// After the first job, when the worker is proved: what is left before the agent that a person works in can send it a real job.
+export const nextSteps = ({ agent, home, cli, ownCommand }) => `
+Next, send it real work from the agent that you work in:
+1. Connect that agent. ${connectAgent({ agent, home, cli, ownCommand })}
+   Other agents: ${docsUrl('docs/clients/README.md')}
+2. Start that agent there and ask it: ${firstQuestion('another agent')}
+3. For jobs about code, first let jobs use a repository of yours on GitHub:
+${commandLine(ownCommand('worker', 'allow', WORKER, 'OWNER/REPO'))}
+   Then tell that agent, in a checkout of the repository: "Use Dalan to make this change: ..."
+Leave this terminal and the worker's terminal open.`;
 
 export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: () => performance.now(), sleep }, beforeCommand = null, hosted = {}, spawnServer = spawn } = {}) {
   const options = parseTryArgs(argv);
@@ -378,6 +470,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   if (options.mode === 'public' || (!options.mode && interactive)) {
     const hostedMode = await import('./try-hosted.mjs');
     if (!options.mode) Object.assign(options, await (hosted.chooseMode ?? hostedMode.chooseMode)({ input, out, signal }));
+    if (options.mode === 'cancelled' || signal?.aborted) { out.write('Stopped. Nothing was started.\n'); return; }
     if (options.mode === 'public') {
       if (options.callbacks.length) throw new Error(PUBLIC_CALLBACK_ERROR);
       const cli = errorContext.cli ?? `node ${errorContext.shellCli ?? shellQuote(path.join(repo, 'bin/dalan.mjs'))}`;
@@ -452,18 +545,18 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin',
     DALAN_ENABLE_WORKSPACE: '1', DALAN_WORKSPACE_ROOT: path.join(home, 'workspace'), DALAN_MIN_FREE_BYTES: String(256 * 2 ** 20),
   };
-  let demoRepo = { reason: 'not prepared' };
+  let demoRepo = { skipped: 'Skipped one check: the demo repository was not prepared.' };
   let port = null;
-  const dalan = async args => { await beforeCommand?.(args); return runDalan(args); };
   // Approving is the one command a person must confirm. This process already asked them on its own terminal (or is
   // approving its own demo worker), so the child gets a one-use nonce handoff, never an environment switch.
-  const runDalan = args => {
+  const dalan = async args => {
     const env = { ...baseEnv, DALAN_PORT: String(port) };
-    const fail = error => new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic(String(error.message ?? error).trim(), 4000)}`);
+    const fail = error => Object.assign(new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic(String(error.message ?? error).trim(), 4000)}`), { commandFailed: true });
+    try { await beforeCommand?.(args); } catch (error) { throw fail(error); }
     if (args[0] === 'connect' && args[1] === 'approve')
-      return runWithHumanHandoff({ home, command: process.execPath, args: [path.join(repo, 'bin/dalan.mjs'), ...args], env, cwd: repo, timeout: 30_000, signal }).catch(error => { throw fail(error); });
+      return runWithHumanHandoff({ home, command: process.execPath, args: [path.join(repo, 'bin/dalan.mjs'), ...args], env, cwd: repo, timeout: COMMAND_MS, signal }).catch(error => { throw fail(error); });
     return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
-      { env, cwd: repo, timeout: 30_000, signal }, (error, stdout, stderr) =>
+      { env, cwd: repo, timeout: COMMAND_MS, signal }, (error, stdout, stderr) =>
         error ? reject(fail(new Error((stderr || stdout || error.message).trim()))) : resolve(stdout)));
   };
 
@@ -541,9 +634,10 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     return true;
   };
 
-  let cleanupOnExit = false, failure;
+  let cleanupOnExit = false, failure, claudeShown = false;
   // What the bridge says about the sign-in it ends as it stops.
   let signInEnded = false, signInNotEnded = null;
+  const stoppedByOwner = Symbol('trial stopped');
   try {
     if (!await cleanupTrial()) {
       throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above.\n${commandBlock('Retry with:', `${cli} try --home ${shellHome}`)}`);
@@ -635,8 +729,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       let selfCheck = `a demo worker, approved by this command, finished a job`;
 
       // 2. A repository job: refused before a grant, then finished by the same demo worker through the real claim path.
-      if (!demoRepo.bare) printTryError(out, new Error(`Repository step skipped: ${demoRepo.reason}`), errorContext);
-      else {
+      if (demoRepo.bare) {
         const submitRepo = async (repoName, requestId) => {
           const file = path.join(home, `${requestId}.json`);
           fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: requestId, brief: 'Read README.md at the pinned commit and report its title. Do not run checks or change files.',
@@ -663,6 +756,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         selfCheck += '; the repository grant works and a second repository is refused';
       }
       say(`✔ Self-check passed in ${firstJobSeconds} s: ${selfCheck}.`);
+      if (!demoRepo.bare) say(demoRepo.skipped);
     }
     fs.rmSync(demoRunFile, { force: true });
     // The demo's work is done, so end its connection. Your worker then pairs without replacing anything.
@@ -674,63 +768,68 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       say(`  ${cli} try --home ${shellHome}`);
     } else {
       const jobId = await submit();
+      let promptShown = false;
+      const sayPrompt = lead => { promptShown = true; say(`${lead}\n  "${workerPrompt(jobId)}"`); };
       say('');
-      // The short way first: a new user starts at the top.
-      say(`Job ${jobId} is queued for your worker. Let Dalan start your agent for each job. Run this in a second terminal:`);
-      const agent = await openCodeRun(env);
-      say(commandLine(`${ownCommand('worker', 'run', WORKER)} -- ${agent.words}`));
-      say(`The part after -- can be another agent's command.${agent.known ? '' : ' With OpenCode 2, add --standalone after run.'}`);
+      const agent = installedAgent(env);
+      say(`Job ${jobId} is queued for your worker. Now let a real agent do it. Open a second terminal and run:`);
+      const runLine = command => commandLine(`${ownCommand('worker', 'run', WORKER)} -- ${command}`);
+      say(runLine((agent ?? AGENTS[0]).run));
+      if (agent?.older) say(`With ${agent.older.name}, run this instead:\n${runLine(agent.older.run)}`);
+      if (!agent) say('This line starts Claude Code, but Dalan did not find Claude Code or opencode on your PATH.');
+      say(`For another agent, put its command after the two dashes. More: ${docsUrl('docs/worker-run.md')}`);
       say('');
-      say('Or connect your worker yourself, as an HTTP MCP server with OAuth:');
+      say(`To connect an agent by hand instead: ${docsUrl('docs/worker-clients.md')}`);
       say(`  MCP URL file: ${urlFile}`);
-      say(`  MCP URL (secret hidden): ${shownMcpUrl}`);
-      say('  Keep the URL private.');
-      say(`  How to connect Claude Code, Codex or another client: ${docsUrl('README.md', 'connect-your-own-worker')}`);
-      say(`  Callbacks: ${[...DEFAULT_CALLBACKS, ...options.callbacks].join(', ')}. To add one, restart with:`);
-      say(commandLine(`${cli} try --home ${shellHome}${options.callbacks.map(pattern => ` --callback ${shellQuote(pattern)}`).join('')} --callback PATTERN`));
-      say('When it is connected, send it:');
-      say(`  "${workerPrompt(jobId)}"`);
+      if (options.verbose) {
+        say(`  MCP URL (secret hidden): ${shownMcpUrl}`);
+        say('  It is an HTTP MCP server with OAuth. Keep the URL private.');
+        say(`  Callbacks: ${[...DEFAULT_CALLBACKS, ...options.callbacks].join(', ')}. To add one, restart with:`);
+        say(commandLine(`${cli} try --home ${shellHome}${options.callbacks.map(pattern => ` --callback ${shellQuote(pattern)}`).join('')} --callback PATTERN`));
+        sayPrompt('When it is connected, send it:');
+      }
+      say('');
       say('Waiting for your worker. Ctrl-C stops the bridge.');
 
       const seen = new Set();
+      const tellWhenFull = fullWindowNotice(say, ownCommand('connect', 'reset'));
       let approved = false, reminded = 0, retryNow = false;
       let remindAt = clock.now() + DIAGNOSE_AFTER_MS;
       const remind = current => {
         // A job that was taken and is queued again was given back: the worker's own terminal knows why.
         if (current.timing?.attempts?.length) return say(`\nStill waiting: a worker took ${jobId} and gave it back. If you use "dalan worker run", its terminal says why.`);
-        say(`\nStill waiting for your worker to claim ${jobId}.${approved ? ' It was approved but has not claimed the job yet. If you have not sent it the prompt above, send it now; if its sign-in failed, a new attempt appears here for approval.' : ''} Check from another terminal:`);
+        say(`\nStill waiting for your worker to claim ${jobId}.${approved ? ` It was approved but has not claimed the job yet.${promptShown ? ' If you have not sent it the prompt above, send it now.' : ''} If its sign-in failed, a new attempt appears here for approval.` : ''} Check from another terminal:`);
         for (const words of [['connect', 'pending'], ['connect', 'start', '--worker', WORKER], ['status']]) say(commandLine(ownCommand(...words)));
       };
-      // The owner can answer after the client has started a newer attempt or the bridge dropped this one. An answer to such an
-      // attempt is a refresh, not a failure: approve only an attempt that is still pending, by its own code, and if the bridge
-      // refuses an approval, look again before treating it as an error.
-      const deadlines = new Map();
-      const stillCurrent = async attempt => (await pendingNow()).pending.some(p => p.code === attempt.code);
-      const approveIfCurrent = async attempt => {
-        if (!await stillCurrent(attempt)) return false;
-        try {
-          const { replaced } = JSON.parse(await dalan(['connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : []), '--replace', '--json']));
-          if (replaced) say(`Replaced connection ${replaced}, your worker's earlier sign-in.`);
-          return true;
-        }
-        catch (error) { if (exited || await stillCurrent(attempt)) throw error; return false; }
+      // From here a person may be using the URL, so only these end the trial.
+      const endIfOver = () => {
+        if (stopRequested()) { if (!signal?.aborted) say('Input ended. Stopping the bridge.'); throw stoppedByOwner; }
+        if (exited) { const error = new Error('the bridge stopped unexpectedly'); error.tryKind = 'unexpected'; throw error; }
       };
+      const keepTrying = patience({ clock, pause: () => Promise.race([clock.sleep(POLL_MS), untilStopRequested()]), endIfOver, say, logFile });
+      const pendingSoon = () => keepTrying(pendingNow);
+      const deadlines = new Map();
       while (!exited && !stopRequested()) {
-        const current = await job(jobId);
+        const current = await keepTrying(() => job(jobId));
         if (current.status === 'finished') {
           const reviewed = await reviewFinishedJob(jobId, current, {
-            say, ask, accept: () => dalan(['decide', jobId, 'accepted']),
+            say, ask, accept: () => keepTrying(() => dalan(['decide', jobId, 'accepted'])), // the same decision again records nothing new
             exited: () => exited, stopRequested, ownCommand,
           });
           if (!reviewed) break;
-          if (!stopRequested()) { say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps(ownCommand)}`); await untilStopRequested(); }
+          if (!stopRequested()) { claudeShown = agent?.program !== 'opencode'; say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent, home, cli, ownCommand })}`); await untilStopRequested(); }
           break;
         }
         // Until the worker claims the job, a client can still retry (its sign-in can fail after the owner approved), and
         // a retry is a new attempt that needs its own approval.
         if (current.status === 'queued') {
-          let view = await pendingNow();
-          if (!view.window) { await openSignIn({ dalan, worker: WORKER, say, clock }); view = await pendingNow(); }
+          const view = await keepTrying(async () => {
+            const found = await pendingNow();
+            if (found.window) return found;
+            await openSignIn({ dalan, worker: WORKER, say, clock });
+            return pendingNow();
+          });
+          if (!approved) tellWhenFull(view.window);
           // A client can retry, so ask about each code, oldest first. A newer code never replaces an older one.
           for (const attempt of view.pending) {
             if (seen.has(attempt.code)) continue;
@@ -745,21 +844,27 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             remindAt = Math.max(remindAt, clock.now() + DIAGNOSE_AFTER_MS);
             if (exited && !stopRequested()) break;
             if (answer?.trim().toLowerCase() === 'y') {
-              const now = (await pendingNow()).pending.find(p => p.code === attempt.code);
-              if (now && !sameApproval(now, attempt)) { say(APPROVAL_CHANGED); seen.delete(attempt.code); retryNow = true; break; }
-              if (await approveIfCurrent(attempt)) { approved = true; say('Approved. Waiting for the worker to finish the job.'); }
-              else {
+              // The client can have started a newer attempt meanwhile, or the bridge dropped this one: that is a refresh, not a failure.
+              const result = await approveCode({ keepTrying, pendingNow, shown: attempt,
+                approve: () => dalan(['connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : []), '--replace', '--json']) });
+              if (result === 'changed') { say(APPROVAL_CHANGED); seen.delete(attempt.code); retryNow = true; break; }
+              if (result !== 'gone') {
+                if (result.replaced) say(`Replaced connection ${result.replaced}, your worker's earlier sign-in.`);
+                approved = true; say('Approved. Waiting for the worker to finish the job.');
+                // `dalan worker run` fetches the job itself. The name is the program's own claim; here it only leaves out a hint.
+                if (!promptShown && attempt.client_name !== RUNNER_NAME) sayPrompt('If you connected your agent by hand, send it:');
+              } else {
                 if (deadlines.has(attempt.code) && clock.now() >= deadlines.get(attempt.code)) say(`That attempt expired after ${PAIRING_MINUTES} minutes. Start the sign-in again in your worker. If the pairing window closed, reopen it with:\n${commandLine(ownCommand('connect', 'start', '--worker', WORKER))}`);
                 else say('That attempt is no longer waiting.');
                 // Another code that nobody was asked about yet is asked next, without a wait; it is never offered in place of this one.
-                retryNow = (await pendingNow()).pending.some(p => !seen.has(p.code));
+                retryNow = (await pendingSoon()).pending.some(p => !seen.has(p.code));
                 if (!retryNow) say('No other new attempt is waiting. Start the sign-in again in your worker; its new code appears here.');
               }
               break;
             }
             if (stopRequested()) { say('\nNot approved.'); break; }
             // Another code is asked next: how to approve the refused one would only be in the way.
-            if ((await pendingNow()).pending.some(p => !seen.has(p.code))) say('Not approved.');
+            if ((await pendingSoon()).pending.some(p => !seen.has(p.code))) say('Not approved.');
             else say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : [])))}${attempt.approval?.replaces ? '\nadd --replace to end the current sign-in' : ''}`);
           }
           if (reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) {
@@ -771,12 +876,11 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         if (retryNow) { retryNow = false; continue; }
         await Promise.race([clock.sleep(POLL_MS), untilStopRequested()]);
       }
-      if (exited && !stopRequested()) { const error = new Error('the bridge stopped unexpectedly'); error.tryKind = 'unexpected'; throw error; }
-      if (inputEnded && !signal?.aborted) say('Input ended. Stopping the bridge.');
+      endIfOver();
     }
   } catch (error) {
     // Ctrl-C can land anywhere (a child command, a request, a wait); that is a normal stop, not a failure.
-    if (signal?.aborted) { /* a normal stop */ }
+    if (signal?.aborted || error === stoppedByOwner) { /* a normal stop */ }
     else if (exited && errorContext.started && !error.tryKind) {
       // A command failed because the bridge is gone: say that, with the same recovery as any other unexpected exit.
       const gone = new Error(`the bridge stopped unexpectedly (${String(error.message).split('\n')[0]})`);
@@ -796,6 +900,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   }
   if (signInNotEnded) say(`Could not end your worker's sign-in (${safeDiagnostic(signInNotEnded, 300)}). The next start of this trial ends it.`);
   if (killed) say("The trial's Dalan did not stop in time and was killed. Its sign-in is still recorded; nothing can use it now, and the next start of this trial ends it.");
+  if (claudeShown) say(removeFromClaude);
   if (failure) throw failure;
   say(`Stopped. Trial home kept at ${home}; delete it to start over.${killed ? '' : ' The demo grant and files are removed.'}${signInEnded ? ' Your worker\'s sign-in has ended.' : ''}`);
   say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);
@@ -804,7 +909,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 export { cliCommand };
 
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { openSignIn, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
+export const tryInternals = { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, installedAgent, connectAgent, firstQuestion, removeFromClaude };
 
 export async function main() {
   const controller = new AbortController();

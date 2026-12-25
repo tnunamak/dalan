@@ -7,6 +7,8 @@ import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { beginPairing, openSession, workJob } from '../src/demo-worker.mjs';
 import { runWithHumanHandoff } from '../src/human-confirmation.mjs';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { hostedRun, repo } from '../src/test-support/try-hosted-world.mjs';
 
 const AGENTS = { Muse: 'https://agent.meta.ai/api/hatch/oauth/callback', ChatGPT: 'https://chatgpt.com/connector_platform_oauth_redirect' };
@@ -34,7 +36,7 @@ const commandsOf = current => {
 };
 
 for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) describe(`only ${signedIn} is signed in`, () => {
-  let run, call;
+  let run, call, address, signIn, shown = false;
   const { cli, submit } = commandsOf(() => run);
   const waiting = async () => (await call('list_pending', {})).assignments.map(job => job.request_id);
   before(async () => {
@@ -47,8 +49,13 @@ for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) desc
     const token = await pairing.complete(), { requestId, phrase } = await run.prompt();
     await workJob(url, token, requestId, { claimant: signedIn, report: phrase });
     call = await openSession(url, token);
+    [address, signIn] = [url, token];
   });
-  after(async () => { assert.equal((await run.close()).error, undefined); });
+  after(async () => {
+    assert.equal((await run.close()).error, undefined);
+    // Claude Code keeps the trial's entry after the trial, so the end names the command that removes it, once.
+    if (shown) assert.equal(run.out.match(/In that project, run:\n {2}claude mcp remove dalan --scope local\n/g)?.length, 1, run.out);
+  });
 
   test('its own name reaches it, and the reply names it', async () => {
     const sent = await submit('for-the-agent-1', signedIn.toLowerCase());
@@ -82,6 +89,33 @@ for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) desc
     const again = await submit('for-the-agent-1', signedIn);
     assert.equal(again.code, 0, again.all);
     assert.equal(JSON.parse(again.stdout).duplicate, true);
+  });
+
+  test('after the demo, the printed command lets another agent on this computer send a real job into the same trial', async t => {
+    await run.until(/Accept this result\? \[y\/N\] /);
+    run.input.write('y\n');
+    shown = true;
+    const [, steps] = await run.until(/Recorded as accepted\.\n([\s\S]*Ctrl-C stops the trial\.)\n/);
+    assert.match(steps, new RegExp(`^\\nIt works: ${signedIn} did a job for you\\. For at most (2 h \\d\\d|3 h 00) min more, you can send it real jobs\\.\\nWhoever provides the address may be able to read what passes through it, so keep private code out of this trial\\.\\n1\\. `), 'the warning stands before the first step');
+    assert.match(steps, new RegExp(`In the chat with ${signedIn}, say: "Take the next Dalan job\\."\\n`));
+    const question = new RegExp(`ask it: "Use Dalan to have ${signedIn} (.+?) Show me its answer\\."`).exec(steps)[1];
+    // The command as a shell reads it. Its program runs in the person's own home, outside the trial's process.
+    const typed = /^ {2}(claude mcp add dalan .+)$/m.exec(steps)[1];
+    const words = await new Promise((resolve, reject) => execFile('sh', ['-c', `printf '%s\\0' ${typed}`], (error, stdout) => error ? reject(error) : resolve(stdout.split('\0').slice(0, -1))));
+    assert.deepEqual(words.slice(0, 7), ['claude', 'mcp', 'add', 'dalan', '--env', `DALAN_HOME=${run.home}`, '--']);
+    const person = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-own-agent-'));
+    const client = new Client({ name: 'own-agent', version: '0' });
+    t.after(async () => { await client.close(); fs.rmSync(person, { recursive: true, force: true }); });
+    await client.connect(new StdioClientTransport({ command: words[7], args: words.slice(8), cwd: person, stderr: 'pipe', env: { PATH: process.env.PATH, HOME: person, DALAN_HOME: run.home } }));
+    const tool = async (name, args) => { const reply = await client.callTool({ name, arguments: args }, undefined, { timeout: 60_000 }); assert.notEqual(reply.isError, true, JSON.stringify(reply)); return reply; };
+    const sent = (await tool('dalan_submit', { brief: `Please ${question}`, worker: signedIn })).structuredContent;
+    assert.equal(sent.status, 'queued', JSON.stringify(sent));
+    await workJob(address, signIn, sent.request_id, { claimant: signedIn, report: 'An index is a sorted copy of a column.' });
+    assert.match(JSON.stringify(await tool('dalan_result', { request_id: sent.request_id })), /An index is a sorted copy of a column\./);
+    // Repositories stay as they were: none is allowed here until the owner allows it.
+    const code = await submit('for-a-repository-1', signedIn, { inputs: [{ github_repo: 'some/private-code', base_sha: 'a'.repeat(40) }] });
+    assert.notEqual(code.code, 0, code.all);
+    assert.match(code.all, /not allowed/);
   });
 });
 

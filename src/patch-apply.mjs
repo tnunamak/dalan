@@ -1319,7 +1319,7 @@ export function worktreeRoot(dir, env, runGit=git) {
 
 function statIfPresent(file) {
   try { return fs.lstatSync(file); }
-  catch(error) { if(error.code==='ENOENT') return null; throw error; }
+  catch(error) { if(error.code==='ENOENT'||error.code==='ENOTDIR') return null; throw error; }
 }
 
 // What the patch can touch, read before it runs: each named file's bytes, mode or link target, or its absence, and the
@@ -1334,35 +1334,40 @@ function snapshot(root, files) {
       for (let parent = path.dirname(target); parent.startsWith(root + path.sep) && !statIfPresent(parent); parent = path.dirname(parent)) newDirs.add(parent);
     } else if (stat.isSymbolicLink()) entries.push({ target, link: fs.readlinkSync(target) });
     else if (stat.isFile()) entries.push({ target, data: fs.readFileSync(target), mode: stat.mode & 0o7777 });
+    else if (stat.isDirectory()) entries.push({ target, dir: true, mode: stat.mode & 0o7777 });
     else entries.push({ target, opaque: true });
   }
   return { entries, newDirs: [...newDirs].sort((a, b) => b.length - a.length) };
 }
 
 // Puts every snapshotted file back. A file that already equals its snapshot is not rewritten, so a read-only directory
-// that stopped the patch does not stop the restore. Returns the names it could not restore.
+// that stopped the patch does not stop the restore. Returns the names it could not restore. The order matters when the
+// patch turned a file into a folder or a folder into a file: first the new files go, then the new folders, then each old
+// folder comes back, and last the old files and links.
 function restore(snap) {
   const failed = [];
-  for (const entry of snap.entries) {
-    try {
-      const now = statIfPresent(entry.target);
-      if (entry.absent) {
-        if (now?.isDirectory()) fs.rmdirSync(entry.target);
-        else if (now) fs.unlinkSync(entry.target);
-      }
-      else if (entry.link !== undefined) {
-        if (now?.isSymbolicLink() && fs.readlinkSync(entry.target) === entry.link) continue;
-        if (now) fs.rmSync(entry.target, { force: true });
-        fs.symlinkSync(entry.link, entry.target);
-      } else if (entry.data) {
-        if (now?.isFile() && (now.mode & 0o7777) === entry.mode && fs.readFileSync(entry.target).equals(entry.data)) continue;
-        if (now) fs.rmSync(entry.target, { force: true });
-        fs.mkdirSync(path.dirname(entry.target), { recursive: true });
-        fs.writeFileSync(entry.target, entry.data, { mode: entry.mode }); fs.chmodSync(entry.target, entry.mode);
-      }
-    } catch { failed.push(path.basename(entry.target)); }
-  }
+  const attempt = (entries, put) => { for (const entry of entries) { try { put(entry, statIfPresent(entry.target)); } catch { failed.push(path.basename(entry.target)); } } };
+  const clear = (target, now) => { if (now?.isDirectory()) fs.rmdirSync(target); else if (now) fs.unlinkSync(target); };
+  attempt(snap.entries.filter(entry => entry.absent), (entry, now) => clear(entry.target, now));
   for (const dir of snap.newDirs) { try { fs.rmdirSync(dir); } catch {} }
+  attempt(snap.entries.filter(entry => entry.dir), (entry, now) => {
+    if (now?.isDirectory()) return;
+    clear(entry.target, now);
+    fs.mkdirSync(entry.target, { recursive: true }); fs.chmodSync(entry.target, entry.mode);
+  });
+  attempt(snap.entries.filter(entry => entry.link !== undefined || entry.data), (entry, now) => {
+    if (entry.link !== undefined) {
+      if (now?.isSymbolicLink() && fs.readlinkSync(entry.target) === entry.link) return;
+      clear(entry.target, now);
+      fs.mkdirSync(path.dirname(entry.target), { recursive: true });
+      fs.symlinkSync(entry.link, entry.target);
+    } else {
+      if (now?.isFile() && (now.mode & 0o7777) === entry.mode && fs.readFileSync(entry.target).equals(entry.data)) return;
+      clear(entry.target, now);
+      fs.mkdirSync(path.dirname(entry.target), { recursive: true });
+      fs.writeFileSync(entry.target, entry.data, { mode: entry.mode }); fs.chmodSync(entry.target, entry.mode);
+    }
+  });
   return failed;
 }
 
@@ -1437,12 +1442,22 @@ export function applyPatch({ dir, patch, sha256, baseSha, env, checkOnly = false
   // A matching worktree file isn't necessarily owned by this checkout's index.
   // Protect an existing untracked path in both preflight and the actual apply.
   const existing = files.filter(file => statIfPresent(path.join(dir, file)));
-  if (existing.length) {
-    const indexed = runGit(dir, ['--literal-pathspecs', 'ls-files', '--cached', '-z', '--', ...existing], undefined, env, 'buffer');
-    if (indexed.status !== 0) throw new Error('not applied: could not verify tracked paths in the checkout');
-    const tracked = new Set(decodePatchPathOutput(indexed.stdout).split('\0'));
-    const untracked = existing.find(file => !tracked.has(file));
-    if (untracked !== undefined) throw new Error(`not applied: patch touches untracked path ${JSON.stringify(untracked)}`);
+  const listed = (args, paths) => {
+    const names = [];
+    // In groups, because one command line cannot hold the names of a very large patch.
+    for (let at = 0; at < paths.length; at += 200) {
+      const run = runGit(dir, ['--literal-pathspecs', 'ls-files', ...args, '-z', '--', ...paths.slice(at, at + 200)], undefined, env, 'buffer');
+      if (run.error || run.status !== 0) throw new Error('not applied: could not verify tracked paths in the checkout');
+      names.push(...decodePatchPathOutput(run.stdout).split('\0').filter(Boolean));
+    }
+    return names;
+  };
+  const tracked = new Set(listed(['--cached'], existing));
+  for (const file of existing.filter(name => !tracked.has(name))) {
+    if (!statIfPresent(path.join(dir, file))?.isDirectory()) throw new Error(`not applied: patch touches untracked path ${JSON.stringify(file)}`);
+    // The patch puts a file where a folder is. That is safe only when Git tracks everything in the folder.
+    const [left] = listed(['--others'], [file]);
+    if (left !== undefined) throw new Error(`not applied: the patch replaces the folder ${JSON.stringify(file)} with a file, and Git does not track ${JSON.stringify(left)} in that folder. Move it out of the folder, then apply the patch again.`);
   }
   if (checkOnly) return files;
   // git apply checks everything first but writes file by file, so a write error can leave some files changed. Keep what it
@@ -1462,6 +1477,52 @@ export function applyPatch({ dir, patch, sha256, baseSha, env, checkOnly = false
       : `git apply failed after a clean check; every touched file was restored to its earlier content: ${reason}`);
   }
   return files;
+}
+
+// `dalan apply` onto files that no longer fit the patch, for the person at the keyboard: which files, that nothing changed, and
+// what to do. Any other refusal comes back unchanged. The words "git apply --check failed" stay: other programs look for them.
+export function applyConflict(error, { dir, patch, again, aside }) {
+  // `aside`: the job's commit, the command that applies the job, and the name of a new folder next to this checkout.
+  const elsewhere = root => {
+    const folder = quote(path.join(path.dirname(root), aside.name));
+    return [
+      `apply it in a new folder, on the commit that the job started from: git -C ${quote(root)} worktree add --detach ${folder} ${aside.base} && ${aside.apply} --dir ${folder}`,
+      'if that folder exists already, use another name for it, everywhere in that line and in the next one',
+      `bring the change back from there as a commit: git -C ${folder} add -A && git -C ${folder} commit -m 'Change from Dalan' && git -C ${quote(root)} cherry-pick "$(git -C ${folder} rev-parse HEAD)"`,
+    ];
+  };
+  const quote = value => /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+  const resend = 'or send the job again, so that the worker starts from the files as they are now';
+  if (/^not applied: base \S+ is not an ancestor of HEAD /.test(error.message)) return Object.assign(error, { fix: [...elsewhere(worktreeRoot(dir)), resend] });
+  const detail = /^not applied: (git apply --check failed: [\s\S]*)$/.exec(error.message)?.[1];
+  const root = detail && worktreeRoot(dir);
+  if (!root) return error;
+  let rows;
+  try {
+    const names = listPatchFiles(root, Buffer.from(patch));
+    const lines = args => {
+      const run = git(root, ['--literal-pathspecs', ...args, '--', ...names], undefined, undefined, 'buffer');
+      return run.status === 0 ? decodePatchPathOutput(run.stdout).split('\0').filter(Boolean) : null;
+    };
+    rows = lines(['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all']);
+    const tracked = lines(['ls-files', '-z']);
+    if (!rows || !tracked) return error;
+    // A file that git ignores is in no status line, but it is in the way of the patch as any other new file is.
+    const known = new Set([...tracked, ...rows.map(row => row.slice(3))]);
+    rows.push(...names.filter(name => !known.has(name) && fs.lstatSync(path.join(root, name), { throwIfNoEntry: false })?.isDirectory() === false).map(name => `?? ${name}`));
+  } catch { return error; }
+  const named = keep => rows.filter(row => row.startsWith('??') !== keep).map(row => quote(row.slice(3))).join(' ');
+  const edited = named(true), untracked = named(false), inRepo = `git -C ${quote(root)}`;
+  return Object.assign(error, {
+    message: `not applied: the patch does not fit the files in ${root} as they are now. ${rows.length ? `You have changes there that are not committed: ${[edited, untracked].filter(Boolean).join(' ')}` : 'They are not the files that the job started from'}. No file was changed. (${detail})`,
+    fix: rows.length ? [
+      ...(untracked ? [`give your own new files another name, because the patch writes files with these names: ${untracked}`] : []),
+      ...(edited ? [`put your changes aside: ${inRepo} stash push -- ${edited}`, 'if git refuses that, stop here: the last step would bring back an older stash of yours'] : []),
+      `apply the patch: ${again}`,
+      // Without the "add", git refuses to bring back changes to a file that the patch changed too.
+      ...(edited ? [`bring your changes back: ${inRepo} add -A -- ${edited} && ${inRepo} stash pop`, 'where both changed the same lines, git marks them in the file and keeps your copy in the stash'] : []),
+    ] : [...elsewhere(root), resend],
+  });
 }
 
 // Read-only reverse-applicability check. A match does not establish who applied

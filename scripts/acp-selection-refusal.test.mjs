@@ -80,7 +80,7 @@ for(const scenario of scenarios) test(scenario.name,{timeout:15_000},async()=>{
     } else {
       assert.equal(reply.error?.data?.code,'no_eligible_worker');
       assert.equal(reply.error?.data?.request_certainty,'declined');
-      assert.match(reply.error?.data?.requester_advice?.[0]?.fix,/approved workers/);
+      assert.match(reply.error?.data?.requester_advice?.[0]?.fix,/dalan worker allow NAME OWNER\/REPO/);
       assert.equal(saved,null,'a definite decline leaves no session checkpoint before work starts');
       assert.equal(previews,scenario.previewTimeout?2:1);
       const correction=await app.prompt(sessionId,'Summarize a corrected inert fixture about flowers.');

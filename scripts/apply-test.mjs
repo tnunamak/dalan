@@ -203,6 +203,58 @@ if (process.getuid?.() !== 0) {
   assert.equal(applyPatch({ dir: half, patch: HPATCH, sha256: sha(HPATCH), baseSha: HBASE }).length > 0, true, 'the same patch applies once the cause is gone');
 }
 
+// A file that becomes a folder, and a folder that becomes a file, apply and are put back like any other change.
+const shapeChange = (name, before, after) => {
+  const dir = repo(name);
+  const put = files => { for (const [file, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); write(dir, file, text); } };
+  put(before); const from = commit(dir, 'before');
+  for (const entry of fs.readdirSync(dir)) if (entry !== '.git') fs.rmSync(path.join(dir, entry), { recursive: true });
+  put(after); git(dir, 'add', '-A');
+  const patch = Buffer.from(git(dir, 'diff', '--cached', '--binary', '--no-renames') + '\n');
+  git(dir, 'reset', '-q', '--hard'); git(dir, 'clean', '-fdq');
+  return { dir, patch, from };
+};
+const treeOf = dir => spawnSync('sh', ['-c', 'cd "$1" && find . -path ./.git -prune -o -type f -exec sha256sum {} + | sort', 'sh', dir], { encoding: 'utf8' }).stdout;
+// Git really changes the checkout, then reports a failure.
+const failingGit = path.join(base, 'shape-write-git');
+fs.writeFileSync(failingGit, ['#!/bin/sh', 'writing=no', 'for arg do case "$arg" in apply) writing=yes;; --check|--numstat) writing=no; break;; esac; done',
+  'if [ "$writing" = yes ]; then git "$@" || exit "$?"; echo "synthetic write failure" >&2; exit 9; fi', 'exec git "$@"'].join('\n') + '\n', { mode: 0o700 });
+for (const [name, before, after] of [
+  ['file-to-folder', { 'topic': 'one file\n', 'z.txt': 'z\n' }, { 'topic/deep/a.txt': 'a\n', 'topic/b.txt': 'b\n', 'z.txt': 'zz\n' }],
+  ['folder-to-file', { 'topic/deep/a.txt': 'a\n', 'topic/b.txt': 'b\n', 'z.txt': 'z\n' }, { 'topic': 'one file\n', 'z.txt': 'zz\n' }],
+]) {
+  const { dir, patch, from } = shapeChange(name, before, after), start = treeOf(dir);
+  assert.throws(() => applyPatch({ dir, patch, baseSha: from, env: { ...process.env, DALAN_GIT: failingGit } }), /every touched file was restored.*synthetic write failure/, name);
+  assert.equal(treeOf(dir), start, `${name}: a failed write puts the old shape back`);
+  assert.equal(git(dir, 'status', '--porcelain'), '');
+  applyPatch({ dir, patch, baseSha: from });
+  for (const [file, text] of Object.entries(after)) assert.equal(fs.readFileSync(path.join(dir, file), 'utf8'), text, `${name}: ${file}`);
+  assert.equal(patchMatchesWorktree(dir, patch), true);
+}
+// A folder with a file that Git does not track, ignored or not, is never replaced.
+for (const [name, ignored] of [['folder-untracked', false], ['folder-ignored', true]]) {
+  const { dir, patch, from } = shapeChange(name, { 'topic/b.txt': 'b\n' }, { 'topic': 'one file\n' });
+  write(dir, 'topic/mine.txt', 'my own notes\n');
+  if (ignored) fs.appendFileSync(path.join(dir, '.git/info/exclude'), 'mine.txt\n');
+  assert.throws(() => applyPatch({ dir, patch, baseSha: from, checkOnly: true }),
+    /not applied: the patch replaces the folder "topic" with a file, and Git does not track "topic\/mine.txt" in that folder\. Move it out of the folder, then apply the patch again\./);
+  assert.equal(fs.readFileSync(path.join(dir, 'topic/mine.txt'), 'utf8'), 'my own notes\n');
+  assert.equal(fs.readFileSync(path.join(dir, 'topic/b.txt'), 'utf8'), 'b\n');
+}
+// The names of a very large patch do not fit on one command line.
+{
+  const long = 'n'.repeat(200), names = Array.from({ length: 11000 }, (_, i) => `${long}${i}.txt`);
+  const dir = repo('many-files');
+  for (const name of names) write(dir, name, 'one\n');
+  const from = commit(dir, 'many');
+  for (const name of names) write(dir, name, 'two\n');
+  const patch = spawnSync('git', ['-C', dir, 'diff'], { maxBuffer: 64 * 1024 * 1024 }).stdout;
+  git(dir, 'checkout', '-q', '--', '.');
+  assert.equal(applyPatch({ dir, patch, baseSha: from }).length, names.length);
+  assert.equal(fs.readFileSync(path.join(dir, names.at(-1)), 'utf8'), 'two\n');
+  fs.rmSync(dir, { recursive: true });
+}
+
 // Patch presence is an observation, including equivalent preexisting changes.
 const mine = repo('mine'); write(mine, 'a.txt', 'one\ntwo\n'); commit(mine, 'base');
 const builds = [{ rid: 'req_build_aaaa', artifact_id: 'art_aaaaaaaa1', observed: false }];
@@ -226,10 +278,11 @@ let evidenceSha = sha(PATCH), served = PATCH, decided = [], getStatus = 'finishe
 // The fake bridge's apply reservation: null, 'applying', 'applied' or 'released'. dropConfirm loses the confirm; the other flags break one step.
 let reservation = null, dropConfirm = false, correctionAfterReserve = false, releaseReasons = [], attemptNo = 0, currentAttempt = null, takeoverAfterReserve = false, artifactGate = null, artifactSeen = null;
 const readFixture=peek=>bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { execution_scope:'implementation',scope_paths:['.'],inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && (reservation !== 'applying' || peek === '1') ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, receipt_id: 'receipt_' + RID, delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } },{tree:candidateTree});
+let takenReads = 0; // reads that a real bridge records as the owner taking the result in
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/status') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({default_worker:'dot'})); }
-  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(readFixture(url.searchParams.get('peek')))); }
+  if (url.pathname === '/get') { if (url.searchParams.get('peek') !== '1') takenReads++; res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(readFixture(url.searchParams.get('peek')))); }
   if (url.pathname === '/artifact') { if (artifactSeen) artifactSeen(); if (artifactGate) return artifactGate.then(() => { if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); res.end(served); }); if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); return res.end(served); }
   if (url.pathname === '/decide') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
     const body = JSON.parse(b), json = (code, value) => { res.statusCode = code; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
@@ -608,6 +661,65 @@ try {
   r = await run('apply', RID, '--release', '--json'); assert.equal(r.code, 0, r.stderr); assert.equal(JSON.parse(r.stdout).released, true);
   assert.deepEqual(phases(at), ['release']); assert.equal(decided.at(-1).force, true); assert.equal(reservation, 'released'); assert.equal(fs.readFileSync(path.join(dirty, 'a.txt'), 'utf8'), 'changed\ntwo\n', '--release touches no file');
   r = await run('apply', RID, '--release'); assert.notEqual(r.code, 0); assert.match(r.stderr, /no apply in progress/);
+  // A preview names every file, and the ones that can run later, before anything is written or recorded.
+  const looked = clone('preview'), before = worktreeSnapshot(looked), beforeEvidence = evidenceSha;
+  const hook = Buffer.from('diff --git a/.husky/pre-commit b/.husky/pre-commit\nnew file mode 100644\n--- /dev/null\n+++ b/.husky/pre-commit\n@@ -0,0 +1 @@\n+echo hello\n');
+  served = Buffer.concat([PATCH, hook]); evidenceSha = sha(served); reservation = null; at = decided.length; takenReads = 0;
+  r = await run('apply', RID, '--dir', looked, '--dry-run', '--json'); assert.equal(r.code, 0, r.stderr);
+  const plan = JSON.parse(r.stdout);
+  assert.deepEqual([plan.applied, plan.dry_run, plan.artifact_id, [...plan.files].sort(), plan.runs_later], [false, true, ART, ['.husky/pre-commit', 'a.txt', 'new.txt'], ['.husky/pre-commit']]);
+  r = await run('apply', RID, '--dir', looked, '--dry-run'); assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /would apply 3 files in .*nothing was written or recorded/); assert.match(r.stdout, /can run code on your computer later: \.husky\/pre-commit/);
+  assert.ok(r.stdout.includes(`dalan artifact ${ART} --output NEW_FILE`), r.stdout);
+  assert.deepEqual(worktreeSnapshot(looked), before); assert.deepEqual(phases(at), []); assert.equal(reservation, null, 'a preview reserves nothing'); assert.equal(takenReads, 0, 'a preview does not mark the result as read');
+  write(looked, 'a.txt', 'changed\ntwo\n');
+  r = await run('apply', RID, '--dir', looked, '--dry-run'); assert.notEqual(r.code, 0); assert.match(r.stderr, /git apply --check failed/, 'a patch that does not fit is said before the write');
+  r = await run('apply', RID, '--dry-run', '--release'); assert.notEqual(r.code, 0); assert.match(r.stderr, /cannot go together/);
+  served = PATCH; evidenceSha = beforeEvidence;
+  // The owner's own edits in the way: the message names them, nothing is written, and the steps it prints work as printed.
+  const mine = clone('own edits'); write(mine, 'a.txt', 'changed\ntwo\n'); reservation = null; at = decided.length;
+  r = await run('apply', RID, '--dir', mine); assert.equal(r.code, 1);
+  assert.match(r.stderr, /not applied: the patch does not fit the files in .*own edits as they are now\. You have changes there that are not committed: a\.txt\. No file was changed\. \(git apply --check failed: /);
+  assert.deepEqual(phases(at), [], 'nothing is reserved'); assert.equal(fs.readFileSync(path.join(mine, 'a.txt'), 'utf8'), 'changed\ntwo\n');
+  const printed = [...r.stderr.matchAll(/^dalan: fix: (?:put your changes aside|bring your changes back): (.*)$/gm)].map(m => m[1]); assert.equal(printed.length, 2, r.stderr);
+  assert.equal(spawnSync('sh', ['-c', printed[0]]).status, 0);
+  assert.ok(r.stderr.includes(`apply ${RID} --dir '${mine}'\n`), r.stderr);
+  r = await run('apply', RID, '--dir', mine); assert.equal(r.code, 0, r.stderr);
+  spawnSync('sh', ['-c', printed[1]]); // git exits 1 for a conflict it has marked
+  const merged = fs.readFileSync(path.join(mine, 'a.txt'), 'utf8'); assert.match(merged, /<<<<<<<[\s\S]*=======[\s\S]*changed[\s\S]*>>>>>>>/);
+  // A new file of the owner's with the name of one that the patch creates, and a checkout with other commits.
+  const extra = clone('own-file'); write(extra, 'new.txt', 'mine\n'); reservation = null;
+  r = await run('apply', RID, '--dir', extra); assert.equal(r.code, 1);
+  assert.match(r.stderr, /not committed: new\.txt\./); assert.match(r.stderr, /fix: give your own new files another name, .*: new\.txt\n/); assert.doesNotMatch(r.stderr, /stash/);
+  assert.equal(fs.readFileSync(path.join(extra, 'new.txt'), 'utf8'), 'mine\n');
+  // The same when git ignores that file: no status line names it, and to send the job again would not help.
+  write(extra, '.git/info/exclude', 'new.txt\n');
+  r = await run('apply', RID, '--dir', extra); assert.equal(r.code, 1); assert.match(r.stderr, /not committed: new\.txt\./); assert.doesNotMatch(r.stderr, /send the job again/);
+  // Other commits on top of the job's commit, and then another line of history: the printed line applies it in a new folder.
+  const moved = clone('moved'), as = (...args) => { const done = spawnSync('git', ['-C', moved, '-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { encoding: 'utf8' }); assert.equal(done.status, 0, done.stderr); };
+  write(moved, 'a.txt', 'changed\ntwo\n'); as('commit', '-qam', 'later'); reservation = null;
+  r = await run('apply', RID, '--dir', moved); assert.equal(r.code, 1);
+  assert.match(r.stderr, /They are not the files that the job started from\. No file was changed\./);
+  const refused = r.stderr;
+  // The commands name the home of this bridge when a plain `dalan` uses another one, as in a trial. Programs still read the plain form.
+  const named = await runWithEnv({ DALAN_HOME: home, DALAN_CALLER_HOME: base }, 'apply', RID, '--dir', moved);
+  assert.match(named.stderr, /&& DALAN_HOME='[^']+' .* apply req_applycli0001 --dir /);
+  const line = /^dalan: fix: apply it in a new folder, on the commit that the job started from: (git .* && )\S.* apply \S+ --dir (.*)$/m.exec(r.stderr); assert.ok(line, r.stderr);
+  assert.equal(spawnSync('sh', ['-c', `${line[1]}true`]).status, 0);
+  const folder = spawnSync('sh', ['-c', `printf %s ${line[2]}`], { encoding: 'utf8' }).stdout;
+  r = await run('apply', RID, '--dir', folder); assert.equal(r.code, 0, r.stderr); assert.ok(fs.existsSync(path.join(folder, 'new.txt')));
+  assert.equal(fs.readFileSync(path.join(moved, 'a.txt'), 'utf8'), 'changed\ntwo\n');
+  // The next line brings the change back as a commit. Here both changed one line, so git marks it and the owner can undo it all.
+  const back = refused.match(/^dalan: fix: bring the change back from there as a commit: (.*)$/m)[1];
+  const ids = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@localhost', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@localhost' };
+  assert.equal(spawnSync('sh', ['-c', back], { env: ids }).status, 1);
+  assert.match(fs.readFileSync(path.join(moved, 'a.txt'), 'utf8'), /<<<<<<<[\s\S]*changed[\s\S]*>>>>>>>/); assert.ok(fs.existsSync(path.join(moved, 'new.txt')));
+  as('cherry-pick', '--abort'); assert.equal(fs.readFileSync(path.join(moved, 'a.txt'), 'utf8'), 'changed\ntwo\n');
+  const fits = clone('fits'); assert.equal(spawnSync('sh', ['-c', back.replaceAll(moved, fits).replace(/^.*?&& (?=git -C \S+ cherry-pick)/, `git -C ${fits} fetch -q ${folder} HEAD && `)], { env: ids }).status, 0);
+  assert.ok(fs.existsSync(path.join(fits, 'new.txt')), 'the same command where nothing is in the way');
+  as('checkout', '-q', '--orphan', 'other'); as('commit', '-qm', 'other history'); reservation = null;
+  r = await run('apply', RID, '--dir', moved); assert.equal(r.code, 1);
+  assert.match(r.stderr, /is not an ancestor of HEAD/); assert.match(r.stderr, /fix: apply it in a new folder, .*worktree add --detach /);
   reservation = 'applied';
   // A prior build can match the working tree even though the owner rejected it.
   // Drive the real next-prompt path with persisted session state and a fake bridge.

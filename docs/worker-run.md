@@ -13,7 +13,7 @@ dalan worker run NAME -- claude -p --permission-mode acceptEdits
 dalan worker run NAME -- opencode run --standalone --auto
 ```
 
-OpenCode 1.x does not know `--standalone`; leave it out there. `dalan try --local` prints the line that fits the OpenCode it finds. OpenCode 1.x needs Dalan 0.9.112 or newer: with 0.9.111 it works in the folder where you started the runner and can change your files there. On OpenCode 2 keep `--standalone`: without it the work runs in OpenCode's background program, which the runner cannot stop.
+OpenCode 1.x does not know `--standalone`; leave it out there. `dalan try --local` prints the line for Claude Code or OpenCode, whichever it finds; for OpenCode it prints one line for each version. OpenCode 1.x needs Dalan 0.9.112 or newer: with 0.9.111 it works in the folder where you started the runner and can change your files there. On OpenCode 2 keep `--standalone`: without it the work runs in OpenCode's background program, which the runner cannot stop.
 
 Read this before you start it: **the command runs with your own rights, without a sandbox.** The text of a job can come from outside, for example from a GitHub issue that your agent read. `opencode run --auto` approves every tool call that your OpenCode settings do not deny.
 
@@ -33,7 +33,7 @@ A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO
 
 ## What happens for each job
 
-1. Dalan makes a new folder with the exact commit of the job. It fetches with your own Git sign-in, so a private repository works when `git fetch` works for you. Files that Dalan withholds are not in the folder.
+1. Dalan makes a new folder with the exact commit of the job. A private repository needs the GitHub CLI (`gh`), signed in on this computer with `gh auth login`. An SSH key alone is not enough. Files that Dalan withholds are not in the folder.
 2. It starts the command in that folder, with the job as its last argument. You see the time and the job's title, and on a terminal one line that says that it still runs and for how long. When the command has said nothing for 2 minutes, that line says so too: some agents wait without a word once their free limit is used up. Nothing is stopped for that. What the command prints is not shown; `--show-output` shows all of it, and then neither of those two lines comes. When a command succeeds and its error output has a line that reads like a warning, you see the last such line; the sender does not get it. The command gets your environment without Dalan's own settings, and without the programs, libraries and Python environment of the project you started the runner in (the Git repository around that folder, or else the folder itself): they would run your copy of the code in place of the job's. A Python environment or `PATH` entry outside the project stays, and so does everything when you start the runner in your home folder.
 3. It sends back the changes and what the command said, removes the folder when nothing in it would be lost, and waits for the next job. A very long answer keeps its start and its end, and says that the middle was cut.
 
@@ -74,12 +74,12 @@ This stops mistakes, not a hostile agent. The command runs with your own rights,
 
 - **Ctrl-C** stops the command and puts the job back in the queue. A second Ctrl-C does not wait for the command. When Dalan does not answer, the runner says that Dalan still holds the job; start it again to settle that.
 - **A job you cancel** is stopped within a few seconds, and the next one is taken. On an installation made before 0.9.110, the next one may wait until the cancelled job's time is up.
-- **`--max 60m`** is the longest one job may take; `90s` and `2h` work too.
+- **`--max 60m`** is the longest one job may take; `90s` and `2h` work too. Time in which the computer sleeps does not count.
 - **`--allow-agent-settings`** also takes a commit from outside the repository, or changes sent with the job, that hold settings for your agent (see the top of this page).
 - **`--show-output`** passes everything that the command prints to your terminal as it comes. No line then says that the command still runs or has said nothing for 2 minutes. **`--quiet`** shows none of it, also not its last lines or the line that says it still runs. What Dalan sends back to the sender is the same in all three cases.
-- **A command that ends at once with an error** (a used-up allowance, a missing sign-in) gives the job back, and the runner stops with what the command said. It takes no job until you start it again. The job stays with this worker, and whoever sent it is told at once what the command said, which other workers are free and how to use one. After a refusal of the job, that message gives no command. Changes the command made before it stopped are kept and are not sent; the next start names the folder again.
+- **A command that ends at once with an error** (a used-up allowance, a missing sign-in), or that prints only a usage-limit message of Claude Code, Codex or OpenCode, gives the job back, and the runner stops with what the command said. It takes no job until you start it again. The job stays with this worker, and whoever sent it is told at once what the command said, which other workers are free and how to use one. After a refusal of the job, that message gives no command. Changes the command made before it stopped are kept and are not sent; the next start names the folder again.
 - **Three jobs in a row that fail within 30 s** also stop the runner.
-- **A runner that was killed** stops what its command left running when you start it again, then puts that job back if it is still its own. If it cannot prove that the command has stopped, it says so and takes no job.
+- **A runner that was killed** stops what its command left running when you start it again, then puts that job back if it is still its own. If it cannot prove that the command has stopped, it says so and takes no job. On Linux that includes a program that may be the command's but does not show it, such as a key agent that the command started: the message gives its process number.
 
 ## Not covered
 
@@ -87,8 +87,8 @@ This stops mistakes, not a hostile agent. The command runs with your own rights,
 - Changes go back as one patch: no symbolic links, no new submodules, and no file whose own part of the patch is over 256 KB.
 - A command cannot ask you a question while it works, and reads no notes: a note you send then is not given to it, and the job's result says so.
 - The runner does not start by itself after a restart of the computer.
-- On macOS it has been run with a stand-in command only, on macOS 15, not with Claude Code or OpenCode. There, a later start cannot prove that a command has stopped when its first process has ended, and a process that leaves the command's process group is not found.
-- On Linux, a process that leaves the group and also clears its environment is not found.
-- A job that should only answer is reported `done` when its command exits successfully, also when what it printed is a message that a usage limit was reached. Read the answer.
+- On macOS it has been run with a stand-in command only, on macOS 15, not with Claude Code or OpenCode. There, macOS does not show whether one of its own programs (such as `sleep`) came from the command. One that outlives the command's first process keeps the next start from taking jobs until you stop it; one that also leaves the command's process group is not found.
+- On Linux, a process that leaves the group and also replaces its environment is not found. Neither is one that runs as another user.
+- A job that should only answer is reported `done` when its command exits successfully. Dalan knows the usage-limit messages of Claude Code, Codex and OpenCode when they are all that the command printed. Another short text that looks like one is sent as the answer, with a sentence that says so.
 
 A worker on another computer cannot use `worker run`. [Waking a worker](pull-workers.md) shows the other ways.

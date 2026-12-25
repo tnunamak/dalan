@@ -111,7 +111,7 @@ try {
   const argv=['bin/dalan.mjs','mcp'];
   const peer=spawn(process.execPath,argv,{
     cwd:path.resolve(new URL('..',import.meta.url).pathname),
-    env:{PATH:path.dirname(process.execPath)+':/usr/bin:/bin',HOME:adapter.home,DALAN_CONSUMER:'owner-digest',DALAN_LEGACY_PROFILE:'1',LANG:'C.UTF-8'},
+    env:{PATH:path.dirname(process.execPath)+':/usr/bin:/bin',HOME:adapter.home,DALAN_TOOLS:'full',DALAN_CONSUMER:'owner-digest',DALAN_LEGACY_PROFILE:'1',LANG:'C.UTF-8'},
     stdio:['pipe','pipe','ignore'],
   });
   const peerClosed=once(peer,'close');
@@ -156,7 +156,7 @@ try {
     assert.deepEqual(status.waiting_on_answers.map(q=>q.question_id),['STDIO']);
     const summary=spawnSync(process.execPath,['bin/dalan.mjs','get',stdioId],{
       cwd:path.resolve(new URL('..',import.meta.url).pathname),
-      env:{PATH:path.dirname(process.execPath)+':/usr/bin:/bin',HOME:adapter.home,DALAN_CONSUMER:'owner-digest',DALAN_LEGACY_PROFILE:'1',LANG:'C.UTF-8'},
+      env:{PATH:path.dirname(process.execPath)+':/usr/bin:/bin',HOME:adapter.home,DALAN_TOOLS:'full',DALAN_CONSUMER:'owner-digest',DALAN_LEGACY_PROFILE:'1',LANG:'C.UTF-8'},
       encoding:'utf8',timeout:30000,
     });
     assert.equal(summary.status,0,summary.stderr);

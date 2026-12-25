@@ -238,7 +238,7 @@ test('scoped artifact requires the live granting connection even for the same su
   assert.doesNotMatch(JSON.stringify(refused),/data_base64/);
   const after=await complete();
   assert.equal(after.body.result?.isError,true,JSON.stringify(after));
-  assert.match(after.body.result.content[0].text,/granting connection is not live or does not match|tool_unavailable/);
+  assert.match(after.body.result.content[0].text,/granting connection is not live or does not match|tool_unavailable|"error":"connection_not_live"/);
   assert.doesNotMatch(JSON.stringify(after),/data_base64/);
 });
 
@@ -732,9 +732,12 @@ for(const native of [false,true]) {
     assert.equal(f.claimRow(id).last_seen_note_seq,0,'the note is unseen');
     return {f,a,id,claim};
   }
-  const assertReadOnly=(reply,before,after,label)=>{
-    assert.equal(reply.body.result?.isError,false,label+': get still reads: '+JSON.stringify(reply));
-    assert.match(reply.body.result.content[0].text,new RegExp('"request_id":"'+before.tables.assignments[0].request_id+'"'),label);
+  // A request that was under way when its sign-in ended is told so, and gets nothing of the job.
+  const assertRefusedUnchanged=(reply,before,after,label)=>{
+    assert.equal(reply.body.result?.isError,true,label+': get is refused: '+JSON.stringify(reply));
+    assert.equal(JSON.parse(reply.body.result.content[0].text).error,'connection_not_live',label);
+    for(const own of [before.tables.assignments[0].request_id,'owner note after the claim'])
+      assert.equal(JSON.stringify(reply.body).includes(own),false,label+': the refusal holds '+own);
     assert.deepEqual(after,before,label+': get changed state');
     assert.equal(after.tables.claims[0].last_seen_note_seq,0,label+': cursor moved');
   };
@@ -766,11 +769,11 @@ for(const native of [false,true]) {
     for(const table of Object.keys(before.tables).filter(x=>!['claims','note_deliveries','note_ack_carriers'].includes(x)))assert.deepEqual(after.tables[table],before.tables[table],table);
     assert.deepEqual(after.files,before.files);
   });
-  for(const change of ['revoke','replace']) test('held get after '+change+' reads but leaves the note cursor and all state unchanged ('+mode+')',{timeout:60000},async t=>{
+  for(const change of ['revoke','replace']) test('held get after '+change+' is refused and leaves the note cursor and all state unchanged ('+mode+')',{timeout:60000},async t=>{
     const {f,a,id}=await cursorFixture(t,change),complete=await f.heldRpc(a,'get',{request_id:id}),before=f.snapshot(id);
     if(change==='revoke')f.auth.revokeGrant(a.grantId,'fixture');else f.connect('cursor-b','dot',true);
     const reply=await complete();
-    assertReadOnly(reply,before,f.snapshot(id),'held get');
+    assertRefusedUnchanged(reply,before,f.snapshot(id),'held get');
   });
   test('a different live connection (the replacement) get reads but does not move the old holder\'s cursor ('+mode+')',{timeout:60000},async t=>{
     const {f,id}=await cursorFixture(t,'other'),b=f.connect('cursor-b','dot',true),before=f.snapshot(id);

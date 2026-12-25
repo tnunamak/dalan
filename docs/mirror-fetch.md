@@ -2,14 +2,34 @@
 
 Dalan keeps a local Git mirror, a reusable repository cache, so jobs can fetch pinned commits and create working copies without downloading every object again. Those working copies may still read objects from the mirror. Keep the mirror complete and do not prune objects while any working copy depends on them.
 
+## First download
+
+The first job of a worker for a repository downloads the repository. Dalan stops that download after two minutes and throws it away, so for a large repository or a slow connection the next try starts from nothing and most likely fails too. Later jobs fetch only what is new.
+
+Until Dalan can continue such a download, do it once yourself. Git has no time limit there:
+
+1. Send the job once. The refused job leaves an empty copy that you can fill.
+2. Find the folder that Dalan works in. For an installed service, `dalan paths --workspace-root` prints it. For a trial, it is the folder `workspace` in the `Home` that `dalan try` printed.
+3. Fill the copy. Put that folder in the place of `FOLDER`, and your names in the place of `WORKER`, `OWNER` and `NAME`:
+
+```sh
+git --git-dir="FOLDER/mirrors/workers/WORKER/OWNER/NAME.git" fetch https://github.com/OWNER/NAME.git '+refs/heads/*:refs/heads/*'
+```
+
+4. Send the job again.
+
+Each worker has its own copy, so do this for each worker that gets jobs for the repository. For a private repository, Git asks for your sign-in here; `gh auth setup-git` lets it use the one of the GitHub CLI. Dalan itself needs that sign-in too.
+
+## How a fetch works
+
 `prepareGithubRepo` runs fetches through `src/mirror-fetch.mjs`. The synchronous
 API stays in place; a Node child supervises a detached Git process group.
 Python 3.8+ must be on the bridge service PATH as `python3`; install Python 3
 and update that service's PATH if the prerequisite diagnostic appears. The
 supervisor checks `python3` before launching the guardian, independently of host-check execution. This prerequisite applies whenever mirror fetching runs, before creating a mutex, receipt, or disposable attempt.
 No compiler is required. Both platforms use `flock` and a fetch-specific Python group anchor. Linux additionally uses `PR_SET_CHILD_SUBREAPER`; macOS uses
-`kqueue NOTE_EXIT`. A normal fetch has a fixed 15-minute deadline. A corruption error permits one
-`--refetch` with the same deadline (at most two network attempts). The deadline replaces the earlier 120-second normal and 300-second repair limits and needs no operator setting. It does not promise that every repository can transfer in 15 minutes.
+`kqueue NOTE_EXIT`. A job has 120 seconds for its fetch. That time also covers the one
+`--refetch` that a corruption error permits, and the second fetch that repairs an incomplete mirror. There is no setting for it. A caller inside Dalan that names no limit gets 15 minutes; none does today: a continuing job that copies its source from another worker's mirror has 60 seconds.
 The remaining deadline also gates publication: it is checked between object operations and caps
 the Git commands that list staged refs and publish their transaction. Expiry before the ref
 transaction can leave reusable complete objects but no newly published refs. Expiry while Git

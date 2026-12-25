@@ -558,7 +558,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const before8 = rows('%').length;
   assert.equal(operator('pause', '--reason', 'e2e').status, 0);
   const paused = await h.prompt(sh, '[dot-decision:dec_paused_1]\nwhile paused');
-  assert.equal(paused.error.code, -32000); assert.match(paused.error.message, /worker refused: worker paused: e2e/);
+  assert.equal(paused.error.code, -32000); assert.match(paused.error.message, /worker refused: worker paused until \d{4}-\d\d-\d\dT[\d:.]+Z: e2e/);
   assert.equal(operator('resume').status, 0);
   assert.equal(rows('%').length, before8, 'a refusal submits nothing');
   const filler = adapter(); await filler.init();

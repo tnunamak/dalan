@@ -8,6 +8,9 @@
           "dalan",
           "mcp"
         ],
+        "environment": {
+          "DALAN_TOOLS": "full"
+        },
         "enabled": true,
         "codemode": false,
         "timeout": 305000

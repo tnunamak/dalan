@@ -7,7 +7,8 @@
 // no-T3-execution controls and the per-file ceiling still apply to it, so any new reference fails the gate.
 // qualification/caller-route.mjs budget (2): the recorded entry-route name t3_child that the bridge stamps at admission, and its table row.
 // Requester advice recognizes the legacy delivery label within owner receipts. Its allowance covers that label and its fixtures, with no connector import.
-// same-job-attempts.test.mjs budget: it drives the real T3 sender, so that a notice about a stopped job is not dropped there.
+// same-job-attempts.test.mjs budget: it drives the real T3 sender, so that a notice about a stopped job is not dropped there,
+// and the message that sender writes, so that a worker's text which was cut says so there too.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';

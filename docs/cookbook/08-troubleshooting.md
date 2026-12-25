@@ -22,7 +22,7 @@ dalan worker list WORKER    # does the worker have the repositories the job need
 dalan breaks --json         # is a usage break holding re-wakes?
 ```
 
-A paused bridge holds dispatch until `dalan resume`. If the job must move now, cancel it and resubmit: `dalan cancel REQUEST_ID --reason "stuck"`.
+A paused bridge holds dispatch until the pause ends, which `dalan status` shows, or until `dalan resume`. If the job must move now, cancel it and resubmit: `dalan cancel REQUEST_ID --reason "stuck"`.
 
 ## A refused job
 
@@ -35,7 +35,7 @@ dalan rejections --json                 # refused submits by reason class, defau
 dalan forecast --worker WORKER --file job.json --json   # admission verdict without queueing
 ```
 
-With MCP, `dalan_submit` returns the verdict as an error result with its reasons, and `dalan_forecast` previews the same checks. The full refusal table is in [docs/usage.md](../usage.md#refused-submits).
+With MCP, `dalan_submit` returns the verdict as an error result with its reasons, and `dalan_forecast` previews the same checks. The full refusal table is in [docs/usage.md](../usage.md#refused-submits). `dalan_forecast` is not in [the short list](../local-agent-mcp.md#the-short-list): there the agent reaches it through `dalan_more`, or you set `DALAN_TOOLS=full` in the environment of `dalan mcp`.
 
 ## A worker that stops
 

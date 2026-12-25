@@ -12,7 +12,7 @@ Windsurf's Cascade agent can hand a whole job to your Dalan worker and read the 
 | Native MCP Tasks (`dalan_delegate`) | no | the `windsurf` profile does not offer `dalan_delegate`; delegate with `dalan_submit` and follow with `dalan_wait` instead |
 | Push / completion notifications | no | no wake when a job finishes; call `dalan_wait`, which returns on finish, a question, a blocker, cancellation or timeout |
 | Elicitation (client-hosted questions) | no | worker questions arrive through `dalan_wait`; read them with `dalan_questions` and answer with `dalan_answer` |
-| Tool-count ceiling | 100 tools in total, shared across all configured servers | Dalan advertises 19 tools in this profile, which fits. If your total across servers exceeds 100, Cascade may not load every tool: disable servers or tools you do not use |
+| Tool-count ceiling | 100 tools in total, shared across all configured servers | Dalan shows 11 tools in this profile, or 27 with `DALAN_TOOLS=full`; both fit. If your total across servers exceeds 100, Cascade may not load every tool: disable servers or tools you do not use |
 
 Every Windsurf tool call prompts for approval unless you allow the tool. Review each prompt; the submit and answer tools change state, the rest read.
 
@@ -50,7 +50,7 @@ Closing Windsurf does not cancel the job: the bridge owns it, and its result sta
 
 - **No background completion.** Cascade is not woken when a job finishes; it learns the result only from a `dalan_wait` call or a later `dalan_result`. Keep the wait inside one conversation turn.
 - **No native task handles.** There is no `tasks/get` recovery after a disconnect. Keep the `request_id`; a new session in the same bridge home recovers the job with `dalan_result`, or `dalan_jobs` finds it again.
-- **Tool ceiling.** The 100-tool limit covers every configured server together. Dalan's 19 tools use a fifth of it; a test keeps the count under the limit recorded in the client table.
+- **Tool ceiling.** The 100-tool limit covers every configured server together. Dalan's 11 tools use a ninth of it; a test keeps the count under the limit recorded in the client table.
 - **Server will not start.** Run `dalan status --json` in a terminal with the same home Windsurf uses. A wrong `DALAN_HOME` is the usual cause; for a service install, set nothing.
 
 ## Source note

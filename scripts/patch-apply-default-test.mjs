@@ -1101,9 +1101,9 @@ test('an open apply keeps its recovery steps when the base is missing or the job
   const AsyncFunction = (async () => {}).constructor;
   const cli = new AsyncFunction('command', 'args', 'fakes', `const {
     fs, os, path, process, request, receipt, positionalRequestId, option, refuseUnknownOptions, indexArtifacts, download,
-    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, warnLater, createHash, assertPatchToApply,
+    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, warnLater, createHash, assertPatchToApply, quotePath,
   } = fakes;
-  const json = true;
+  const json = true, cli = 'dalan';
   let result, plainOutput = false;
   switch (command) {
     ${source.slice(apply, end)}
@@ -1113,7 +1113,7 @@ test('an open apply keeps its recovery steps when the base is missing or the job
   fs.mkdirSync(checkout);
   const id = 'recovery_fixture_1', missingBase = 'f'.repeat(40);
   const run = (patchHere, { revised = false, sha256, applyFails = false } = {}) => cli('apply', [id, '--dir', checkout], {
-    fs, os, path, createHash, assertPatchToApply, process: { cwd: () => checkout, stdout: { isTTY: false } },
+    fs, os, path, createHash, assertPatchToApply, quotePath: value => value, process: { cwd: () => checkout, stdout: { isTTY: false } },
     receipt: () => ({}), positionalRequestId: value => value === id, option: () => checkout,
     refuseUnknownOptions: () => id, indexArtifacts: () => {},
     download: (artifactId, file) => { fs.writeFileSync(file, 'patch'); },

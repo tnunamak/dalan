@@ -28,6 +28,18 @@ const job = path.join(tmp, 'first-job.json');
 fs.writeFileSync(job, JSON.stringify({ schema_version: 1, request_id: 'req_errors_test_0001', brief: 'Report the exact phrase: hi.', inputs: [], expected_output: 'hi', execution_scope: 'read-only' }));
 const quote = value => `'${value}'`;
 
+test('a failed service command with --json prints one JSON error',()=>{
+  const run=dalan(['service','status','--json','--no-such-option']);
+  assert.equal(run.status,1);
+  assert.equal(run.stdout,'');
+  const lines=run.stderr.trim().split('\n');
+  assert.equal(lines.length,1,run.stderr);
+  const error=JSON.parse(lines[0]);
+  assert.equal(error.kind,'local');
+  assert.match(error.error,/no-such-option/);
+  assert.match(dalan(['service','status','--no-such-option']).stderr,/^dalan: service: /,'without --json it stays a sentence');
+});
+
 test('a blank operator key is reported before trying the bridge',()=>{
   // The CLI resolves the key through defaultPath, so the test writes where it reads, and removes the folder it made.
   const file=defaultPath(trial,'.config/dot-bridge/operator.key'), dir=path.dirname(file);
@@ -40,6 +52,46 @@ test('a blank operator key is reported before trying the bridge',()=>{
     assert.ok(run.stderr.includes(file),run.stderr);
     assert.doesNotMatch(run.stderr,/cannot reach the bridge/);
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('a command that needs an installation says that there is none and how to install, and writes nothing', () => {
+  const empty=fs.mkdtempSync(path.join(tmp,'not-installed-')), config=path.join(empty,'.config/dalan');
+  const commands=[['connect','start','--worker','muse'],['connect','pending'],['connect','approve','CODE','--worker','muse'],['worker','allow','muse','you/shop']];
+  // What an install that stopped early leaves behind is not an installation.
+  fs.mkdirSync(path.join(config,'route-installs'),{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(config,'route-installs/x.json.lock.sqlite'),'');
+  const before=fs.readdirSync(empty,{recursive:true}).sort();
+  for(const args of commands) {
+    const run=dalan(args,{DALAN_HOME:empty});
+    assert.equal(run.status,1,run.stderr);
+    assert.ok(run.stderr.startsWith(`dalan: Dalan is not installed here: there is no bridge in ${empty}\ndalan: fix: install it: `),run.stderr);
+    assert.match(run.stderr,/ service install --worker NAME\n/);
+    assert.doesNotMatch(run.stderr,/ENOENT|operator\.key|repos-only/);
+    const json=JSON.parse(dalan([...args,'--json'],{DALAN_HOME:empty}).stderr);
+    assert.equal(json.kind,'local');
+    assert.match(json.error,/^Dalan is not installed here/);
+  }
+  assert.deepEqual(fs.readdirSync(empty,{recursive:true}).sort(),before);
+  // An installation with a lost or unsafe key file, or with no list of workers, is another problem and keeps its own message.
+  fs.writeFileSync(path.join(config,'env'),'BRIDGE_PATH_SECRET=fixture\n',{mode:0o600});
+  assert.match(dalan(['connect','pending'],{DALAN_HOME:empty}).stderr,/ENOENT.*operator\.key/);
+  assert.match(dalan(['worker','allow','muse','you/shop'],{DALAN_HOME:empty}).stderr,/no seeded repos-only policy/);
+  fs.writeFileSync(path.join(config,'operator.key'),'fixture\n',{mode:0o644});fs.chmodSync(path.join(config,'operator.key'),0o644);
+  assert.match(dalan(['connect','pending'],{DALAN_HOME:empty}).stderr,/operator key must be mode 0600/);
+});
+
+test('a full disk is said in plain words, with the raw text beside it', () => {
+  const home=fs.mkdtempSync(path.join(tmp,'disk-full-')), preload=path.join(home,'full.mjs');
+  // Every file made below this home fails as it does on a full disk.
+  fs.writeFileSync(preload,`import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+for (const name of ['openSync','writeFileSync','mkdirSync']) { const real=fs[name]; fs[name]=(file,...rest)=>{ if(name!=='openSync'||/[wa]/.test(String(rest[0]))) if(String(file).startsWith(${JSON.stringify(path.join(home,'new'))})) throw Object.assign(new Error('ENOSPC: no space left on device, write'),{code:'ENOSPC'}); return real(file,...rest); }; }
+syncBuiltinESMExports();`);
+  const env={DALAN_HOME:path.join(home,'new'),NODE_OPTIONS:`--import=${preload}`};
+  const init=['init','--public-url','https://dalan.example','--worker','local'];
+  const run=dalan(init,env);
+  assert.equal(run.status,1,run.stderr);
+  assert.match(run.stderr,/dalan: the disk is full, so Dalan could not finish\. Free some space on it, then run the command again\. \(ENOSPC: no space left on device, write\)/);
+  assert.equal(JSON.parse(dalan([...init,'--json'],env).stderr).kind,'local');
 });
 
 test('a stopped trial bridge is reported as not running, with the command that starts it', () => {
@@ -76,6 +128,30 @@ test('a home that is not a trial home names DALAN_HOME and the setup guide inste
   assert.equal(run.status, 1);
   assert.match(run.stderr, /^dalan: cannot reach the bridge: no bridge is running for DALAN_HOME=/m);
   assert.match(run.stderr, /docs\/manual-setup\.md#owner-and-requester-setup/);
+});
+
+test('a recorded installed home gets service status advice, not manual setup advice', () => {
+  const installed = path.join(tmp, 'recorded');
+  const config = path.join(tmp, 'recorded-config');
+  fs.mkdirSync(path.join(installed, '.config'), { recursive: true });
+  fs.mkdirSync(path.join(config, 'dalan'), { recursive: true });
+  fs.writeFileSync(path.join(config, 'dalan', 'home'), installed + '\n');
+  for (const extra of [{ XDG_CONFIG_HOME: config }, { XDG_CONFIG_HOME: config, DALAN_HOME: installed }]) {
+    const run = dalan(['status'], extra);
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /the installed Dalan is not running/);
+    assert.match(run.stderr, /dalan service status/);
+    assert.doesNotMatch(run.stderr, /docs\/manual-setup/);
+  }
+});
+
+test('wait rejects extra IDs and drained with an ID before looking up a job', () => {
+  const more = dalan(['wait', 'req_first_0001', 'req_second_0002']);
+  assert.equal(more.status, 1);
+  assert.match(more.stderr, /wait accepts one request ID at a time/);
+  const drained = dalan(['wait', '--drained', 'req_first_0001']);
+  assert.equal(drained.status, 1);
+  assert.match(drained.stderr, /wait --drained takes no request ID/);
 });
 
 test('an unknown request ID names the ID and the command that lists your jobs', () => {

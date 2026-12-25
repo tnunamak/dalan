@@ -140,7 +140,7 @@ test('W2a-62: an unknown outcome stays unknown after expiry; only the expiry is 
 test('W2a-62: the bridge maintenance tick calls the sweep', async () => {
   const {readFileSync}=await import('node:fs');
   const server=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
-  const maintain=server.slice(server.indexOf('function maintain()'),server.indexOf('function maintain()')+700);
+  const start=server.indexOf('function maintain()'), maintain=server.slice(start,server.indexOf('\n}\n',start));
   assert.match(maintain,/store\.sweepW2Effects\(\)/);
 });
 

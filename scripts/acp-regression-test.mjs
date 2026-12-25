@@ -23,6 +23,7 @@ import * as bridge from '../src/acp-bridge.mjs';
 const { prepareAssignment, repoInputs, promptText, parsePrompt, withoutNote, sizeRefusal, NO_REPO_NOTE, UNTRACKED_NOTE, Refusal, adminRequest, ownerToken, readOrCreateSecret } = bridge;
 const fixtureRequest = label => 'acp-' + bridge.sha256(label).slice(0, 24);
 import { submissionLimits } from '../src/submission-policy.mjs';
+import { terminalSafe } from '../src/terminal-safe.mjs';
 
 const root = fs.mkdtempSync(join(tmpdir(), 'acp-fixture-')), originalHome = process.env.HOME;
 process.env.HOME = join(root, 'home'); fs.mkdirSync(process.env.HOME);
@@ -248,8 +249,11 @@ try {
     const replayAt = source.indexOf('function completedReplay'), replayEnd = source.indexOf('\nasync function cancelYieldedSession', replayAt);
     // The prompt handler calls the module's own completedReplay when it exists; run the real one beside the extracted handlers.
     const replaySource = replayAt >= 0 && replayEnd > replayAt ? ';\n' + source.slice(replayAt, replayEnd) : '';
-    runInNewContext('agent' + source.slice(start,end) + replaySource, {
-      agent, acp, AbortController, WORKER:'dot', Refusal: class Refusal extends Error {}, refuse:(message,data)=>Object.assign(new Error(message),data), transient:()=>false, cancellationLocator:()=>({read:()=>null}), parsePrompt, CONTINUE_PROMPT: continuation, isContinuation:text=>text.trim().replace(/\s+/g,' ')===continuation, sessionFile:()=>{}, readJsonPrivate:()=>null, cancellationFile:()=>{}, withdrawSavedCancellation:async()=>null,
+    // The module's own words for the chat, not a stand-in.
+    const chatSafeSource = /^const chatSafe = .*?\)\);/m.exec(source)?.[0];
+    assert.ok(chatSafeSource, 'the adapter defines chatSafe');
+    runInNewContext(chatSafeSource + '\nagent' + source.slice(start,end) + replaySource, {
+      agent, acp, terminalSafe, AbortController, WORKER:'dot', Refusal: class Refusal extends Error {}, refuse:(message,data)=>Object.assign(new Error(message),data), transient:()=>false, cancellationLocator:()=>({read:()=>null}), parsePrompt, CONTINUE_PROMPT: continuation, isContinuation:text=>text.trim().replace(/\s+/g,' ')===continuation, sessionFile:()=>{}, readJsonPrivate:()=>null, cancellationFile:()=>{}, withdrawSavedCancellation:async()=>null,
       touchSession:()=>state, configOptions:()=>[], lockSession:async()=>({release(){}}),
       currentTurn:(s,ctl)=>s.ctl===ctl, readSession:()=>({completed:[finished]}),
       promptText:value=>value, saveSession:()=>{saves++;},
@@ -502,9 +506,10 @@ try {
       await rpc('call_tool_write', { tool: refusal.name, schema_hash: refusal.schema_hash, idempotency_key: 'fixture-refusal', arguments: { request_id: rid, claim_id, result } });
       assert.equal((await turn).result?.stopReason, 'end_turn');
       const got=adapter.text('agent_message_chunk');
-      const exact=`[worker outcome: refused_by_provider]\n${result}`;
+      // Verbatim but for the line ends, which are the chat's.
+      const exact=`[worker outcome: refused_by_provider]\n${result.replaceAll('\r\n','\n')}`;
       assert.equal(got.slice(0,exact.length),exact);
-      assert.match(got.slice(exact.length),/^\n\nThe execution provider refused the work\. Next: [\s\S]+policy refusal does not change/);
+      assert.match(got.slice(exact.length),/^\n\nThe service that runs the worker refused the work\. Next: [\s\S]+Do not send the same work to another worker to get around it\./);
     } finally { adapter.kill('SIGKILL'); }
   });
   for (const [mode, expected] of [['http', 'status unavailable (HTTP 503)'], ['connection', 'bridge unreachable']]) {

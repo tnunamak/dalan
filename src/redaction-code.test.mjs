@@ -175,6 +175,16 @@ test('words such as "end-to-end" do not hide the lines around them', () => {
   assert.deepEqual(redactOutput({ lines }), { lines });
 });
 
+test('a key after "front-end", "back-end" or "end-to-end" is hidden, a commit ID or a path is not', () => {
+  const hex = '0f1e2d3c4b5a6978', digits = '9081726354';
+  for (const value of [hex.repeat(4), `0x${hex.repeat(4)}`, hex.repeat(2), hex.repeat(3), secret, `q7${'mzx4kd'.repeat(3)}`, digits.repeat(4), 'qwmzxkd'.repeat(5)]) {
+    for (const text of [`back-end key: ${value}`, `The front-end signing key ${value} is new.`, `end-to-end private key\n${value}`, `the back-end uses ${value} as its key`]) {
+      for (const out of [maskText(text), JSON.stringify(redactOutput({ text }))]) assert.equal(out.includes(value), false, text);
+    }
+  }
+  for (const text of [`back-end key at ${hex.repeat(2)}${hex.slice(0, 8)}`, 'The front-end key handler is in src/ui/key2handler.mjs.', 'front-end private API v2beta1 is documented.']) assert.equal(maskText(text), text);
+});
+
 test('a key block stays hidden, also a damaged one next to such words', () => {
   const pem = generateKeyPairSync('rsa', { modulusLength: 1024 }).privateKey.export({ type: 'pkcs1', format: 'pem' }).trim();
   const rows = pem.split('\n'), body = rows[2].slice(0, 48);
@@ -185,5 +195,118 @@ test('a key block stays hidden, also a damaged one next to such words', () => {
     { a: rows.slice(0, 4).join('\n'), b: rows.slice(4).join('\n') }, rows, JSON.stringify({ key: pem })]) {
     assert.ok(!JSON.stringify(redactOutput({ value })).includes(body), JSON.stringify(value).slice(0, 80));
     if (typeof value === 'string') assert.ok(!maskText(value).includes(body), value.slice(0, 60));
+  }
+});
+
+test('a value after a flag or in a command is hidden', () => {
+  for (const value of [...values, 'swordfish', 'p$W0rdLong', '+hunter' + '2abc']) {
+    const quoted = value.replaceAll('\'', '');
+    for (const line of [`mytool --password '${quoted}'`, `mytool --api-key='${quoted}' --verbose`, `mytool --client-secret "${quoted}"`, `sshpass -p '${quoted}' ssh host`,
+      `curl -s -u 'user:${quoted}' https://h.example`, `curl https://h.example \\\n  --user 'user:${quoted}'`, `mysql -u root -p'${quoted}' db`, `spawn("mytool", ["--password", "${quoted}"])`,
+      `java -Ddb.password="${quoted}" -jar a.jar`, `ENV password ${value}`, `docker login -u me -p '${quoted}'`, `redis-cli -h host -a '${quoted}' ping`, `machine h.example login me password ${value}`])
+      for (const out of [maskText(line), redactOutput({ note: `Run:\n${line}` }).note, JSON.stringify(redactLogEntry({ note: line })), maskText(JSON.stringify({ brief: `Run:\n${line}\nthen stop` }))])
+        assert.ok(!out.includes(quoted) && !out.includes(JSON.stringify(quoted).slice(1, -1)), `${line} -> ${out}`);
+    for (const out of [redactOutput(['mytool', '--password', value, 'run']), redactLogEntry({ args: ['--token', value] })]) assert.ok(!JSON.stringify(out).includes(JSON.stringify(value).slice(1, -1)));
+  }
+  for (const line of [`mytool --password ${secret}`, `mytool --api-key=${secret} -v`, `sshpass -p${secret} ssh h`, `mysql -p${secret} db`, `curl -u me:${secret} https://h`, `docker run -e API_KEY=${secret} image`, `docker run -eAPI_KEY=${secret} image`])
+    assert.ok(!maskText(line).includes(secret), line);
+  assert.equal(maskText(`mytool --password ${secret} --verbose`), 'mytool --password [redacted secret] --verbose');
+});
+
+test('an ordinary flag stays readable', () => {
+  for (const line of ['--token-limit 4000', '--password-file /run/secrets/db', '--no-session', '--secret-name production', '-p 8080:80', 'mkdir -p dir', '--max-tokens 4096', '--token "$API_TOKEN"', '--token=${token}',
+    '--token <token>', '--password PASSWORD', '--api-key YOUR_API_KEY', '--session review-1', '--rotate-token staging', '--password "$(cat file)"', '--credentials ./creds.json', '--private-key @key.pem', '--password --verbose',
+    'use --password when the file is missing', 'the --token flag is required.', '"--token=" + token + "&x"', '--password  The password of the account', 'curl -u "$USER:$PASSWORD" https://h', 'curl -u user:password https://h',
+    'docker run --name mysql -p 3306:3306 mysql', 'mysql -u root -p db', "program.option('--token <value>', 'The token')", "args.push('--token', '--verbose')", 'gh auth login --with-token < file', 'docker build --secret id=npm,src=file .'])
+    for (const text of [line, `mytool ${line}`]) assert.equal(maskText(text), text);
+  const args = ['mytool', '--token-limit', '4000', '--password-file', 'secrets/db', '--session', 'review-1'];
+  assert.deepEqual(redactOutput(args), args);
+});
+
+test('a quoted value one step after a credential name in code is hidden', () => {
+  const word = 'hunter' + '2abcZx9';
+  for (const key of ['password', 'API_KEY', 'clientSecret', 'access_token']) for (const line of [
+    `const ${key} = process.env.X ?? "${word}";`, `const ${key} = process.env.X || '${word}';`, `const ${key} = prod ? "${word}" : "";`, `const ${key} = prod ? "" : "${word}";`, `if (${key} === "${word}") return;`,
+    `if (body.${key} != '${word}') {`, `store.set("${key}", "${word}");`, `define('${key}', '${word}');`, `config["${key}"] = "${word}";`, `${key} := "${word}"`, `${key} => '${word}'`, `'${key}' => '${word}',`,
+    `const ${key} string = "${word}"`, `public string ${key} { get; } = "${word}";`, `const ${key}: &'static str = "${word}";`, `${key} = os.environ.get("X", "${word}")`, `${key} = os.getenv('X', '${word}')`,
+    `${key}: |\n  ${word}\nnext: 1`, `  ${key}: >-\n    ${word}`, `- name: ${key}\n  value: ${word}`, `<${key}>${word}</${key}>`, `<add key="${key}" value="${word}" />`, `CREATE USER a WITH PASSWORD '${word}';`,
+    `CREATE USER a IDENTIFIED BY '${word}';`, `const ${key} = ["${word}"];`, `//registry.example/:_authToken=${word}`,
+  ]) for (const out of [maskText(line), redactOutput({ note: `See:\n${line}\nend` }).note, maskText(JSON.stringify({ brief: `Fix:\n${line}\nend` }))]) assert.ok(!out.includes(word), `${line} -> ${out}`);
+  for (const line of [`password: ${word}`, `password=${word}`, `  token: '${word}'`]) assert.ok(!maskText(JSON.stringify({ brief: `Fix:\n${line}\nend` })).includes(word), line);
+  for (const line of ['if (typeof credential === "object") return;', 'if (token === "function") return;', 'console.log(`${ok ? "PASS" : "FAIL"} ${name}`);', "const secret = createHash('sha256');", 'const fields = ["password", "token", "session"];',
+    "'password' => 'required',", 'const token = read("access_token");', 'const session = cookies.get("sid") ?? "none";', 'const header = isToken ? "a" : "b";', 'const line = `run-${token}`;', "headers['Authorization'] = 'Bearer ' + value",
+    'secrets: |\n  ${{ secrets.ALL }}', '<password>${password}</password>', '- name: API_KEY\n  value: $API_KEY', 'Identified by `client_id`.', 'credentials === "omit"'])
+    assert.equal(maskText(line), line);
+});
+
+test('a value in brackets after a header name is hidden', () => {
+  const value = 'abcd' + 'EFGH01234567';
+  for (const line of [`X-Auth-Token: [Bearer ${value}]`, `x-api-key: [Token ${value}]`]) assert.ok(!maskText(line).includes(value), maskText(line));
+});
+
+test('a key that is split over two fields in its rows stays hidden', () => {
+  const rows = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'sec1', format: 'pem' }).trim().split('\n');
+  for (const last of [rows.length, rows.length - 1]) for (const cut of [2, 3]) {
+    const value = { a: rows.slice(0, cut).join('\n'), b: rows.slice(cut, last).join('\n') };
+    for (const out of [redactOutput(value), redactLogEntry(value), redactOutput(Object.values(value))]) for (const row of rows.slice(1, -1).filter(row => row.length > 16)) assert.ok(!JSON.stringify(out).includes(row), `${cut} ${last}`);
+  }
+  assert.equal(redactOutput({ a: rows.slice(0, 2).join('\n'), b: 'Read the file and report.' }).b, 'Read the file and report.');
+});
+
+// Processor time, not time on the clock, and one length against the double: about twice for a good rule, four times for one that
+// reads the text again from every place in it. A busy machine changes neither.
+test('a text of double length takes about double the time, for every rule', () => {
+  const fill = (unit, length) => unit.repeat(Math.ceil(length / unit.length)).slice(0, length);
+  const begin = `-----BEGIN ${'PRIVATE KEY'}-----`, row = 'QUJDREVGR0hJSktMTU5PUA';
+  const texts = {
+    'marks after a flag value': n => `tool --token a${fill(',', n)}x`,
+    'a long name': n => `token${fill('a', n)}. := "x1y2z3w4"`,
+    'an open variable': n => `token := "\${${fill('-', n)}"`,
+    'a long name before a block': n => `token${fill('a', n)}_token: |${fill('\n  x', n)}`,
+    'spaces around a type': n => fill(`token:${' '.repeat(9)}a${' '.repeat(20)}=${' '.repeat(40)}${'?'.repeat(80)}`, n),
+    'an open flag value': n => `--token "${fill('.', n)}`,
+    'marks in a quoted value': n => `token := "${fill('.', n)}x"`,
+    'a long value': n => `password := "${fill('a1.', n)}"`,
+    'lines of a block': n => `password: |${fill('\n  x', n)}`,
+    'words after a phrase': n => `back-end key ${fill('a/', n)}!`,
+  };
+  // One place for each rule in the table, over and over.
+  for (const unit of ['--token ', '--token=(', '"--token", "', 'sshpass -p ', 'machine a login b password ', 'mysql ', 'mysql -p', 'docker login -p ', 'mongosh ', 'redis-cli -a ', 'curl ', 'curl -u ', '\nENV token ', 'token := "', 'token["', 'token string = ',
+    'token { get; } = ', 'token => "', 'token === "', 'a.token = "', '_token=', 'a.token=', '.set("token", "', '"token", ', 'token = a ?? ', 'token = a ? b ', 'token = a ? "b" : ', 'token = "a" + ', 'token = env("a", ', 'token = a(', 'token=[redacted secret]"a", ',
+    'token=[redacted secret]  ', '\\ntoken: ', 'name: token\n value: ', 'WITH PASSWORD ', 'IDENTIFIED WITH a ', '<token>', '<token ', 'password: |\n x\n', 'front-end key ', 'token: [Bearer abcdefg ', 'token:\\"']) texts[unit] = n => fill(unit, n);
+  const fields = {
+    'spaces in a key row': n => ({ a: `${begin}\n${fill(' ', n)}x`, b: row }),
+    'spaces in a key comment': n => ({ a: `${begin}\nComment:${fill(' ', n)}\rx`, b: row }),
+    'dashes after BEGIN': n => ({ a: `-BEGIN ${fill('-', n)}x`, b: row }),
+    'dashes after END': n => ({ a: `${begin}\n${row}`, b: `-END ${fill('-', n)}x` }),
+    'a cut key and many fields': n => [`${begin}\n${fill(`${row}\n`, n).trim()}`, ...Array(n / 20).fill(row)],
+    'a long BEGIN line and many fields': n => [`-----BEGIN ${fill('A ', n)}PRIVATE KEY-----`, ...Array(n / 50).fill(row)],
+    'a list of flags': n => Array(n / 10).fill('--token'),
+  };
+  const time = run => { const from = process.threadCpuUsage(); run(); const { user, system } = process.threadCpuUsage(from); return (user + system) / 1000; };
+  const slow = [];
+  for (const [mask, shapes] of [[maskText, texts], [redactOutput, fields]]) for (const [name, make] of Object.entries(shapes)) {
+    const one = make(15000), two = make(30000);
+    let single = Infinity, double = Infinity;
+    // The best of a few tries: a pause for clearing memory falls into one of them.
+    for (let tries = 0; tries < 6 && !(double < single * 3 + 5); tries += 1) {
+      if (tries > 1 && double > 400) break;
+      single = Math.min(single, time(() => mask(one)));
+      double = Math.min(double, time(() => mask(two)));
+    }
+    if (!(double < single * 3 + 5)) slow.push(`${name}: ${Math.round(single)} ms, double length ${Math.round(double)} ms`);
+  }
+  assert.deepEqual(slow, []);
+});
+
+test('a list or record may hold anything beside its texts: nothing stops the filter, and the flag rule still works', () => {
+  const secret = ['hunter2', 'Zq9x'].join('');
+  const others = [() => null, () => undefined, () => 7, () => true, () => [], () => ({}), () => Object.create(null), () => ({ note: 'plain words' }), () => ['plain words']];
+  for (const other of others) {
+    for (const list of [[other(), other()], [other(), 'plain words'], ['plain words', other()], ['--password', other()]]) {
+      assert.doesNotThrow(() => redactOutput(list));
+      assert.doesNotThrow(() => redactOutput({ a: list[0], b: list[1], c: list }));
+    }
+    assert.ok(!JSON.stringify(redactOutput([other(), '--password', secret, other()])).includes(secret));
   }
 });

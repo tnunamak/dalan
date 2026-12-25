@@ -57,7 +57,7 @@ test('poll and exit leaves all eligible jobs lapsed, while one early start leave
   assert.equal(h2.view().start.lapsed,0);
   assert.equal(h2.row('job0').claim_id,started);
 });
-test('claiming every lane without work opens start deadlines but does not pause waiting jobs',t=>{
+test('without a verified full-place observation pending starts warn but do not themselves pause pickup',t=>{
   const h=fixture(t);
   h.add('waiting');
   for(let i=0;i<8;i++)h.add('job'+i);
@@ -67,7 +67,16 @@ test('claiming every lane without work opens start deadlines but does not pause 
   assert.equal(h.view('dot',0).start.lapsed,8);
   assert.equal(h.view('dot',0).pickup.lapsed,1);
 });
-test('only all lanes holding started work pause the clock; an old grant with a free lane does not',t=>{
+test('verified claimed places pause pickup while their independently observable starts still lapse',t=>{
+  const h=fixture(t); h.add('waiting');
+  for(let i=0;i<8;i++)h.add('held-'+i);
+  h.wake(); for(let i=0;i<8;i++)h.claim('held-'+i);
+  h.allStarted.add('dot'); h.d.clock('dot',h.at(),true);
+  h.advance(T); h.swept();
+  assert.equal(h.view('dot',0).start.lapsed,8);
+  assert.equal(h.view('dot',0).pickup.lapsed,0);
+});
+test('only all lanes holding claimed work pause the clock; an old grant with a free lane does not',t=>{
   const h=fixture(t);h.add('waiting');h.wake();h.advance(T/4);
   h.allStarted.add('dot');h.d.clock('dot',h.at(),true);
   h.advance(2*T);h.swept();

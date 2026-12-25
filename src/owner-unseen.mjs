@@ -1,11 +1,13 @@
 // What the owner would be alerted about and has not seen (v3 W2.1: the inbox stays complete when nothing is sent).
 // Read-only aggregation over rows the Store already keeps. It sends nothing and never changes the attention opt-in default.
 import { decidedSql } from './consumption.mjs';
+import { correctedSql } from './open-results.mjs';
+import { FAILED_COMMANDS_SQL } from './same-job-attempts.mjs';
 import { progressType } from './lifecycle.mjs';
 import { defaultInboxScope, streamRef, PARKED_EFFECT_IS_LATEST } from './w2-owner-inbox-stream.mjs';
 
 /** The kinds counted as unseen, in the order `dalan status` prints them. */
-export const OWNER_UNSEEN_KINDS=Object.freeze(['blocked_notes','blocked_results','open_questions','held','unresolved_alerts','parked_effects','refused_notes']);
+export const OWNER_UNSEEN_KINDS=Object.freeze(['blocked_notes','blocked_results','open_questions','held','unresolved_alerts','parked_effects','refused_notes','failed_commands']);
 
 /** v3 is silent on how long a refused notify_owner call stays unseen: it has no read marker (its text is never stored). */
 export const REFUSED_NOTE_WINDOW_MS=7*24*3600*1000;
@@ -13,14 +15,16 @@ export const REFUSED_NOTE_WINDOW_MS=7*24*3600*1000;
 /** The Store.cachedStatusRead key /status reads these counts through (one computation per status window). */
 export const OWNER_UNSEEN_CACHE_KEY='owner_unseen';
 // Counting blocked results reads every blocked report, so with a long history it is slow and is kept longer. It has its own key:
-// what a person must answer or decide is quick to count and must not wait for it. Open questions are read afresh each time.
-const SLOW_KINDS=Object.freeze(['blocked_results']), FRESH_KINDS=Object.freeze(['open_questions']);
+// what a person must answer or decide is quick to count and must not wait for it. Open questions and jobs whose command failed are read afresh each time.
+export const OWNER_UNSEEN_SLOW_CACHE_KEY=`${OWNER_UNSEEN_CACHE_KEY}_slow`;
+export const SLOW_KINDS=Object.freeze(['blocked_results']);
+const FRESH_KINDS=Object.freeze(['open_questions','failed_commands']);
 
 /** The counts for /status, read through the kept window; computed_at is the time of the oldest part. */
 export function statusUnseenCounts(db,statusRead,now=Date.now()) {
   const kept=OWNER_UNSEEN_KINDS.filter(kind=>!SLOW_KINDS.includes(kind)&&!FRESH_KINDS.includes(kind));
   const reads=[statusRead(OWNER_UNSEEN_CACHE_KEY,at=>unseenCounts(db,at,kept),{history:false}),
-    statusRead(`${OWNER_UNSEEN_CACHE_KEY}_slow`,at=>unseenCounts(db,at,SLOW_KINDS))];
+    statusRead(OWNER_UNSEEN_SLOW_CACHE_KEY,at=>unseenCounts(db,at,SLOW_KINDS))];
   const parts=[...reads.map(read=>read.value),unseenCounts(db,now,FRESH_KINDS)];
   const unknown=parts.flatMap(part=>part.unknown??[]);
   const inOrder=field=>Object.fromEntries(OWNER_UNSEEN_KINDS.map(kind=>[kind,parts.find(part=>kind in part[field])[field][kind]]));
@@ -46,7 +50,8 @@ export const UNSEEN_SQL=Object.freeze({
     WHERE r.outcome='blocked' AND a.status='finished'
       AND NOT EXISTS(SELECT 1 FROM job_deletions j WHERE j.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id)
-      AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)`,
+      AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)
+      AND NOT ${correctedSql('a.request_id')}`,
   open_questions:`SELECT count(*) n,min(q.asked_at) oldest FROM job_questions q JOIN assignments a USING(request_id)
     WHERE q.answer IS NULL AND a.status NOT IN ('finished','cancelled')`,
   // Held jobs only: the current owner inbox's unsettled result-check jobs, plus held follow-ups, each job once.
@@ -72,6 +77,8 @@ export const UNSEEN_SQL=Object.freeze({
   parked_effects:`SELECT count(*) n,min(reserved_ms) oldest FROM w2_effects e WHERE e.owner_ref='owner' AND e.action_kind<>'attention' AND e.state IN ('held','rejected_before_accept','uncertain') AND ${PARKED_EFFECT_IS_LATEST}`,
   // notify_owner calls that reached no channel. The audit row is the typed disposition (result_status says why).
   refused_notes:`SELECT count(*) n,min(at) oldest FROM t3_audit WHERE tool='notify_owner' AND result_status LIKE 'error:%' AND at>=?`,
+  // Not a blocked note: no worker wrote it. Counted also once its sender was told, for it waits until a person acts.
+  failed_commands:FAILED_COMMANDS_SQL,
 });
 
 const ms=value=>typeof value==='number'?value:typeof value==='string'?Date.parse(value):NaN;

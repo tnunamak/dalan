@@ -81,7 +81,8 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : completedUnappliedPatch(job) ? `${cli} apply ${id}` : state === 'finished' ? decisionCommand(job, { id, cli })
     : waiting.length ? waiting.map(q => q.human_only ? 'A human must take the required operator action.'
       : `${cli} answer ${id} ${q.question_id} "TEXT"`).join('\n      ')
-    : state === 'cancelled' ? null
+    // Waiting alone does not move a job that Dalan has a word on: that word says what does.
+    : state === 'cancelled' || state === 'queued' && job.dalan_notice ? null
     : `${cli} wait ${id} --timeout 3600, then ${cli} get ${id}`);
   if (next) lines.push('', `Next: ${next}`);
   lines.push(`Full record: ${cli} get ${id} --json`);
@@ -177,7 +178,7 @@ export function formatGetEndNote(job, { id, cli }) {
 export function formatWaitLine(result, { id, cli, seconds }) {
   const state = result?.status ?? 'unknown';
   if (state === 'timeout' && result.verification_evidence?.state==='pending') return `Job ${id}: ${verificationSummary(result.verification_evidence)}. Check with: ${cli} get ${id}`;
-  if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600`;
+  if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600${result.how_it_starts ? `\n${result.how_it_starts}` : ''}`;
   // Who had the job before, in a line of its own.
   const moved = result?.moved_notice ? `\n${result.moved_notice}` : '';
   if (result?.refusal_notice) return `Job ${id}: ${result.refusal_notice} Read the report with: ${cli} get ${id}${moved}`;

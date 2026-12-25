@@ -3,16 +3,25 @@
 // program, and a project's node_modules/.bin is not the user's own PATH. Otherwise use node and the absolute path.
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const defaultBin = path.resolve(import.meta.dirname, '..', 'bin/dalan.mjs');
-const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+// Not import.meta.dirname: Node 18 lacks it, and this file loads before the Node check.
+const defaultBin = fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url));
+export const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
 // A command with its arguments, as the user can paste it.
 export const typedCommand = (command, args) => [command, ...args.map(arg => /^[A-Za-z0-9_./:=@-]+$/.test(arg) ? arg : shellQuote(arg))].join(' ');
 
 export const NPX_DALAN = 'npx @tnunamak/dalan';
 const real = p => { try { return fs.realpathSync(p); } catch { return null; } };
+export const NPM_INSTALL_DALAN = 'npm install -g @tnunamak/dalan';
 const inNpxCache = file => /[\\/]_npx[\\/][^\\/]+[\\/]node_modules[\\/]/.test(file ?? '');
+// Whether a package folder really lies there, whatever name leads to it.
+export const packageInNpxCache = dir => inNpxCache(`${real(dir) ?? dir}${path.sep}`);
+// The command that installs the service, for somebody who is told to run `cli`. A service cannot run out of npx's temporary
+// folder, so a person who has Dalan through npx only installs Dalan itself first.
+export const serviceInstallCommand = cli => cli.endsWith(NPX_DALAN)
+  ? `${NPM_INSTALL_DALAN} && ${cli.slice(0, -NPX_DALAN.length)}dalan service install` : `${cli} service install`;
 // npx and `npm run` put these folders on PATH for the program they start; the person's own shell does not have them.
 export const ownPathFolders = env => (env.PATH ?? '').split(path.delimiter).filter(dir => dir && !/[\\/]node_modules[\\/]\.bin[\\/]?$/.test(dir));
 

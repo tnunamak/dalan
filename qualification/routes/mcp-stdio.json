@@ -23,7 +23,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "src/mcp-stdio.mjs:117#b2a2bf970c9e",
+        "src/mcp-stdio.mjs:127#b2a2bf970c9e",
         "scripts/dalan-mcp-test.mjs"
       ]
     },
@@ -33,7 +33,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "src/mcp-stdio.mjs:177#ad1bb4db0432",
+        "src/mcp-stdio.mjs:187#ad1bb4db0432",
         "scripts/dalan-mcp-test.mjs"
       ]
     },
@@ -43,7 +43,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "src/mcp-stdio.mjs:183#99aab808d533",
+        "src/mcp-stdio.mjs:193#99aab808d533",
         "scripts/dalan-mcp-test.mjs"
       ]
     },
@@ -53,7 +53,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "src/mcp-stdio.mjs:196#099f69cd09ad",
+        "src/mcp-stdio.mjs:206#099f69cd09ad",
         "scripts/dalan-mcp-test.mjs"
       ]
     },
@@ -63,7 +63,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "src/mcp-stdio.mjs:147#99bc13bde0d5",
+        "src/mcp-stdio.mjs:157#99bc13bde0d5",
         "scripts/dalan-mcp-test.mjs"
       ]
     },
@@ -73,7 +73,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "src/mcp-stdio.mjs:141#35f63fbc3427",
+        "src/mcp-stdio.mjs:151#35f63fbc3427",
         "scripts/dalan-mcp-test.mjs"
       ]
     },
@@ -83,7 +83,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "src/mcp-stdio.mjs:165#beb7597bc7ba",
+        "src/mcp-stdio.mjs:175#beb7597bc7ba",
         "scripts/dalan-mcp-test.mjs"
       ]
     },
@@ -93,7 +93,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "src/mcp-stdio.mjs:300#7ffe443233d3",
+        "src/mcp-stdio.mjs:310#7ffe443233d3",
         "scripts/dalan-mcp-test.mjs"
       ]
     }
@@ -148,7 +148,7 @@
       "live": "not_run"
     },
     "unresolved_assumptions": [
-      "Without negotiated Tasks the server refuses dalan_delegate with -32021 (src/mcp-stdio.mjs:1476-1477#7c647ba898ec); the ordinary tools carry the route.",
+      "Without negotiated Tasks the server refuses dalan_delegate with -32021 (src/mcp-stdio.mjs:1506-1507#7c647ba898ec); the ordinary tools carry the route.",
       "Activation is not claimed: a stdio server cannot wake its client."
     ]
   },

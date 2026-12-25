@@ -15,7 +15,7 @@ Submitting queues the job; it does not start the hosted agent. You will need to 
 
 ## Work with a continuing subagent
 
-Register `dalan mcp` as a local stdio MCP server on the machine that runs the bridge. Use the same bridge home when reconnecting. Set `DALAN_REQUESTER_CONTEXT_ROOT` in the MCP server environment to the directory of text briefs you choose to share. Select a relative Markdown or text file within the byte limit advertised by the connected bridge. Dalan checks the selection against the configured policy and scans the contents before submitting.
+Register `dalan mcp` as a local stdio MCP server on the machine that runs the bridge, with `DALAN_TOOLS=full` in its environment: these steps use tools that [the short list](local-agent-mcp.md#the-short-list) does not show. Use the same bridge home when reconnecting. Set `DALAN_REQUESTER_CONTEXT_ROOT` in the MCP server environment to the directory of text briefs you choose to share. Select a relative Markdown or text file within the byte limit advertised by the connected bridge. Dalan checks the selection against the configured policy and scans the contents before submitting.
 
 1. Call `dalan_work_offer` with a fresh `assignment.request_id`, a named worker and your assignment. For a local brief, pass its relative name as `local_context_file` and set `require_local_context` to true. The reply includes a `subagent_id` and `request_id`. Keep both.
 2. Continue your own work. A queued offer can wait for the worker to poll. The bridge records acceptance and an observed work start separately.

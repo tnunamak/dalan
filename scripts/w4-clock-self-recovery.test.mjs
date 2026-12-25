@@ -21,9 +21,9 @@ const hostSuspends = (c, ms) => { c.wall += ms; c.susp += ms; };
 let boots = 0;
 const reboot = (c, offMs) => { c.wall += offMs; c.mono = c.susp = 5_000; c.boot = `boot-${++boots}`; };
 const newFile = () => join(home, `s${++n}.db`);
-const open = (c, file = ':memory:', settlement = {}) => new Store(file, { now: () => c.wall, elapsedNow: () => c.mono, wallNow: () => c.wall, bootId: c.boot,
+const open = (c, file = ':memory:', settlement = {}, more = {}) => new Store(file, { now: () => c.wall, elapsedNow: () => c.mono, wallNow: () => c.wall, bootId: c.boot,
   suspendNow: c.susp === null ? null : () => c.susp, capacity: 8,
-  settlement: { intervalMs: 0, horizonMs: 10 * MIN, maxDrainAgeMs: 1_000_000, maxOldestDueAgeMs: 1_000_000, clockUncertaintyMs: 2000, ...settlement } });
+  settlement: { intervalMs: 0, horizonMs: 10 * MIN, maxDrainAgeMs: 1_000_000, maxOldestDueAgeMs: 1_000_000, clockUncertaintyMs: 2000, ...settlement }, ...more });
 const row = s => s.db.prepare('SELECT * FROM settlement_clock WHERE id=1').get();
 const openIncidents = s => s.db.prepare("SELECT * FROM settlement_incidents WHERE kind='clock' AND closed_at IS NULL").all();
 const submit = (s, id) => s.submit({ schema_version: 1, request_id: id, brief: `clock ${id}`, inputs: [], expected_output: 'findings', execution_scope: 'read-only' }, { mode: 'none' }, '', 'owner');
@@ -190,7 +190,10 @@ test('a wall clock below the protected time never recovers by waiting, and the m
     assert.deepEqual([row(s).state, row(s).reason, row(s).high_water_ms], ['unverified', 'wall_below_high_water', T0 + DAY]);
     assert.equal(s.settlement.status().clock.recovery_action, 'dalan settlement attest-clock');
     assert.match(s.settlement.pendingIncidentNotices().find(p => p.kind === 'clock').message, /dalan settlement attest-clock/);
-    assert.equal(refusal(() => s.settlement.attestClock('test'))?.code, 'clock_unverified', 'the command does not move it back either');
+    const refused = refusal(() => s.settlement.attestClock('test'));
+    assert.equal(refused?.code, 'clock_unverified', 'the command does not move it back either');
+    assert.match(refused.message, /Correct the host clock, then run `dalan settlement attest-clock` again\.$/);
+    assert.doesNotMatch(refused.message, /Wait 90 seconds/, 'waiting does not help here');
     // Just below: the same rule as the command, one uncertainty wide. The wall clock then passes the protected time.
     c.wall = T0 + DAY - 30 * SEC; round(s);
     let waited = 0;
@@ -281,3 +284,71 @@ for (const reason of ['boot_changed', 'elapsed_uncertainty_exceeded'])
       takesWork(s, 'after');
       s.db.close();
     });
+
+// A computer that restarts with its clock set far ahead must not make a running job look over. Nothing on the host can
+// tell that from a computer that was really off so long, so in both cases the job stays reserved for one lease from the
+// start. `boot` false: a host without a boot id (a Mac), where a lease is judged by the wall clock after every start.
+const AHEAD = 2 * DAY, LONG = { horizonMs: 40 * DAY };
+const first = (s, id, ...more) => s.claim(id, 'first', 'local-principal', 8, null, 'dot', `run-${id}`, HOUR, null, null, null, ...more);
+const calls = (s, id, claimId) => refusal(() => { s.assertClaim(id, claimId); s.refreshClaimActivity(id, claimId); });
+const restart = (s, c, file, jump, boot, more) => { s.db.close(); reboot(c, jump); if (!boot) c.boot = undefined; return open(c, file, LONG, more); };
+// Minutes from now until another worker gets the job by its id; the sweep runs as in the service. `at` runs once a round.
+function secondGets(s, c, id, at = () => {}) {
+  for (let t = 0; t <= 3 * HOUR;) {
+    at(t); round(s); s.sweepStaleLeases();
+    if (!refusal(() => s.claim(id, 'second', 'other-subject', 8))) return t / MIN;
+    const step = t < 5 * MIN ? 20 * SEC : 5 * MIN; // short rounds only while the clock is not confirmed
+    pass(c, step); t += step;
+  }
+  return Infinity;
+}
+for (const boot of [true, false]) {
+  const on = boot ? '' : ' on a host without a boot id';
+  const start = (limits = {}) => {
+    const c = host(), file = newFile(); if (!boot) c.boot = undefined;
+    const s = open(c, file, LONG); Object.assign(s.limits, limits); round(s);
+    return { c, file, s };
+  };
+  test(`a clock far ahead after a restart gives no job to a second worker while the first may work${on}`, () => {
+    for (const returns of [true, false]) {
+      let { c, file, s } = start();
+      submit(s, 'job'); submit(s, 'new'); const held = first(s, 'job').claim_id;
+      pass(c, MIN); round(s); s = restart(s, c, file, AHEAD, boot);
+      assert.equal(refusal(() => s.assertClaim('job', held)), null, 'the first worker goes on at once');
+      let newJob = null;
+      const got = secondGets(s, c, 'job', t => {
+        if (returns && t === 30 * MIN) assert.equal(calls(s, 'job', held), null);
+        if (newJob === null && !refusal(() => claim(s, 'new'))) newJob = t;
+      });
+      assert.ok(newJob !== null && newJob <= W4_CLOCK_REQUALIFY_MS + MIN, `other work waited ${newJob / MIN} minutes`);
+      assert.equal(got, returns ? 90 : 60, 'one lease from the start, or from the last call of the first worker');
+      assert.equal(refusal(() => s.assertClaim('job', held))?.message.includes('claim'), true, 'the first worker lost the job');
+      s.db.close();
+    }
+  });
+  test(`the other limits of a run survive a clock far ahead after a restart${on}`, () => {
+    for (const [name, limits, timeout, minutes] of [
+      ['its own run time', {}, 30 * MIN, 30],
+      ['the run cap of its worker', { workerRunCapMs: { dot: 40 * MIN } }, null, 40],
+      ['the start window of its worker', { workerStartWindowMs: { dot: 5 * MIN } }, null, 5],
+      ['a shorter hold after a start', { workerPostStartHoldMs: { dot: 10 * MIN } }, null, 10],
+    ]) {
+      let { c, file, s } = start(limits);
+      submit(s, 'job'); const held = first(s, 'job', timeout).claim_id, set = s.limits;
+      pass(c, MIN); round(s); s = restart(s, c, file, AHEAD, boot, { limits: set });
+      if (timeout || limits.workerRunCapMs) assert.equal(calls(s, 'job', held), null, name);
+      assert.equal(refusal(() => s.assertClaim('job', held)), null, name);
+      assert.equal(secondGets(s, c, 'job'), minutes, name);
+      s.db.close();
+    }
+  });
+  test(`a lease written under a wrong clock does not hold the job after the clock is right again${on}`, () => {
+    let { c, file, s } = start();
+    submit(s, 'job'); const held = first(s, 'job').claim_id;
+    pass(c, MIN); round(s); s = restart(s, c, file, AHEAD, boot);
+    assert.equal(calls(s, 'job', held), null);
+    s = restart(s, c, file, MIN - AHEAD, boot);
+    assert.equal(secondGets(s, c, 'job'), 60);
+    s.db.close();
+  });
+}

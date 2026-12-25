@@ -19,15 +19,27 @@ import { humanSeam } from './human-confirmation.mjs';
 import { defaultPath } from './paths.mjs';
 import { shellWord } from './patch-apply.mjs';
 import { redactOutput, registerSecret } from './redaction.mjs';
-import { COMMAND_SAID } from './release-end-context.mjs';
+import { COMMAND_AT_LIMIT, COMMAND_SAID } from './release-end-context.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
-import { cliCommand } from './cli-name.mjs';
+import { cliCommand, serviceInstallCommand } from './cli-name.mjs';
 import { endCommand, startCommand } from './worker-command.mjs';
 import { signInEnding } from './client-approval.mjs';
+import { tryCommand } from './try-command.mjs';
+import { passingStop } from './w4-clock.mjs';
 import { NOT_HANDED_OUT, anything, fault, folderKeeper, folderPatch, patchPieces, prepareFolder, some } from './worker-folder.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
+
+// How long the computer has worked since the start, in ms. A clock on the wall also runs while a closed laptop sleeps, and on a Mac so
+// does performance.now(). So the time is added up once a second, and no step counts as more than ten seconds: a gap that long means that the
+// computer slept or its clock was moved. The steps do not wait for a slow answer of Dalan, so real work counts in full.
+export function workTime({ now = Date.now, everyMs = 1000, mostMs = 10_000 } = {}) {
+  let total = 0, last = now();
+  const read = () => { const at = now(); total += Math.min(Math.max(0, at - last), mostMs); last = at; return total; };
+  const timer = setInterval(read, everyMs); timer.unref();
+  return { read, stop: () => { clearInterval(timer); return read(); } };
+}
 
 export const RUN_USAGE = 'usage: dalan worker run NAME [--max 60m] [--quiet|--show-output] [--allow-agent-settings] -- COMMAND...';
 const ARGUMENT_BYTES = 131_071; // the longest single argument Linux accepts
@@ -67,7 +79,7 @@ export function jobText(assignment, notes = []) {
     'A job from Dalan.', '', assignment.brief,
     assignment.expected_output && `\nExpected result: ${assignment.expected_output}`,
     code && paths?.length && !(paths.length === 1 && paths[0] === '.') && `\nChange files only in: ${paths.join(', ')}`,
-    code && assignment.output_paths?.length && `\nNew files you may create: ${assignment.output_paths.join(', ')}`,
+    code && assignment.output_paths?.length && `\nNew files you may also create: ${assignment.output_paths.join(', ')}`,
     input?.head_sha && !code && '\nThe change to look at is: git diff dalan-base HEAD',
     notes.length && `\nNotes from the sender:\n${notes.map(note => `- ${note.text}`).join('\n')}`,
     '', code ? 'Work in the current folder. Edit the files; do not commit. End with a short summary of what you changed and what you ran.'
@@ -134,6 +146,33 @@ const firstLine = text => String(text).split('\n').find(line => line.trim())?.tr
 const short = text => text.length <= 60 ? text : `${text.slice(0, 60).replace(/\s+\S*$/, '')}…`;
 const span = ms => ms < 120_000 ? `${Math.round(ms / 1000)} seconds` : `${Math.round(ms / 60_000)} minutes`;
 const cutNote = bytes => `\n\n[The middle was cut here: ${bytes} bytes.]\n\n`;
+
+// What an agent prints when its allowance is used up, in the words of their own code and docs: Claude Code
+// (code.claude.com/docs/en/errors), Codex (openai/codex, codex-rs/protocol/src/error.rs) and OpenCode (anomalyco/opencode,
+// packages/core/src/session/to-session-error.ts). Each one is the whole text: a sentence about a limit is not one of these.
+const LIMIT_MESSAGES = [
+  /^You(?:'ve)? hit your (?:(?:session|weekly|Opus|Sonnet|usage|individual usage|(?:(?:org|channel)'s )?monthly spend|individual spend) )?limit(?: · .+|\.)?$/,
+  /^You've hit your team's shared budget(?: · .+)?$/,
+  /^Credit balance is too low\.?$/,
+  /^You've hit your usage limit(?: for [^.]{1,60})?\. ?(?:(?:Upgrade to |To get more access now, send a request to your admin|Visit https:\/\/chatgpt\.com\/|Switch to another model now|Try again (?:at|later)).*)?$/,
+  /^You hit your spend cap set (?:in|by the owner of) your workspace\. .+ your spend cap to continue\.$/,
+  /^Your workspace is out of credits\. (?:Add credits|Ask your workspace owner to refill in order) to continue\.$/,
+  /^Free usage limit reached\. Connect a provider or .+$/,
+  /^OpenCode Go (?:\S+ )?usage limit reached\. Switch to a free model, or .+$/,
+  /^Workspace usage limit reached\. Model use is paused until the limit resets\.$/,
+  /^You've reached the spend limit for this model\. Switch models to keep going\.$/,
+  /^ChatGPT usage limit reached\. Check ChatGPT Settings → Usage for details\.$/,
+  /^You've reached the usage limit your ChatGPT workspace admin set for you\. .+$/,
+];
+// 'only' when `text` is one of these messages and nothing else. 'maybe' when it is as short and says something like it: it can
+// still be the answer to a question about limits. Otherwise null.
+export function limitMessage(text) {
+  if (text.length > 400 || text.includes('\n')) return null;
+  const line = text.replaceAll('’', "'").replace(/^(?:API )?error: /i, '');
+  if (LIMIT_MESSAGES.some(message => message.test(line))) return 'only';
+  return /\b(?:hit|reached|exceeded|used up|exhausted|out of)\b.{0,60}\b(?:limit|quota|allowance|credits)\b|\b(?:limit|quota|allowance|credits)\b.{0,30}\b(?:reached|exceeded|used up|exhausted)\b/i.test(line) ? 'maybe' : null;
+}
+const MAYBE_LIMIT = 'This looks like a usage-limit message from the agent and not like an answer. If it is one, send the job again when the limit resets.';
 
 // The start and the end of what the command says, in whole lines where there are lines.
 const capture = () => {
@@ -205,7 +244,7 @@ export async function runWorker(options, deps = {}) {
     registerSecret(fs.readFileSync(path.join(configDir, 'operator.key'), 'utf8').trim());
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    throw new Error(`Dalan is not set up in ${home} yet. For a trial, run "${deps.cli ?? 'dalan'} try --local" in another terminal first, and wait until it shows the line that starts a worker. To set up a service that stays: ${dalan} service install --worker ${name}`);
+    throw new Error(`Dalan is not set up in ${home} yet. For a trial, run "${deps.cli ?? 'dalan'} try --local" in another terminal first, and wait until it shows the line that starts a worker. To set up a service that stays: ${serviceInstallCommand(dalan)} --worker ${name}`);
   }
   if (!workers.has(name)) throw new Error(`There is no worker named "${name}". Add it: ${dalan} worker add ${name}`);
   // Dalan's side reads the Dalan home, like every `dalan` command. Your command and your git get your own HOME back.
@@ -214,12 +253,13 @@ export async function runWorker(options, deps = {}) {
   if (policy.error) throw new Error(`Dalan cannot read which files to withhold, so it takes no job: ${policy.error}`);
   // Found once, here, and started by its full path: the command's own PATH can be shorter than yours.
   const program = findProgram(command[0], env.PATH);
-  if (!program) throw new Error(`Cannot find the program "${command[0]}".`);
+  if (!program) throw new Error(command[0].includes('/') ? `Cannot find the program "${command[0]}", or it may not be run. Look at it: ls -l ${shellWord(command[0])}`
+    : `Cannot find the program "${command[0]}". Look for it in this terminal: command -v ${shellWord(command[0])}\nIf that prints a path, put this path after "--". If it prints nothing, the program is not installed or has another name.`);
 
   const mine = path.join(root, 'worker-run', name), jobs = path.join(mine, 'jobs');
   fs.mkdirSync(jobs, { recursive: true, mode: 0o700 });
   let unlock;
-  try { unlock = acquirePrivateLock(path.join(mine, 'lock.sqlite'), 'busy'); }
+  try { unlock = acquirePrivateLock(path.join(mine, 'lock.sqlite'), 'busy', { waitMs: 1000 }); }
   catch (error) { throw error.message === 'busy' ? new Error(`A runner for "${name}" is already running. One runs for each worker.`) : error; }
 
   const stateFile = path.join(mine, 'job.json'), signInFile = path.join(mine, 'sign-in.json');
@@ -239,7 +279,9 @@ export async function runWorker(options, deps = {}) {
   const owner = async (route, method, body, headers) => {
     try { return await adminRequest(adminSocketPath(root), route, { method, payload: body, headers }); }
     catch (error) {
-      if (error.kind === 'transport') throw new Error('The Dalan service is not running. Start it, then run this again.');
+      if (error.kind === 'transport') throw new Error(fs.existsSync(path.join(home, '.dalan-trial'))
+        ? `Dalan is not running. Start the trial in another terminal: ${tryCommand(deps.cli ?? 'dalan', home, env.DALAN_CALLER_HOME ?? os.homedir())} --local\nThen run this again.`
+        : `Dalan is not running. See why, and how to start it: ${dalan} service status\nThen run this again.`);
       throw error;
     }
   };
@@ -261,8 +303,8 @@ export async function runWorker(options, deps = {}) {
   };
   const pendingSignIns = () => owner('/connect/pending', 'GET', null, { 'x-operator-key': operator() });
   // Signs in as the worker. With no sign-in window open, this opens one and asks for the typed confirmation that every
-  // sign-in needs. A window already open for this worker (`dalan try` holds one) is used as it is: whoever opened it
-  // approves, and this program neither approves, extends nor closes it.
+  // sign-in needs. A window already open for this worker is used as it is, and this program neither extends nor closes it.
+  // `dalan try` holds one and asks in its own terminal. With any other, the same typed confirmation is asked for here.
   const doSignIn = async () => {
     say(`Signing in as "${name}". This is asked once.`);
     const open = (await pendingSignIns()).window;
@@ -290,11 +332,11 @@ export async function runWorker(options, deps = {}) {
       ...(lasts && !trial ? signInEnding(name, lasts, dalan).map(line => `  ${line}`) : []),
     ];
     const approve = ['approve', pairing.code, '--worker', name, '--confirm-redirect', DEMO_REDIRECT, '--replace'];
-    if (!open) await connect(approve, { ...humanSeam, show: () => say([...covers, `  Check number (digest): ${request?.plan_digest_short}\n`].join('\n')) });
+    if (!open || !trial && humanSeam.interactive()) await connect(approve, { ...humanSeam, show: () => say([...covers, `  Check number (digest): ${request?.plan_digest_short}\n`].join('\n')) });
     else {
       const line = `${dalan} ${['connect', ...approve].map(shellWord).join(' ')}`;
       const until = `Waiting until ${clock(Date.now() + waitMs)}.`;
-      if (!trial) say([...covers, '', 'A sign-in window for this worker is open already. Approve this program in another terminal:', `  ${line}`, until].join('\n'));
+      if (!trial) say([...covers, '', 'A sign-in window for this worker is open already, and nobody can type here. Approve this program in a terminal:', `  ${line}`, until].join('\n'));
       else {
         // The code of this program's own request, as Dalan answered it: what the person compares with the other terminal.
         say([...covers, '', `Code ${pairing.code}. Answer y in the terminal where "dalan try" runs, if it shows this code.`, until].join('\n'));
@@ -497,7 +539,7 @@ export async function runWorker(options, deps = {}) {
         cause = blocked(refusedForTools ? 'tests_not_runnable' : error.blocked ?? 'needs_decision', error.blocked || refusedForTools ? error.message : `the folder could not be prepared: ${firstLine(error.stderr || error.message)}`);
       }
       if (stop.aborted) { await stopping(); return; }
-      const stdout = capture(), stderr = capture(), began = Date.now();
+      const stdout = capture(), stderr = capture();
       if (!cause) {
         save({ start });
         try { running = startCommand([program, ...command.slice(1), text], { cwd: path.join(folder, 'work'), env: commandEnv(yours, secrets(), path.join(folder, 'work')), marker: randomUUID(), note: command_ => save({ command: command_ }) }); }
@@ -508,28 +550,28 @@ export async function runWorker(options, deps = {}) {
         }
       }
       if (running) {
-        const { child, record } = running;
+        const { child, record } = running, active = workTime();
         // Some agents say nothing and do not end once their free limit is used up: a long silence is said, and stops nothing.
-        let heard = Date.now();
-        const silence = () => Date.now() - heard >= timing.silentMs ? span(Date.now() - heard) : '';
-        child.stdout.on('data', chunk => { heard = Date.now(); stdout.add(chunk); pass(out, chunk); });
-        child.stderr.on('data', chunk => { heard = Date.now(); stderr.add(chunk); pass(err, chunk); });
+        let heard = active.read();
+        const silence = () => active.read() - heard >= timing.silentMs ? span(active.read() - heard) : '';
+        child.stdout.on('data', chunk => { heard = active.read(); stdout.add(chunk); pass(out, chunk); });
+        child.stderr.on('data', chunk => { heard = active.read(); stderr.add(chunk); pass(err, chunk); });
         const ended = new AbortController();
         const closed = new Promise(resolve => child.once('close', resolve));
         child.once('error', error => { exit = { error: error.code ?? error.message }; ended.abort(); });
         child.once('exit', (code, signal) => { exit = { code, signal }; ended.abort(); });
-        let why = null, beat = began, told = false;
+        let why = null, beat = Date.now(), told = false;
         job.given = new Set((job.owner_notes ?? []).map(note => note.id));
         try {
           while (!exit && !why) {
-            await delay(Math.min(timing.tickMs, Math.max(1, maxMs - (Date.now() - began))), undefined, { signal: AbortSignal.any([stop, ended.signal]) }).catch(() => {});
+            await delay(Math.min(timing.tickMs, Math.max(1, maxMs - active.read())), undefined, { signal: AbortSignal.any([stop, ended.signal]) }).catch(() => {});
             if (stop.aborted) why = 'stopped';
             else if (exit) break;
-            else if (Date.now() - began >= maxMs) why = 'time';
+            else if (active.read() >= maxMs) why = 'time';
             else {
               // Only a terminal can rewrite a line; a log file gets nothing while the command runs.
               const quietFor = silence();
-              const now = out.isTTY && !quiet && !showOutput ? `${clock()}  still running, ${span(Date.now() - began)}${quietFor ? `; nothing said for ${quietFor} (the agent may be at its limit)` : ''}` : '';
+              const now = out.isTTY && !quiet && !showOutput ? `${clock()}  still running, ${span(active.read())}${quietFor ? `; nothing said for ${quietFor} (the agent may be at its limit)` : ''}` : '';
               if (now && now !== running_line) { out.write(`\r${now}\x1b[K`); running_line = now; }
               const status = await jobStatus(job);
               if (status) why = `over:${status}`;
@@ -537,38 +579,43 @@ export async function runWorker(options, deps = {}) {
                 told = !!job.unread;
                 beat = Date.now();
                 // A note that changes keeps the job's time limit moving.
-                await call('progress', { ...ids(job), note: `The command is running (${Math.round((beat - began) / 1000)} s).${job.unread ? ` ${UNREAD_NOTE}` : ''}${quietFor ? ` It has said nothing for ${quietFor}.` : ''}` }).catch(error => { if (error.fatal) throw error; });
+                await call('progress', { ...ids(job), note: `The command is running (${Math.round(active.read() / 1000)} s).${job.unread ? ` ${UNREAD_NOTE}` : ''}${quietFor ? ` It has said nothing for ${quietFor}.` : ''}` }).catch(error => { if (error.fatal) throw error; });
               }
             }
           }
         } finally {
+          elapsed = active.stop();
           // Also after an exit: whatever the command left running is stopped before its folder is read.
           await stopped(record, { own: true, graceMs: why === 'stopped' ? timing.stopMs : timing.graceMs, hurry: force });
         }
         const exited = Boolean(exit) && why !== 'stopped' && !why?.startsWith('over:');
         await Promise.race([closed, delay(2000, undefined, { ref: false })]);
         child.stdout.destroy(); child.stderr.destroy();
-        elapsed = Date.now() - began;
         output = redactOutput(stdout.text()); errors = redactOutput(stderr.text().slice(-4000));
         if (!why && !stop.aborted) { const status = await jobStatus(job); if (status) why = `over:${status}`; }
         if (why?.startsWith('over:')) { fate = { cancelled: why === 'over:cancelled' }; over(why.slice(5), !exited); return; }
         if (why === 'stopped') { await stopping(); return; }
+        // Some agents end without an error when their allowance is used up. Their message is then all that they say.
+        const atLimit = !why && !exit.error && exit.code === 0 && limitMessage(output || errors.trim()) === 'only';
         if (why === 'time') cause = undone(`was stopped at the time limit of ${max}`, output, errors);
-        else if ((exit.error || exit.code !== 0) && elapsed < timing.fastMs) {
+        else if ((exit.error || exit.code !== 0 || atLimit) && elapsed < timing.fastMs) {
           // Not this job's fault, most likely: a used-up allowance, a missing sign-in. Only the command's own words could
           // tell which, so none is guessed. The job goes back, and no job is taken until a person starts the runner again.
           const said = lastLine([errors, output]) || exit.error || exit.signal || `status ${exit.code}`;
+          const what = atLimit ? COMMAND_AT_LIMIT : 'The command ended at once with an error';
           await tellSender(job, state);
-          await handBack(job, `The command ended at once with an error.${COMMAND_SAID}${said}`, { end_kind: 'handed_back', detail: 'no_worker_started' });
+          await handBack(job, `${what}.${COMMAND_SAID}${said}`, { end_kind: 'handed_back', detail: 'no_worker_started' });
           // With --quiet none of the command's words are shown, and with --show-output they have been shown.
           const repeat = !quiet && !showOutput;
-          report(`The command ended at once with an error. The job is back in the queue, and no job is taken until you start the runner again.${repeat ? ' The command said:' : ''}`);
+          report(`${what}. The job is back in the queue, and no job is taken until you start the runner again.${repeat ? ' The command said:' : ''}`);
           const last = repeat ? lastLines(output, errors) : [];
           if (repeat) say(indented(last.length ? last : [said]));
+          say(`The runner takes this job again when you start it. To drop the job instead: ${dalan} cancel ${job.request_id}`);
           halt = true;
           return;
         }
         else if (exit.error) cause = blocked('needs_decision', `the command could not be started (${exit.error})`);
+        else if (atLimit) cause = undone(`printed only a usage-limit message after ${span(elapsed)}`, output, errors);
         else if (exit.code !== 0) cause = undone(`stopped with an error (${exit.signal ?? `status ${exit.code}`}) after ${span(elapsed)}`, output, errors);
       }
       let files = [], have = null, unsent = false, withheld = false;
@@ -609,6 +656,8 @@ export async function runWorker(options, deps = {}) {
         : !anything(left) || noChange ? null
           : passing ? `Not sent, because the repository ignores them: ${left.ignored}. They are in ${folder} on the worker's computer until a later job leaves such files.`
             : `Not sent, and kept in ${folder} on the worker's computer: ${some(left)}`;
+      const maybeLimit = !cause && !files.length && limitMessage(output) === 'maybe';
+      if (maybeLimit) args = { ...args, result: `${args.result}\n\n${MAYBE_LIMIT}` };
       if (note) args = { ...args, result: `${middleCut(args.result, RESULT_BYTES - Buffer.byteLength(note) - 200)}\n\n${note}` };
       save({ sent: have, passing, withheld });
       let reply;
@@ -623,7 +672,7 @@ export async function runWorker(options, deps = {}) {
         report(`Dalan would not take the result: ${error.message}`);
         await tellSender(job, state);
         await handBack(job, 'The result could not be delivered.');
-        say('The job is back in the queue, and no job is taken until you start the runner again.');
+        say(`The job is back in the queue, and no job is taken until you start the runner again. It takes this job again then. To drop the job instead: ${dalan} cancel ${job.request_id}`);
         halt = true;
         return;
       }
@@ -641,6 +690,7 @@ export async function runWorker(options, deps = {}) {
       }
       else {
         report(`done: ${files.length ? `${files.length} file${files.length === 1 ? '' : 's'} changed` : 'answer sent'}, ${tests}`);
+        if (maybeLimit) say(`  ${MAYBE_LIMIT}`);
         // A command that succeeds can still warn there. It is for the person here, not part of the answer. Many agents
         // also write their name or progress there, which says nothing.
         const warning = lastLine([errors.split('\n').filter(line => /warn|error|fail|deprecat|limit|quota|expire/i.test(line)).join('\n')]);
@@ -720,7 +770,7 @@ export async function runWorker(options, deps = {}) {
         catch (error) {
           if (!error.refused) throw error;
           forget();
-          tell(`Dalan did not give out the waiting job: ${error.message}`);
+          tell(passingStop(error) ? 'A job waits. Dalan checks the clock first. It does this after the computer slept or restarted, and it can take about a minute. The runner then takes the job.' : `Dalan did not give out the waiting job: ${error.message}`);
           await pause(timing.pollMs);
           continue;
         }

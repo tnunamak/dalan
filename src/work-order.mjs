@@ -11,6 +11,7 @@
 // call serves `submit --dry-run` and the real submit, so a preview cannot disagree with the decision. The checks read the pinned
 // repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
 import { acceptabilityOf } from './refusal-acceptability.mjs';
+import { safeHiddenLabel, taskHiddenFix, taskHiddenMessage, taskHiddenPattern } from './hidden-text.mjs';
 import { submissionLimits, instructionBytes, malformedSubmissionBytes, secretDiagnosticField } from './submission-policy.mjs';
 import { HOST_CHECK_SCOPE_FIX, safeAcceptanceCheckDetail, safeExcludedScopePath } from './requester-advice.mjs';
 import { admitInputKinds } from './w4-route.mjs';
@@ -50,7 +51,7 @@ const rules = [
     if(!field) return unattributedPathReason('sensitive_path_hard',error);
     return { verdict: 'reject', code: 'sensitive_path_hard', field,
     message: `${m[1]}${field === 'scope_paths' ? '' : ` (in ${field})`} names credential, key or signing material and can never be in scope`,
-    fix: field === 'scope_paths' ? `remove ${m[1]} from scope_paths` : `remove ${m[1]} from ${field}, or reword it so it does not read as a file name` }; }],
+    fix: field === 'scope_paths' ? `remove ${m[1]} from scope_paths` : `remove ${error.sensitive_path ?? m[1]} from ${field}, or reword it so it does not read as a file name` }; }],
   [/^sensitive scope path: (.+?)(?: \((.*)\))?$/, (m, error) => { const field = refusedPathField(error);
     if(!field) return unattributedPathReason('sensitive_path',error);
     return { verdict: 'reject', code: 'sensitive_path', field,
@@ -64,6 +65,11 @@ const rules = [
     return { verdict:'reject',code:'secret_content',field,
       message:m[1]?`${field} holds what looks like a secret value (${m[2]})`:'the assignment contains what looks like a secret value (key, token or password URL)',
       fix:'remove the secret and refer to it by name' };
+  }],
+  [taskHiddenPattern, m => {
+    const at={field:secretDiagnosticField(m[1]),label:safeHiddenLabel(m[2])};
+    // The word stands in a list of its own: beside other text it would look like the name of a secret itself.
+    return { verdict:'clarify',code: 'task_hidden',field:at.field,message:taskHiddenMessage(at),fix:taskHiddenFix(at),...(at.label?{hidden_after:[at.label]}:{}) };
   }],
   [/^live-slot or expanded-authority claim in instructions$/, () => ({ verdict: 'reject', code: 'authority_claim', field: 'brief', message: 'the instructions claim live slots or expanded authority', fix: 'remove the claim; the bridge, not the brief, grants capacity and authority' })],
   [/^invalid (scope_paths|read_paths|read_list|brief read-list|mention|sensitive_paths|exception path); explicit repository-relative paths required$/, m => ({ verdict: 'reject', code: 'invalid_path', field: m[1], message: `${m[1]} holds a path that is not repository-relative (absolute, "..", glob or control characters)`, fix: 'name each file or directory by its path from the repository root' })],
@@ -106,9 +112,6 @@ const rules = [
   [/^(?:structured assignment requires|scope_text)/, m => ({ verdict: 'reject', code: 'invalid_schema', field: 'assignment', message: m.input, fix: 'give objective and stop_rule, or a plain brief' })],
 ];
 
-// "a, b, c" or "a, b, ..." candidates out of an ambiguity message.
-const candidatesIn = text => { const m = /\(([^)]*)\)/.exec(text); return m ? m[1].split(', ').filter(x => x && x !== '...') : []; };
-
 // One thrown error to its reasons (multi-line refusals split into one reason per problem).
 export function reasonsFromError(error) {
   const message = String(error?.message ?? error);
@@ -143,19 +146,9 @@ export function reasonsFromError(error) {
     return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:`selected local text is over ${fmt(requesterLocalContextMaxBytes)} UTF-8 bytes`,fix:'select a smaller Markdown or text file'}];
   if(error?.code==='immutable_input_unsupported'&&typeof error.reason==='string'&&typeof error.fix==='string')
     return [{verdict:'reject',code:error.code,field:'inputs',reason:error.reason,message:error.detail,fix:error.fix}];
-  const out = [];
-  const lines = message.split('\n');
-  if (lines.some(l => /^(?:undeclared instruction path|ambiguous |unknown bare filename)/.test(l))) {
-    for (const line of lines) {
-      let m;
-      if ((m = /^undeclared instruction path: (.+)$/.exec(line))) out.push({ verdict: 'clarify', code: 'undeclared_path', field: 'scope_paths', message: line,
-        fix: error.suggested_scope_paths ? `add ${list(m[1]).join(', ')} to scope_paths (corrected scope_paths: ${JSON.stringify(error.suggested_scope_paths)}), or remove the mention from the brief` : `remove ${m[1]} from the brief, or name the repository file that scope_paths should hold`, ...(error.suggested_scope_paths ? { suggested_scope_paths: error.suggested_scope_paths } : {}) });
-      else if ((m = /^(ambiguous (?:bare filename|abbreviated path)) "([^"]+)"/.exec(line))) out.push({ verdict: 'clarify', code: 'ambiguous_path', field: 'brief', message: line, candidates: candidatesIn(line),
-        fix: `write the full repository path of the one you mean instead of "${m[2]}"` });
-      else if ((m = /^unknown bare filename "([^"]+)"/.exec(line))) out.push({ verdict: 'clarify', code: 'unknown_path', field: 'brief', message: line, candidates: [], fix: `write the full repository path of ${m[1]} (use output_paths for a new file); attach the source if outside the checkout, or use external:${m[1]} for context only` });
-    }
-    return out;
-  }
+  const undeclared = /^undeclared instruction path: (.+)$/.exec(message);
+  if (undeclared) return [{ verdict: 'clarify', code: 'undeclared_path', field: 'scope_paths', message,
+    fix: `remove ${undeclared[1]} from the brief, or use a valid repository-relative reference` }];
   const unknown = /^unknown scope path: (.+)$/.exec(message);
   if (unknown) {
     const paths = list(unknown[1]);
@@ -249,7 +242,7 @@ export function accountBytes(submitted, expanded, {privateOwnerProse=false}={}) 
 // request:  { assignment, review, priority ('normal' | 'background'), excludeSensitive, sensitiveScopeOverride, jobExecution, requiredCapabilities,
 //             meta, maxQueued, target, deferQueued }
 // deps:     { render(assignment), shapeOk(payload), validate(payload, opts), admitExecution(payload, request), admitReadiness(payload, request),
-//             preflight(payload), state(request) -> {paused, pause_reason, worker_break, queued, claimed, ...}, kind(request, payload),
+//             preflight(payload), state(request) -> {paused, pause_reason, paused_until, worker_break, queued, claimed, ...}, kind(request, payload),
 //             defaultValidity(kind, request) -> queue-window evidence, retryAfterSeconds(request) }
 // Resolves to {verdict, reasons, bytes, normalized_scope, valid_until, warnings, retry_after_seconds?, refusal?}. `refusal` (a
 // non-enumerable property) is the first thrown error, so a caller that must keep its message can rethrow it.
@@ -300,7 +293,7 @@ export async function compileWorkOrder(request, deps) {
   let retryAfter = null, state = null;
   if (!reasons.some(r => r.verdict === 'reject' || r.verdict === 'clarify')) {
     state = deps.state(request);
-    if (state.paused) reasons.push({ verdict: 'defer', code: 'worker_paused', field: 'worker', message: `the bridge is paused${state.pause_reason ? `: ${state.pause_reason}` : ''}`, fix: 'the work will queue and start after the owner resumes the bridge; use --refuse-defer to leave it unsubmitted', retry: true });
+    if (state.paused) reasons.push({ verdict: 'defer', code: 'worker_paused', field: 'worker', message: `the bridge is paused${state.paused_until ? ` until ${state.paused_until}` : ''}${state.pause_reason ? `: ${state.pause_reason}` : ''}`, fix: 'the work will queue and start when the pause ends or the owner resumes the bridge; use --refuse-defer to leave it unsubmitted', retry: true });
     if (state.worker_break) reasons.push({ verdict: 'defer', code: 'usage_break', field: 'worker', message: `the worker is on a usage break since ${state.worker_break.since}`, fix: 'the work will queue and start after the usage break; use --refuse-defer to leave it unsubmitted', retry: true });
     const threshold = request.deferQueued ?? deps.deferQueued ?? null;
     if (threshold !== null && state.queued >= threshold) reasons.push({ verdict: 'defer', code: 'queue_depth', field: 'worker', message: `${state.queued} items are queued for the worker (defer threshold ${threshold})`, fix: 'the work will queue; use --refuse-defer to leave it unsubmitted', retry: true });

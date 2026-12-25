@@ -231,7 +231,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     });
     assert.equal(denied.status, 400);
     const deniedData = JSON.parse(denied.body);
-    assert.equal(deniedData.error, 'The original work is unavailable to this requester.');
+    assert.match(deniedData.error, /^Dalan has no job with this ID that you can read\./);
     assert.equal(deniedData.code, 'owner_access_unavailable');
     assert.equal(deniedData.requester_advice?.[0]?.code, 'owner_access_unavailable');
     assert.deepEqual(Object.keys(deniedData).sort(), ['acceptable','cause_code','code','detail','error','request_certainty','requester_advice','status','title','type'],

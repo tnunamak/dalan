@@ -63,7 +63,7 @@ test('RenewedBindingMissesBlockedRow', t => {
   assert.equal(view?.code, 'blocked_binding_changed', 'the original requester is told why the held job cannot continue');
   assert.equal(view.reason, 'credential_renewed');
   assert.equal(view.deadline_at, new Date(due).toISOString());
-  assert.match(view.advice, /^blocked_binding_changed: .*Submit the work as a new job/);
+  assert.match(view.advice, /^blocked_binding_changed: .*Send the work as a new job/);
   const listing = f.poll(b);
   assert.deepEqual(listing.filter(x => x.resume), [], 'the renewed credential is not offered the old tuple');
   assert.deepEqual(listing.map(x => x.request_id), ['queued'], 'ordinary queued work is still offered to the current credential');

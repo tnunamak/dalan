@@ -109,6 +109,6 @@ test('an offer pinned to a revision the worker cannot materialize is a typed yes
   assert.equal(s.cause_code, 'pinned_source_unavailable');
   assert.equal(s.acceptable, 'yes_after_fix');
   assert.equal(s.request_certainty, 'declined');
-  assert.doesNotMatch(JSON.stringify(s), /dalan get ID|No supported refusal detail/);
+  assert.doesNotMatch(JSON.stringify(s), /dalan get ID|gave no reason/);
   assert.match(s.requester_advice[0].fix, /Pin a base_sha/);
 });

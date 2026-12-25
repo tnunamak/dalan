@@ -1,6 +1,6 @@
 import {INVALID_SUBMIT_CONTROLS,SUBMIT_SCOPES,SUBMIT_EXECUTIONS,SUBMIT_PRIORITIES,SUBMIT_PUBLICATIONS,validateMcpSubmitControls} from './submit-controls.mjs';
 import { MAX_STATED_MINUTES } from './stated-minutes.mjs';
-import {artifactProjectionRefusal,matchesArtifactProjection,requestsOnwardProjection,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
+import {artifactProjectionRefusal,matchesArtifactProjection,requestsOnwardProjection,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
 import {assignmentAttemptsSchema,validateAssignmentAttempts,INVALID_ATTEMPT_CONTROLS} from './assignment-attempt-controls.mjs';
 import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitMaxFor,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
 import {PassThrough, Writable} from 'node:stream';
@@ -21,7 +21,7 @@ import { hasSecretContent, redactLogEntry, redactOutput, redactSinkText } from '
 import { safeDiagnostic } from './diagnostic.mjs';
 import { recordClaimInternalError } from './claim-internal-error.mjs';
 import { OLDER_UNREAD_CONTINUATION, decideLine } from './inbox.mjs';
-import { encodeRequesterResult, hasReportText, isOwnerWorkReply, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
+import { encodeRequesterResult, hasReportText, isOwnerWorkReply, REPORT_NOTICE, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
 import { completeRequest, repositoryAlias, repositoryInput } from './requester-defaults.mjs';
@@ -31,7 +31,7 @@ import { dalanCommand, ownCommands } from './connect-cli.mjs';
 import { adviceFor, definiteAcceptanceCheckError, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES, AnswerJournalError, answerContinuingModel } from './answer-journal.mjs';
 import { REQUESTER_CANCEL_REASON_MAX_BYTES, validateRequesterCancelReason } from './protocol-owner-mutations.mjs';
-import { adminRequest } from './admin-http-client.mjs';
+import { adminRequest } from './admin-http-client.mjs'; import { SEND_WAIT_MS, sendAfterClockStop } from './w4-clock.mjs';
 import { REFUSED_BEFORE_WRITE, publicationReasonHelp, shellWord } from './patch-apply.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
@@ -98,7 +98,7 @@ const submitProperties = {
   base_ref: { type: 'string', maxLength: 200, description: 'The target branch a published patch goes to, such as main, recorded with the job at submit (with repo and base). A job with publication branch or draft and no target branch is refused at submit; the default branch is never used as a target.' },
   worker: { type: 'string', description: 'If your user named an agent, such as Muse or ChatGPT, put that name here: a name that is not connected is refused and nothing is sent, but a job without one can go to another agent. Otherwise leave it out. When there are several, Dalan picks one that the owner allows, or refuses and lists their names. A job sent without one can also pass to another worker if the first disappears. Only the name of a configured worker, or of the agent connected to a trial, is accepted here.' },
   return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
-  execution: { type: 'string', enum: SUBMIT_EXECUTIONS, description: 'Leave this out unless your user asked for it. For a change to a repository Dalan then runs the change\'s tests on the owner\'s computer when that is set up. worker or none turns those tests off: worker lets only the worker run commands, so you have only its word for the result; none runs nothing. host asks for the owner\'s computer. A retry keeps the mode of the first try.' }
+  execution: { type: 'string', enum: SUBMIT_EXECUTIONS, description: 'Leave this out unless your user asked for it. For a change to a repository Dalan then runs the change\'s tests on the owner\'s computer when that is set up; otherwise the worker may run them on its own machine. worker or none turns the owner\'s tests off: worker lets only the worker run commands, so you have only its word for the result; none runs nothing, and the worker can still hand in an untested patch. host asks for the owner\'s computer. A retry keeps the mode of the first try.' }
 };
 
 // The three tools that queue a job also take the CLI's --brief shorthand: no assignment object is needed.
@@ -113,6 +113,16 @@ const flatJobProperties = { ...jobProperties, ...Object.fromEntries(flatAssignme
 // Inline only small exact files, well inside the JSON-RPC frame cap after base64 encoding.
 const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
 const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
+// Why a file was not returned. An unknown job, another's job and a file that the job does not list all give ARTIFACT_UNAVAILABLE,
+// so the answer says nothing about a job that is not the caller's. The other two need a job that the bridge has just returned
+// to this caller, with this file in its list.
+const ARTIFACT_UNAVAILABLE = {code:'work_artifact_unavailable',error:'This artifact is not available to this session, or Dalan could not check it.'};
+const ARTIFACT_SLOW = {code:'work_artifact_slow',error:'Dalan did not answer in time, so this artifact was not read. Nothing was found wrong with it.',
+  next_step:'Make the same call again. Reading an artifact changes nothing. After three failures stop and tell your user.'};
+const ARTIFACT_CHANGED = {code:'work_artifact_changed',error:'This artifact is no longer what was sealed for the job. No bytes were returned; do not use a copy of it.',
+  next_step:'Ask for the job again with a new request ID.'};
+const artifactReadFailure = (failure, fallback) => failure?.code===ARTIFACT_INTEGRITY_FAILURE ? ARTIFACT_CHANGED
+  : failure?.kind==='transport'||failure?.code==='bridge_quiescing' ? ARTIFACT_SLOW : fallback;
 export const TOOLS = [
   { name: 'dalan_submit', title: 'Submit a job',
     description: 'The tool for one ordinary job: queue a bounded job for a Dalan worker (same checks as `dalan submit`). For a repository, repo and brief are enough for a reading job (a report, no patch); when the worker must change files, also set execution_scope to implementation. For code that is in no GitHub repository, leave both out: put the error, the code and the tests in brief, ask for the whole fixed file back, and put it in yourself. Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe. If supplied, required_acceptance_checks must be an array of exact repository-owner check IDs.',
@@ -380,7 +390,7 @@ export function cliError(run, label, requestId) {
   const mutation=!RETRYABLE_CLI_READS.has(label);
   const context={action:label,requestId,mutation};
   if(run.termination==='aborted')return {isError:true,value:{code:'wait_interrupted',request_id:requestId,
-    status:'pending',cancellation_requested:false,error:'Only this wait was interrupted. Recover the original Dalan request.'}};
+    status:'pending',cancellation_requested:false,error:`The wait stopped; the job continues.${typeof requestId==='string'?` Call dalan_wait again with request_id ${requestId}.`:''}`}};
   const body=(run.code===null&&run.termination!=='deadline')?undefined:lastJsonLine(run.stderr??'')??lastJsonLine(run.stdout??'');
   if (run.termination === 'deadline' && (!mutation || !body)) {
     return { isError: true, value: { ...requesterTransportFields(context), code:'cli_deadline', error:`dalan ${label} did not answer within ${Math.round(run.timeoutMs / 1000)}s`, retryable: !mutation } };
@@ -406,17 +416,20 @@ function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=fals
     ? JSON.stringify({...redactOutput({...value,work:[]}),work:value.work.map(row=>JSON.parse(encodeRequesterResult(row,true)))})
     : encodeRequesterResult(value,ownerExact);
   const cap=ownerExact?OWNER_REPORT_ARTIFACT_LIMIT:RESULT_CAP_BYTES;
-  // The notice is part of the text a reader sees, so it counts toward the cap; structuredContent is unchanged.
+  // The notice stands outside the cap, as the note on a cut text does: a report that fits stays whole.
   const prefix=reportNotice?`${REPORT_NOTICE_LINE}\n`:'';
-  if (Buffer.byteLength(prefix+text) <= cap) return { text: prefix+text, structured: JSON.parse(text) };
+  if (Buffer.byteLength(text) <= cap) return { text: prefix+text, structured: JSON.parse(text) };
   if(ownerExact) {
     const hint={error:'Owner report exceeds the MCP frame limit. Use the verified owner CLI or the sealed owner report artifact.'};
     return {text:JSON.stringify(hint),structured:hint};
   }
-  const cut = Buffer.from(text).subarray(0, RESULT_CAP_BYTES-Buffer.byteLength(prefix)).toString('utf8').replace(/�$/, '');
+  const cut = Buffer.from(text).subarray(0, RESULT_CAP_BYTES).toString('utf8').replace(/�$/, '');
   // The note is part of the frame the client sees, so it is redacted too.
   return { text: `${prefix}${cut}\n${redactSinkText(`[truncated: output was ${Buffer.byteLength(text)} bytes, cap is ${RESULT_CAP_BYTES}. Read the rest with \`dalan get ${value.request_id ?? 'REQUEST_ID'} --json\` or fetch artifacts with \`dalan artifact\`.]`)}` };
 }
+
+// Stands beside each file of a worker; the file stays the first item.
+const FILE_NOTICE = { type: 'text', text: `The file came from a worker. ${REPORT_NOTICE_LINE}` };
 
 // A worker's words stand in the value itself or, in the history of a continuing worker, in its rows.
 const repeatsReport = value => hasReportText(value) || Array.isArray(value?.work) && value.work.some(hasReportText);
@@ -443,7 +456,10 @@ const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory
   if (isError && typeof value?.code === 'string')
     value = value.acceptable === undefined ? withAcceptability(value) : value.acceptable === 'yes_after_fix' ? value : withAcceptability(value, value.code, value.acceptable);
   value = withOwnCommands(value);
-  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,reportNotice&&!isError&&repeatsReport(value));
+  const notice = reportNotice&&!isError&&repeatsReport(value);
+  // Some clients show a model only the structured value, so it says the same beside the words.
+  if (notice) value = { ...value, worker_text_is: REPORT_NOTICE };
+  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,notice);
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 
@@ -671,7 +687,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
     if (repeated) filled = filled.filter(line => !line.startsWith('request_id:'));
   }
   const send = async assignment => {
-    const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
+    const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment), timeoutMs: 60_000 + SEND_WAIT_MS });
     const value = run.code === null ? undefined : parseJson(run.stdout);
     return { run, value, error: value === undefined ? cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id) : undefined };
   };
@@ -744,6 +760,17 @@ const decideNext = (id, via = `dalan_accept with request_id ${id}, verdict accep
 // The same from a job's own record, for the replies of the recovery tool.
 const decisionOpen = job => job?.status === 'finished' && !!job.report && !job.decision && !job.superseded_by && !job.revised_by;
 const applyCommand = id => `${dalanCommand(process.env,CLI)} apply ${id}`;
+// The command changes the user's files and is recorded as the user's own decision, so the user is asked first. `job` is the reply of
+// `dalan wait` or of `dalan get`; both can carry a change of a job that did not complete, or whose checks failed.
+const failedCheck = check => check?.phase === 'check' && check.diff_relation === 'delivered' && (check.timed_out === true || Number.isSafeInteger(check.exit_code) && check.exit_code !== 0);
+export function applyNext(job) {
+  const delegated=job.report?.delegated_result??job.delegated_result, outcome=job.report?.outcome??job.outcome??delegated?.legacy_projection?.outcome;
+  const problem=typeof outcome==='string'&&!['completed','done'].includes(outcome)?'This job did not complete'
+    :delegated?.verification?.state==='failed'||(Array.isArray(job.checks)&&job.checks.some(failedCheck))?'A check of this change failed':null;
+  return `${problem?`${problem}: tell your user that first. `:''}apply_command writes this change into a checkout and records it as applied for your user. Show your user what changed and ask first; if they have already asked you to apply it, that counts. With --dry-run it lists the files and writes nothing. If you have no shell, give the command to your user.`;
+}
+const applyFields = (id, job) => ({apply_command:applyCommand(id), apply_next:applyNext(job)});
+const unusableWait = id => `Dalan's reply was not usable. Call dalan_result with request_id ${id}. Do not send the job again.`;
 
 const handlers = {
   async dalan_submit(args) { return asResult(await submitJob(args)); },
@@ -772,7 +799,7 @@ const handlers = {
   async dalan_wait(args,{signal}={}) {
     const seconds=requesterWaitSeconds(args.timeout_seconds);
     const run = await runCli(['wait', args.request_id, '--timeout', String(seconds)], { timeoutMs:requesterWaitChildMs(seconds),signal });
-    const invalidReply=()=>asResult({isError:true,value:{code:'wait_reply_invalid',request_id:args.request_id,error:'The wait reply was inconsistent. Recover the original job.'}});
+    const invalidReply=()=>asResult({isError:true,value:{code:'wait_reply_invalid',request_id:args.request_id,error:unusableWait(args.request_id)}});
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
     const value = run.code === null ? undefined : parseJson(run.stdout);
     if(value===undefined) {
@@ -785,19 +812,19 @@ const handlers = {
       return invalidReply();
     const finished=value.status==='finished', reportBearing=hasWaitReport(value);
     if((finished||Object.hasOwn(value,'request_id')||Object.hasOwn(value,'receipt_id')) && value.request_id!==args.request_id)
-      return asResult({isError:true,value:{code:'wait_identity_mismatch',request_id:args.request_id,error:'The wait reply did not identify the requested job. Recover the original job.'}});
+      return asResult({isError:true,value:{code:'wait_identity_mismatch',request_id:args.request_id,error:unusableWait(args.request_id)}});
     // The wait schema has a flat report. A nested report is not an owner-wait reply, even with a matching outer ID.
     if(finished ? value.report!=null || (reportBearing&&!validWaitReceipt(value.receipt_id)) : reportBearing) return invalidReply();
     // Agents stop at this reply and do not read dalan_result, so the command that applies the change is here too.
     const patch=finished&&value.delegated_result?.receipts?.candidate?.artifact_id;
-    const first={...(patch?{apply_command:applyCommand(args.request_id)}:{}),...(finished&&value.decision_open===true?{decide_next:decideNext(args.request_id)}:{})};
+    const first={...(patch?applyFields(args.request_id,value):{}),...(finished&&value.decision_open===true?{decide_next:decideNext(args.request_id)}:{})};
     return asResult({value:Object.keys(first).length?{status:value.status,request_id:value.request_id,...first,...value}:value,
       reportNotice:true,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
   },
   async dalan_result(args) {
     const job=await readJob(args.request_id), id=job.value?.request_id;
     if(job.value?.report?.workspace_evidence?.patch_artifact&&id===args.request_id)
-      job.value={...job.value,apply_command:applyCommand(id)};
+      job.value={...job.value,...applyFields(id,job.value)};
     // The command line has worked out that a decision is open; an agent with only these tools needs the call.
     if(typeof job.value?.decide_command==='string'&&id===args.request_id) job.value={...job.value,decide_next:decideNext(id)};
     return asResult({...job,allowOwnerExact:true,reportNotice:true});
@@ -806,12 +833,13 @@ const handlers = {
   // the CLI. `get` lists the artifact and indexes it for `artifact`; the bytes must match the listed size and sha256.
   async dalan_artifact(args) {
     const {request_id:work,artifact_id:id}=args;
-    const unavailable=()=>asResult({isError:true,value:{code:'work_artifact_unavailable',
-      error:'This sealed artifact could not be verified for the requested work.',
-      next_step:'dalan_result names the files of this job. To put a returned change into a checkout, run '+applyCommand(work)+' there.'}});
+    const refused=value=>asResult({isError:true,value});
+    const folded={...ARTIFACT_UNAVAILABLE,next_step:'Read the job with dalan_result: it names the files of the job, or says why the job cannot be read. '+
+      'To put a returned change into a checkout, run '+applyCommand('REQUEST_ID')+' there.'};
+    const unavailable=()=>refused(folded);
     const job=await readJob(work,{peek:true});
-    if(job.value===undefined) return asResult(job);
-    if(job.value?.request_id!==work) return unavailable();
+    // A failed read can carry the asked ID too, and proves nothing about whose job it is.
+    if(job.isError||job.value?.request_id!==work) return unavailable();
     // The returned change is named in the report and not in the list of files.
     const patch=job.value.report?.workspace_evidence?.patch_artifact;
     // What an earlier worker changed before the job moved is listed apart from the job's files.
@@ -829,12 +857,12 @@ const handlers = {
     try {
       const file=path.join(dir,'artifact');
       const run=await runCli(['artifact',id,'--output',file]);
-      if(run.code!==0) return unavailable();
+      if(run.code!==0) return refused(artifactReadFailure(run.termination==='deadline'?{kind:'transport'}:lastJsonLine(run.stderr??''),folded));
       const bytes=fs.readFileSync(file);
-      if(bytes.length!==size||createHash('sha256').update(bytes).digest('hex')!==sha256) return unavailable();
-      return {structuredContent:{request_id:work,artifact_id:id,sha256,size},content:[{type:'resource',resource:{
+      if(bytes.length!==size||createHash('sha256').update(bytes).digest('hex')!==sha256) return refused(ARTIFACT_CHANGED);
+      return {structuredContent:{request_id:work,artifact_id:id,sha256,size,content_is:REPORT_NOTICE},content:[{type:'resource',resource:{
         uri:'dalan://work/'+encodeURIComponent(work)+'/artifact/'+encodeURIComponent(id),mimeType:'application/octet-stream',
-        blob:bytes.toString('base64')}}]};
+        blob:bytes.toString('base64')}},FILE_NOTICE]};
     } finally { fs.rmSync(dir,{recursive:true,force:true}); }
   },
   async dalan_questions(args) { return asResult({...await readQuestions(args.id),reportNotice:true}); },
@@ -859,7 +887,7 @@ const handlers = {
     if (value?.request_id !== args.request_id || typeof value.id !== 'string' || !value.id.startsWith('note_owner_') ||
         typeof value.at !== 'string' || !Number.isFinite(Date.parse(value.at))) {
       return asResult({ isError: true, value: { code: 'note_reply_invalid', request_id: args.request_id,
-        error: 'The note reply did not identify the requested job. Read its notes before trying another write.' } });
+        error: 'Dalan did not confirm the note. It may have arrived. Read the job with dalan_result before you write it again.' } });
     }
     return asResult({ value: { ...pick(value, ['request_id', 'id', 'at']), receipt: { state: 'queued', since: value.at } } });
   },
@@ -1020,7 +1048,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     try { remember(id,token,delivery); return {cli_receipt:'saved'}; }
     catch { return {cli_receipt:'unavailable'}; }
   }
-  const ownerUnsupported=()=>unavailable('owner_work_capability_unavailable','The local bridge does not expose the continuing work owner capability. No fallback was used.');
+  const ownerUnsupported=()=>unavailable('owner_work_capability_unavailable','This Dalan cannot do this for continuing work, and this call changed nothing. For one ordinary job, use dalan_submit.');
   function send(route,token,method='GET',payload) {return call(route,{method,token,payload});}
   // Another lane of the same owner may have submitted this job under a
   // different derivation of the home secret; on an owner refusal, retry once
@@ -1043,7 +1071,9 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
   // One bounded, verified read of a sealed artifact listed on the job, for the continuing-work subagent handle.
   async function readArtifact(work,id,token,handle,holder) {
     const suffix='?id='+esc(work);
-    const reject = () => unavailable('work_artifact_unavailable','This sealed artifact could not be verified for the requested work.');
+    const folded={...ARTIFACT_UNAVAILABLE,error:ARTIFACT_UNAVAILABLE.error+' Read the work with dalan_work_recover: it names the files of the work, or says why the work cannot be read.'};
+    const refusal=({code,error,...detail})=>unavailable(code,error,detail);
+    const reject = () => refusal(folded);
     let view;
     try { view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder); }
     catch { throw reject(); }
@@ -1066,15 +1096,15 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     const wrongIdentity=()=>unavailable(NATIVE_HTTP_IDENTITY_MISMATCH,artifactProjectionRefusal(NATIVE_HTTP_IDENTITY_MISMATCH).message);
     try {body=await call('/artifact?id='+esc(id)+'&work='+esc(work),{method:'GET',token:holder.token,
       responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});}
-    catch(error) {throw error?.code===NATIVE_HTTP_IDENTITY_MISMATCH?wrongIdentity():reject();}
+    catch(error) {throw error?.code===NATIVE_HTTP_IDENTITY_MISMATCH?wrongIdentity():refusal(artifactReadFailure(error,folded));}
     if(!matchesArtifactProjection(body,work,id))throw wrongIdentity();
     if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
-      createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw reject();
-    const structuredContent={...(view.subagent_id===handle?{subagent_id:handle}:{}),request_id:work,artifact_id:id,sha256,size};
+      createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw refusal(ARTIFACT_CHANGED);
+    const structuredContent={...(view.subagent_id===handle?{subagent_id:handle}:{}),request_id:work,artifact_id:id,sha256,size,content_is:REPORT_NOTICE};
     return {structuredContent,content:[{type:'resource',resource:{
       uri:'dalan://work/'+esc(work)+'/artifact/'+esc(id),mimeType:'application/octet-stream',
       blob:body.bytes.toString('base64'),
-    }}]};
+    }},FILE_NOTICE]};
   }
   async function history(handle,token,after=0,allowMissing=false) {
     if(!Number.isSafeInteger(after)||after<0) throw fail('after must be a non-negative safe integer');
@@ -1230,11 +1260,11 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         } catch {
           // An older server has no endpoint. Never substitute /get: even a
           // peek there can record a fetch, before any recovery receipt exists.
-          throw unavailable('offer_inspection_unavailable','The bridge could not inspect the original ID without taking in a result. The offer remains unconfirmed; do not submit again.');
+          throw unavailable('offer_inspection_unavailable','Dalan could not look at this job. It may have arrived, so do not send it again. Tell your user, and show them `dalan status`.');
         }
         if(result?.request_id!==work||result.subagent_id!==handle||result.inspection!=='status_only'||
            !['queued','claimed','checking','finished','cancelled'].includes(result.status))
-          throw unavailable('offer_inspection_unavailable','The bridge did not return matching status-only inspection. The offer remains unconfirmed; do not submit again.');
+          throw unavailable('offer_inspection_unavailable','Dalan gave no usable reply about this job. It may have arrived, so do not send it again. Tell your user, and show them `dalan status`.');
         return asResult({value:{request_id:work,subagent_id:handle,status:result.status,inspection:'status_only',
           request_certainty:'unconfirmed',offer_identity_verified:false}});
       }
@@ -1245,7 +1275,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         if(args.offer_fingerprint!==undefined)throw fail('offer_fingerprint requires subagent_id');
         if(args.after!==undefined)throw fail('after requires subagent_id');
         const work=args.request_id, owner=savedOwnerCredential?.(work);
-        if(!owner)throw unavailable('owner_access_unavailable','The original owner receipt for this job is not available in this bridge home.');
+        if(!owner)throw unavailable('owner_access_unavailable','This Dalan has no record that you sent a job with this ID. Check the ID with dalan_jobs. If it is right, ask your user to look with `dalan get ID`.');
         const reader=readerNames({explicit:args.consumer,env:process.env}).join(',');
         let result;
         try { result=await send('/get?id='+esc(work)+'&peek=1&receive=recover&reader='+esc(reader),owner); }
@@ -1254,7 +1284,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           return asResult({value:{request_id:work,status:'not_found',request_certainty:'absent',
             requester_advice:[adviceFor('unknown_request')]}});
         }
-        if(!isOwnerWorkReply(result,work))throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request.');
+        if(!isOwnerWorkReply(result,work))throw unavailable('work_receipt_unconfirmed','Dalan\'s reply was about another job, so it is not shown. Check the ID with dalan_jobs.');
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
@@ -1272,7 +1302,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           if(!prior||!args.subagent_id)throw fail('active correction requires the original work and handle');
           const capabilities=await send('/status');
           if(capabilities?.owner_features?.active_correction!==1) throw unavailable('active_correction_unavailable',
-            'This bridge does not advertise active correction. No replacement was submitted.');
+            'This Dalan is too old to correct a running job, so nothing was sent. Ask your user to update Dalan.');
         }
         // On an older /submit, an unknown field might be ignored and work would
         // still be queued. Prove the owner endpoint first; do not fall back.
@@ -1309,7 +1339,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         // Outside the offer's fingerprint: the thread says where the result is awaited, not what the work is.
         const thread=returnThread({consumer:payload.consumer,delivery,optedOut:rawArgs.return_to==='none'}), wire=()=>({...payload,...(thread?{requester_thread:thread}:{}),...(args.minutes===undefined?{}:{minutes:args.minutes})});
         let reply, instead={};
-        try { reply=await send('/submit',token,'POST',wire()); }
+        try { reply=await sendAfterClockStop(()=>send('/submit',token,'POST',wire())); }
         catch(e) {
           // The same offer sent again: the bridge already holds it, as the patch it became the first time.
           const repeated=sealed!==undefined&&['branch','draft'].includes(a.publication)&&e?.request_certainty==='declined';
@@ -1317,14 +1347,14 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           instead=patchInstead(a.publication,e);
           payload.assignment=a={...a,publication:'patch_only'};
           pendingOffer.offer_fingerprint=workOfferFingerprint(payload,token);
-          try { reply=await send('/submit',token,'POST',wire()); }
+          try { reply=await sendAfterClockStop(()=>send('/submit',token,'POST',wire())); }
           catch(second) { throw repeated?e:second; }
         }
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id||
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
-          throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
+          throw unavailable('work_receipt_unconfirmed','Dalan did not confirm this job. It may have arrived. Call dalan_work_recover with the same request_id and subagent_id before you send anything.');
         }
-        return asResult({value:{...instead,...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target','worker_record','job_length_note','open_results','sent_to']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
+        return asResult({value:{...instead,...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target','worker_record','job_length_note','open_results','submission_warnings','sent_to']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
@@ -1335,7 +1365,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(name==='dalan_work_recover') {
         const fingerprint=args.offer_fingerprint;
         const unverified=()=>asResult({isError:true,value:{request_id:work,subagent_id:handle,
-          code:'work_offer_unverified',error:'The bridge could not verify this offer. No result was returned.'}});
+          code:'work_offer_unverified',error:'Dalan could not tell whether this is the job that you sent, so it shows no result. Check request_id, subagent_id and offer_fingerprint against the reply to your send.'}});
         const route='/get'+suffix+'&peek=1&receive=recover&reader='+esc(readerNames({explicit:args.consumer,env:process.env}).concat('subagent:'+handle).join(','))+'&subagent_id='+esc(handle)+
           (fingerprint===undefined?'':'&offer_fingerprint='+esc(fingerprint));
         let result;
@@ -1356,7 +1386,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         if(fingerprint!==undefined&&(result?.offer_identity_verified!==true||
           result.request_id!==work||result.subagent_id!==handle)) return unverified();
         if(!isOwnerWorkReply(result,work)||!matchesHandle(result,handle,holder,token))
-          throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
+          throw unavailable('work_receipt_unconfirmed','Dalan\'s reply was about another job, so it is not shown. Check request_id and subagent_id with dalan_jobs.');
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
@@ -1395,7 +1425,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           receipt.use===args.use&&(receipt.reason??null)===(args.reason??null)&&
           typeof receipt.duplicate==='boolean'&&typeof receipt.recorded_at==='string'&&Number.isFinite(Date.parse(receipt.recorded_at));
         if(receipt?.request_id!==work||receipt.subagent_id!==handle||(!revised&&!exactUse))
-          throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching use receipt. Check the original request before retrying the same use.');
+          throw unavailable('work_receipt_unconfirmed','Dalan did not confirm what became of this result. Call dalan_work_recover with the same request_id and subagent_id to see whether it was recorded.');
         return asResult({value:receipt});
       }
       if(name==='dalan_work_withdraw') {
@@ -1405,7 +1435,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         mutationSent=true;
         const result=await sendOwner(work,'/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key},holder);
         if(result?.request_id!==work||!['withdrawn_while_queued','already_accepted','already_terminal','acceptance_unresolved'].includes(result.disposition))
-          throw unavailable('work_receipt_unconfirmed','Withdrawal did not return an exact matching disposition. Check the original request before retrying.');
+          throw unavailable('work_receipt_unconfirmed','Dalan did not confirm that the job was withdrawn. Call dalan_work_recover with the same request_id and subagent_id to see its state.');
         return asResult({value:result});
       }
       throw fail('unknown continuing work operation');

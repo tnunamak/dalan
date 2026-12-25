@@ -89,7 +89,7 @@ try {
     assert.equal(wrongCapability.code, 200); assert.equal(wrongCapability.body.verdict, 'reject'); assert.match(wrongCapability.body.reasons[0].message, /request_id conflict/);
   }
 
-  // 2. clarify: probable typo with its candidate, ambiguous bare filename with its candidates, missing inputs.
+  // 2. clarify: probable typo with its candidate, unknown scope path with candidate, advisory ambiguous name, missing inputs.
   const verdictOf = async (a, extraArgs = []) => { const r = await cli(['submit', '--stdin', '--dry-run', '--json', ...extraArgs], JSON.stringify(a)); return { code: r.code, out: JSON.parse(r.stdout) }; };
   const refusal = async (a, extraArgs = []) => { const r = await cli(['submit', '--stdin', '--json', ...extraArgs], JSON.stringify(a)); return { code: r.code, err: JSON.parse(r.stderr || r.stdout), stderr: r.stderr }; };
   {
@@ -103,8 +103,8 @@ try {
     assert.equal(hasRow(typo.request_id), false);
 
     const ambiguous = scoped({ brief: 'Look at dup.txt and tell me what it holds' });
-    const amb = await verdictOf(ambiguous); assert.equal(amb.code, 3); const ar = amb.out.reasons.find(r => r.code === 'ambiguous_path');
-    assert.ok(ar && ar.candidates.length === 2 && ar.candidates.includes('src/dup.txt') && ar.candidates.includes('docs/dup.txt'), JSON.stringify(amb.out.reasons));
+    const amb = await verdictOf(ambiguous); assert.equal(amb.code, 0); assert.equal(amb.out.verdict,'admissible');
+    assert.match(amb.out.submission_warnings.join(),/ambiguous bare filename "dup\.txt".*docs\/dup\.txt/);
 
     const noInputs = assignment({ output_paths: ['notes.md'] });
     const ni = await verdictOf(noInputs); assert.equal(ni.code, 3); assert.equal(ni.out.reasons[0].code, 'missing_inputs'); assert.match(ni.out.reasons[0].fix, /inputs/);
@@ -150,6 +150,10 @@ try {
     const humanRefusal = await cli(['submit', '--stdin'], JSON.stringify(hard)); assert.equal(humanRefusal.code, 2); assert.match(humanRefusal.stderr, /dalan: verdict: reject[\s\S]*sensitive_path_hard \(scope_paths\)[\s\S]*fix: remove \.env\.fixture/);
     const traversal = await verdictOf(scoped({ scope_paths: ['../etc/passwd'] })); assert.equal(traversal.code, 2); assert.equal(traversal.out.reasons[0].code, 'invalid_path');
     const secret = await verdictOf(assignment({ brief: 'token ghp_' + 'a'.repeat(30) })); assert.equal(secret.code, 2); assert.equal(secret.out.reasons[0].code, 'secret_content');
+    // The worker could not read this task: the sender hears it now, and nothing is queued.
+    const unreadable = assignment({ brief: 'Check how we store the password', expected_output: 'findings' }), hiddenBefore = rows();
+    const hidden = await refusal(unreadable); assert.equal(hidden.code, 3, JSON.stringify(hidden)); assert.equal(hidden.err.reasons[0].code, 'task_hidden'); assert.deepEqual(hidden.err.reasons[0].hidden_after, ['password']);
+    assert.equal(hasRow(unreadable.request_id), false); assert.deepEqual(rows(), hiddenBefore);
     { // An unsupported assignment version is refused with its own code before any schema check, and stores nothing.
       const before=rows(),bad=await admin('/submit-preview',{delivery:'none',assignment:{...assignment(),schema_version:3},owner_token:'malformed-owner'});
       assert.equal(bad.body.code,'assignment_version_unsupported',JSON.stringify(bad.body));
@@ -238,6 +242,12 @@ try {
     assert.equal(hasRow(a.request_id), false, 'a refused submit stores nothing');
     const preview = await admin('/submit-preview', { delivery: 'none', assignment: scoped(), owner_token: 'wo-early-owner', command_key: '' });
     assert.equal(preview.code, 200, JSON.stringify(preview)); assert.equal(preview.body.verdict, 'reject'); assert.equal(preview.body.stored, false);
+  }
+  // 8. a readable job with a hidden part goes out, and the reply names the field.
+  {
+    const partly = assignment({ brief: 'Fix token: refreshing fails after an hour. Look in the login part.' });
+    const sentPartly = await cli(['submit', '--stdin', '--json'], JSON.stringify(partly)); assert.equal(sentPartly.code, 0, sentPartly.stderr);
+    assert.equal(hasRow(partly.request_id), true); assert.match(JSON.parse(sentPartly.stdout).submission_warnings.join('\n'), /in brief \(after "token"\)/); assert.doesNotMatch(sentPartly.stderr, /refreshing/);
   }
   console.log('work-order-e2e: PASS');
 } finally { if (service) { await new Promise(resolve => { if(service.exitCode!==null) return resolve(); service.once('exit',resolve); service.kill('SIGTERM'); }); } fs.rmSync(home, { recursive: true, force: true }); }

@@ -1213,7 +1213,7 @@ export function assertHostCheckAuthority(store,{requestId,claimId,subject,worker
 }
 
 const noHostChecks=execution=>({execution,cause:'job_execution_mode',
-  worker_action:'If you can edit, return the workspace_result patch and say which tests ran.',
+  worker_action:'This limits only the checks on the owner\'s computer. If the job asks for a change, you may still edit: return the workspace_result patch and say which tests ran, or that none did.',
   owner_action:'Verify the sealed patch in an authorized checkout, or submit a new job with host execution.'});
 /** What an owner read says about the checks of a job that has ended. It reads no repository. */
 export const endedCheckAvailability=execution=>execution==='host'?{execution,cause:'job_ended'}:noHostChecks(execution);

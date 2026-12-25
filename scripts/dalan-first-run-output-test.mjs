@@ -8,7 +8,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { COMMANDS } from '../src/cli-help.mjs';
-import { formatStatusScreen, formatStatusSummary } from '../src/status-summary.mjs';
+import { formatStatusScreen, formatStatusSummary, statusVerdict } from '../src/status-summary.mjs';
 import { tryCommand } from '../src/try-command.mjs';
 import { startLine } from '../src/worker-prompt.mjs';
 import { DOCS_BASE, docsUrl } from '../src/docs-url.mjs';
@@ -195,6 +195,16 @@ test('the status screen says whether Dalan works, what waits and what to do', ()
   assert.match(woken, /connect list.*dalan worker prompt assistant.*If not, connect one: dalan connect start --worker assistant$/);
   assert.doesNotMatch(woken, /worker run/);
   assert.equal(doNow(pushed(ago(1), { oldest_queue_age_ms: 60_000 })), 'wait for assistant to take its job. If it does not, see if its agent is connected: dalan connect list');
+  // The runner's end is known at once, however short ago its last call was.
+  const down = { by_worker: { assistant: { ...worker(ago(1), { queued: 2 }), wake_mode: { evidenced_mode: 'unknown', runner: 'stopped' } } }, oldest_queue_age_ms: 60_000 };
+  assert.equal(first(down), 'Dalan is running, but 2 jobs wait for assistant, whose runner (dalan worker run) is not running.');
+  assert.equal(doNow(down), 'start it again: dalan worker run assistant -- COMMAND');
+  const failed = { ...down, owner_attention: { unseen: { counts: { failed_commands: 1 } } } };
+  assert.match(screen(failed), /^Waiting for you: 1 job whose command failed at once$/m);
+  assert.equal(doNow(failed), 'see why the command failed: dalan inbox --all. Then start it again: dalan worker run assistant -- COMMAND');
+  assert.deepEqual([statusVerdict(down, { now }).healthy, statusVerdict(down, { now }).workers_connected], [false, []]);
+  assert.match(statusVerdict(down, { now }).summary, /no worker is connected \(the runner of assistant is not running\)/);
+  assert.equal(statusVerdict({ by_worker: { assistant: worker(ago(1)) } }, { now }).healthy, true);
   const uncounted = { ...idle, owner_attention: { unseen: { total: 0, counts: { open_questions: null }, unknown: ['open_questions'] } } };
   assert.match(screen(uncounted), /^Waiting for you: some things could not be counted$/m);
   assert.match(doNow(uncounted), /dalan inbox --all$/);
@@ -340,6 +350,9 @@ test('a submit to a worker that is listening does not ask you to send it the job
     const json = await send(['--json']);
     assert.equal(json.stderr, '');
     assert.doesNotMatch(json.stdout, takes);
+    // Silent for more than two minutes: only the time is a fact.
+    Object.assign(seen, { last: 9 });
+    assert.match((await send()).stderr, /^local was last seen 9 min ago\. If it still runs, it takes this job by itself\.$/m);
     // Not listening, or not sure: the text is as it was.
     for (const [name, change] of Object.entries({
       'no pulls seen': { mode: 'unknown' }, 'no call for a while': { last: 11 }, 'bridge paused': { paused: true },
@@ -351,6 +364,42 @@ test('a submit to a worker that is listening does not ask you to send it the job
       assert.match(out.stderr, /^Next: send your worker the job, then run: dalan wait /m, name);
       assert.doesNotMatch(out.stderr, takes, name);
     }
+  } finally { await bridge.close(); }
+});
+
+test('submit --wait on a terminal prints the answer, or what stands in its way, and never the JSON', async () => {
+  const home = fresh('submit-wait-terminal');
+  const seen = {};
+  const bridge = await standIn(home, sent => [200, { request_id: sent.request_id, status: 'queued', duplicate: false, execution: 'none' }], {
+    status: () => ({ ...sampleStatus, by_worker: { local: { wake_mode: { evidenced_mode: 'unknown', runner: 'stopped' }, subscriptions_active: 0, last_call_at: new Date().toISOString() } } }),
+    get: () => ({ status: 'queued', target_worker: 'local', ...seen.job }),
+    wait: () => ({ status: seen.status }),
+  });
+  const send = terminal => run(['submit', '--brief', 'Report hi.', '--wait', '--timeout', '1'], fresh('submit-real'), { DALAN_HOME: home, ...onPath,
+    ...(terminal ? { NODE_OPTIONS: '--import=data:text/javascript,process.stdout.isTTY=true' } : {}) });
+  const stopped = /^The runner of local \(dalan worker run\) is not running, so nobody takes this job now\./m;
+  try {
+    Object.assign(seen, { status: 'finished', job: { status: 'finished', report: { outcome: 'completed', summary: 'said hi', result: 'hi from the worker' } } });
+    const answered = await send(true);
+    assert.equal(answered.code, 0, answered.stderr);
+    assert.match(answered.stdout, /^Job req_\S+: finished$/m);
+    assert.match(answered.stdout, /^ {2}\| hi from the worker$/m);
+    assert.doesNotMatch(answered.stdout, /^\{/m);
+    assert.equal(JSON.parse((await send(false)).stdout).status, 'finished', 'a program still gets the JSON');
+
+    Object.assign(seen, { status: 'blocker', job: { dalan_notice: "local's command ended at once with an error." } });
+    const failed = await send(true);
+    assert.match(failed.stdout, /^local's command ended at once with an error\.$/m);
+    assert.doesNotMatch(failed.stdout + failed.stderr, /^\{|read the result with/m);
+
+    Object.assign(seen, { status: 'timeout', job: {} });
+    const open = await send(true);
+    assert.equal(open.code, 124);
+    assert.match(open.stdout, /^Job req_\S+: still open after 1 s\. Wait longer with: dalan wait req_\S+ --timeout 3600$/m);
+    assert.match(open.stdout, stopped);
+    const piped = await send(false);
+    assert.equal(JSON.parse(piped.stdout).status, 'timeout');
+    assert.match(piped.stderr, /^Next: see where the job stands with: dalan get req_/m, 'there is no result to read');
   } finally { await bridge.close(); }
 });
 
@@ -411,13 +460,20 @@ test('a person who has Dalan through npx only reads npx commands in advice, on t
   // The shared fixture launcher is the actual cached file, not a symlink out of it.
   const npx = { PATH: `${npxBin}${path.delimiter}/usr/bin${path.delimiter}/bin`, npm_command: 'exec' };
   const home = fresh('npx-only');
-  assert.match(dalan(['submit', '--brief', 'x'], home, npx).stderr, /run npx @tnunamak\/dalan service install --worker NAME, or npx @tnunamak\/dalan init /);
+  assert.match(dalan(['submit', '--brief', 'x'], home, npx).stderr, /run npm install -g @tnunamak\/dalan && dalan service install --worker NAME, or npx @tnunamak\/dalan init /);
+  // npx keeps the package in a cache, so no service is installed from it, and the two commands are printed as they must be typed.
+  const before = fs.readdirSync(home, { recursive: true });
+  const install = dalan(['service', 'install', '--worker', 'local', '--local'], home, npx);
+  assert.equal(install.status, 1);
+  assert.match(install.stderr, /^dalan: service: This Dalan was started with npx, [^\n]*nothing was installed\. [^\n]*\n {2}npm install -g @tnunamak\/dalan\n {2}dalan service install --worker local --local\n$/);
+  assert.equal(install.stdout, '');
+  assert.deepEqual(fs.readdirSync(home, { recursive: true }), before);
   const ask = env => spawnSync(process.execPath, [launcher(env), 'mcp'], { env: { ...process.env, HOME: home, DALAN_HOME: '', ...env }, encoding: 'utf8', timeout: 20_000,
     input: [['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agent', version: '1' } }], ['tools/call', { name: 'dalan_status', arguments: {} }]]
       .map(([method, params], id) => `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`).join('') }).stdout;
   const fix = env => JSON.parse(ask(env).split('\n').find(line => JSON.parse(line).id === 1)).result.structuredContent.requester_advice[0].fix;
-  assert.match(fix(npx), /`npx @tnunamak\/dalan service status`.*`npx @tnunamak\/dalan service install --worker NAME`/);
-  assert.match(fix(onPath), /`dalan service status`.*`dalan service install --worker NAME`/, 'an installed Dalan keeps the plain command');
+  assert.match(fix(npx), /`npx @tnunamak\/dalan service status`.*tell your user; do not install it yourself/);
+  assert.match(fix(onPath), /`dalan service status`.*tell your user/, 'an installed Dalan keeps the plain command');
 });
 
 test('help --all marks accept and reject as decide shorthands; command help points to --all and --internal', () => {

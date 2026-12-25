@@ -38,7 +38,7 @@ An agent registered with `dalan mcp` (see [docs/local-agent-mcp.md](../local-age
 1. `dalan_submit` with the assignment. The reply carries the `request_id` and the bridge verdict; a `clarify` or `reject` verdict comes back as an error result with its reasons.
 2. `dalan_wait` with `request_id` (`timeout_seconds` defaults to 120 and is capped at 1800). `status: "timeout"` means it is still running; call again.
 3. `dalan_result` with `request_id` once the job is finished.
-4. `dalan_accept` with `request_id` and `verdict` (`accept` or `reject`).
+4. `dalan_accept` with `request_id` and `verdict` (`accept` or `reject`). This tool is not in [the short list](../local-agent-mcp.md#the-short-list): it needs `DALAN_TOOLS=full` in the environment of `dalan mcp`. Without it, run `dalan accept REQUEST_ID` or `dalan reject REQUEST_ID` yourself.
 
 ## What you see
 

@@ -17,10 +17,18 @@ export const parseExecution = (value, what = 'execution') => {
 
 // An opener may ask explicitly; an omitted mode is a server decision, not a
 // transport promise. A replay without an explicit mode uses its admitted one.
-export function admissionExecution({requested, admitted, profileDefault, implicitHostReady = false}) {
+export function admissionExecution({requested, admitted, profileDefault, implicitHostReady = false, implicitWorker = false}) {
   const explicit=requested===undefined?null:parseExecution(requested);
   const effective=explicit??admitted??parseExecution(profileDefault,'admission profile execution');
-  return {explicit,effective:explicit===null&&admitted==null&&effective==='none'&&implicitHostReady===true?'host':effective};
+  if(explicit!==null||admitted!=null||effective!=='none') return {explicit,effective};
+  return {explicit,effective:implicitHostReady===true?'host':implicitWorker===true?'worker':'none'};
+}
+
+// A new job that asks for a change and names no execution lets the worker run commands on its own machine. The fields of the
+// job decide, never its words. A review changes nothing, so it keeps the profile's mode, and so does a read-only job.
+export function mayFillInWorker({requested, admitted, profileDefault, assignment, isNew, review = false}) {
+  return requested===undefined&&admitted==null&&profileDefault==='none'&&isNew===true&&review!==true&&
+    assignment?.execution_scope==='implementation';
 }
 
 // Only a new, ordinary, single pinned implementation is eligible for the

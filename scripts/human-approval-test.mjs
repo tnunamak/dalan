@@ -146,9 +146,13 @@ await check('H7', 'v3 W6.2 fallback: no environment variable turns the confirmat
   assert.equal(probe({ DALAN_HUMAN_SEAM: '1' }), 'false');
   // A test stands in only by a flag file inside the fixture home.
   markTestHuman(probeHome); assert.equal(probe(), 'true', 'the test flag file in the home does not stand in');
-  // The published package has no src/test-support, and there the file means nothing.
-  const installed = path.join(probeHome, 'installed', 'src'); fs.mkdirSync(installed, { recursive: true });
-  for (const name of fs.readdirSync(path.join(repoRoot, 'src'))) if (name.endsWith('.mjs')) fs.copyFileSync(path.join(repoRoot, 'src', name), path.join(installed, name));
+  // The published package has no src/test-support, and there the file means nothing. The copy has what the package has of src and
+  // the route records that src reads (package.json, files).
+  const installed = path.join(probeHome, 'installed', 'src');
+  fs.cpSync(path.join(repoRoot, 'src'), installed, { recursive: true, filter: from => from !== path.join(repoRoot, 'src', 'test-support') });
+  fs.cpSync(path.join(repoRoot, 'qualification'), path.join(probeHome, 'installed', 'qualification'), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, 'package.json'), path.join(probeHome, 'installed', 'package.json'));
+  fs.symlinkSync(fs.realpathSync(path.join(repoRoot, 'node_modules')), path.join(probeHome, 'installed', 'node_modules'));
   assert.equal(spawnSync(process.execPath, ['--input-type=module', '-e', "import {humanSeam} from './src/human-confirmation.mjs';process.stdout.write(String(humanSeam.interactive()))"],
     { cwd: path.dirname(installed), encoding: 'utf8', env: { PATH: process.env.PATH, HOME: probeHome } }).stdout, 'false', 'an installed Dalan takes the test flag file for a person');
   fs.rmSync(path.join(probeHome, TEST_HUMAN_FLAG)); assert.equal(probe(), 'false');

@@ -4,9 +4,10 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { COMMANDS } from '../src/cli-help.mjs';
+import { COMMANDS, resolveHelp as helpFor } from '../src/cli-help.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
 import { handleFrame } from '../src/mcp-stdio.mjs';
+import { SHORT_LIST } from '../src/mcp-short-list.mjs';
 import { READ_API_COMMANDS } from '../src/read-api.mjs';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-help-'));
@@ -48,6 +49,21 @@ test('an unknown command names itself, suggests a close match, points to --help 
     assert.match(close.stderr, /dalan --help/);
   }
   assert.deepEqual(JSON.parse(dalan('bogus', '--json').stderr), { error: 'unknown command "bogus"', kind: 'local' });
+});
+
+test('stop and uninstall name the commands that do it', () => {
+  for (const [word, named] of [['stop', ['Ctrl-C', 'dalan cancel REQUEST_ID', 'dalan pause --reason TEXT', 'dalan service uninstall']],
+    ['uninstall', ['dalan service uninstall', 'npm uninstall -g @tnunamak/dalan']]]) {
+    const run = dalan(word), json = dalan(word, '--json');
+    assert.deepEqual([run.status, json.status, run.stdout], [1, 1, '']);
+    assert.ok(run.stderr.startsWith(`dalan: unknown command "${word}". Dalan has no "${word}".`), run.stderr);
+    const parsed = JSON.parse(json.stderr);
+    assert.deepEqual(Object.keys(parsed), ['error', 'kind']);
+    for (const text of [run.stderr, parsed.error]) for (const command of named) assert.ok(text.includes(command), `${word}: ${command}`);
+    for (const [, name, action] of run.stderr.matchAll(/\bdalan (service|cancel|pause) ?(uninstall)?/g)) {
+      assert.match(dalan(name, '--help').stdout, new RegExp(action ?? name), 'the named command exists');
+    }
+  }
 });
 
 test('an unknown command is reported even when a default trial home exists', () => {
@@ -153,7 +169,10 @@ test('mcp help matches both tools/list profiles and documents the delegation req
   assert.ok(!legacy.includes('dalan_delegate'));
   assert.ok(modernWithTasks.includes('dalan_delegate'));
   assert.deepEqual(modernWithoutTasks, modernWithTasks.filter(name => name !== 'dalan_delegate'), 'a client that did not declare Tasks is not offered dalan_delegate');
-  assert.deepEqual(documented, modernWithTasks, 'help must match advertised tool names');
+  // The help names the full list, and dalan_more, which only the short list has.
+  assert.deepEqual(documented, [...new Set([...modernWithTasks, ...SHORT_LIST])].sort(), 'help must match advertised tool names');
+  assert.deepEqual(documented.filter(name => !modernWithTasks.includes(name)), ['dalan_more']);
+  assert.match(run.stdout, /eleven tools.*dalan_more.*DALAN_TOOLS=full/);
   for (const name of legacy) assert.ok(documented.includes(name), name);
   assert.match(run.stdout, /^.*dalan_delegate.*requires the MCP Tasks extension/m);
   assert.match(run.stdout, /^.*dalan_note adds context to a job you submitted.*It does not answer a question\./m);
@@ -302,10 +321,10 @@ test('Gemini CLI requester profile uses ordinary tools and does not acquire nati
     req(2, 'tools/list', {_meta:meta}),
     req(3, 'tools/list', {}),
   ].join('\n')+'\n';
-  const run = args => spawnSync(process.execPath, ['bin/dalan.mjs','mcp',...args],
-    { env:{...process.env,HOME:home,DALAN_HOME:''},input:stdin,encoding:'utf8',timeout:10_000 });
-  const replies = args => {
-    const child=run(args);
+  const run = (args,tools) => spawnSync(process.execPath, ['bin/dalan.mjs','mcp',...args],
+    { env:{...process.env,HOME:home,DALAN_HOME:'',DALAN_TOOLS:tools},input:stdin,encoding:'utf8',timeout:10_000 });
+  const replies = (args,tools='full') => {
+    const child=run(args,tools);
     assert.equal(child.status,0,child.stderr);
     const frames=child.stdout.trim().split('\n').map(line=>JSON.parse(line));
     return id=>frames.find(x=>x.id===id).result;
@@ -321,10 +340,23 @@ test('Gemini CLI requester profile uses ordinary tools and does not acquire nati
   assert.deepEqual(names(gemini(2)),names(gemini(3)));
   assert.ok(!names(gemini(2)).includes('dalan_delegate'));
   assert.ok(names(generic(2)).includes('dalan_delegate'), 'generic requester still uses negotiated Tasks');
+  // Without a choice both clients see the short list, whatever the wire metadata says.
+  for (const args of [[],['--client','gemini-cli']]) {
+    const plain=replies(args,'');
+    for (const id of [2,3]) assert.deepEqual(names(plain(id)),[...SHORT_LIST]);
+  }
   const denied=spawnSync(process.execPath,['bin/dalan.mjs','mcp','--client','gemini-cli'],{
     env:{...process.env,HOME:home,DALAN_HOME:''},
     input:req(4,'tasks/get',{_meta:meta,taskId:'fictional-task'})+'\n',encoding:'utf8',timeout:10_000,
   });
   assert.equal(denied.status,0,denied.stderr);
   assert.equal(JSON.parse(denied.stdout).error.code,-32021);
+});
+
+test('service help names every service command, and delete help does not promise that files are gone',()=>{
+  const service=helpFor(['service','--help']).text, remove=helpFor(['delete','--help']).text;
+  assert.match(service,/\|update\|recover\|go-back\|/);
+  assert.match(service,/dalan service recover \[--home DIR\][^\n]*Stop the service first and start it again afterwards/);
+  assert.doesNotMatch(remove,/removed at once/);
+  assert.match(remove,/can finish later/);
 });

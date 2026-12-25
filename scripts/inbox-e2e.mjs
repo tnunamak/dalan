@@ -26,6 +26,7 @@ import { startAdapter } from './acp-client.mjs';
     row('consumed-only',{delivered_t3:false,consumed:true}),
     row('notice-and-consumed',{delivered_t3:true,consumed:true}),
     row('legacy-without-observations'),
+    row('corrected-unread',{delivered_t3:false,consumed:false,superseded_by:'correction',held_wake:{kind:'notice',reason:'fixture held',since:at}}),
     row('already-decided',{delivered_t3:true,consumed:false,decision:'expired'}),
     row('consumed-and-decided',{delivered_t3:false,consumed:true,decision:'accepted'}),
     row('older-never-notified-decision',{delivered_t3:false,consumed:false,decision:'expired'},old),
@@ -48,7 +49,10 @@ import { startAdapter } from './acp-client.mjs';
     assert.deepEqual({group:observed.group,notice_delivered:observed.notice_delivered,result_consumed:observed.result_consumed},
       {group,notice_delivered,result_consumed},id);
   }
-  assert.equal(projected.items.length,4);
+  // Nobody was told of it, so the inbox is the only place that names it.
+  assert.equal(lookup('corrected-unread')?.group,'finished_unread','a corrected result that nobody read stays listed');
+  assert.equal(lookup('corrected-unread').superseded_by,'correction','and it names its correction');
+  assert.equal(projected.items.length,5);
   assert.equal(lookup('already-decided'),undefined);
   assert.equal(lookup('consumed-and-decided'),undefined);
   assert.equal(projected.hidden_older,2,'existing never-notified/older results still count against the window');

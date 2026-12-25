@@ -171,12 +171,21 @@ test('a command names the bridge home when a bare one would act on another, and 
     // Every command that any help page names is one that works. ("the dalan entry" and "the dalan program" are not commands.)
     const pages = [['help'], ['help', '--all'], ['help', '--internal'], ['submit', '--help', '--all'], ...COMMANDS.map(({ name }) => [name, '--help'])].map(args => resolveHelp(args, { freeTextCommandHelp: true }).text);
     const under = pages.map(page => ownCommands(page, { HOME: home, DALAN_HOME: trial, ...npx }, npxScript));
-    assert.deepEqual(under.flatMap(page => page.split('\n')).filter(line => /(?<![\w@/.-])(?!(?<=\bthe )dalan (?:entry|program)\b)dalan [a-z<-]/.test(line)), [], 'plain commands in the help');
+    const installFirst = 'npm install -g @tnunamak/dalan && dalan service install';
+    assert.ok(under.some(page => page.includes(`Install: ${installFirst} --worker NAME`)), 'a service needs an installed Dalan');
+    assert.deepEqual(under.flatMap(page => page.replaceAll(installFirst, '').split('\n')).filter(line => /(?<![\w@/.-])(?!(?<=\bthe )dalan (?:entry|program)\b)dalan [a-z<-]/.test(line)), [], 'plain commands in the help');
     assert.match(under[0], /\n.*npx @tnunamak\/dalan <command> --help/);
     assert.doesNotMatch(under[0], /DALAN_HOME='[^']*' npx @tnunamak\/dalan (help|--version|<command>)/);
     assert.equal(ownCommands('dalan --versions, dalan help2', { HOME: home, ...npx }, npxScript), 'dalan --versions, dalan help2');
     const typedHelp = spawnSync(process.execPath, [path.join(npxBin, 'dalan'), 'help'], { env: { HOME: home, ...npx }, encoding: 'utf8' }).stdout;
     assert.match(typedHelp, /npx @tnunamak\/dalan <command> --help/);
+
+    // An npx copy refuses to install a service, so that advice installs Dalan first, once.
+    const forNpx = text => ownCommands(text, { HOME: home, DALAN_HOME: trial, ...npx }, npxScript);
+    assert.equal(forNpx('Run `dalan service install --worker w` again.'), `Run \`${installFirst} --worker w\` again.`);
+    const told = 'Run:\n  npm install -g @tnunamak/dalan\n  dalan service install --worker w';
+    assert.equal(forNpx(told), told);
+    assert.equal(forNpx('use dalan service install|uninstall'), 'use npx @tnunamak/dalan service install|uninstall');
 
     const advice = 'Start it: `npx @tnunamak/dalan try --local`. Look with `dalan service status`, or run dalan get ID. The dalan word stays.';
     assert.equal(ownCommands(advice, { HOME: home, PATH: installed }, bin), advice);
@@ -340,12 +349,13 @@ async function ownBridge(t, { worker = {}, extraEnv = {} } = {}) {
   const stop = async (signal = 'SIGTERM') => { server.kill(signal); await ended(); };
   t.after(async () => { if (server && server.exitCode === null && server.signalCode === null) await stop('SIGKILL'); fs.rmSync(home, { recursive: true, force: true }); });
   const secret = () => fs.readFileSync(path.join(config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
-  const signIn = async () => {
-    const mcp = `${origin}/${secret()}/mcp`, oauth = `${origin}/${secret()}/oauth`, redirect = 'http://127.0.0.1:43210/callback';
+  // With `approve: false` it stops at the page that waits for the owner.
+  const signIn = async ({ redirect = 'http://127.0.0.1:43210/callback', approve = true } = {}) => {
+    const mcp = `${origin}/${secret()}/mcp`, oauth = `${origin}/${secret()}/oauth`;
     dalan('connect', 'stop');
     dalan('connect', 'start', '--worker', 'assistant');
     const client = await (await fetch(`${oauth}/reg`, { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ redirect_uris: [redirect], token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], application_type: 'native', client_name: 'Some App' }) })).json();
+      body: JSON.stringify({ redirect_uris: [redirect], token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], application_type: redirect.startsWith('https:') ? 'web' : 'native', client_name: 'Some App' }) })).json();
     const verifier = 'v'.repeat(43), jar = new Map();
     const send = async url => {
       const reply = await fetch(new URL(url, origin), { redirect: 'manual', headers: { connection: 'close', cookie: [...jar].map(pair => pair.join('=')).join('; ') } });
@@ -355,7 +365,9 @@ async function ownBridge(t, { worker = {}, extraEnv = {} } = {}) {
     const auth = await send(`${oauth}/auth?${new URLSearchParams({ client_id: client.client_id, response_type: 'code', redirect_uri: redirect, scope: 'dalan.read dalan.work', state: 's',
       code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', resource: mcp })}`);
     const interaction = auth.headers.get('location');
-    const code = /class="code">([A-Z0-9-]+)</.exec(await (await send(interaction)).text())[1];
+    const waiting = await send(interaction), page = await waiting.text();
+    const code = /class="code">([A-Z0-9-]+)</.exec(page)[1];
+    if (!approve) return { page, code };
     dalan('connect', 'approve', code, '--worker', 'assistant', '--confirm-redirect', redirect);
     const done = await send(interaction);
     const back = await send(done.headers.get('location'));
@@ -364,7 +376,7 @@ async function ownBridge(t, { worker = {}, extraEnv = {} } = {}) {
     assert.ok(token.access_token, JSON.stringify(token));
     const call = (name, args = {}) => fetch(mcp, { method: 'POST', headers: { connection: 'close', authorization: `Bearer ${token.access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) }).then(async reply => ({ status: reply.status, challenge: reply.headers.get('www-authenticate'), text: await reply.text() }));
-    return { call };
+    return { call, page, headers: waiting.headers, code, clientId: client.client_id, oauth };
   };
   const live = () => JSON.parse(dalan('connect', 'list')).connections.filter(item => item.revoked_at === null).length;
   return { home, env, dalan, start, stop, ended, signIn, live };
@@ -402,6 +414,45 @@ test('a trial bridge ends its sign-in when it stops and when it starts, and ends
   await bridge.stop();
 });
 
+test('the sign-in page of a trial sends the person to the terminal, that of a service names the commands, and the app has no say', async t => {
+  const bridge = await ownBridge(t);
+  // Everything an owner may want to check stays on the page, in both.
+  const details = ({ page, headers, code, clientId }) => {
+    const [top, facts] = page.split('<h2>Details</h2>');
+    assert.ok(top.includes(`class="code">${code}<`) && !top.includes(clientId), page);
+    assert.match(top, /Not checked: the app calls itself &quot;Some App&quot;/);
+    for (const label of ['Client ID', 'Redirect', 'Issuer', 'Resource', 'Scopes', 'Plan digest', 'Window ends']) assert.match(facts, new RegExp(`<dt>${label}`), label);
+    assert.ok(facts.includes(clientId));
+    assert.match(facts, /identity not verified/);
+    assert.match(headers.get('content-security-policy'), /^default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'/);
+    assert.doesNotMatch(page, /<script|<link|url\(|@import/i);
+  };
+  const refusal = async ({ oauth }) => { bridge.dalan('connect', 'stop'); const reply = await fetch(`${oauth}/auth?response_type=code`, { redirect: 'manual' }); assert.equal(reply.status, 403); return reply.text(); };
+
+  // The setting alone does not make a trial; the home must be one too.
+  await bridge.start(TRIAL);
+  const hosted = await bridge.signIn({ redirect: 'https://app.example.invalid/callback', approve: false });
+  assert.ok(hosted.page.includes(`check that <code>dalan connect pending</code> shows this code. Then run:</p><pre>dalan connect approve ${hosted.code} --worker assistant</pre>`), hosted.page);
+  // For a program on this computer Dalan refuses that short command, so the page must not show it.
+  const service = await bridge.signIn();
+  details(service);
+  assert.ok(service.page.includes('run <code>dalan connect pending</code>. If it shows this code, run the line that it prints after <strong>APPROVE</strong>.'), service.page);
+  assert.doesNotMatch(service.page, /<pre>|dalan connect approve/);
+  assert.doesNotMatch(service.page, /trial/i);
+  assert.match(await refusal(service), /<code>dalan connect start --worker NAME<\/code>/);
+  await bridge.stop();
+
+  fs.writeFileSync(path.join(bridge.home, '.dalan-trial'), '');
+  await bridge.start(TRIAL);
+  const trial = await bridge.signIn();
+  details(trial);
+  assert.ok(trial.page.includes('Look at the terminal where the trial runs. Wait a few seconds until it asks about this code, then answer <strong>y</strong> there. If it asks about another code, answer <strong>N</strong> and wait for this one. Close this page only if this code does not come.'), trial.page);
+  const refused = await refusal(trial);
+  assert.match(refused, /This Dalan trial is not waiting for a sign-in right now\./);
+  for (const text of [trial.page, refused]) assert.doesNotMatch(text, /dalan (connect|try|service)|<pre>/, 'a trial page names no command');
+  await bridge.stop();
+});
+
 test('an ordinary Dalan keeps its sign-ins and does not watch who started it', async t => {
   const bridge = await ownBridge(t);
   const server = await bridge.start();
@@ -426,10 +477,14 @@ test('a list_pending that waits gets nothing once the sign-in has ended', async 
   fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: 'req_after_revoke_01', brief: 'SENT-AFTER-REVOKE', inputs: [], expected_output: 'Text.', execution_scope: 'read-only' }), { mode: 0o600 });
   bridge.dalan('submit', '--worker', 'assistant', '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', file, '--json');
   const answer = await within(held, 'the held list never answered');
-  assert.equal(answer.status, 401, answer.text);
-  assert.match(answer.challenge, /^Bearer /);
+  // The call was let in, so it is told why it gets nothing; the next one is not let in.
+  assert.equal(answer.status, 200, answer.text);
+  assert.match(answer.text, /connection_not_live/);
+  assert.match(answer.text, /"isError":true/);
   assert.doesNotMatch(answer.text, /req_after_revoke|SENT-AFTER-REVOKE/);
-  assert.equal((await call('list_pending')).status, 401);
+  const next = await call('list_pending');
+  assert.equal(next.status, 401, next.text);
+  assert.match(next.challenge, /^Bearer /);
 });
 
 test('the trial setting does nothing in a home that `dalan try` did not make', async t => {

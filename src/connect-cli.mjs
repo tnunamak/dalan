@@ -9,7 +9,7 @@ import { refusalText } from './requester-advice.mjs';
 import { humanSeam, requireHuman } from './human-confirmation.mjs';
 import { approveIfShown, pendingSummary, shownName } from './client-approval.mjs';
 import { callerHome, readDefaultHome } from './default-home.mjs';
-import { cliCommand, NPX_DALAN, onlyThroughNpx } from './cli-name.mjs';
+import { cliCommand, NPM_INSTALL_DALAN, NPX_DALAN, onlyThroughNpx, serviceInstallCommand } from './cli-name.mjs';
 import { COMMANDS } from './cli-help.mjs';
 import { isTrialHome, pickupAppFor, pickupLines } from './worker-prompt.mjs';
 const WAKE_POLL_SECONDS = 60;
@@ -36,14 +36,16 @@ export function dalanCommand(env = process.env, argv1 = process.argv[1]) {
 }
 
 // Fixed advice names its commands as `dalan ...`. For a person who has Dalan through npx only, the same advice with commands that
-// they can run. `dalan service` is about the installed service, and help is about no home, so these never name a trial's. Only for text that Dalan wrote:
+// they can run. `dalan service` is about the installed service, and help is about no home, so these never name a trial's. An
+// npx copy refuses to install a service, so that advice installs Dalan first, unless the text says so already. Only for text that Dalan wrote:
 // what stands in single quotes, such as a folder or a word that the user typed, stays as it is.
 const commandNames = new Set(COMMANDS.map(command => command.name)), homeless = new Set(['service', 'help', '--version', '<command>']);
 export function ownCommands(text, env = process.env, argv1 = process.argv[1]) {
   if (typeof text !== 'string' || !onlyThroughNpx(argv1, env)) return text;
   const command = dalanCommand(env, argv1);
-  return text.replace(/(?<!\w)'(?:[^'\n]|'\\'')*'|(?<![\w@/.-])dalan (?=([a-z][a-z-]*|--version|<command>)(?![\w-]))/g,
-    (all, word) => homeless.has(word) ? `${NPX_DALAN} ` : commandNames.has(word) ? `${command} ` : all);
+  const install = text.includes(NPM_INSTALL_DALAN) ? 'dalan service install' : serviceInstallCommand(NPX_DALAN);
+  return text.replace(/(?<!\w)'(?:[^'\n]|'\\'')*'|(?<![\w@/.-])dalan service install(?![\w|-])|(?<![\w@/.-])dalan (?=([a-z][a-z-]*|--version|<command>)(?![\w-]))/g,
+    (all, word) => all === 'dalan service install' ? install : homeless.has(word) ? `${NPX_DALAN} ` : commandNames.has(word) ? `${command} ` : all);
 }
 
 // Each waiting sign-in starts with what approval means (from the bridge's `approval` facts). The IDs follow with --verbose,
@@ -51,7 +53,8 @@ export function ownCommands(text, env = process.env, argv1 = process.argv[1]) {
 export function formatPending(result, { verbose = false, command = dalanCommand() } = {}) {
   if (!result.window) return `No pairing window is open. Run: ${command} connect start --worker NAME`;
   const open = `Pairing window open for worker ${result.window.worker} until ${result.window.expires_at}`;
-  if (!result.pending.length) return `${open}\nNo pending connections.`;
+  const noRoom = result.window.full ? `\nThe window is full, so a new sign-in is refused. To drop the waiting ones and make room: ${command} connect reset` : '';
+  if (!result.pending.length) return `${open}\nNo pending connections.${noRoom}`;
   const lines = [];
   for (const p of result.pending) {
     const full = verbose || !p.approval;
@@ -68,7 +71,7 @@ export function formatPending(result, { verbose = false, command = dalanCommand(
     if ((p.native || p.approval) && p.plan_facts?.replaces_connection) lines.push('            add --replace to end the current sign-in');
   }
   if (result.pending.length > 1) lines.push('', severalWaiting(command));
-  lines.push('', verbose ? open : `${open} (--verbose: all IDs)`);
+  lines.push('', `${verbose ? open : `${open} (--verbose: all IDs)`}${noRoom}`);
   return lines.join('\n');
 }
 

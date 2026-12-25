@@ -261,6 +261,16 @@ corpusNo('prose-label-only', 'The label ' + corpusLabel + ' appears in documenta
 corpusNo('prose-keyboard', 'The keyboard sends keys to the application.');
 corpusNo('prose-front-end', 'The front' + corpusDash + 'end private API is documented.');
 corpusNo('prose-back-end', 'Back' + corpusDash + 'end key rotation happens nightly.');
+// The phrase is no key header, but a line with a long key after it is hidden whole.
+const corpusHex = ['0f1e', '2d3c', '4b5a', '6978'].join('').repeat(4);
+for (const [name, text] of [
+  ['phrase-back-end-hex', 'Back' + corpusDash + 'end key: ' + corpusHex],
+  ['phrase-front-end-hex', 'The front' + corpusDash + 'end signing key 0x' + corpusHex],
+  ['phrase-end-to-end-hex', 'The end' + corpusDash + 'to' + corpusDash + 'end key is ' + corpusHex.toUpperCase()],
+]) {
+  corpusNo(name, text, 'Admission false, but the line with the key is masked.');
+  corpusCases.at(-1).hides = corpusHex;
+}
 corpusNo('prose-markdown-end-bullet',
   corpusDash + ' ' + corpusEnd + ' one: review the private API.' + corpusLF
     + corpusDash + ' Next key item.');

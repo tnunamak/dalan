@@ -6,7 +6,7 @@ A requester can leave a remote job running, do something useful locally, then re
 
    ```sh
    dalan --version
-   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | dalan mcp |
+   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | DALAN_TOOLS=full dalan mcp |
      jq -e '[.result.tools[].name] as $t | ["dalan_work_offer","dalan_work_recover","dalan_work_follow"] - $t == []'
    ```
 

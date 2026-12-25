@@ -39,7 +39,7 @@ export function assignmentVersionRefusal(sent) {
   const list = SUPPORTED_ASSIGNMENT_VERSIONS.join(', ');
   const newer = echoed !== null && echoed > newest;
   const fix = newer
-    ? `This bridge runs Dalan ${DALAN_VERSION} and accepts assignment schema_version ${list}. Update it with \`dalan update\`, or send schema_version ${newest}.`
+    ? `This bridge runs Dalan ${DALAN_VERSION} and accepts assignment schema_version ${list}. Update it with \`dalan service update\`, or send schema_version ${newest}.`
     : `Send schema_version ${newest}. This bridge runs Dalan ${DALAN_VERSION} and accepts assignment schema_version ${list}.`;
   return {
     code: ASSIGNMENT_VERSION_REFUSAL,

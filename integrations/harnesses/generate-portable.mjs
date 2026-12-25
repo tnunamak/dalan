@@ -128,6 +128,8 @@ export function portableFiles(){
     '    cmd: dalan',
     '    args:',
     '      - mcp',
+    '    envs:',
+    '      DALAN_TOOLS: full',
     '    timeout: 300',
     '    bundled: false',
     '    available_tools:',
@@ -145,14 +147,15 @@ export function portableFiles(){
     name:'dalan',
     description,
     prompt:binding+'\n\n'+skill.replace(/\n$/,'')+'\n\n'+kiroTail,
-    mcpServers:{dalan:{command:'dalan',args:['mcp'],disabled:false}},
+    mcpServers:{dalan:{command:'dalan',args:['mcp'],env:{DALAN_TOOLS:'full'},disabled:false}},
     // Kiro tool selectors: @<server>/<tool> selects one MCP tool.
     tools:c.tools.map(tool=>'@dalan/'+tool),
     includeMcpJson:false,
     includePowers:false,
   },null,2)+'\n';
   const json=value=>JSON.stringify(value,null,2)+'\n';
-  const stdio={command:'dalan',args:['mcp']};
+  // The packaged agents call tools that the short list hides.
+  const stdio={command:'dalan',args:['mcp'],env:{DALAN_TOOLS:'full'}};
   return {'goose/dalan.yaml':goose,'kiro/agents/dalan.json':kiro,
     'amp/skills/dalan/mcp.json':json({dalan:{...stdio,includeTools:c.tools}}),
     'copilot/config/mcp-config.json':json({mcpServers:{dalan:{...stdio,type:'local',tools:c.tools}}}),
@@ -163,7 +166,7 @@ export function portableFiles(){
     'factory/.factory/droids/dalan.md':factoryDroid,
     'gemini/dalan.md':geminiAgent,
     'opencode/dalan.md':opencodeAgent,
-    'opencode/mcp.example.json':json({$schema:'https://opencode.ai/config.json',mcp:{servers:{dalan:{type:'local',command:['dalan','mcp'],enabled:true,codemode:false,timeout:305000}}}})};
+    'opencode/mcp.example.json':json({$schema:'https://opencode.ai/config.json',mcp:{servers:{dalan:{type:'local',command:['dalan','mcp'],environment:{DALAN_TOOLS:'full'},enabled:true,codemode:false,timeout:305000}}}})};
 }
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
   const output=resolve(process.argv[2]??root);

@@ -933,7 +933,7 @@ try {
       const pendingText = tls.cli(['connect', 'pending']).stdout;
       assert.match(pendingText, /identity not verified/i);
       assert.match(pendingText, /redirect confirmation is a typo check only; it is not identity proof/, 'the printed redirect is not presented as proof of identity');
-      assert.match(flow.page, /pairing code/i);
+      assert.ok(flow.page.includes(`<p>Your code:</p><p class="code">${flow.code}</p>`), flow.page);
       assert.doesNotMatch(flow.page, /--confirm-redirect/, 'the interaction page must not present a copyable confirmation flag');
       const compactCode = flow.code.replaceAll('-', '');
       const unconfirmed = tls.cli(['connect', 'approve', compactCode, '--worker', 'lark', '--verbose']);
@@ -1109,7 +1109,7 @@ try {
     main.sql('UPDATE windows SET expires_at=?', Date.now() - 1000);
     const expiredWindow = await hit(main.pub + flow.loc, { jar: flow.jar }); const windowText = await expiredWindow.text();
     assert.equal(expiredWindow.status, 404);
-    assert.match(windowText, /This connection attempt is not available\. Ask the bridge owner to start a new one\./);
+    assert.match(windowText, /This sign-in has ended or was already used\. Go back to the app that you are connecting and start the sign-in again\./);
     assert.doesNotMatch(windowText, /expired|not accepting new connections/i);
     // The attempt itself ran out while the window stayed open.
     main.start_window('lark');

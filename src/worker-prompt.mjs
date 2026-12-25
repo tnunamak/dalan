@@ -11,8 +11,11 @@ export const workerPrompt = requestId =>
 // The service does not know how the reader runs Dalan, so the CLI names its own command (`ownStartLine`).
 const START = 'Start it: dalan worker run ';
 export const ownStartLine = (line, dalan) => line.replace(START, () => `Start it: ${dalan} worker run `);
+const COMMAND = '-- COMMAND (for example: -- opencode run --standalone --auto).';
+// A `dalan worker run` that has ended takes nothing, and no agent sits behind its sign-in that could be told to.
+export const stoppedLine = worker => `The runner of ${worker} (dalan worker run) is not running, so nobody takes this job now. ${START}${worker} ${COMMAND}`;
 export const startLine = worker =>
-  `Nothing shows that ${worker} is waiting for jobs. ${START.trimEnd()} ${worker} -- COMMAND (for example: -- opencode run --standalone --auto). Or tell the agent connected as ${worker}: "Take the next Dalan job."`;
+  `Nothing shows that ${worker} is waiting for jobs. ${START}${worker} ${COMMAND} Or tell the agent connected as ${worker}: "Take the next Dalan job."`;
 
 // This is a local scheduling ceiling, not a grant, a wake source, or a tool permission.
 export function standingWorkerPrompt({ maxConcurrent = 1 } = {}) {

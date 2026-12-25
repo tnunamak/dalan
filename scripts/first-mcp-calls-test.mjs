@@ -50,7 +50,7 @@ try {
     });
   } });
   const port = started.port; server = started.value;
-  mcp = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { env: { ...env, DALAN_HOME: home }, cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
+  mcp = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { env: { ...env, DALAN_HOME: home, DALAN_TOOLS: 'full' }, cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
   readline.createInterface({ input: mcp.stdout }).on('line', line => { const frame = JSON.parse(line); pending.get(frame.id)?.(frame); pending.delete(frame.id); });
 
   const init = (await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'generic', version: '0' } })).result;

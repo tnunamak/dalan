@@ -60,14 +60,16 @@ try {
     await service.serviceMain(['install', '--public-url', 'https://text.example.test', '--port', '8788', '--target', '127.0.0.1:8788',
       '--home', path.join(root, 'text-home'), '--worker', 'dot', '--gozar', '--accept-same-uid'], seams(lines));
     assert.ok(lines.includes(SAME_UID_PLAN_LINE));
-    assert.match(SAME_UID_PLAN_LINE, /^Same-UID standalone, operator-trusted: model tools running as this user can reach the bridge's owner key\. Not tenant-isolated\.$/);
+    // The four facts the owner accepts, in plain words: the account, who is trusted, what they can reach, and that nobody is kept apart.
+    for (const fact of [/run under your account on this computer/, /every other program that runs there, your coding agents included, can use Dalan as you/i, /can read Dalan's owner key/, /does not keep people apart: do not install it on an account that you share/]) assert.match(SAME_UID_PLAN_LINE, fact);
+    assert.doesNotMatch(SAME_UID_PLAN_LINE, /same-uid|standalone|operator|tenant|isolated|\bsafe|\bsecure/i);
   });
 
   await test('the caveat is shown before anything is written and the install is refused without an explicit opt-in (v3 619)', async () => {
     const refusedHome = path.join(root, 'refused-home');
     const args = ['install', '--public-url', 'https://refuse.example.test', '--port', '8790', '--target', '127.0.0.1:8790', '--home', refusedHome, '--worker', 'dot', '--gozar'];
     const lines = [];
-    await assert.rejects(service.serviceMain(args, seams(lines)), /Same-UID standalone, operator-trusted.*Nothing was installed.*--accept-same-uid/);
+    await assert.rejects(service.serviceMain(args, seams(lines)), /can read Dalan's owner key.*Nothing was installed.*--accept-same-uid/);
     assert.equal(lines[0], SAME_UID_PLAN_LINE);
     assert.equal(fs.existsSync(refusedHome), false);
     await assert.rejects(service.serviceMain(args, { ...seams(), sameUidOptIn: async () => false }), /Nothing was installed/);

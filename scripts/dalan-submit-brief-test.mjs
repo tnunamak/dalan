@@ -23,7 +23,8 @@ const run = (args, home, extra, input) => new Promise(resolve => {
 const WORKER_PROMPT = id => `Send your worker: Request ${id} is your only job: claim it with Dalan, do what its brief asks, report progress and finish it with the claim_id. Stop if it is missing or cancelled. Claim no other job.`;
 
 // Answers /submit and /submit-preview, keeping every request body.
-async function bridge(home) {
+// `refusals`: what the first sends are refused with, before any is taken.
+async function bridge(home, refusals = []) {
   const init = spawnSync(process.execPath, ['bin/dalan.mjs', 'init', '--worker', 'local', '--public-url', 'http://127.0.0.1:8799'], { env: env(fresh('init'), { DALAN_HOME: home, DALAN_LOOPBACK: '1' }), encoding: 'utf8' });
   assert.equal(init.status, 0, init.stderr);
   const root = spawnSync(process.execPath, ['bin/dalan.mjs', 'paths', '--data-root'], { env: env(fresh('paths'), { DALAN_HOME: home }), encoding: 'utf8' }).stdout.trim();
@@ -35,6 +36,7 @@ async function bridge(home) {
       res.setHeader('content-type', 'application/json');
       if (req.url === '/submit' || req.url === '/submit-preview') {
         const sent = JSON.parse(body); seen.push({ url: req.url, sent });
+        if (refusals.length) { res.statusCode = 400; return res.end(JSON.stringify({ request_certainty: 'declined', error: refusals.shift() })); }
         return res.end(JSON.stringify(req.url === '/submit' ? { request_id: sent.assignment.request_id, status: 'queued', duplicate: false, execution: 'none' } : { verdict: 'accept', reasons: [], warnings: [] }));
       }
       res.statusCode = 404; res.end(JSON.stringify({ error: 'not found' }));
@@ -43,6 +45,17 @@ async function bridge(home) {
   await new Promise(resolve => server.listen(path.join(root, 'admin.sock'), resolve));
   return { seen, close: () => new Promise(resolve => server.close(resolve)) };
 }
+
+test('unquoted extra brief words are refused before any bridge request', async () => {
+  const home = fresh('extra-brief');
+  const b = await bridge(home);
+  try {
+    const out = await run(['submit', '--brief', 'Fix', 'the', 'bug'], fresh('extra-brief-real'), { DALAN_HOME: home });
+    assert.equal(out.code, 1, out.stderr);
+    assert.match(out.stderr, /put the whole text in quotes after --brief; nothing was sent/);
+    assert.equal(b.seen.length, 0);
+  } finally { await b.close(); }
+});
 
 test('submit --brief sends a repository-free job with the text byte for byte', async () => {
   const home = fresh('exact'), marker = path.join(tmp, 'PWNED');
@@ -68,6 +81,25 @@ test('submit --brief sends a repository-free job with the text byte for byte', a
     assert.equal(fs.existsSync(marker), false, 'the text was never run by a shell');
     assert.equal(JSON.parse(out.stdout).request_id, job.request_id);
   } finally { await b.close(); }
+});
+
+test('after a sleep or a restart, submit waits for the clock check and sends the same job again', async () => {
+  const home = fresh('clock');
+  const b = await bridge(home, ['clock_unverified: The bridge cannot bound the current time (suspend_explained), so it admits no new job until it is.']);
+  try {
+    const out = await run(['submit', '--brief', 'Say hello.', '--worker', 'local', '--deliver', 'none'], fresh('clock-real'), { DALAN_HOME: home });
+    assert.equal(out.code, 0, out.stderr);
+    assert.match(out.stderr, /^dalan: Dalan checks the clock first\./m);
+    assert.equal(b.seen.length, 2);
+    assert.deepEqual(b.seen[1], b.seen[0], 'the same request ID and the same owner token');
+  } finally { await b.close(); }
+  const stuck = fresh('clock-stuck'), c = await bridge(stuck, ['clock_unverified: The bridge cannot bound the current time (wall_unreadable), so it admits no new job until it is.']);
+  try {
+    const out = await run(['submit', '--brief', 'Say hello.', '--worker', 'local', '--deliver', 'none'], fresh('clock-real'), { DALAN_HOME: stuck });
+    assert.notEqual(out.code, 0);
+    assert.match(out.stderr, /wall_unreadable/);
+    assert.equal(c.seen.length, 1, 'a stop that does not end by itself is said at once');
+  } finally { await c.close(); }
 });
 
 test('each --brief submit gets a fresh request ID', async () => {
