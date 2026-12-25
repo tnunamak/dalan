@@ -774,6 +774,11 @@ export const RECENT_NAMED_WAKES_SQL=`SELECT count(DISTINCT n.request_id) n FROM 
     AND n.wake_kind IN ('submit','rewake','owner_note')
     AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`;
 const STOP_UNPROVED_PLACE='until the stop of its run is proved';
+// Every claim row with the facts that sort it (Store.chargeBucket). ?1: one worker, or null for all.
+const CHARGE_ROWS=`SELECT c.*,a.status job_status,h.resolution hold_resolution,h.resolved_at hold_resolved_at,h.request_id hold_id
+  FROM claims c JOIN assignments a USING(request_id) LEFT JOIN stop_unproved_holds h ON h.request_id=c.request_id AND h.claim_id=c.claim_id
+  WHERE (?1 IS NULL OR c.worker=?1)`;
+
 export class Store {
   // Workers whose questions stay inside their claim instead of parking the job (v3 W2.3): a relay adapter bound to a remote
   // task registers itself here, because the remote task, not a new claim, continues after the answer.
@@ -5151,25 +5156,39 @@ export class Store {
   //     the fence basis or holds the lane (abandonInTransaction), so only rows from before that change land here.
   //   unaccounted: none of these, which the claim says cannot occur. Read-only; it releases nothing. worker narrows it to one pool.
   chargeAccounting(worker=null) {
-    const buckets={unmarked:[],actively_counted:[],exposed_fenced:[],safely_released:[],job_finished:[],released_by_holder:[],owner_abandoned:[],unaccounted:[]};
-    const BASES=new Set(['epoch_fenced_no_outside_effect','stop_proved','owner_released']);
-    const rows=this.db.prepare(`SELECT c.*,a.status job_status,h.resolution hold_resolution,h.resolved_at hold_resolved_at,h.request_id hold_id
-      FROM claims c JOIN assignments a USING(request_id) LEFT JOIN stop_unproved_holds h ON h.request_id=c.request_id AND h.claim_id=c.claim_id
-      WHERE ?1 IS NULL OR c.worker=?1 ORDER BY c.request_id`).all(worker);
-    for(const c of rows) {
-      const hold=c.hold_id!==null, open=hold&&!c.hold_resolved_at;
-      let bucket;
-      if(!c.exposed_at) bucket='unmarked';
-      else if(open) bucket='exposed_fenced';
-      else if(c.state==='active'&&c.job_status==='claimed') bucket=!this.leaseExpired(c)?'actively_counted':this.expiredEpochReleasable(c)?'safely_released':'exposed_fenced';
-      else if(BASES.has(c.hold_resolution)) bucket='safely_released';
-      else if(c.job_status==='finished') bucket='job_finished';
-      else if(c.hold_resolution==='worker_released'||c.hold_resolution==='holder_returned'||(!hold&&c.abandon_reason==='worker_released')) bucket='released_by_holder';
-      else if(!hold&&c.state==='abandoned') bucket='owner_abandoned';
-      else bucket='unaccounted';
-      buckets[bucket].push(`${c.request_id}@${c.epoch}`);
-    }
+    const buckets=Store.chargeBuckets(()=>[]);
+    for(const c of this.db.prepare(`${CHARGE_ROWS} ORDER BY c.request_id`).all(worker)) buckets[this.chargeBucket(c)].push(`${c.request_id}@${c.epoch}`);
     return buckets;
+  }
+  static chargeBuckets(empty) {
+    return Object.fromEntries(['unmarked','actively_counted','exposed_fenced','safely_released','job_finished','released_by_holder','owner_abandoned','unaccounted'].map(name=>[name,empty()]));
+  }
+  // The one rule that sorts a claim row. Only an active claim of a claimed job without an open hold depends on the time.
+  chargeBucket(c) {
+    const hold=c.hold_id!==null, open=hold&&!c.hold_resolved_at;
+    if(!c.exposed_at) return 'unmarked';
+    if(open) return 'exposed_fenced';
+    if(c.state==='active'&&c.job_status==='claimed') return !this.leaseExpired(c)?'actively_counted':this.expiredEpochReleasable(c)?'safely_released':'exposed_fenced';
+    if(['epoch_fenced_no_outside_effect','stop_proved','owner_released'].includes(c.hold_resolution)) return 'safely_released';
+    if(c.job_status==='finished') return 'job_finished';
+    if(c.hold_resolution==='worker_released'||c.hold_resolution==='holder_returned'||(!hold&&c.abandon_reason==='worker_released')) return 'released_by_holder';
+    if(!hold&&c.state==='abandoned') return 'owner_abandoned';
+    return 'unaccounted';
+  }
+  // The same sorting for a reader that needs only how many there are, and the names of what no rule covers. A finished job keeps
+  // its claim row, so the database counts them: one group for each set of facts that chargeBucket reads, and any row of a group
+  // stands for it. Rows that depend on the time, or whose name is wanted, are groups of their own.
+  chargeAccountingSummary(worker=null) {
+    const counts=Store.chargeBuckets(()=>0), unmarked=[];
+    for(const c of this.db.prepare(`${CHARGE_ROWS.replace('SELECT ','SELECT count(*) AS alike,')}
+      GROUP BY CASE WHEN c.exposed_at IS NULL OR (c.state='active' AND a.status='claimed') THEN c.claim_id END,
+        c.state,a.status,h.request_id IS NULL,h.resolved_at IS NULL,h.resolution,c.abandon_reason IS 'worker_released'
+      ORDER BY c.request_id`).all(worker)) {
+      const bucket=this.chargeBucket(c);
+      counts[bucket]+=c.alike;
+      if(bucket==='unmarked') unmarked.push(`${c.request_id}@${c.epoch}`);
+    }
+    return {counts,unmarked,unaccounted:counts.unaccounted?this.chargeAccounting(worker).unaccounted:[]};
   }
   fenceReleases(c) { return this.fenceRefusal(c)===null; }
   // v3 line 120 retirement of a held run: the W1 retirement policy (src/w1-retirement.mjs, v3 W1.2 explicit retirement).
