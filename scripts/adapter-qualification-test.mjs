@@ -239,22 +239,29 @@ const {setTimeout:delay}=require('node:timers/promises');
     const marker=path.join(adapter.home,thread);
     const delayed=adapter.admin('POST','/submit',body);
     delayed.catch(()=>{});
+    let second;
     try {
       const end=Date.now()+5000;
       while(!fs.existsSync(marker+'.entered')) {
         if(Date.now()>=end) assert.fail('initial request did not reach destination inspection');
         await delay(10);
       }
-      if(duplicate) {
-        const first=await adapter.admin('POST','/submit',body);
-        assert.equal(first.value?.request_id,raceId,first.error);
-        assert.equal(first.value?.duplicate,false);
-      }
-      assert.equal(await registryGrant('revoke','ask_question'),200);
+      // An equal send that comes while the first is on its way waits for it, and then gets the same job.
+      if(duplicate) { second=adapter.admin('POST','/submit',body); second.catch(()=>{}); }
+      else assert.equal(await registryGrant('revoke','ask_question'),200);
     } finally {
       fs.writeFileSync(marker+'.release','');
     }
-    const reply=await delayed;
+    let reply=await delayed;
+    if(duplicate) {
+      assert.equal(reply.value?.request_id,raceId,reply.error);
+      assert.equal(reply.value.duplicate,false);
+      const waited=await second;
+      assert.equal(waited.value?.duplicate,true,waited.error);
+      assert.equal(waited.value.request_id,raceId);
+      assert.equal(await registryGrant('revoke','ask_question'),200);
+      reply=await adapter.admin('POST','/submit',body);
+    }
     const count=adapter.q('SELECT count(*) n FROM assignments WHERE request_id=?',raceId)[0].n;
     if(duplicate) {
       assert.equal(reply.value?.duplicate,true,'committed duplicate must survive later revocation: '+reply.error);
