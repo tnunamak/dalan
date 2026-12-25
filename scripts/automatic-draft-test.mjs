@@ -16,7 +16,7 @@ try {
   const submit = async (extra = {}, options = {}) => {
     const file = path.join(work, '..', 'job.json'); fs.writeFileSync(file, JSON.stringify({ ...silent(), ...extra }));
     const sent = dalan('submit', '--file', file, '--worker', 'dot', '--execution', 'host', '--consumer', 'owner-digest', ...(options.args ?? []));
-    assert.equal(sent.code, 0, sent.err || sent.out); return JSON.parse(sent.out);
+    assert.equal(sent.code, 0, sent.err || sent.out); const answer = JSON.parse(sent.out); assert.equal(/public draft pull request/.test(sent.err), !!answer.automatic_draft, 'a person at the command line is told too'); return answer;
   };
   const tick = () => dalan('steward', 'tick');
   const ticked = () => { const run = tick(); assert.equal(run.code, 0, run.err || run.out); return JSON.parse(run.out); };
