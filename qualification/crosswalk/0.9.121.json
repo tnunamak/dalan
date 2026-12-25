@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "independent review of all changes since 0.9.120 up to a87bb47fa, with a separate security reading before it, then of each repair up to 75f387eb2 and of one changed test up to f7b183b76; the reviewer ran single functions and one test file, GitHub runs the whole test suite; no blocking finding left",
-    "head_sha": "f7b183b76bc7540aff59dac7649e3cb9cea5ec64",
+    "review_id": "independent review of all changes since 0.9.120 up to a87bb47fa, with a separate security reading before it, then of each repair up to 75f387eb2 and of the changed tests up to 23782b336; the reviewer ran single functions and one test file, GitHub runs the whole test suite; no blocking finding left",
+    "head_sha": "23782b33697efe746cbe3dd605854003d869981d",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.121",
     "release_id": "v0.9.121",
-    "commit": "f7b183b76bc7540aff59dac7649e3cb9cea5ec64"
+    "commit": "23782b33697efe746cbe3dd605854003d869981d"
   },
   "rollback_proof": {
     "status": "not_observed",
