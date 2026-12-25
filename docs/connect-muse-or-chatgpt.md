@@ -13,7 +13,7 @@ The trial uses a free temporary web address from an outside service, and in most
 
 ## 1. Start Dalan
 
-It says who can read the temporary address and how to close it, and asks `Use this route?` Type `y`, and within half a minute it prints a private link. An agent gets in only with this link and after you approve its code. Leave this terminal open.
+It says who can read the temporary address and how to close it, and asks `Use this route?` Type `y` and wait for the private link, or for an error that says what to do. An agent gets in only with this link and after you approve its code. Leave this terminal open.
 
 ```sh
 npx @tnunamak/dalan try --public --home ~/dalan-trial
@@ -30,7 +30,7 @@ npx @tnunamak/dalan try --public --home ~/dalan-trial
 
 ## 3. Ask from Claude Code
 
-Open a second terminal. The trial has put a small example shop in its folder, and two of its three tests fail. Start Claude Code with Dalan there:
+Open a second terminal. The trial has put a small example shop in its folder. In a new trial, two of its three tests fail. Start Claude Code with Dalan there:
 
 ```sh
 cd ~/dalan-trial/example
@@ -56,6 +56,8 @@ Keep code with secrets out of this trial. Run the `claude mcp add` line in its f
 
 ## Stop
 
-Press Ctrl-C in the first terminal, which closes the address. It also closes by itself after three hours. In each folder where you added Dalan, run `claude mcp remove dalan --scope local`. Then delete `~/dalan-trial`, and remove Dalan Trial from Muse or ChatGPT. To try again later, do all of that first: the link is new each time.
+Press Ctrl-C in the first terminal and wait for `Public route removed`. If it does not say that, keep the folder and run the command of step 1 again, which tries to close the address. The trial also ends by itself after three hours. An address that you saved with `dalan setup` stays and has no time limit.
+
+In each folder where you added Dalan, run `claude mcp remove dalan --scope local`. Once the address is closed, delete `~/dalan-trial`, and remove Dalan Trial from Muse or ChatGPT. To try again later, do all of that first: a temporary link is new each time.
 
 To keep Dalan, and let the other agent work on whole repositories, [install it](whole-repositories.md).
