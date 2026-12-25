@@ -999,6 +999,7 @@
   "node --test src/local-work.test.mjs",
   "node --test src/requester-advice-submit-codes.test.mjs",
   "node --test src/approval-screen.test.mjs",
+  "node --test src/git-env.test.mjs",
   "node --test src/worker-run.test.mjs",
   "node --test src/worker-run-after.test.mjs",
   "node --test src/worker-run-handover.test.mjs",
