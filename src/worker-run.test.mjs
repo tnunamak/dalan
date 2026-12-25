@@ -568,7 +568,8 @@ test('a job whose agent printed only a usage-limit message and ended without an 
 });
 
 test('a short answer that only looks like a usage-limit message is kept and says so', async t => {
-  const w = await world(), id = await w.send(t, 'quota'), run = runner(t, w);
+  // A question: a job that asks for a change and changes nothing is blocked, whatever its agent says.
+  const w = await world(), id = await w.send(t, 'quota', { inputs: [], execution_scope: 'read-only' }), run = runner(t, w);
   await run.says(/done: answer sent, not tested by Dalan\n {2}This looks like a usage-limit message from the agent and not like an answer\./);
   const { report } = await w.job(id);
   assert.equal(report.outcome, 'completed');
@@ -893,6 +894,10 @@ test('started before the trial is set up, the runner says to start the trial fir
 test('a missing program and a stopped Dalan each name the command to type', async () => {
   const home = scratchDir('wr-stopped-'), env = { HOME: home, DALAN_HOME: home, DALAN_CALLER_HOME: home, PATH: process.env.PATH };
   execFileSync(process.execPath, [bin, 'init', '--worker', 'local', '--public-url', 'http://127.0.0.1:8799'], { env: { ...env, DALAN_LOOPBACK: '1' } });
+  // Dalan ran once and stopped: its first start writes these two.
+  const config = defaultPath(home, '.config/dot-bridge');
+  fs.writeFileSync(path.join(config, 'env'), `BRIDGE_PATH_SECRET=${'a'.repeat(64)}\n`, { mode: 0o600 });
+  fs.writeFileSync(path.join(config, 'operator.key'), 'fixture-operator\n', { mode: 0o600 });
   const start = program => runWorker({ name: 'local', command: [program], max: '60m', maxMs: 3_600_000 }, { env, cli: 'npx @tnunamak/dalan', out: { write() {} } });
   await assert.rejects(start('no-such-agent'), /^Error: Cannot find the program "no-such-agent"\. Look for it in this terminal: command -v no-such-agent\n/);
   await assert.rejects(start('./no such'), /^Error: Cannot find the program "\.\/no such", or it may not be run\. Look at it: ls -l '\.\/no such'$/);
@@ -939,14 +944,15 @@ test('where nobody can type, an open sign-in window does not approve the runner:
   const w = await world(), file = await signedOut(t, w);
   await w.cli('connect', 'stop');
   await w.cli('connect', 'start', '--worker', 'w1');
-  const person = path.join(w.user, TEST_HUMAN_FLAG);
-  fs.rmSync(person);
-  t.after(() => markTestHuman(w.user));
+  // The `dalan` command runs with the Dalan home as its HOME, so the stand-in for the person is looked for there.
+  fs.rmSync(path.join(w.home, TEST_HUMAN_FLAG));
+  t.after(() => markTestHuman(w.home));
   const run = runner(t, w);
   await run.says(/nobody can type here\. Approve this program in a terminal:\n {2}\S.*connect approve .*\nWaiting until \d\d:\d\d\./);
   assert.match(run.out(), /without a sandbox\.\n.*can come from outside/);
   assert.equal(fs.existsSync(file), false, 'it does not approve itself');
   const words = /dalan (connect approve [^\n]*)/.exec(run.out())[1].split(' ').map(word => word.replace(/^'|'$/g, ''));
+  markTestHuman(w.home); // the person, in that terminal
   await w.cli(...words);
   await run.says(/Waiting for jobs for "w1"/);
   run.child.kill('SIGINT');
