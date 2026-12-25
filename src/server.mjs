@@ -95,7 +95,7 @@ import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailure
 import { workerWakeBodyRefusal } from './webhook-events.mjs';
 import { pauseLength } from './operator-pause.mjs';
 import { stewardHealth, stewardStatus } from './steward-health.mjs';
-import { baseAdvanceOf, loadStewardPolicy, prBaseOf } from './steward-policy.mjs';
+import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf } from './steward-policy.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
@@ -397,6 +397,7 @@ const store = new Store(bridgeDb,{
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
   copyRepositoryPin:createPinCopier({ready:pinOffers.ready}),
   readOwnerVerificationConfig:ownerChecks,readBaseAdvance:repo=>baseAdvanceOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),readPrBase:repo=>prBaseOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),
+  readAutoDraft:(repo,requestId)=>autoDraftOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo,requestId),stewardOn:()=>stewardHealth({home}).enabled===true,
   publicationBar:(repo,effect)=>{try{return publicationBar({grant:readMaterializeGrant(path.join(configDir,'materialize.json')),repo,effect,standing:true});}catch(error){return {code:error.local_code,message:error.message};}},
   upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home,{adopt:true}),managedUpdate:pendingUpdate(home)?.phase==='switched',backupMigration:pendingBackupMigration(home)},
   onVerificationConfigWarning:(request_id,reason)=>log({kind:'optional_verification_plan_unavailable',request_id,reason}),
@@ -4303,8 +4304,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!result.duplicate) try { handOver=handOverNote(store,payload.request_id); }
       catch(error) { log({kind:'hand_over_note_failed',error:String(error?.message).slice(0,200)}); }
       const jobLengthNote=result.duplicate||!takesIt?null:lengthNote(takesIt,statedMinutes,stored);
+            const automaticDraft=store.automaticDraft(payload.request_id);
             const sentTo=!trialWorker?null:result.duplicate?takerOfJob(payload.request_id,agent):agent&&shownAgent(agent);
-            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(handOver?{hand_over:handOver}:{}),...(jobLengthNote?{job_length_note:jobLengthNote}:{}),...(openResults?{open_results:openResults}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
+            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(handOver?{hand_over:handOver}:{}),...(jobLengthNote?{job_length_note:jobLengthNote}:{}),...(openResults?{open_results:openResults}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...(automaticDraft?{automatic_draft:automaticDraft}:{}),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
@@ -4414,6 +4416,11 @@ const adminServer=http.createServer(async(req,res)=>{
       else if(got.progress_history)delete got.progress_history.next_before;
       got.status=requesterStatus(got.status,requestId);
       if(got.status==='finished') Object.assign(got,verificationFields(requestId));
+      if(got.status==='finished'&&['branch','draft'].includes(got.report?.delegated_result?.requirements?.publication)) {
+        // The newest publication record of this job, by its key: where the requester finds the draft that was opened for it.
+        const op=store.publication.latestForRequest(requestId);
+        if(op?.pr_url&&op.stage==='observed_draft') got.published_draft={url:op.pr_url,target_branch:op.intent_fields?.[6]?.replace('refs/heads/','')??null};
+      }
       if(!operatorPeek) {
         Object.assign(got,store.ownerQuestionFields(requestId));
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
@@ -4748,7 +4755,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/publication/proof'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
       if(!['branch','draft'].includes(body.effect)) throw new Error('effect must be branch or draft');
-      return json(res,200,store.publicationProof(requestId,body.effect));
+      return json(res,200,store.publicationProof(requestId,body.effect,{automatic:body.automatic===true}));
     }
     if(url.pathname==='/publication/reserve'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
@@ -4757,7 +4764,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(!/^[a-f0-9]{64}$/.test(patch??'')||body.binding.sealed_patch_sha256!==patch)
           return json(res,200,{ok:false,code:'sealed_patch_mismatch'});
       }
-      return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields,binding:body.binding,link:body.link,sealed_patch_sha256:body.sealed_patch_sha256}));
+      return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields,binding:body.binding,link:body.link,sealed_patch_sha256:body.sealed_patch_sha256,automatic:body.automatic===true}));
     }
     if(['/publication/check','/publication/settle','/publication/observe','/publication/complete','/publication/resolve','/publication/peek'].includes(url.pathname)&&req.method==='POST') {
       const opId=str(body.op_id,'op_id',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op_id');

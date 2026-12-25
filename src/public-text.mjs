@@ -15,6 +15,14 @@ export const publicTitle=(title,id,local=localIdentityPattern())=>{
   const line=titleLine(title);
   return line&&!PRIVATE_TEXT.test(line)&&!local.test(line)?line:'Dalan patch '+id;
 };
+// The title of a draft that nobody asked for by name: only what the patch itself shows. The requester's title was not written for the
+// public, so it is not used here (publication_by owner_setting). A worker chooses file names, and GitHub reads `@name` as a mention and
+// `GH-12` as a link to an issue, so a name that holds one of them is only counted.
+export function changedFilesTitle(files) {
+  const plain=files.filter(file=>/^[\w+./-]{1,80}$/.test(file)&&!/GH-\d/i.test(file)),count=`${files.length} file${files.length===1?'':'s'}`;
+  if(!plain.length) return `Change ${count}`;
+  return files.length===1?`Change ${plain[0]}`:`Change ${plain[0]} and ${files.length-1} more file${files.length===2?'':'s'}`;
+}
 /** Said when the job is sent: later nobody can give a title any more, and the commit stays in the repository for good. */
 export const publicTitleWarnings=(assignment,local=localIdentityPattern())=>
   !['branch','draft'].includes(assignment?.publication)||publicTitle(assignment.title,'x',local)!=='Dalan patch x'?[]:

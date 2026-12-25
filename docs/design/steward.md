@@ -13,7 +13,7 @@ A deterministic, level-triggered reconciler. `dalan steward tick` reads one poli
 | Layer | Owns | Lives in |
 |---|---|---|
 | Core | `materialize` (now with `prBase`), job submit, `decide`, sealed-patch preparation checks. | `src/patch-apply.mjs`, bridge |
-| Configuration | Repos, clones, repair worker, attempt budget, `pr_base`, `exclude`. | `steward.json` (policy), `materialize.json` (grant, unchanged) |
+| Configuration | Repos, clones, repair worker, attempt budget, `pr_base`, `exclude`, `auto_draft`. | `steward.json` (policy), `materialize.json` (grant, unchanged) |
 | Orchestration | Duty order, durable record, last-pass summary. | `src/steward.mjs`, `src/steward-record.mjs`, `src/steward-cli.mjs` |
 
 The pass is pure over an injected `ops` object (`scanReceipts`, `statuses`, `getJob`, `owns`, `listPulls`, `getPull`, `baseFailures`, `failureBrief`, `materialize`, `buildFix`, `requestIdForBranch`, `baseTip`, `submit`, `decide`). A dry run calls only read operations. Tests use a fake `ops` and real SQLite; one test uses real git against a bare remote.
@@ -41,8 +41,29 @@ Outcomes are recorded under the key `publish:<id>`:
 - Published: `done` with URL, branch and head.
 - A refusal that can change (`no_standing_grant`, `no_work_grant`, `per_pr_approval_required`, `base_not_on_pr_base`, `base_commit_unavailable`, transport errors): `retry`. A waiting refusal resets the attempt count; only errors and passes that died mid-attempt use it. It is tried again at once when the policy or grant file changed, and otherwise after an hour. Transport errors become terminal after five attempts.
 - A refusal that cannot change (`relationship_ended`, `patch_outside_scope`, `report_not_completed`, `content_unqualified`, a patch that cannot be prepared): `terminal`.
-- `draft_unconfirmed`, or an error after the branch was pushed: `terminal` and counted as `needs_owner`. It is never retried, because a second try could not tell a draft that exists from one that does not.
+- `draft_unconfirmed`, or an error after the branch was pushed, with no recorded candidate: `terminal` and counted as `needs_owner`.
+- A pass that stopped after the candidate was recorded (`publication_prepared:<id>`): the next pass enters `materialize` again with the same candidate, within the publication record's 15 minutes. That record says what was sent; a step that may have been sent is looked up and never sent again. Another candidate is refused. After the bound: `terminal`, `needs_owner`.
 - `exclude` matches write an informational `excluded:<id>` row and leave the publish key empty, so removing the pattern publishes the job.
+
+#### Drafts by the owner's setting
+
+A job that declares no publication can still get a draft, when `steward.json` has `auto_draft` for its repository.
+
+1. **Decided at admission** (`src/store.mjs#ownerSettingDraft`). Every condition of a draft must hold already, and the timer must be on, because the answer to the hand-over tells the requester. Any doubt admits the job as a patch, never refuses it. The choice is frozen as `owner_setting_draft`, beside the declared intent and not as one: an older version reads a job that declared nothing.
+2. **Read again at every write.** `src/publication-proof.mjs#issuePublicationProof` reads the setting through the Store at reserve and at check.
+3. **No private word.** `src/patch-apply.mjs#materialize` builds the title, body and commit message from the patch, the commits and the check result alone. The branch name is a hash.
+4. **`max_open`** counts the recorded drafts of this kind, each read by its number, and those under way: 30 minutes from the last start, after which GitHub is asked. A job that was stopped before it sent anything asks for a place again before it resumes. `spec/tla/StewardPlaces.tla` checks the count. An unknown answer opens none. A daily limit was considered and dropped: it lets drafts pile up unread, and stops work on a day when each one is merged.
+5. **One draft for each result** is checked in `spec/tla/StewardPublication.tla`.
+
+#### The requester's decision
+
+`issuePublicationProof` also reads the latest decision, in the transaction of each reserve and check. So a start, a resume and the step from the branch to the draft share one rule: after a decision other than `accepted`, nothing is published on its own (`result_already_decided`). The steward marks each of its questions and writes `automatic`; the mark can only add this refusal, never remove one.
+
+A person's `dalan materialize` or an agent's `dalan_publish` is not marked, on purpose. It names one job after the decision, so it is the newer choice, and it is in use: apply a result, try it, then publish it. A job of the owner's setting is refused there, because the steward alone counts those drafts.
+
+A decision between the branch and the draft ends the publication. The branch stays, because the steward has no right to delete on GitHub, and the owner is told once.
+
+Commits onto an existing branch were dropped: the result would no longer be the exact commit that the owner's check ran on. Work is joined by drafts against the joining branch (`branches`).
 
 ### Repair
 

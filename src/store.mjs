@@ -113,7 +113,7 @@ import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResul
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
-import { evaluateFrozenAdmission, freezePublication, publicationScopeDigest, publicationSourceWitness, requirePublicationRoute, requirePublicationTarget, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPlanUnavailable, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
+import { OWNER_SETTING, evaluateFrozenAdmission, freezePublication, ownerSettingDraftTarget, publicationScopeDigest, publicationSourceWitness, requirePublicationRoute, requirePublicationTarget, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPlanUnavailable, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
 
 function deliveryColumns(value) {
@@ -802,6 +802,10 @@ export class Store {
     this.readPrBase=options.readPrBase??(()=>undefined);
     // Why this repository and effect cannot be published now, or null (publicationBar). undefined: this Store admits no publication.
     this.publicationBar=options.publicationBar;
+    // The owner's auto_draft setting for one repository and job, read now (steward.json); null when it is off. And whether the steward,
+    // which opens those drafts, runs on this installation: without it none is promised.
+    this.readAutoDraft=options.readAutoDraft??(()=>null);
+    this.stewardOn=options.stewardOn??(()=>false);
     this.onVerificationConfigWarning=options.onVerificationConfigWarning??(()=>{});
     this.admissionOpen=options.admissionOpen??(()=>true);
     // Server-side diagnostic only: receives the raw configuration error that destinationConfigurationError hides from callers.
@@ -977,12 +981,12 @@ export class Store {
     return this.publicationLedger??=createPublicationOperations({db:this.db,clock:()=>this.nowMs(),transaction:fn=>this.inTransaction(fn),readSealedPatch:id=>readPublicationSealedPatch(this.db,id),verifyOwner:(id,capability)=>this.owner(id,capability),
       // Amendment 15: the Store issues the proof itself, in the same transaction as the reserve or the check. A request's owner
       // token grants inspection and reconciliation, not this proof. Never accept a caller-supplied replacement.
-      writeRefusal:write=>this.publicationProof(write.request_id,write.effect,write).code??null});
+      writeRefusal:({automatic,...write})=>this.publicationProof(write.request_id,write.effect,{write,automatic}).code??null});
   }
   // May this job be published now, and with what proof? {proof} or {code}. A Store without the owner's rule never issues one.
-  publicationProof(id,effect,write=null) {
+  publicationProof(id,effect,{write=null,automatic=false}={}) {
     if(typeof this.publicationBar!=='function') return {code:'w4_class_missing'};
-    try { return this.inTransaction(()=>issuePublicationProof({db:this.db,got:this.get(id),effect,bar:this.publicationBar,write})); }
+    try { return this.inTransaction(()=>issuePublicationProof({db:this.db,got:this.get(id),effect,bar:this.publicationBar,write,autoDraft:this.readAutoDraft,decision:this.latestDecision(id)?.decision,automatic})); }
     catch { return {code:'w4_class_missing'}; }
   }
   // The one W2 action ledger (v3:347). The root of a chain and the readiness of an event are read here, never taken from a caller.
@@ -3249,6 +3253,26 @@ export class Store {
     if(repo===undefined) return undefined;
     try { return this.readPrBase(repo); } catch { return undefined; }
   }
+  // The branch a silent job's draft will target because the owner's setting asks for it, or null. Any doubt is null: the job is admitted
+  // as the patch it would have been without the setting.
+  ownerSettingDraft(payload,{relationship,...job}) {
+    try {
+      const repo=payload.inputs?.[0]?.github_repo;
+      if(typeof repo!=='string') return null;
+      const setting=this.readAutoDraft(repo,payload.request_id);
+      const target=setting?ownerSettingDraftTarget(payload,{...job,setting,bar:this.publicationBar}):null;
+      if(!target||!this.stewardOn()) return null;
+      const row=relationship&&this.db.prepare('SELECT relationship_id,ended_at,publish_grant FROM relationships WHERE relationship_id=?').get(relationship.relationship_id);
+      const authority=row&&{relationship_id:row.relationship_id,ended:row.ended_at!=null,publish_grant:row.publish_grant==null?null:JSON.parse(row.publish_grant)};
+      return workGrantProblem(authority,repo)?null:target;
+    } catch { return null; }
+  }
+  // What the hand-over answer says about it, or null: which branch, what the draft shows, and how to refuse it.
+  automaticDraft(requestId) {
+    const frozen=readFrozenPublication(this.db,requestId);
+    if(frozen?.publication_by!==OWNER_SETTING||this.workerPushAsk(requestId)) return null;
+    return {target_branch:frozen.base_ref,note:`By the owner's setting, Dalan opens a public draft pull request against ${frozen.base_ref} when this job finishes and passes the owner's check. It shows the changed files and nothing from this request. To keep a job a patch, send it with publication patch_only (CLI: --publication patch_only).`};
+  }
   // The target branch the requester selected for this job, frozen at admission (pr_base), or null when it named none.
   publicationTarget(requestId) {
     return readFrozenPublication(this.db,requestId)?.base_ref??null;
@@ -3395,7 +3419,8 @@ export class Store {
     // the branch the work was made on, and the owner's base_advance choice as it stands now (W3-09, W3-11, W3-37).
     const originalSource=payload.inputs?.length===1?payload.inputs[0]:null;
     const publication=freezePublication(payload,{baseAdvance:this.baseAdvanceAtAdmission(payload),ownerPrBase:this.ownerPrBaseAtAdmission(payload)});
-    recordFrozenPublication(this.db,id,{...publication,source:{version:1,work_id:id,owner_hash:ownerHash,
+    const ownerDraft=this.ownerSettingDraft(payload,{continues,execution:execution??defaultExecution,requirements,relationship});
+    recordFrozenPublication(this.db,id,{...publication,...(ownerDraft?{owner_setting_draft:{base_ref:ownerDraft}}:{}),source:{version:1,work_id:id,owner_hash:ownerHash,
       relationship_id:relationship?.relationship_id??null,request_digest:payloadHash,revision:m.revision,
       repository:originalSource?{name:originalSource.github_repo,oid:originalSource.base_sha}:null,
       scope_sha256:publicationScopeDigest(payload),

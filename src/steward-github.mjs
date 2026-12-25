@@ -49,6 +49,9 @@ export function pullByNumber(repo, number) {
   catch (error) { if (/Could not resolve|no pull requests found|not found/i.test(error.message)) return null; throw error; }
 }
 
+// The numbers of the open pull requests of one exact branch. Asked when Dalan never learned whether its own draft was opened.
+export const openPullsOfBranch = (repo, branch) => json(['pr', 'list', '--repo', repo, '--head', branch, '--state', 'open', '--limit', '10', '--json', 'number']).map(row => row.number);
+
 // Every open pull request whose branch Dalan names, however many are open, and the recently closed or merged ones (for decisions,
 // which need no checks). `gh` counts a merged pull request apart from a closed one.
 export function listDalanPulls(repo, verifiedPublisherLogin = null) {
