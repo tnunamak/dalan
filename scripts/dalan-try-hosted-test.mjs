@@ -273,6 +273,22 @@ test('a wrong phrase, a blocked outcome or an unapproved worker is not counted a
   } finally { await run.close(); }
 });
 
+test('a cancelled demo job is not called claimed, and the trial says how to get a new one', async () => {
+  const run = await hostedRun('cancelled');
+  try {
+    const { url } = await run.handoff();
+    const pairing = await beginPairing(url, { redirect: CHATGPT_CALLBACK, clientName: 'ChatGPT' });
+    await run.until(/Approve this connection\? \[y\/N\] /);
+    run.input.write('y\n');
+    await pairing.complete();
+    const { requestId } = await run.prompt();
+    const done = spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'cancel', requestId], { env: { PATH: process.env.PATH, HOME: run.home, DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.errorContext.bindPort) }, encoding: 'utf8' });
+    assert.equal(done.status, 0, done.stderr);
+    await run.until(/The demo job req_[-\w]+ was cancelled, so your agent cannot do it any more\. For a new one, press Ctrl-C and start the trial again\./);
+    assert.doesNotMatch(run.out, /Hosted worker claimed/);
+  } finally { await run.close(); }
+});
+
 test('a blocked report with the right phrase is not a completed demo', async () => {
   const run = await hostedRun('blocked');
   try {

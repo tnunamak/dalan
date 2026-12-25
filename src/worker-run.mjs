@@ -29,7 +29,7 @@ import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { cliCommand, serviceInstallCommand } from './cli-name.mjs';
 import { endCommand, startCommand, whatIsLeft } from './worker-command.mjs';
-import { AGENTS, NO_WORK_YET, filesChanged, logReader, saidSomething, signsEnv, transcriptWorked } from './worker-signs.mjs';
+import { AGENTS, FREE_LIMIT_SHARED, NO_WORK_YET, filesChanged, isFreeLimit, logReader, saidSomething, signsEnv, transcriptWorked } from './worker-signs.mjs';
 import { signInEnding } from './client-approval.mjs';
 import { tryCommand } from './try-command.mjs';
 import { passingStop } from './w4-clock.mjs';
@@ -312,9 +312,10 @@ export async function runWorker(options, deps = {}) {
   };
   const { ask, inspect, note, settle, unread } = folderKeeper({ mine, env: yours, report, confinedly });
   // In a trial, when the agent met its limit: another one that this computer has. Only its command is shown, because it would
-  // use the person's own plan; running it is their yes.
-  const offerAnother = () => {
+  // use the person's own plan; running it is their yes. `free`: the limit was that of OpenCode's free models.
+  const offerAnother = free => {
     if (!trial) return;
+    if (free) say(FREE_LIMIT_SHARED);
     const other = AGENTS.find(agent => agent.program !== path.basename(program) && findProgram(agent.program, env.PATH));
     if (other) say(`${other.name} is on this computer too. ${other.instead} To start it:\n  ${dalan} worker run ${name} -- ${other.run}${other.older ? `\n  With ${other.older.name}: ${dalan} worker run ${name} -- ${other.older.run}` : ''}`);
   };
@@ -731,6 +732,7 @@ export async function runWorker(options, deps = {}) {
         // Others end with an error, and the message is the last line that they say.
         const named = !why && !exit.error && exit.code > 0 ? [errors, output].map(text => lastLine([text])).find(line => limitMessage(line) === 'only') : undefined;
         const atLimit = why === 'limit' || Boolean(named) || !why && (log.limit && (exit.code !== 0 || !output) || !exit.error && exit.code === 0 && limitMessage(output || errors.trim()) === 'only');
+        const freeLimit = atLimit && (log.limit ? log.free : isFreeLimit(named ?? (output || errors)));
         if (why === 'time') cause = undone(`was stopped at the time limit of ${max}`, output, errors);
         else if ((exit?.error || exit?.code !== 0 || atLimit) && elapsed < timing.fastMs) {
           // Not this job's fault, most likely: a used-up allowance, a missing sign-in. Only the command's own words could
@@ -745,7 +747,7 @@ export async function runWorker(options, deps = {}) {
           const last = repeat && !(atLimit && log.limit) ? lastLines(output, errors) : [];
           if (repeat && (atLimit || !wasKilled(exit))) say(indented(last.length ? last : [said]));
           say(`The runner takes this job again when you start it. To drop the job instead: ${dalan} cancel ${job.request_id}`);
-          if (atLimit) offerAnother();
+          if (atLimit) offerAnother(freeLimit);
           if (shutIn && !atLimit) say(`${agent} was kept in the job's folder, so it had none of your settings${agent === 'claude' ? '' : ' or sign-ins'}. If it needs them, put "--unconfined" before the two dashes: it can then read and change all your files.`);
           halt = true;
           return;
@@ -755,7 +757,7 @@ export async function runWorker(options, deps = {}) {
           // The next job would meet the same limit, whatever becomes of this one's report.
           halt = true;
           report(`${log.limit || named ? COMMAND_MET_LIMIT : COMMAND_AT_LIMIT}. No job is taken until you start the runner again.`);
-          offerAnother();
+          offerAnother(freeLimit);
         }
         else if (exit.error) cause = blocked('needs_decision', `the command could not be started (${exit.error})`);
         else if (exit.code !== 0) cause = undone(`stopped with an error (${exit.signal ?? `status ${exit.code}`}) after ${span(elapsed)}${wasKilled(exit) ? `. ${KILLED.slice(0, -1)}` : ''}`, output, errors);
