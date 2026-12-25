@@ -483,6 +483,8 @@ test('the sender is not woken for a job that passed into the queue of a busy wor
   for(let i=0;i<12;i++) { f.tick(8*MINUTE); f.store.progress('job_running',c.claim_id,`step ${i}`,subject,false,'heron',null,null,conn.heron); calls(); }
   assert.equal(f.job(id).target_worker,'heron'); assert.deepEqual(f.told(id),[]);
   f.finish('heron',c,'completed','done'); f.tick(MINUTE); calls();
+  assert.deepEqual(f.told(id),[],'it is only between two jobs');
+  f.tick(5*MINUTE); calls();
   assert.equal(f.told(id).length,1,'a free worker that leaves it is news');
 });
 
@@ -490,6 +492,10 @@ test('a started job passes to a worker that can run it, not to one that cannot n
   const f=taking(t,{names:['lark','heron','kite']}); f.store.cannotRunCommands=name=>name==='heron';
   f.submit('job_started'); f.claim('lark','job_started'); f.tick(31*MINUTE); f.store.sweepStaleLeases();
   assert.equal(f.job('job_started').target_worker,'kite');
+  // A look that fails says nothing about the worker.
+  f.store.cannotRunCommands=()=>{throw new Error('fixture');};
+  f.submit('job_look_fails'); f.tick(6*MINUTE);
+  assert.deepEqual([takeWaiting(f.store,'heron',room),takeWaiting(f.store,'heron',room)],['job_started','job_look_fails']);
 });
 
 test('a job that nobody may start now, or that its sender took back, is not taken; many a worker may not have do not hide one it may',t=>{

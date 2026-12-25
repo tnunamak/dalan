@@ -537,7 +537,7 @@ const hasJobTools=(db,id)=>!!db.prepare(`SELECT 1 FROM tool_grants WHERE substr(
 const outsideBars=(store,from,to)=>store.workerUnmediatedEffects(from)!==true&&store.workerUnmediatedEffects(to)!==false;
 // Whether this worker lately could not run a command on its own computer (for example a full disk), so that a job that runs there
 // is not for it now. The store answers it, when it can tell. The answer must end with time: until then no job goes back to it.
-const cannotRun=(store,worker)=>!!store.cannotRunCommands?.(worker);
+const cannotRun=(store,worker)=>{ try { return !!store.cannotRunCommands?.(worker); } catch { return false; } };
 // The worker the job was sent to.
 const firstWorker=ledger=>ledger?.attempts[0].route.worker;
 // Why `to` may not take this job from `from`; null when it may: a send that named it would be taken, it is reachable, it has
@@ -1081,10 +1081,13 @@ export function noticeUnclaimed(store,limit=20) {
     if(rows.length>=limit) break;
   }
   // Jobs no worker ever took: told only when their worker shows no sign of listening, so a busy queue wakes nobody. A job that
-  // waits this long for a later worker that has a free place and does not start it, and cannot go back now, is told too.
+  // waits this long for a later worker that has a free place and does not start it, and cannot go back now, is told too. A
+  // worker that started or ended a job in the last minutes is only between two jobs.
+  const between=worker=>!!store.db.prepare(`SELECT 1 FROM lifecycle_events WHERE type IN ('claimed','completed','abandoned') AND at>=? AND worker=? LIMIT 1`)
+    .get(new Date(now-TAKE_AFTER_MS).toISOString(),worker);
   const leftThere=job=>{
     const ledger=store.limits.takeWaitingJobs===true&&readRow(store.db,job.request_id)?.ledger;
-    return !!ledger&&ledger.attempts.length>1&&firstWorker(ledger)!==job.worker&&!copying.has(job.request_id)&&freePlace(job.worker);
+    return !!ledger&&ledger.attempts.length>1&&firstWorker(ledger)!==job.worker&&!copying.has(job.request_id)&&freePlace(job.worker)&&!between(job.worker);
   };
   const untaken=store.db.prepare(`SELECT a.request_id,a.target_worker worker,max(a.created_at,${MOVED_AT}) waiting_since,${TOLD_WAITS} told FROM assignments a
     WHERE a.status='queued' AND a.created_at<=? AND ${MOVED_AT}<=? AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.request_id=a.request_id)
