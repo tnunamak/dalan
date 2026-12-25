@@ -19,6 +19,7 @@ import { parseTryArgs, runTry, tryInternals } from '../src/try.mjs';
 import * as tryHostedInternals from '../src/try-hosted.mjs';
 import { acquireHomeLock, handoffText, hostedPrompt } from '../src/try-hosted.mjs';
 import { uaToken } from '../src/mcp-outcome.mjs';
+import { cliCommand } from '../src/cli-name.mjs';
 import { mcpResponseText } from '../src/mcp-sse.mjs';
 import { runSelfCheck, SELFCHECK_REDIRECT } from '../src/try-selfcheck.mjs';
 import { authorizationServerMetadataUrl, verifyPublicReady, watchPublicIdentity } from '../src/try-exposure.mjs';
@@ -172,7 +173,9 @@ test('a bare `try --public`: end to end with a stand-in hosted client through a 
   const startedWith = process.argv[1];
   process.argv[1] = npx.script;
   t.after(() => { process.argv[1] = startedWith; });
-  const run = await hostedRun('e2e', { env: { npm_command: 'exec', PATH: `${npx.bin}:/usr/bin:/bin` } });
+  const env = { npm_command: 'exec', PATH: `${npx.bin}:/usr/bin:/bin` };
+  // The name of the command, found as the `dalan` program finds it before it starts a trial.
+  const run = await hostedRun('e2e', { cli: cliCommand(npx.script, env), env });
   try {
     const { url } = await run.handoff();
     // Every value is filled in: no placeholder, and the handoff names the connector and the sign-in steps.
