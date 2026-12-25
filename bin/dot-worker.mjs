@@ -2401,9 +2401,9 @@ async function main() {
     }
     default: throw new Error(`unknown command "${command}"`);
   }
-  console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
-  // JSON and piped output keep a worker's words as sent, so stderr says what they are. A terminal's own views mark them.
+  // JSON and piped output keep a worker's words as sent, so stderr says what they are, before them. A terminal's own views mark them.
   if(['get','wait','questions','inbox','submit'].includes(command)&&(!plainOutput||!process.stdout.isTTY)&&(workerWords||holdsWorkerWords(result))) console.error(REPORT_NOTICE_LINE);
+  console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
   if(endNote) console.error(endNote);
 }
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one

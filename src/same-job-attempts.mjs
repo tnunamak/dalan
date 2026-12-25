@@ -17,7 +17,7 @@ import {w1IsLegacyRow} from './w1-chooser.mjs';
 import {redactOutput} from './redaction.mjs';
 import {blockedReportReason} from './finish-result.mjs';
 import {hasSealedWorkspacePatch} from './implementation-patch-guidance.mjs';
-import {terminalSafeLine} from './terminal-safe.mjs';
+import {excerpt,terminalSafeLine} from './terminal-safe.mjs';
 import {tooLongFor} from './stated-minutes.mjs';
 import {quoted,REPORT_NOTICE} from './owner-report-return.mjs';
 import {COMMAND_SAID} from './release-end-context.mjs';
@@ -445,7 +445,7 @@ export function noteLateEnding(store,id,claimId,actor,words) {
     :db.prepare('SELECT claim_id FROM claims WHERE request_id=?').get(id)?.claim_id===claimId;
   if(has&&['queued','claimed'].includes(a.status)) return;
   if(db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='attempt_ended' AND reason='late_ended'").get(id,claimId)) return;
-  const {worker}=actor, said=theirWords(words).split(/\. (?=[A-Z])/)[0].replace(/\.$/,'');
+  const {worker}=actor, [first,...rest]=theirWords(words).split(/\. (?=[A-Z])/), said=first.replace(/\.$/,'')+(rest.length?' …':'');
   store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,'late_ended',{claim_id:claimId,epoch:run.epoch,worker});
   db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
     .run(id,`${LATE}${worker}'s earlier run came back later without doing the job. That changes nothing for the job${said?`: ${quoted(said)}`:''}.`,store.stamp(),worker);
@@ -709,7 +709,7 @@ const handbacks=(db,id,after)=>db.prepare(`SELECT count(*) n FROM voluntary_rele
   AND COALESCE(json_extract(r.end_context_json,'$.detail'),'')<>'checkpoint_partial'
   AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=r.request_id AND p.claim_id=r.claim_id)`).get(id,after).n;
 
-const sentence=text=>String(redactOutput(String(text??''))).replace(/\s+/g,' ').trim().slice(0,200);
+const sentence=text=>excerpt(String(redactOutput(String(text??''))).replace(/\s+/g,' ').trim(),200);
 // The job ends with a report from the bridge: what each run did, then what to do next.
 // how: how the run that is ending now ended; its release receipt is not written yet.
 function endJob(store,old,outcome,summary,reason,how) {
@@ -1038,7 +1038,7 @@ function workerReturns(store,who) {
     .sort((a,b)=>a.at<b.at?1:-1)[0].said();
   return {without,of:reports.length+moved.length,
     // The worker's own words, carried as quoted data.
-    reason:terminalSafeLine(sentence(String(last??'').replace(/^reason: [a-z_]+,? */,''))).slice(0,80)};
+    reason:excerpt(terminalSafeLine(sentence(String(last??'').replace(/^reason: [a-z_]+,? */,''))),80)};
 }
 // Among candidates, those without such a run for this sender; all of them when every one has it.
 export function preferredWorkers(store,names,{consumer,scope}) {

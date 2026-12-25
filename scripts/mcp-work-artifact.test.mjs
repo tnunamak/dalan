@@ -5,6 +5,7 @@ import {syncBuiltinESMExports} from 'node:module';
 import {createHash} from 'node:crypto';
 import {test} from 'node:test';
 import {workArtifactProjection,bindWorkArtifact} from '../src/scoped-artifact-projection.mjs';
+import {REPORT_NOTICE_LINE} from '../src/owner-report-return.mjs';
 import {callTool,createRequesterWorkRoute,handleFrame,RESULT_CAP_BYTES} from '../src/mcp-stdio.mjs';
 
 const handle='sg_'+'h'.repeat(43), work='fixture_artifact_job', art='art_fixture_sealed';
@@ -194,6 +195,33 @@ test('the original owner may not label another continuing handle as the requeste
   assert.equal(r.structuredContent.code,'work_artifact_unavailable');
   assert.ok(!r.content.some(x=>x.type==='resource'));
   assert.deepEqual(f.calls.map(x=>x.route),['/get?id='+work+'&peek=1','/get?id='+work+'&peek=1']);
+});
+
+test('the line that marks a worker\'s words does not use up the room of the report',async()=>{
+  const original=childProcess.spawn;
+  let payload;
+  childProcess.spawn=()=>{
+    const child=new EventEmitter();
+    child.stdout=new EventEmitter();child.stderr=new EventEmitter();child.stdin=new EventEmitter();
+    child.stdin.end=()=>queueMicrotask(()=>{child.stdout.emit('data',JSON.stringify(payload));child.emit('close',0,null);});
+    return child;
+  };
+  syncBuiltinESMExports();
+  const read=async bytes=>{
+    payload={request_id:'fixture-size',status:'finished',report:{summary:'s',result:''}};
+    const empty=Buffer.byteLength((await callTool('dalan_result',{request_id:'fixture-size'})).content[0].text.slice(REPORT_NOTICE_LINE.length+1));
+    payload.report.result='a '.repeat(bytes).slice(0,bytes-empty);
+    return (await callTool('dalan_result',{request_id:'fixture-size'})).content[0].text;
+  };
+  try {
+    const fits=await read(RESULT_CAP_BYTES);
+    assert.ok(fits.startsWith(REPORT_NOTICE_LINE+'\n'));
+    assert.equal(Buffer.byteLength(fits),RESULT_CAP_BYTES+REPORT_NOTICE_LINE.length+1);
+    assert.equal(JSON.parse(fits.slice(REPORT_NOTICE_LINE.length+1)).report.result,payload.report.result,'the whole report');
+    const over=await read(RESULT_CAP_BYTES+1);
+    assert.ok(over.startsWith(REPORT_NOTICE_LINE+'\n'));
+    assert.match(over,/\n\[truncated: output was 32769 bytes, cap is 32768\./);
+  } finally { childProcess.spawn=original;syncBuiltinESMExports(); }
 });
 
 test('a capped inbox keeps a working continuation and marks nothing read',async()=>{
