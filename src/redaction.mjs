@@ -677,7 +677,7 @@ const isBasicLogin = (value, before) => {
   // Some services take one opaque key here, without a name. After a name such as Authorization all but plain words can be one;
   // elsewhere a key mixes letters and digits, or its capitals follow no word.
   if (placed && !plainWords.test(value) && !placeholderName.test(value)) return true;
-  if (value.length >= 16 && !placeholderName.test(value) && (mixed(value) || randomLetters(value))) return true;
+  if (value.length >= 12 && !placeholderName.test(value) && (mixed(value) || randomLetters(value))) return true;
   const decoded = Buffer.from(value, 'base64').toString('latin1');
   return decoded.includes(':') && loginBytes.test(decoded) && (!plainWords.test(value) || placed);
 };

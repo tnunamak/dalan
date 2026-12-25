@@ -85,17 +85,17 @@ export function updatePlist({ unit, node, home }) {
 }
 
 // ---- launchctl --------------------------------------------------------------------------------------------------------------------------
-export function launchctl(args, { spawn = spawnSync, env = process.env } = {}) {
-  const result = spawn('launchctl', args, { encoding: 'utf8', env, timeout: 30000, maxBuffer: 1024 * 1024 });
+export function launchctl(args, { spawn = spawnSync, env = process.env } = {}, timeout = 30000) {
+  const result = spawn('launchctl', args, { encoding: 'utf8', env, timeout, maxBuffer: 1024 * 1024 });
   return { status: result.error ? -1 : (result.status ?? -1), stdout: result.stdout ?? '', stderr: result.error ? String(result.error.message) : (result.stderr ?? '') };
 }
 const uidOf = seams => (seams.uid ?? process.getuid?.());
 const domainOf = seams => `user/${uidOf(seams)}`;
 // Only launchctl's explicit missing-service diagnostic establishes absence.
-export function queryAgent(label, seams = {}) {
+export function queryAgent(label, seams = {}, timeout = 30000) {
   // This is a diagnostic parser, so ask the executable for a stable locale.
   const env = { ...(seams.env ?? process.env), LANG: 'C', LC_ALL: 'C' };
-  const result = launchctl(['print', `${domainOf(seams)}/${label}`], { ...seams, env });
+  const result = launchctl(['print', `${domainOf(seams)}/${label}`], { ...seams, env }, timeout);
   const diagnostic = String(result.stderr || result.stdout).trim();
   const absent = result.status > 0 && diagnostic.includes(`Could not find service "${label}" in domain`);
   return { ...result, state: result.status === 0 ? 'loaded' : absent ? 'absent' : 'unknown' };
@@ -117,7 +117,18 @@ export function loadAgent({ label, plistFile, knownAbsent = false }, seams = {})
 
 export function unloadAgent({ label }, seams = {}) {
   if (!isLoaded(label, seams)) return false;
-  must(launchctl(['bootout', `${domainOf(seams)}/${label}`], seams), `launchctl bootout ${label}`);
+  const result = launchctl(['bootout', `${domainOf(seams)}/${label}`], seams);
+  if (result.status !== 0) {
+    // launchd can finish unloading after reporting an error. Only an explicit
+    // absent result proves that the service is no longer loaded. Unknown is
+    // not absence, and even a slow print cannot turn this into a long wait.
+    const wait = seams.wait ?? (ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms));
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt) wait(250);
+      if (queryAgent(label, seams, 1000).state === 'absent') return true;
+    }
+    must(result, `launchctl bootout ${label}`);
+  }
   return true;
 }
 

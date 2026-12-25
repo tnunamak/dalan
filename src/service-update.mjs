@@ -1719,6 +1719,10 @@ export async function goBackService({ home, yes = false }, seams = {}) {
       validateSnapshot(tx);
       refuseWitnessAtReplacedRoot(home);
     } else if (!yes) return { outcome: 'go_back_requires_yes', version: tx.oldVersion, message: `Going back to release ${tx.oldVersion} was started and did not finish. To finish it, run dalan service go-back --yes with the same --home.` };
+    let savedRelease;
+    try { savedRelease = JSON.parse(fs.readFileSync(path.join(tx.oldRepo, 'package.json'), 'utf8')); }
+    catch { fail('cannot verify the saved release version'); }
+    if (typeof tx.oldVersion !== 'string' || !tx.oldVersion || savedRelease?.version !== tx.oldVersion) fail('saved release version does not match its update record');
     await control(tx.oldReceipt, 'stop');
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
     restoreFromJournal(home, tx);

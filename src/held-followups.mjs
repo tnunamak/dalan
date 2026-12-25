@@ -23,6 +23,12 @@ export function migrateHeldFollowups(db) {
 }
 
 const row = (db, id) => db.prepare('SELECT * FROM held_followups WHERE request_id=?').get(id);
+// A cancelled request cannot turn into a new assignment. Called inside the
+// transaction that would create it; never disclose the held row's contents.
+export function assertHeldNotCancelled(db, id) {
+  if (!db.isTransaction) throw new Error('transaction_required');
+  if (row(db, id)?.state === 'cancelled') throw new Error('request_id unavailable');
+}
 // The stored submit carries the job's owner token and the prior's token, which replay needs. Seal it with the store key
 // (backups and copies of bridge.db never hold them in plain text) and wipe it once the row is settled.
 const bodyContext = id => `held_followups:${id}:submit_body`;
@@ -43,17 +49,41 @@ export function heldView(db, id) {
   return r.state === 'held' ? base : { ...base, cancelled_reason: r.reason };
 }
 
+// Held rows have no assignment or worker progress yet. Report only facts
+// recorded by this row; in particular, creation time is not cancellation time.
+// The ordinary assignment is authoritative once it exists. Keep the internal
+// heldView available for release bookkeeping, but never let it shadow owner reads.
+const assignmentExists = (db, id) => db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(id) !== undefined;
+export function heldOwnerView(db, id) {
+  return assignmentExists(db, id) ? null : heldView(db, id);
+}
+
+export function heldOwnerState(db, id) {
+  const view = heldOwnerView(db, id);
+  if (!view) return null;
+  return {request_id:id,status:view.status,worker_break:false,blocker_count:0,last_blocker:null,
+    inbox:view.status==='held'?null:{
+      cancelled_reason:view.cancelled_reason,
+      cancelled_by_owner:view.cancelled_reason==='cancelled_by_owner'
+    }};
+}
+
 export function cancelHeld(store, id, reason = null) {
-  const r = row(store.db, id);
-  if (!r || r.state === 'released') return null;
-  if (r.state === 'held') store.transaction(() => store.db.prepare("UPDATE held_followups SET state='cancelled',reason=?,submit_body='{}' WHERE request_id=? AND state='held'").run(reason ?? 'cancelled_by_owner', id));
-  return { request_id: id, status: 'cancelled', cancellation_requested: true, authority_revoked: true, compute_stopped: false };
+  return store.transaction(() => {
+    // Do not report a bookkeeping cancellation instead of cancelling the
+    // ordinary assignment. Its existing cancellation path owns stop proof.
+    if (assignmentExists(store.db, id)) return null;
+    const r = row(store.db, id);
+    if (!r || r.state === 'released') return null;
+    if (r.state === 'held') store.db.prepare("UPDATE held_followups SET state='cancelled',reason=?,submit_body='{}' WHERE request_id=? AND state='held'").run(reason ?? 'cancelled_by_owner', id);
+    return { request_id: id, status: 'cancelled', cancellation_requested: true, authority_revoked: true, compute_stopped: false };
+  });
 }
 
 // How the predecessor ended: null while it is open, 'cancelled', or the report outcome of a finished job.
 export function priorOutcome(db, id) {
   const a = db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
-  if (!a) return null;
+  if (!a) return row(db, id)?.state === 'cancelled' ? 'cancelled' : null;
   if (a.status === 'cancelled') return 'cancelled';
   if (a.status !== 'finished') return null;
   return db.prepare('SELECT outcome FROM reports WHERE request_id=?').get(id)?.outcome ?? 'finished';
@@ -201,8 +231,11 @@ function prepareRelease(db, stored, priorId, passResult, outcome) {
 export const releaseBody = (store, r, outcome) => prepareRelease(store.db, openBody(store, r), r.prior_id, !!r.pass_result, outcome);
 
 // Held rows whose predecessor has ended, oldest first.
-export const dueFollowups = (db, limit = 20) => db.prepare(`SELECT h.* FROM held_followups h JOIN assignments a ON a.request_id=h.prior_id
-  WHERE h.state='held' AND a.status IN ('finished','cancelled') ORDER BY h.created_at,h.request_id LIMIT ?`).all(limit);
+export const dueFollowups = (db, limit = 20) => db.prepare(`SELECT h.* FROM held_followups h
+  LEFT JOIN assignments a ON a.request_id=h.prior_id
+  LEFT JOIN held_followups p ON p.request_id=h.prior_id
+  WHERE h.state='held' AND (a.status IN ('finished','cancelled') OR (a.request_id IS NULL AND p.state='cancelled'))
+  ORDER BY h.created_at,h.request_id LIMIT ?`).all(limit);
 export const anyHeld = db => db.prepare("SELECT 1 FROM held_followups WHERE state='held' LIMIT 1").get() !== undefined;
 
 export function settle(store, id, state, reason = null) {

@@ -1682,6 +1682,24 @@ test('a worker that hands a job back, or has its question answered, and then goe
   assert.match(g.told('job_back_alone')[0],/lark had it before and has not taken it again\./);
 });
 
+test('an answer after the deadline lets the job pass to another worker; without an answer the deadline stays',t=>{
+  const f=bridge(t);
+  const listening=()=>{f.tick(silence+60_000);f.store.recordWorkerCall(subject,'list_pending','heron');f.store.sweepStaleLeases();};
+  const ask=id=>{
+    f.submit(id,{valid_until:new Date(f.store.nowMs()+600_000).toISOString()}); const c=f.claim('lark',id);
+    f.store.askQuestion(id,c.claim_id,'q1','Which one?',subject,'lark',null,conn.lark,'clarification');
+    f.release('lark',c,'waiting for the answer');
+  };
+  ask('job_late_answer'); ask('job_no_answer');
+  f.tick(601_000);
+  assert.equal(f.store.deadlinePassed('job_late_answer'),true);
+  f.store.answerQuestion('job_late_answer','q1','The first.');
+  assert.deepEqual(['job_late_answer','job_no_answer'].map(id=>f.store.deadlinePassed(id)),[false,true]);
+  listening();
+  assert.equal(f.job('job_late_answer').target_worker,'heron');
+  assert.equal(f.job('job_no_answer').target_worker,'lark');
+});
+
 test('a move keeps the limit on the queue that the sender put on its send',t=>{
   const f=bridge(t);
   f.submit('job_ahead',{to:'heron',named:true});

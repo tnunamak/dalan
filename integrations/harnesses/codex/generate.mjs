@@ -12,14 +12,15 @@ export function codexFiles({toolTimeoutSec=335,sharedDir=join(here,'..','shared'
     ||!c.tools.includes('dalan_work_offer')||!c.tools.includes('dalan_work_recover')||!c.tools.includes('dalan_work_follow'))throw Error('invalid tools');
   const json=x=>JSON.stringify(x,null,2)+'\n';
   const budget=Math.min(toolTimeoutSec<=335?300:requesterWaitMaxSec,toolTimeoutSec-requesterWaitHostMarginSec);
-  // Codex passes a tool server only a few variables: this one tells it that it runs inside a `dalan worker run` job.
-  const server={command:'dalan',args:['mcp'],env:{DALAN_TOOLS:'full'},env_vars:['DALAN_WORKER_RUN'],tool_timeout_sec:toolTimeoutSec,enabled_tools:c.tools};
+  // Pass only the existing worker marker and the optional requesting thread identifier.
+  const envVars=['DALAN_WORKER_RUN','T3CODE_THREAD_ID'];
+  const server={command:'dalan',args:['mcp'],env:{DALAN_TOOLS:'full'},env_vars:envVars,tool_timeout_sec:toolTimeoutSec,enabled_tools:c.tools};
   const settings=`# This agent calls tools that the short list hides, so keep DALAN_TOOLS at full.
 [mcp_servers.dalan]
 command = "dalan"
 args = ["mcp"]
 env = { DALAN_TOOLS = "full" }
-env_vars = ["DALAN_WORKER_RUN"]
+env_vars = ${JSON.stringify(envVars)}
 tool_timeout_sec = ${toolTimeoutSec}
 enabled_tools = ${JSON.stringify(c.tools)}
 `;

@@ -353,6 +353,8 @@ function runCli(args, { input, timeoutMs = 60_000, env = process.env, signal } =
     let child;
     try { child = spawn(process.execPath, [programFile(CLI, { env }), ...args, '--json'], { env: { ...env, DALAN_ENTRY_ROUTE: 'mcp_stdio' }, stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch { resolve({ code: null, termination: 'exec_failed' }); return; }
+    child.stdout.setEncoding?.('utf8');
+    child.stderr.setEncoding?.('utf8');
     let stdout = '', stderr = '', done = false, timedOut = false, closeTimer;
     const onStdout = chunk => { stdout += chunk; };
     const onStderr = chunk => { stderr += chunk; };

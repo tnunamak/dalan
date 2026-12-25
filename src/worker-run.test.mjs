@@ -306,7 +306,7 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   await run.says(/Full text: /);
   assert.match(run.out(), /You are letting this program work as "w1"/);
   assert.match(run.out(), /with your own rights, without a sandbox\.\n.*can come from outside.*\n {2}Its sign-in lasts at most 90 days, and at most 30 days without use\.\n {2}Undo: .*dalan connect revoke w1\n/);
-  assert.match(run.out(), new RegExp(`done: 1 file changed, not tested by Dalan\n {2}README\\.md\n {2}Full text: \\S* ?dalan get ${id}\n`));
+  assert.match(run.out(), new RegExp(`done: 1 file changed, tests not reported by the agent\n {2}README\\.md\n {2}Full text: \\S* ?dalan get ${id}\n`));
   assert.doesNotMatch(run.out(), /^I added a line\.$|still running|\r/m, 'a pipe gets neither the command\'s words nor a running line');
   assert.equal(JSON.parse(await w.cli('connect', 'pending', '--json')).window, null, 'the window it opened is closed again');
   const job = await w.job(id);
@@ -417,7 +417,7 @@ test('a sign-in older than an hour is renewed, by the clock or when Dalan refuse
     fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), access_token: 'no-longer-good', expires_at }));
     await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' });
     const run = runner(t, w);
-    await run.says(/done: answer sent, not tested by Dalan/);
+    await run.says(/done: answer sent, tests not reported by the agent/);
     assert.doesNotMatch(run.out(), /Signing in/);
     run.child.kill('SIGINT');
     assert.equal(await run.exited, 0);
@@ -571,7 +571,7 @@ test('a job whose agent printed only a usage-limit message and ended without an 
 test('a short answer that only looks like a usage-limit message is kept and says so', async t => {
   // A question: a job that asks for a change and changes nothing is blocked, whatever its agent says.
   const w = await world(), id = await w.send(t, 'quota', { inputs: [], execution_scope: 'read-only' }), run = runner(t, w);
-  await run.says(/done: answer sent, not tested by Dalan\n {2}This looks like a usage-limit message from the agent and not like an answer\./);
+  await run.says(/done: answer sent, tests not reported by the agent\n {2}This looks like a usage-limit message from the agent and not like an answer\./);
   const { report } = await w.job(id);
   assert.equal(report.outcome, 'completed');
   assert.match(report.result, /^The free quota of this account is used up\.\n\nThis looks like a usage-limit message .* send the job again when the limit resets\.$/);

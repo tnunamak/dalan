@@ -67,17 +67,24 @@ const cgroupOf = pid => { try { return fs.readFileSync(`/proc/${pid}/cgroup`, 'u
 // Linux: the present moment as /proc counts the start of a process, in hundredths of a second since the computer started. What
 // is started from now on is not older.
 const ticksNow = () => { try { return Math.floor(parseFloat(fs.readFileSync('/proc/uptime', 'utf8')) * 100) || null; } catch { return null; } };
-// Linux: whether a living process that hides its mark can be the start's: this user's, not older, and in the same control
-// group, which a process keeps when it leaves its parent and its process group.
+// Linux: whether a process that hid its mark in the list can be the start's: this user's, not older, and in the same control
+// group, which a process keeps when it leaves its parent and its process group. Answers 'no', 'ours', 'hidden' or 'gone'.
+// 'gone': it ended since the list was read, and can have started another process that is not in that list.
 function canBeOf(record, pid) {
-  if (!record.cgroup || cgroupOf(pid) !== record.cgroup) return false;
+  if (!record.cgroup) return 'no';
+  const cgroup = cgroupOf(pid);
+  if (cgroup === null) return 'gone';
+  if (cgroup !== record.cgroup) return 'no';
   try {
     // A program that is just being started shows nothing for a moment, so it is read once more.
-    if (markOf(`/proc/${pid}/environ`, record.marker) === 'other') return false;
+    const mark = markOf(`/proc/${pid}/environ`, record.marker);
+    if (mark === 'other') return 'no';
     const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8'), stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return !/^State:\s+[ZX]/m.test(status) && Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) === process.getuid()
-      && Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]) >= Number(record.start ?? record.after ?? 0);
-  } catch { return false; } // it just ended
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' '); // state 0, flags 6, start 19
+    if (Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) !== process.getuid() || Number(fields[19]) < Number(record.start ?? record.after ?? 0)) return 'no';
+    // One on its way out (PF_EXITING) has given up its environment before it is a zombie.
+    return /^State:\s+[ZX]/m.test(status) || mark === 'hidden' && (Number(fields[6]) & 4) !== 0 ? 'gone' : mark;
+  } catch { return 'gone'; }
 }
 // -E adds the environment, -ww keeps the whole line.
 const macProcesses = () => spawnSync('ps', ['-A', '-E', '-ww', '-o', 'pid=,pgid=,stat=,command='], { encoding: 'utf8', timeout: 5000, maxBuffer: 256 * 1024 * 1024 });
@@ -87,12 +94,23 @@ const groupIsEmpty = group => { try { process.kill(-group, 0); return false; } c
 // `record` is { pid, start, after, boot, marker, cgroup }; `after` is a moment before the start, for when `start` was never
 // saved. `own` is true while the process that started the command asks: a group keeps its number while it has a member, so
 // what is in it is still that start's. A later process must prove it, and must also rule out what hides its mark.
-export function whatIsLeft(record, { own = false, platform = process.platform, inspect = processCommand, ps = macProcesses } = {}) {
+export function whatIsLeft(record, look = {}) {
+  // A process that hid its mark can end, and start the next one, after the list was read. Then the list is read again.
+  for (let turn = 0; turn < 100; turn++) {
+    if (turn) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); // lets a busy computer finish what ends
+    const left = lookOnce(record, look);
+    if (left) return left;
+  }
+  return { state: 'unknown', pids: [], why: 'its processes start and end faster than they can be listed' };
+}
+
+// One look, or null when the list was out of date before the look was over.
+function lookOnce(record, { own = false, platform = process.platform, inspect = processCommand, ps = macProcesses, list = processTable }) {
   const boot = bootId(platform);
   if (record.boot && boot && record.boot !== boot) return { state: 'ended' }; // the computer restarted since
   // The group first, then the list: a process born in between is then in the list.
   const empty = !record.pid || groupIsEmpty(record.pid);
-  const table = processTable(platform, record.marker, ps);
+  const table = list(platform, record.marker, ps);
   if (!table) return { state: 'unknown', pids: [], why: 'the list of processes cannot be read' };
   const living = mark => table.filter(row => !row.zombie && row.pid !== process.pid && row.mark === mark).map(row => row.pid);
   const marked = living('ours');
@@ -116,7 +134,10 @@ export function whatIsLeft(record, { own = false, platform = process.platform, i
   }
   if (group || marked.length) return { state: 'running', pids: [...new Set([...inGroup, ...marked])], group };
   if (record.pid == null && platform !== 'linux') return { state: 'unknown', pids: [], why: 'its process number was never saved' };
-  const hidden = own ? [] : living('hidden').filter(pid => canBeOf(record, pid));
+  const answers = living('hidden').map(pid => [pid, canBeOf(record, pid)]), are = answer => answers.filter(([, a]) => a === answer).map(([pid]) => pid);
+  if (are('ours').length) return { state: 'running', pids: are('ours'), group };
+  if (are('gone').length) return null;
+  const hidden = own ? [] : are('hidden');
   return hidden.length ? { state: 'unknown', pids: hidden, why: 'the system does not show whether the command started it' } : { state: 'ended' };
 }
 

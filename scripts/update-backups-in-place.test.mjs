@@ -136,6 +136,21 @@ test('go-back by hand keeps every backup in place, and `dalan restore --list` sh
   for (const name of [OLD[1], OLD[2], later]) assert.match(list.stdout, new RegExp(name.replaceAll('.', '\\.')));
 });
 
+test('go-back refuses a mismatched saved release before service control', async t => {
+  const f = fixture(t, { format: true });
+  assert.equal((await f.update()).outcome, 'updated');
+  const active = fs.realpathSync(path.join(f.home, 'current'));
+  write(path.join(f.data, 'note.txt'), 'after');
+  write(path.join(f.oldRepo, 'package.json'), { name: '@tnunamak/dalan', version: '9.9.9' });
+  let controlled = false;
+  f.seams.controlService = async () => { controlled = true; throw new Error('unexpected service control'); };
+  await assert.rejects(goBackService({ home: f.home, yes: true }, f.seams), /saved release version does not match its update record/);
+  assert.equal(controlled, false);
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), active);
+  assert.equal(fs.readFileSync(path.join(f.data, 'note.txt'), 'utf8'), 'after');
+  assert.equal(f.journal(), null);
+});
+
 test('whatever is not surely a finished backup is copied as before, and comes back with the copy', async t => {
   const f = fixture(t, { format: true }), doubtful = { 'bridge.db.backup-20250101T000000Z.bak': 'not sealed', 'bridge.db.pre-v3-20250101T000000Z.bak': 'neither' };
   for (const [name, text] of Object.entries(doubtful)) write(path.join(f.data, name), text);

@@ -16,7 +16,7 @@ import { parseTestSummary } from './delegated-candidate-verifier.mjs';
 import { beginPairing, DEMO_REDIRECT, openSession, refreshTokens } from './demo-worker.mjs';
 import { readEnv, readFixtureEnv } from './env.mjs';
 import { humanSeam } from './human-confirmation.mjs';
-import { defaultPath } from './paths.mjs';
+import { defaultPath, hasInstallation } from './paths.mjs';
 import { shellWord } from './patch-apply.mjs';
 import { redactOutput, registerSecret } from './redaction.mjs';
 import { runnerClaimant } from './runner-claim.mjs';
@@ -256,6 +256,7 @@ export async function runWorker(options, deps = {}) {
     registerSecret(fs.readFileSync(path.join(configDir, 'operator.key'), 'utf8').trim());
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
+    if (hasInstallation(home)) throw new Error(`Dalan has setup files in ${home}, but the worker runner cannot find everything it needs. Check the service: ${dalan} service status\nThen follow its guidance and run this again.`);
     throw new Error(`Dalan is not set up in ${home} yet. For a trial, run "${deps.cli ?? 'dalan'} try --local" in another terminal first, and wait until it shows the line that starts a worker. To set up a service that stays: ${serviceInstallCommand(dalan)} --worker ${name}`);
   }
   if (!workers.has(name)) throw new Error(`There is no worker named "${name}". Add it: ${dalan} worker add ${name}`);
@@ -703,7 +704,7 @@ export async function runWorker(options, deps = {}) {
       if (reply.cancelled) { const status = await jobStatus(job) ?? 'stopped'; fate = { cancelled: status === 'cancelled' }; over(status, false); return; }
       fate = { have, delivered: passing, withheld };
       const test = parseTestSummary(output).test_count;
-      const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed' : 'not tested by Dalan';
+      const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed' : 'tests not reported by the agent';
       if (cause) {
         const why = firstLine(cause.summary.replace(/^reason: \w+, /, ''));
         report(`blocked: ${refusedForTools ? why.replace('dalan service workspace on', () => `${dalan} service workspace on`) : terminalSafeLine(why)}`);

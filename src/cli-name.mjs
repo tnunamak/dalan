@@ -16,8 +16,13 @@ export const NPX_DALAN = 'npx @tnunamak/dalan';
 const real = p => { try { return fs.realpathSync(p); } catch { return null; } };
 export const NPM_INSTALL_DALAN = 'npm install -g @tnunamak/dalan';
 const inNpxCache = file => /[\\/]_npx[\\/][^\\/]+[\\/]node_modules[\\/]/.test(file ?? '');
-// Whether a package folder really lies there, whatever name leads to it.
-export const packageInNpxCache = dir => inNpxCache(`${real(dir) ?? dir}${path.sep}`);
+// pnpm dlx's package cache has a key and a prepared generation (or its pkg link).
+// It is not the global package store; the cache root itself is configurable.
+const inDlxCache = file => /[\\/]dlx[\\/][^\\/]+[\\/](?:pkg|[0-9a-f]+-[0-9a-f]+)[\\/]node_modules[\\/]/i.test(file);
+export const packageInNpxCache = dir => {
+  const file = `${real(dir) ?? dir}${path.sep}`;
+  return inNpxCache(file) || inDlxCache(file);
+};
 // The command that installs the service, for somebody who is told to run `cli`. A service cannot run out of npx's temporary
 // folder, so a person who has Dalan through npx only installs Dalan itself first.
 export const serviceInstallCommand = cli => cli.endsWith(NPX_DALAN)

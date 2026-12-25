@@ -140,7 +140,7 @@ try {
       } } }), /Cannot determine whether launchd service|bootout/);
       assert.equal(fs.readFileSync(file, 'utf8'), old);
       assert.equal(fs.readFileSync(path.join(defaultPath(installed.home, '.config/dot-bridge'), 'service-install.json'), 'utf8'), receiptBefore);
-      assert.deepEqual(calls, failure === 'unknown' ? ['print'] : ['print', 'print', 'bootout']);
+      assert.deepEqual(calls, failure === 'unknown' ? ['print'] : ['print', 'print', 'bootout', 'print', 'print', 'print']);
     }
   }
   // A migrated capacity policy must survive the install preflight and route allocation.
