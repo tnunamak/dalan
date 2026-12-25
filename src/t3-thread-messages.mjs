@@ -60,7 +60,7 @@ export async function listThreads() {
   const target=await runtime(t3Home()), command=await cliCommand(target.serverVersion), session=await issueSession(command,target.baseDir);
   try {
     const shell=await authenticatedRequest(target.origin,session.token,'/api/orchestration/shell');
-    return (shell?.threads??[]).filter(row=>!row.deletedAt).map(row=>({id:row.id,account:row.providerInstanceId??null,model:row.modelSelection?.model??null,parent:parentOf(row)??null}));
+    return (shell?.threads??[]).filter(row=>!row.deletedAt).map(row=>({id:row.id,account:row.providerInstanceId??null,model:row.modelSelection?.model??null,parent:parentOf(row)??null,settled:!!row.settledAt}));
   } finally { await revokeSession(command,target.baseDir,session.sessionId); }
 }
 

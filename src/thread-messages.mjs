@@ -387,7 +387,8 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     try {
       const rows=await list(), byId=new Map(rows.map(row=>[row.id,row])), count=new Map();
       const excluded=id=>{ const row=byId.get(id); return never('thread',id)||now.only.length>0&&!listed('only','thread',id)||!!row&&(never('account',row.account)||models.some(name=>row.model?.startsWith(name))); };
-      for(const row of rows) if(!excluded(row.id))
+      // A settled helper gets no message. One between a helper and the excluded thread does not end the walk: T3 still starts it.
+      for(const row of rows) if(!row.settled&&!excluded(row.id))
         for(let id=row.parent,up=0;id&&up<rules.helperDepth;id=byId.get(id)?.parent,up++) if(excluded(id)) count.set(id,(count.get(id)??0)+1);
       return count.size?{...now,excluded_but_has_helpers:[...count].map(([thread,helpers])=>({thread,helpers})),
         note:'T3 starts a thread when a helper that it started ends its turn, also after a message from Dalan to that helper. dalan wake threads on --helpers stops such messages.'}:now;
