@@ -114,8 +114,8 @@ export const ALLOWED = [
     cache: null, reason: 'status evidence (src/status-evidence.mjs): walks the primary key backwards and stops at LIMIT, so it reads a fixed number of the newest notes' },
   // Notification states that only a few rows hold at once (live 2026-12-15: 39 held and open, 0 uncertain, 37
   // uncertain_terminal of 171,144). The held reads use the partial index on held_kind, which holds only held rows.
-  { table: 'notifications', sql: "SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')",
-    cache: null, reason: 'held wakes (Store.status): the partial index notifications_held holds only held notices, a few dozen live' },
+  { table: 'notifications', sql: "SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet') AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=notifications.request_id)",
+    cache: null, reason: 'held wakes (Store.status): the partial index notifications_held holds only held notices, a few dozen live, and each looks up one request in decisions_request' },
   { table: 'notifications', sql: "SELECT count(*) n FROM notifications WHERE state='uncertain' AND kind IN ('t3','watch','blocker','break','event')",
     cache: null, reason: 'uncertain deliveries (Store.status): a transient state that settles to uncertain_terminal; 0 rows live' },
   { table: 'notifications', sql: "SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20",
