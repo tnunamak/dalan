@@ -14,9 +14,20 @@ A take is refused if a GIF lost pictures, if the tests do not pass at the end, i
 
 It writes `demo.gif`, `demo-phone.gif` and the facts in [docs/demo.md](../../../docs/demo.md). Before you publish, look through the numbered pictures in the folder it names, for private names and for a last screen that shows the result.
 
+## The recording with Muse
+
+`muse.sh` records the same request with Muse, on a Dalan that Muse is already connected to, so it does use your own Dalan and sends one small job through it:
+
+```sh
+DALAN_HOME="$HOME/.local/share/dalan-service" .github/readme/record/muse.sh
+```
+
+It writes `muse.gif` and `muse-phone.gif`. The facts in `docs/demo.md` are written by hand.
+
 | File | What it does |
 |---|---|
-| `demo.sh` | everything, in order |
+| `demo.sh` | everything for the recording with opencode, in order |
+| `muse.sh`, `muse-view.sh`, `muse-draw.sh` | the recording with Muse: the run, its right window, its pictures |
 | `stamp.py` | writes what a terminal prints, with the time |
 | `cuts.py` | decides which waits play faster, and writes the facts |
 | `render.html`, `render.mjs` | draw the pictures |

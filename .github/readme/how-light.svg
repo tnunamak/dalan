@@ -1,17 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" role="img" aria-label="Your agent sends a job to Dalan on your computer; another agent takes it and sends the result back">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" role="img" aria-label="Claude Code sends a job to Dalan on your computer; Muse or ChatGPT takes it and sends the result back">
 <rect x="4" y="40" width="260" height="170" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="2"/>
-<text x="134.0" y="82" font-size="24" font-weight="600" fill="#1f2328" text-anchor="middle">Your agent</text>
-<text x="134.0" y="118" font-size="18" fill="#59636e" text-anchor="middle">Claude Code, Cursor,</text>
-<text x="134.0" y="146" font-size="18" fill="#59636e" text-anchor="middle">Codex, a terminal ...</text>
+<text x="134.0" y="82" font-size="24" font-weight="600" fill="#1f2328" text-anchor="middle">Claude Code</text>
+<text x="134.0" y="118" font-size="18" fill="#59636e" text-anchor="middle">or Codex, Cursor,</text>
+<text x="134.0" y="146" font-size="18" fill="#59636e" text-anchor="middle">a terminal ...</text>
 <rect x="400" y="40" width="280" height="170" rx="12" fill="#fff8e1" stroke="#d4a72c" stroke-width="2"/>
 <text x="540.0" y="82" font-size="24" font-weight="600" fill="#1f2328" text-anchor="middle">Dalan</text>
 <text x="540.0" y="118" font-size="18" fill="#59636e" text-anchor="middle">on your computer</text>
 <text x="540.0" y="146" font-size="18" fill="#59636e" text-anchor="middle">the list of jobs</text>
 <text x="540.0" y="174" font-size="18" fill="#59636e" text-anchor="middle">what may be read</text>
 <rect x="816" y="40" width="260" height="170" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="2"/>
-<text x="946.0" y="82" font-size="24" font-weight="600" fill="#1f2328" text-anchor="middle">Another agent</text>
-<text x="946.0" y="118" font-size="18" fill="#59636e" text-anchor="middle">opencode, ChatGPT,</text>
-<text x="946.0" y="146" font-size="18" fill="#59636e" text-anchor="middle">Muse, Claude ...</text>
+<text x="946.0" y="82" font-size="24" font-weight="600" fill="#1f2328" text-anchor="middle">Muse or ChatGPT</text>
+<text x="946.0" y="118" font-size="18" fill="#59636e" text-anchor="middle">on their own computers</text>
+<text x="946.0" y="146" font-size="18" fill="#59636e" text-anchor="middle">and your plan there</text>
 <path d="M270 105H385" stroke="#57606a" stroke-width="2.5"/><path d="M394 105l-12 -7v14z" fill="#57606a"/><text x="332.0" y="93" font-size="17" fill="#1f2328" text-anchor="middle">a job</text>
 <path d="M394 150H279" stroke="#57606a" stroke-width="2.5"/><path d="M270 150l12 -7v14z" fill="#57606a"/><text x="332.0" y="178" font-size="17" fill="#1f2328" text-anchor="middle">the result</text>
 <path d="M810 105H695" stroke="#57606a" stroke-width="2.5"/><path d="M686 105l12 -7v14z" fill="#57606a"/><text x="748.0" y="93" font-size="17" fill="#1f2328" text-anchor="middle">takes the job</text>
