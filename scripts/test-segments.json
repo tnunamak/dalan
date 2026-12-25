@@ -435,6 +435,7 @@
   "node scripts/alert-debounce-test.mjs",
   "node --test scripts/worker-push-alert-test.mjs",
   "node --test scripts/worker-cannot-run.test.mjs",
+  "node --test scripts/worker-rhythm-alert.test.mjs",
   "node --test scripts/worker-silent-alert.test.mjs",
   "node scripts/check-readiness-lifecycle-test.mjs",
   "node scripts/host-budget-cpu-readback-test.mjs",
