@@ -828,6 +828,16 @@ To let the bridge consider a worker for a new continuing change that does not na
 
 This applies to an authorized continuing request that asks Dalan to choose (`continuing_worker_selection: true`), has `execution_scope: "implementation"`, and uses quiet delivery (`none`), without review, main-branch permission, or a sensitive-scope override. An explicit worker or an existing continuing binding takes precedence. The bridge still checks approved repository access, destination, capabilities, and the worker connection. It prefers more free lanes, then lower estimated wait and a shorter queue; a selected worker may still be busy. With no eligible worker, the request is refused. Outside this route, the normal worker selection rules above still apply.
 
+### A worker that cannot run commands
+
+When the disk of a worker's own computer is full, its shell does not start, but it can still read and write code. Dalan learns this from the worker's report: a job that ended `blocked` (`other`, `tests_not_runnable` or `pin_unavailable`) and says that no space is left. For one hour after the newest such report:
+
+- a new job with `--execution worker` that names no worker goes to another allowed worker, if one fits;
+- a job that names this worker, or that fits no other, still goes to it, and the reply says that it could not run commands, and when;
+- `dalan status` shows the same line. Jobs with `--execution none` or `host` are not affected.
+
+It ends earlier when the worker reports a command with its exit code. After the hour the next job is let through; if it fails in the same way, the hour starts again.
+
 ### Repository access per worker
 
 `workers.json` restricts each worker to exact GitHub repositories:
