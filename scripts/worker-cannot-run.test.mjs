@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { ClockedBridge } from './w6a-clocked-bridge.mjs';
+import { ableFirst } from '../src/worker-commands.mjs';
 
 const FULL = 'reason: other, the shell fails before the command starts: No space left on device (os error 28)';
 const job = id => JSON.stringify({ schema_version: 1, request_id: id, brief: 'Measure one thing.', inputs: [], expected_output: 'One number', execution_scope: 'read-only' });
@@ -45,7 +46,7 @@ test('a worker that could not run commands gets no job that needs them for an ho
   for (let i = 0; i < 2; i++) { const sent = send('worker'); assert.equal(sent.worker, 'beta', 'the other worker gets the job'); assert.doesNotMatch(sent.reply, /could not run commands/); drop(sent); }
   const named = send('worker', '--worker', 'alpha');
   assert.equal(named.worker, 'alpha', 'a named worker keeps its job');
-  assert.match(named.reply, /alpha could not run commands at \d\d:\d\d UTC \(no space left\), and this job needs them\. It can still read and write code\. Worker \\"beta\\" can run them/);
+  assert.match(named.reply, /alpha could not run commands at \d\d:\d\d UTC \(no space left\), and this job needs them\. It can still read and write code\. Worker \\"beta\\" has not reported this/);
   const preview = send('worker', '--worker', 'alpha', '--dry-run');
   assert.match(preview.reply, /alpha could not run commands/);
   const reading = send('none', '--worker', 'alpha');
@@ -65,4 +66,13 @@ test('a worker that could not run commands gets no job that needs them for an ho
   bridge.advance(61); await bridge.tick();
   assert.doesNotMatch(bridge.cli(['status', '--all']).stdout, /could not run commands/);
   assert.doesNotMatch(send('worker', '--worker', 'alpha').reply, /could not run commands/);
+});
+
+test('a worker that nobody has heard from is not put before one that is listening', () => {
+  const full = { worker: 'alpha', evidenced_mode: 'poll' }, silent = { worker: 'beta', evidenced_mode: 'unknown' }, awake = { worker: 'gamma', evidenced_mode: 'push' };
+  const lacks = c => (c.worker ?? c) === 'alpha';
+  assert.deepEqual(ableFirst([full, silent], lacks), [full, silent]);
+  assert.deepEqual(ableFirst([full, silent, awake], lacks), [silent, awake]);
+  assert.deepEqual(ableFirst(['alpha', 'beta'], lacks), ['beta'], 'nobody listens yet');
+  assert.deepEqual(ableFirst([full], lacks), [full], 'a job is never refused for this');
 });

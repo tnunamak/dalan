@@ -19,12 +19,19 @@ export function cannotRunCommands(db, worker, nowMs) {
   return ran ? null : { at: blocked.created_at, reason: 'no space left' };
 }
 
+// Candidates without the workers that cannot run commands now. While someone is listening, one that has shown no sign of it is never
+// put before them: a job that comes back empty is seen, and a job that nobody fetches is not. `lacks` answers for one candidate.
+export function ableFirst(list, lacks) {
+  const listens = c => ['push', 'poll'].includes(c?.evidenced_mode), able = list.filter(c => !lacks(c));
+  return able.length && (able.some(listens) || !list.some(listens)) ? able : list;
+}
+
 const clock = at => `${new Date(at).toISOString().slice(11, 16)} UTC`;
 export const cannotRunWords = (worker, { at, reason }) => `${worker} could not run commands at ${clock(at)} (${reason})`;
 
 // What the reply to a send says when the job needs commands and its worker cannot run them. `other`: a worker that could take it.
 export function cannotRunWarning(worker, state, other = null) {
   return `${cannotRunWords(worker, state)}, and this job needs them. It can still read and write code. ` + (other
-    ? `Worker "${other}" can run them; you may name it for a new send.`
+    ? `Worker "${other}" has not reported this; you may name it for a new send.`
     : 'Free space on its computer, or send a job that needs no command.');
 }
