@@ -128,7 +128,7 @@ if sys.argv[1] != '--inside':
     if config.get('goModules'):
         guest_config['goModules'] = {key: value for key, value in config['goModules'].items() if key != 'treePath'}
     # The guest learns only that this is a setup run, never the owner's host paths.
-    for key in ('preparedEnv', 'toolchain', 'companion', 'npmMount'):
+    for key in ('preparedEnv', 'toolchain', 'companion', 'npmMount', 'changedFilesFile'):
         guest_config.pop(key, None)
     if config.get('setupCache'):
         guest_config['setupCache'] = True
@@ -181,6 +181,9 @@ if sys.argv[1] != '--inside':
     # The owner-approved companion declaration: exactly the verified bytes, one read-only file, at a fixed path the check finds in DALAN_COMPANION_PATH.
     if config.get('companion'):
         command += ['--ro-bind', config['companion']['hostPath'], config['companion']['sandboxPath']]
+    # The paths the change touches, as one read-only JSON list outside the checkout, so a check can pick its tests.
+    if config.get('changedFilesFile'):
+        command += ['--ro-bind', config['changedFilesFile'], '/changed-files.json']
     # Toolchains outside /usr (a uv binary, a rustup toolchain, a mise install), read-only.
     toolchain = config.get('toolchain') or {'binds': [], 'pathDirs': []}
     for bind in toolchain['binds']:
@@ -243,6 +246,7 @@ if sys.argv[1] != '--inside':
                 '--proc', '/proc', '--remount-ro', '/proc', '--remount-ro', '/', '--clearenv',
                 '--setenv', 'PATH', ':'.join(['/budget/bin', '/runtime', *toolchain['pathDirs'], '/usr/bin', '/bin']), '--setenv', 'HOME', '/home/worker', '--setenv', 'TMPDIR', '/tmp',
                 *(['--setenv', 'DALAN_COMPANION_PATH', config['companion']['sandboxPath']] if config.get('companion') else []),
+                *(['--setenv', 'DALAN_CHANGED_FILES', '/changed-files.json'] if config.get('changedFilesFile') else []),
                 '--setenv', 'XDG_CACHE_HOME', '/cache/xdg', '--setenv', 'npm_config_cache', '/cache/npm', '--setenv', 'UV_CACHE_DIR', '/cache/uv',
                 '--setenv', 'CARGO_HOME', '/cache/cargo', '--setenv', 'GOPATH', '/cache/go', '--setenv', 'GOMODCACHE', '/cache/go/pkg/mod',
                 '--setenv', 'GOPROXY', 'off', '--setenv', 'GOFLAGS', '-mod=readonly',
