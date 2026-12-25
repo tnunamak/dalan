@@ -4,10 +4,12 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { beginPairing, openSession } from '../src/demo-worker.mjs';
-import { tryInternals } from '../src/try.mjs';
+import { nextSteps, tryInternals } from '../src/try.mjs';
+import { placeExample } from '../src/trial-example.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { dalanBin, liveTry, runCwd, tryUrl } from '../src/test-support/try-world.mjs';
 
@@ -115,4 +117,32 @@ test('busy trial names a list only when a claimed job exists or the read is unkn
   assert.match(none.said[0],/start a new trial with --home and a new folder/);
   assert.doesNotMatch(none.said[0],/jobs --json|To see it/);
   for(const result of [open,none,unknown,malformed]) assert.deepEqual(result.calls,[['cancel','fixture-demo'],['jobs','--json','--status','claimed','--worker','local','--since','all','--limit','1']]);
+});
+
+test('a first job that no worker took is withdrawn at the next start, so a worker gets one job and no old report turns up', { timeout: 120_000 }, async () => {
+  const ids = [];
+  let statuses;
+  for (let round = 0; round < 2; round++) {
+    const run = await liveTry('first-job-left');
+    try {
+      await Promise.race([run.until(/Waiting for your worker/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]);
+      ids.push(/Job (req_[-\w]+) is queued for your worker/.exec(run.fullOut.split('Dalan trial. Home:').at(-1))[1]);
+      statuses = ids.map(id => JSON.parse(spawnSync(process.execPath, [dalanBin, 'get', id, '--consumer', 'owner-digest', '--json'],
+        { env: { PATH: process.env.PATH, HOME: run.home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.port) }, cwd: runCwd, encoding: 'utf8' }).stdout).status);
+    } finally { await run.close(); }
+  }
+  assert.notEqual(ids[0], ids[1]);
+  assert.deepEqual(statuses, ['cancelled', 'queued']);
+});
+
+test('a later trial keeps a repaired example, and then does not say that its tests fail', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-example-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const steps = () => nextSteps({ agent: null, home, cli: 'dalan', ownCommand: (...words) => words.join(' '), example: placeExample(home) });
+  assert.match(steps(), /two of three tests fail:/);
+  const cart = path.join(home, 'example/src/cart.js');
+  fs.writeFileSync(cart, 'export const repaired = true;\n');
+  assert.doesNotMatch(steps(), /two of three tests fail/);
+  assert.match(steps(), /is from an earlier trial/);
+  assert.equal(fs.readFileSync(cart, 'utf8'), 'export const repaired = true;\n');
 });

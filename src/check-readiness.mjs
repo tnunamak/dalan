@@ -2,7 +2,7 @@ import { gitEnv } from './git-env.mjs';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { assignmentInput, mirrorPath, checkSpecsAt, prepareGithubRepo, ownerCheck } from './projects.mjs';
-import { hostCheckPairAllowed } from './host-check-allowlist.mjs';
+import { hostCheckIds, hostCheckPairAllowed } from './host-check-allowlist.mjs';
 import { hostCheckAuthorization, hostCheckRefusal, narrowScope, ownerWidensBuildReads } from './host-execution-policy.mjs';
 
 // The check sandbox ro-binds the host /usr and puts /usr/bin on PATH, so presence in /usr/bin on the host is the honest signal.
@@ -193,9 +193,10 @@ export function unfinishedLook({ observation, error } = {}) {
 export function untestedCheckNote(assignment) {
   const repo = assignment?.inputs?.[0]?.github_repo;
   try {
-    if (!hostCheckPairAllowed(repo, 'default')) return null;
-    const spec = ownerCheck(repo, 'default');
-    if (!spec) return null;
+    const spec = hostCheckPairAllowed(repo, 'default') ? ownerCheck(repo, 'default') : null;
+    // Checks that a job must ask for by name do not make a job tested. Their names stay with the owner.
+    if (!spec) return hostCheckIds(repo).some(id => id !== 'default' && ownerCheck(repo, id))
+      ? `This job is untested: ${repo} has checks, but none that a job runs by itself. The owner can add one with \`dalan checks enable ${repo}\`.` : null;
     const refusal = hostCheckRefusal();
     const why = !spec.runs_by_default ? `the check for ${repo} was enabled before jobs ran checks by themselves. The owner can run \`dalan checks enable ${repo}\` again (with the same options) to turn that on`
       : refusal ? `host checks do not work on the bridge computer now. The owner can run \`dalan doctor\` there`

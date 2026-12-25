@@ -49,7 +49,7 @@ You can still publish by hand what a job asked for: `dalan materialize` or `dala
 
 Dalan opens one draft for each result, also when the computer stops halfway: the next pass finishes what was not sent, within 15 minutes of its first step. After that it sends nothing more and lists the job for you. A job that was stopped before it sent anything starts again within an hour, when there is a free place. It never merges.
 
-Dalan 0.9.124 and earlier do not know `auto_draft`. If you go back to one of them, take it out first: they stop the steward and refuse jobs that ask for a draft without naming a branch until you do.
+Dalan 0.9.125 and earlier do not know `auto_draft`. If you go back to one of them, take it out first: they stop the steward and refuse jobs that ask for a draft without naming a branch until you do.
 
 ## The policy file
 

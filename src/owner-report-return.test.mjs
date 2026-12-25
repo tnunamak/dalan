@@ -632,3 +632,14 @@ for(const [mode,error] of [['corrupt',/owner report artifact integrity failure/]
     assert.equal(job.store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(id).n,0);
   });
 }
+
+test('a job with a repository says where a worker with its own computer keeps its files; a job without one does not', async()=>{
+  const {JOB_FOLDER_GUIDANCE}=await import('./implementation-patch-guidance.mjs'), inputs=[{github_repo:'example/project'}];
+  assert.ok(JOB_FOLDER_GUIDANCE.length<500,'the guidance of a claim stays short');
+  assert.match(JOB_FOLDER_GUIDANCE,/^Only if you use a computer of your own.*most free room.*TMPDIR.*Before you finish or hand back, also after a failure, remove what you made there.*Keep any patch, log or other work not handed in yet, and never touch another job's files.*for lack of room/);
+  const says=(assignment,options)=>implementationGuidance('Observe scope.',assignment,options).split(JOB_FOLDER_GUIDANCE).length-1;
+  for(const options of [{},{review:true},{workerPush:{branch:'worker/helper/x'}}]) assert.equal(says({execution_scope:'implementation',inputs},options),1);
+  for(const workspaceReads of [true,false]) assert.equal(says({execution_scope:'read-only',inputs},{workspaceReads}),1);
+  assert.equal(says({execution_scope:'read-only',inputs:[]}),0);
+  assert.equal(says({execution_scope:'read-only',inputs,paged_read_scope:true},{workspaceReads:true}),0,'read page by page inside Dalan');
+});

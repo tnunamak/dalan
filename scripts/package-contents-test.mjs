@@ -218,7 +218,10 @@ test('the scripts that the installed-package setup, upgrade and removal document
 test('no tests, fixtures, local state or build leftovers ship', () => {
   assert.ok(![...files].some(file => file.startsWith('scripts/release/') || file.startsWith('scripts/acceptance/')), 'development rehearsal and acceptance tools do not ship');
   const copilotAgent = 'integrations/harnesses/copilot/.github/agents/dalan.agent.md';
-  const leaks = [...files].filter(file => file !== copilotAgent && /(^|\/)(test|tests|test-fixtures|test-support|fixtures|__pycache__|node_modules|\.git[^/]*|\.env[^/]*|\.config|\.local)(\/|$)|(?:-test|\.test)\.mjs$|-e2e\.mjs$|\.pyc$|\.log$|\.sock$|\.tgz$/.test(file));
+  // The small project that a trial gives a new user, with its failing test: exactly these files.
+  const example = ['README.md', 'package.json', 'src/cart.js', 'test/cart.test.js'].map(file => `.github/readme/example/${file}`);
+  assert.deepEqual([...files].filter(file => file.startsWith('.github/')).sort(), example.sort());
+  const leaks = [...files].filter(file => file !== copilotAgent && !example.includes(file) && /(^|\/)(test|tests|test-fixtures|test-support|fixtures|__pycache__|node_modules|\.git[^/]*|\.env[^/]*|\.config|\.local)(\/|$)|(?:-test|\.test)\.mjs$|-e2e\.mjs$|\.pyc$|\.log$|\.sock$|\.tgz$/.test(file));
   assert.deepEqual(leaks, []);
 });
 

@@ -192,6 +192,8 @@ import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
 import { witnessRootFor } from './restore-witness.mjs';
 import { ISSUE_TRANSPORT_SESSIONS, currentTransportSession, endTransportSession, grantTransportSession, issueTransportSession, observeTransportSession } from './transport-sessions.mjs';
 import { workContinuity } from './work-recovery.mjs';
+// The warning that a send to this worker would carry, or null. A failed look is no reason to hold up the send.
+const silentPickup=(store,worker)=>{ try { return pickupWarningFor(worker,store.workerPickupEvidence(worker)); } catch { return null; } };
 
 export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
 if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean');
@@ -3947,8 +3949,10 @@ const adminServer=http.createServer(async(req,res)=>{
         throw new Error(`no worker is allowed for this job${why?` (${why})`:''}; allow one with dalan worker allow NAME OWNER/REPO, or name a worker with --worker NAME`);
       };
       // A choice among workers compares their forecasts; the history behind them is read first, without holding up anybody.
-      if(!retry&&(unnamed||routed&&autoAllowed)) await store.refreshForecasts(()=>preferredWorkers(store,
-        unnamed?choosableWorkers(workers,payload.execution_scope):autoCandidates(),{consumer:consumer??null,scope:payload.execution_scope}).filter(name=>candidate(name)),kind);
+      // So does a send to a named worker that shows no sign of life: its warning names a better one.
+      const namedSilent=!retry&&freshExplicit&&!routingBinding&&!scopeApproval&&Boolean(silentPickup(store,body.worker));
+      if(!retry&&(unnamed||routed&&autoAllowed||namedSilent)) await store.refreshForecasts(()=>preferredWorkers(store,
+        unnamed?choosableWorkers(workers,payload.execution_scope):namedSilent?ownWorkers(workers).filter(w=>w!==body.worker):autoCandidates(),{consumer:consumer??null,scope:payload.execution_scope}).filter(name=>candidate(name,false,!namedSilent)),kind);
       const target=unnamed
         ? (retry?storedTarget:pickWorker())
         : continuingSelection&&!legacyContinuing
@@ -4148,7 +4152,7 @@ const adminServer=http.createServer(async(req,res)=>{
           admittedW5(store.verificationRequirements(payload,jobExecution,{warn:false}),payload,jobExecution,
             order?.check_readiness?.host_check_observation,preparedCheckDefinitions);
       }
-      const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
+      const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):(existingRequest??store.get(payload.request_id)).destination_approval?.snapshot??null;
       const submissionWarnings=[...(order?.warnings??[]),...publicTitleWarnings(payload),...implementationSubmissionWarnings(payload),
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
       const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);};

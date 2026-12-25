@@ -4,6 +4,20 @@
 
 - **Finished and tested work can open its own draft pull request.** You can turn on `auto_draft` for a repository in `steward.json`. When a job that asked for no publication passes your check, Dalan then opens a draft against the branch you listed, and the person who handed the job over is told so beforehand. The draft shows the changed files and the check result, and nothing from the request. **Your workflows run the code of such a draft before anyone reads it, so look first at which of them get secrets.** It is off by default, needs the publishing permission you already gave, never merges, and stops at 5 open drafts unless you choose another number. See [Drafts for jobs that ask for nothing](docs/features/steward.md#drafts-for-jobs-that-ask-for-nothing). **If the steward's timer is on and a repository has `"publish": true`, the steward now also opens the drafts that jobs asked for by name.** Before, it only said why it could not. It leaves alone every result that you already applied or declined. It waits for a check that still runs, and finishes a pull request that a restart interrupted, without opening a second one. `dalan get` shows the link of the draft.
 
+## 0.9.125
+
+The first try of Dalan ends with a tested change, also without an account.
+
+- **A newcomer gets a real result on the first try.** `dalan try` puts a small project with failing tests into its folder (`example`), and the next step in the terminal is to have another agent fix it. This way needs no account, no sign-in and no address on the internet. The front page shows this way early.
+- **The question before a public address is shorter.** It starts with who can read the traffic, what it costs and how to end it. The terms of the provider follow. The default answer stays no.
+- **`dalan try` no longer does an old first job again.** A first job that no worker took is withdrawn at the next start.
+- **An agent that was killed is reported as killed.** When something other than Dalan stops the command of `dalan worker run`, often because memory ran out, you read that, and not the command's last line.
+- **`dalan status` says when the Dalan plugin in Claude Code or Codex is out of date,** also for a plugin that you set up by hand, and prints the commands that refresh it once the new plugin folder is there. The update to this version still runs in the old way, so the new plugin folder is built by the update after it.
+- **A worker with a computer of its own is asked to keep each job in one folder where there is room, and to remove at the end what it no longer needs.** Leftovers of earlier jobs could fill a small shared folder, and then no test could run. When a test cannot run for lack of room, the report names the place and the free space.
+- **A job on a repository whose checks do not run by themselves says so.** Before, the change came back untested without a reason.
+- **Removing Dalan no longer stops with "another service update is already running"** when none is.
+- **A job for a silent worker no longer holds up the service for a moment** on a computer with many results.
+
 ## 0.9.124
 
 Important alerts are no longer crowded out by routine ones, and the status says why a backup is not verified.

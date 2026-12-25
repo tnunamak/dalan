@@ -1,5 +1,7 @@
 // Uninstall says which access stays active and revokes chosen roles only on request.
 // Restore-check and install say plainly when keys are lost.
+import { spawn as startProcess } from 'node:child_process';
+import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -180,6 +182,13 @@ test('a missing key with an unreadable database refuses instead of passing', () 
   assert.match(found.detail, /^cannot verify the authorization storage key: the database is unreadable/);
 });
 
+// Another process that reads the lock file for `ms` milliseconds.
+function lookAt(file, ms) {
+  const code = `const db = new (require('node:sqlite').DatabaseSync)(process.argv[1], { readOnly: true }); db.exec('BEGIN'); db.prepare('SELECT count(*) FROM sqlite_schema').get();
+    process.stdout.write('looking'); setTimeout(() => db.close(), ${ms});`;
+  const child = startProcess(process.execPath, ['--no-warnings', '-e', code, file], { stdio: ['ignore', 'pipe', 'inherit'] });
+  return { started: once(child.stdout, 'data'), ended: once(child, 'exit') };
+}
 test('uninstall refuses while an update runs or a journal is pending, stopping nothing', async () => {
   const calls = [];
   const recordingSpawn = (command, args) => { calls.push([command, ...args]); return spawn(command, args); };
@@ -194,6 +203,10 @@ test('uninstall refuses while an update runs or a journal is pending, stopping n
   } finally { release(); }
   assert.ok(fs.existsSync(lockedHome), 'home is not moved aside while an update runs');
   assert.ok(!calls.some(call => call.includes('disable')), 'no units are stopped on refusal');
+  // The service looks at that lock now and then. A look is over in a moment, and the uninstall waits for it.
+  const looking = lookAt(path.join(lockedHome, 'update-lock.sqlite'), 100);
+  await looking.started;
   const result = await uninstallService({ home: lockedHome }, { env, platform: 'linux', spawn });
   assert.ok(result.moved_to, 'uninstall proceeds once the update lock is free');
+  await looking.ended;
 });

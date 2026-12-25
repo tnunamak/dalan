@@ -98,7 +98,8 @@ for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) desc
     const [, steps] = await run.until(/Recorded as accepted\.\n([\s\S]*Ctrl-C stops the trial\.)\n/);
     assert.match(steps, new RegExp(`^\\nIt works: ${signedIn} did a job for you\\. For at most (2 h \\d\\d|3 h 00) min more, you can send it real jobs\\.\\nWhoever provides the address may be able to read what passes through it, so keep private code out of this trial\\.\\n1\\. `), 'the warning stands before the first step');
     assert.match(steps, new RegExp(`In the chat with ${signedIn}, say: "Take the next Dalan job\\."\\n`));
-    const question = new RegExp(`ask it: "Use Dalan to have ${signedIn} (.+?) Show me its answer\\."`).exec(steps)[1];
+    assert.ok(steps.includes(`ask it: "npm test fails. Have ${signedIn} fix it with Dalan."\n`), steps);
+    const shop = /^ {2}cd '(.+)'$/m.exec(steps)[1];
     // The command as a shell reads it. Its program runs in the person's own home, outside the trial's process.
     const typed = /^ {2}(claude mcp add dalan .+)$/m.exec(steps)[1];
     const words = await new Promise((resolve, reject) => execFile('sh', ['-c', `printf '%s\\0' ${typed}`], (error, stdout) => error ? reject(error) : resolve(stdout.split('\0').slice(0, -1))));
@@ -108,10 +109,10 @@ for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) desc
     t.after(async () => { await client.close(); fs.rmSync(person, { recursive: true, force: true }); });
     await client.connect(new StdioClientTransport({ command: words[7], args: words.slice(8), cwd: person, stderr: 'pipe', env: { PATH: process.env.PATH, HOME: person, DALAN_HOME: run.home } }));
     const tool = async (name, args) => { const reply = await client.callTool({ name, arguments: args }, undefined, { timeout: 60_000 }); assert.notEqual(reply.isError, true, JSON.stringify(reply)); return reply; };
-    const sent = (await tool('dalan_submit', { brief: `Please ${question}`, worker: signedIn })).structuredContent;
+    const sent = (await tool('dalan_submit', { brief: `npm test fails. Repair src/cart.js:\n${fs.readFileSync(path.join(shop, 'src/cart.js'), 'utf8')}`, worker: signedIn })).structuredContent;
     assert.equal(sent.status, 'queued', JSON.stringify(sent));
-    await workJob(address, signIn, sent.request_id, { claimant: signedIn, report: 'An index is a sorted copy of a column.' });
-    assert.match(JSON.stringify(await tool('dalan_result', { request_id: sent.request_id })), /An index is a sorted copy of a column\./);
+    await workJob(address, signIn, sent.request_id, { claimant: signedIn, report: 'export const repaired = true;' });
+    assert.match(JSON.stringify(await tool('dalan_result', { request_id: sent.request_id })), /export const repaired = true;/);
     // Repositories stay as they were: none is allowed here until the owner allows it.
     const code = await submit('for-a-repository-1', signedIn, { inputs: [{ github_repo: 'some/private-code', base_sha: 'a'.repeat(40) }] });
     assert.notEqual(code.code, 0, code.all);
