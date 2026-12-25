@@ -22,7 +22,7 @@ describe historical receipts; use the recovery object to decide what to do now.
 
 The owner thread gets at most 6 bridge alerts in 24 hours. Alerts that repeat by
 themselves (jobs that wait for pickup, a growing number of missed deadlines, a
-used-up estimate) are sent only while fewer than 3 of these 6 are used, so
+used-up estimate, a job that an unknown delivery blocks) are sent only while fewer than 3 of these 6 are used, so
 places stay free for real faults. A held-back alert has the reason
 `suppressed:attention_cap_...` in `owner_attention.suppressed`, and goes out
 later if it still holds. A message whose arrival is unknown is never an alert:

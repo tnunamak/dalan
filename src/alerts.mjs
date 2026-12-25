@@ -253,13 +253,14 @@ function workerSilentConditions(store,status) {
   return conditions;
 }
 // One condition for each job: such a job can stay blocked for days, and must not hide the next one.
+// Many can come at once after an outage, so they take only the places for routine alerts and leave the others for real faults.
 const DELIVERY_BLOCKS_JOB='delivery_blocks_job:';
 function deliveryBlocksJobConditions(store) {
   const conditions={};
-  for(const id of store.jobsBlockedByUncertainDelivery()) conditions[DELIVERY_BLOCKS_JOB+id]={active:true,
+  for(const id of store.jobsBlockedByUncertainDelivery()) conditions[DELIVERY_BLOCKS_JOB+id]={active:true,routine:true,
     message:()=>`delivery_blocks_job: no worker can take queued job ${id}, because an earlier run sent a message whose arrival is unknown. Run dalan reconcile ${id}: it frees the job when it finds that the message arrived. When it does not, send that work again as a new job.`};
   const open=store.db.prepare('SELECT condition FROM alert_episodes WHERE active=1 AND substr(condition,1,?)=?').all(DELIVERY_BLOCKS_JOB.length,DELIVERY_BLOCKS_JOB);
-  for(const {condition} of open) conditions[condition]??={active:false};
+  for(const {condition} of open) conditions[condition]??={active:false,routine:true};
   return conditions;
 }
 export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log) {

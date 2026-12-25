@@ -88,7 +88,7 @@ await test('a message whose arrival is unknown is one line in the log, never an 
   assert.deepEqual(sent.filter(message=>/uncertain_delivery/.test(message)),[]);
 }));
 
-await test('a queued job that no worker can take, because an earlier message may have arrived, is a real alert until it is free',()=>fixture(async h=>{
+await test('a queued job that no worker can take, because an earlier message may have arrived, is named, and each such job for itself',()=>fixture(async h=>{
   const count=title=>h.count(title,'delivery_blocks_job'), notice=(id,kind,state)=>h.store.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at,state) VALUES(?,?,?,?,?)').run(`${id}-${kind}`,kind,id,new Date(h.now).toISOString(),state);
   const taken=id=>h.store.db.prepare("INSERT INTO claims(request_id,claim_id,claimant,claimed_at,state) VALUES(?,?,'fixture',?,'abandoned')").run(id,`claim-${id}`,new Date(h.now).toISOString());
   for(const id of ['blocked','never-taken','only-a-wake','still-checked']) h.queue(id);
@@ -102,7 +102,9 @@ await test('a queued job that no worker can take, because an earlier message may
   h.queue('second');taken('second');notice('second','t3','uncertain_terminal');await h.tick();h.advance(30*MIN);await h.tick();await h.tick();
   assert.equal(count('attention'),2);assert.match(h.accepted.at(-1).body,/queued job second,/);
   h.store.db.prepare("UPDATE notifications SET state='delivered' WHERE request_id='blocked'").run();await h.tick();
-  assert.equal(count('recovered'),1);
+  assert.equal(count('recovered'),0,'its end is no news');
+  assert.equal(h.store.db.prepare("SELECT active FROM alert_episodes WHERE condition='delivery_blocks_job:blocked'").get().active,0);
+  assert.equal(h.logCount('attention','delivery_blocks_job:'),2,'the log names the alert');
 }));
 
 await test('a routine alert says nothing when it is over; a real fault does',()=>fixture(async h=>{
