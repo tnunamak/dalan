@@ -1065,7 +1065,8 @@ test('submit admission reserves preview and rejects bad explicit timeout before 
   const cli=fs.readFileSync(path.join(repo,'bin/dot-worker.mjs'),'utf8');
   const start=cli.indexOf("    case 'submit': {")+"    case 'submit': {".length;
   const early=cli.slice(start,cli.indexOf('      let activeW2=null;',start));
-  const enter=new Function('submitOptions','validateSubmitCliEarly',early);
+  const run=new Function('submitOptions','validateSubmitCliEarly',early);
+  const enter=(options,validate)=>run({...options,positionals:[]},validate); // the CLI passes its whole parsed line
   const ambiguous=controls.submitCliOptions(['--objective-key','--dry-run','--json']);
   assert.equal(ambiguous.has('--dry-run'),true);
   const fields=field=>error=>error?.code===controls.INVALID_SUBMIT_CONTROLS&&error.reasons[0].field===field;

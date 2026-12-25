@@ -35,7 +35,7 @@ Each duty names a command or registered test, its source, and the limits of that
 ## Incident response
 
 - **Duty:** Use the documented pause, claim and delivery-reconciliation procedures when intervention is needed. Pause prevents new claims and outbound notices until it ends by itself (60 minutes unless you say how long, at most 24 hours); cancellation or abandonment must not be mistaken for proof that remote computation stopped. Preserve unknown-delivery evidence instead of assuming a retry is safe.
-- **Check:** `dalan status --json` shows pause/delivery state, and `paused_until` when a pause ends; `dalan claims --json` shows active grants and delivery gates. `node scripts/claims-admin-e2e.mjs` covers claim administration.
+- **Check:** `dalan status --json` shows pause/delivery state and when a pause ends; `dalan claims --json` shows active grants and delivery gates. `node scripts/claims-admin-e2e.mjs` covers claim administration.
 - **Gap:** A bridge authority change is not remote process-stop evidence, and a stored alert is not proof that a person received it. Rehearse the deployment's response and escalation procedure separately.
 - **Source:** [Recovery and operation](operations.md#recovery-and-operation), [claims and leases](operations.md#claims-and-leases).
 
