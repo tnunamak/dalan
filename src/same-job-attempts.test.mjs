@@ -427,6 +427,58 @@ test('a job passes back to the first worker, which never started it, when that o
   assert.equal(f.job('job_returns').target_worker,'lark','the passing ends with it');
 });
 
+test('a job goes back to its first worker, although that one is busy, when the one that took it only looks',t=>{
+  const f=taking(t,{capacity:1}), id='job_behind_busy';
+  f.submit('job_running',{named:true}); const running=f.claim('lark','job_running');
+  f.submit(id); f.tick(5*MINUTE);
+  assert.equal(takeWaiting(f.store,'heron',room),id);
+  for(let i=0;i<4;i++) {
+    f.tick(8*MINUTE); f.store.progress('job_running',running.claim_id,`step ${i}`,subject,false,'lark',null,null,conn.lark);
+    for(const name of ['lark','heron']) f.store.recordWorkerCall(subject,'list_pending',name);
+    f.store.sweepStaleLeases();
+  }
+  assert.equal(f.job('job_running').status,'claimed');
+  assert.equal(f.job(id).target_worker,'lark');
+  f.finish('lark',running,'completed','done');
+  assert.deepEqual(f.listed('lark'),[id]);
+  f.finish('lark',f.claim('lark',id),'completed','done');
+  assert.deepEqual(words(f.job(id)),['lark: had not started it','heron: had not started it','lark: finished'],'in the order it happened');
+});
+
+test('a job that nobody may start now, or that its sender took back, is not taken; many a worker may not have do not hide one it may',t=>{
+  const f=taking(t,{names:['lark','heron','kite'],worker:{kite:{unmediated_effects:true},heron:{unmediated_effects:true}}});
+  for(let i=0;i<25;i++) f.submit(`job_not_for_kite_${i}`);
+  for(const id of ['job_pr_changed','job_taken_back','job_for_kite']) f.submit(id,{to:'heron'});
+  f.store.db.prepare('INSERT INTO pr_claim_blocks(request_id,pinned,observed,checked_at) VALUES(?,?,?,?)').run('job_pr_changed','a','b',f.store.stamp());
+  f.store.db.prepare('INSERT INTO facade_withdrawals(request_id,intent,due_ms) VALUES(?,?,?)').run('job_taken_back','fixture',f.store.nowMs()+3_600_000);
+  f.tick(6*MINUTE);
+  assert.equal(takeWaiting(f.store,'kite',room),'job_for_kite');
+  assert.equal(takeWaiting(f.store,'kite',room),null);
+  // While the bridge was down nobody could start a job.
+  const g=taking(t); g.submit('job_after_start'); g.tick(6*MINUTE); g.store.startedMs=g.store.nowMs();
+  assert.equal(takeWaiting(g.store,'heron',room),null);
+  g.tick(5*MINUTE); assert.equal(takeWaiting(g.store,'heron',room),'job_after_start');
+});
+
+test('a job moves no further once as many workers have started it as the setting allows',t=>{
+  const after=cap=>{
+    const f=taking(t,{names:['lark','heron','kite'],limits:{sameJobAttempts:{enabled:true,cap}}}), id='job_tries';
+    f.submit(id);
+    for(let i=0;i<2;i++) { f.claim(f.job(id).target_worker,id); f.quiet(31*MINUTE); }
+    return f.job(id).target_worker;
+  };
+  assert.deepEqual([after(3),after(2)],['kite','heron']);
+});
+
+test('the sender reads which worker it allowed cannot get the job',t=>{
+  const f=taking(t,{names:['lark','heron','kite'],worker:{kite:{unmediated_effects:true}}});
+  f.submit('job_none',{named:true,attempts:{allow:['kite']}});
+  assert.deepEqual(handOverNote(f.store,'job_none'),{worker:'lark',others:[],refused:['kite'],
+    note:'lark will probably do this job. Dalan may not give this job to kite, although you allowed it.'});
+  f.submit('job_one',{named:true,attempts:{allow:['heron','kite']}});
+  assert.deepEqual([handOverNote(f.store,'job_one').others,handOverNote(f.store,'job_one').refused],[['heron'],['kite']]);
+});
+
 test('a worker whose job has passed on is not told to claim it again',t=>{
   const f=bridge(t);
   f.submit('job_gone'); const old=f.claim('lark','job_gone'); f.quiet();

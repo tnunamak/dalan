@@ -224,7 +224,9 @@ test('with two workers a job with no named worker is queued for one of them; wit
 
 test('with take_waiting_jobs, a worker that asks gets a job that a named worker left, when the sender allowed it', async t => {
   const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-take-'));
-  const bridge = new ClockedBridge(root, { alpha: { unmediated_effects: false }, beta: { unmediated_effects: false } });
+  // With this profile a worker says in each list call how many jobs it can start.
+  class Batch extends ClockedBridge { get env() { return { ...super.env, DALAN_CATALOG_PROFILE: 'batch-claim-v1' }; } }
+  const bridge = new Batch(root, { alpha: { unmediated_effects: false }, beta: { unmediated_effects: false } });
   t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
   fs.mkdirSync(bridge.config, { recursive: true });
   fs.writeFileSync(path.join(bridge.config, 'limits.json'), JSON.stringify({ take_waiting_jobs: true }), { mode: 0o600 });
@@ -240,8 +242,21 @@ test('with take_waiting_jobs, a worker that asks gets a job that a named worker 
   assert.notEqual(unknown.code, 0);
   assert.match(unknown.stderr + unknown.stdout, /unknown worker [\\]*"gamma/);
   assert.deepEqual(await listing(bridge, beta.access), [], 'not at once');
+  const sent = bridge.cli(['submit', '--stdin', '--json', '--consumer', 'owner-digest', '--worker', 'beta'], job('req_take_beta_own'));
+  assert.equal(sent.code, 0, sent.stderr);
   bridge.advance(6); await bridge.tick();
-  assert.deepEqual(await listing(bridge, beta.access), ['req_take_shared']);
+  const ask = async args => JSON.parse((await bridge.tool(beta.access, 'list_pending', args)).text).assignments.map(a => a.request_id);
+  assert.deepEqual(await ask({}), ['req_take_beta_own'], 'not while it has a job of its own to start');
+  const own1 = JSON.parse((await bridge.tool(beta.access, 'claim', { request_id: 'req_take_beta_own', claimant: 'run', acquisition_id: 'acq-own' })).text);
+  const notNow = async args => assert.ok(!(await ask(args)).includes('req_take_shared'), JSON.stringify(args));
+  await notNow({ free_slots: 2 }); // its one place is taken
+  const done = await bridge.tool(beta.access, 'finish', { request_id: 'req_take_beta_own', claim_id: own1.claim_id, outcome: 'completed', summary: 'done', result: 'done' });
+  assert.ok(!done.error && !/"error"/.test(done.text), done.text);
+  await notNow({ free_slots: 0 });
+  assert.equal(bridge.cli(['pause', '--reason', 'fixture']).code, 0);
+  await notNow({});
+  assert.equal(bridge.cli(['resume']).code, 0);
+  assert.ok((await ask({})).includes('req_take_shared'));
   assert.deepEqual(await listing(bridge, alpha.access), ['req_take_own']);
   const claim = async (who, id) => (await bridge.tool(who.access, 'claim', { request_id: id, claimant: 'run', acquisition_id: `acq-${id}` })).text;
   assert.match(await claim(alpha, 'req_take_shared'), /assignment not found/);

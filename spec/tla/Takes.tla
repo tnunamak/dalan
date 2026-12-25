@@ -2,7 +2,7 @@
 \* Amendment 13: a worker that asks for work takes a job that nobody started, while the worker it waits for makes a late
 \* first call. Both the claim and the take look first, wait (repository copy, preflight) and then decide in one Store
 \* transaction. The look is not trusted: each transaction reads the job again. Asking for work is what takes a job, so a worker
-\* may take one and never claim it. That is an ordinary run here, not a fault: only "first" is assumed to go on asking.
+\* may take one and never claim it, and "first" may be too busy to ask. Those are ordinary runs here, not faults.
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Cap,      \* attempts a worker really started
@@ -52,7 +52,7 @@ ClaimCommit(w) ==
 Takeable(w) ==
   /\ Movable \/ Fault="named-moves"
   /\ status="queued" /\ target#w /\ ~Cur.granted /\ ~Started(w)
-  /\ Count(TRUE)<Cap /\ (MayTake(w) \/ Fault="no-bound") /\ ~(Fault="no-way-back" /\ w="first")
+  /\ Count(TRUE)<Cap /\ (MayTake(w) \/ Fault="no-bound")
 
 TakeLook(w) ==
   /\ takePc[w]=0 /\ Takeable(w)
@@ -66,6 +66,12 @@ TakeCommit(w) ==
      THEN /\ target'=w /\ attempts'=MoveTo(w) /\ rev'=rev+1 /\ status'="queued"
      ELSE UNCHANGED <<target,attempts,rev,status>>
   /\ UNCHANGED <<live,claimPc,results>>
+
+\* The regular pass: a job left unstarted for the silence limit goes back to "first", which need not ask or have a free place.
+GiveBack ==
+  /\ Fault#"no-way-back" /\ Takeable("first")
+  /\ target'="first" /\ attempts'=MoveTo("first") /\ rev'=rev+1
+  /\ UNCHANGED <<status,live,claimPc,takePc,results>>
 
 \* The hand-back limit is another rule: here hand-backs just end at some point.
 HandBackUntil == 8
@@ -86,9 +92,9 @@ Report(w) ==
   /\ live'=live \ {w} /\ results'=results+1 /\ status'="finished"
   /\ UNCHANGED <<target,attempts,rev,claimPc,takePc>>
 
-Next == \E w \in Workers: ClaimLook(w) \/ ClaimCommit(w) \/ TakeLook(w) \/ TakeCommit(w) \/ HandBack(w) \/ MoveOn(w) \/ Report(w)
-Spec == Init /\ [][Next]_vars /\ WF_vars(ClaimLook("first")) /\ WF_vars(ClaimCommit("first"))
-  /\ WF_vars(TakeLook("first")) /\ WF_vars(TakeCommit("first"))
+Next == GiveBack \/ \E w \in Workers: ClaimLook(w) \/ ClaimCommit(w) \/ TakeLook(w) \/ TakeCommit(w) \/ HandBack(w) \/ MoveOn(w) \/ Report(w)
+\* Nothing is assumed about who asks for work, only that "first" gets to the jobs that are its own.
+Spec == Init /\ [][Next]_vars /\ WF_vars(GiveBack) /\ WF_vars(ClaimLook("first")) /\ WF_vars(ClaimCommit("first"))
 
 OneHolder == Cardinality(live)<=1
 HolderIsTarget == live \subseteq {target}

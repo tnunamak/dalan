@@ -955,18 +955,23 @@ const TAKE_AFTER_MS=5*60_000;
 // A worker that is given only jobs up to a stated length gets no waiting job whose length nobody stated.
 const onlyStated=(store,to)=>Object.hasOwn(store.limits?.workerLongestStatedMinutes??{},to);
 const knownToFit=(store,ledger,to)=>ledger.minutes!==undefined||!onlyStated(store,to);
+// A job whose pull request changed since it was sent is in nobody's list.
+const prBlocked=(db,id)=>!!db.prepare('SELECT 1 FROM pr_claim_blocks WHERE request_id=?').get(id);
 const waitsFor=`max(a.created_at,COALESCE((SELECT max(m.at) FROM lifecycle_events m WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),''))`;
 // This worker asked for work. When it has room and nothing of its own to start (hasRoom), it gets one job that another worker
 // has left unstarted. Nobody is woken for it. If it does not claim the job, the same rule frees the job again.
-export function takeWaiting(store,worker,hasRoom,limit=20) {
+export function takeWaiting(store,worker,hasRoom) {
   if(!carrying(store)||store.limits.takeWaitingJobs!==true) return null;
+  // While the bridge was down no worker could start its jobs.
+  if(store.nowMs()-store.startedMs<TAKE_AFTER_MS) return null;
   const before=new Date(store.nowMs()-TAKE_AFTER_MS).toISOString();
   const rows=store.db.prepare(`SELECT a.request_id,${waitsFor} since FROM assignments a JOIN same_job_attempt_ledgers l ON l.job=a.request_id
     WHERE a.status='queued' AND a.target_worker<>? AND a.created_at<=? AND json_extract(l.body,'$.handOver')=1
       AND json_extract(l.body,'$.attempts[#-1].grant') IS NULL AND ${waitsFor}<=?${onlyStated(store,worker)?"\n      AND json_extract(l.body,'$.minutes') IS NOT NULL":''}
       AND EXISTS(SELECT 1 FROM json_each(l.body,'$.routes') r WHERE json_extract(r.value,'$.worker')=?)
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
-    ORDER BY a.priority='background',a.created_at LIMIT ?`).all(worker,before,before,worker,limit);
+      AND NOT EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=a.request_id)
+    ORDER BY a.priority='background',a.created_at`).all(worker,before,before,worker);
   if(!rows.length||!hasRoom()) return null;
   // One that lately gave this sender's jobs of this kind back undone does not take more of them unasked.
   const may=(to,{from,a,payload})=>to===worker&&
@@ -978,16 +983,17 @@ export function takeWaiting(store,worker,hasRoom,limit=20) {
   }
   return null;
 }
-// What the sender reads when a job is stored: who else may get it. Null when it stays with its worker.
+// What the sender reads when a job is stored: who else may get it, and which worker it allowed (--also-worker) may not.
+// Null when there is nothing to say.
 export function handOverNote(store,id) {
-  const ledger=readRow(store.db,id)?.ledger;
-  if(!ledger||ledger.terminal||ledger.handOver!==true) return null;
-  const a=assignmentRow(store.db,id), payload=JSON.parse(a.payload), worker=a.target_worker;
-  const others=nextRoutes(store,ledger,a,payload,worker).map(route=>route.worker);
-  if(!others.length) return null;
+  const ledger=readRow(store.db,id)?.ledger, a=assignmentRow(store.db,id), payload=JSON.parse(a.payload), worker=a.target_worker;
+  const others=!ledger||ledger.terminal||ledger.handOver!==true?[]:nextRoutes(store,ledger,a,payload,worker).map(route=>route.worker);
+  const refused=(payload.attempts?.allow??[]).filter(to=>to!==worker&&!others.includes(to));
+  const without=refused.length?`Dalan may not give this job to ${refused.join(' or ')}, although you allowed it.`:'';
+  if(!others.length) return without?{worker,others,refused,note:`${worker} will probably do this job. ${without}`}:null;
   const unsure=store.limits.takeWaitingJobs===true?others.filter(to=>!knownToFit(store,ledger,to)):[];
-  return {worker,others,note:`${worker} will probably do this job. If it does not start it or cannot do it, Dalan may give it to ${others.join(' or ')}.${
-    unsure.length?` ${unsure.join(' and ')} ${unsure.length===1?'is':'are'} given only short jobs, so state how long it takes (--minutes) if ${unsure.length===1?'it':'they'} may take it early.`:''} To keep it with ${worker}: --attempt-pin ${worker}.`};
+  return {worker,others,...(without?{refused}:{}),note:`${worker} will probably do this job. If it does not start it or cannot do it, Dalan may give it to ${others.join(' or ')}.${
+    unsure.length?` ${unsure.join(' and ')} ${unsure.length===1?'is':'are'} given only short jobs, so state how long it takes (--minutes) if ${unsure.length===1?'it':'they'} may take it early.`:''}${without&&` ${without}`} To keep it with ${worker}: --attempt-pin ${worker}.`};
 }
 
 // A job its worker had and gave up (handed back, or left to wait for an answer) that nobody has taken since. A worker that
@@ -1031,15 +1037,16 @@ export function noticeUnclaimed(store,limit=20) {
   const before=new Date(store.nowMs()-ms).toISOString();
   // Only queued jobs that may still pass on: few, and looked at whether or not their sender has been told.
   let passed=0;
-  // A worker that calls Dalan and still leaves the job is busy: with take_waiting_jobs the job passes to one with a free place.
+  // A worker that calls Dalan and still leaves the job is busy, or only looks: with take_waiting_jobs the job passes to one with
+  // a free place, or back to its first worker, free or not, so that it never stays with one that took it and does not start it.
   const freePlace=to=>store.freeLanes(store.activeSubscriptions().find(sub=>sub.worker===to)?.principal??'local-principal',to)>0;
   for(const row of store.db.prepare(`SELECT a.request_id,max(COALESCE(c.abandoned_at,a.created_at),${MOVED_AT}) since FROM assignments a
     JOIN same_job_attempt_ledgers l ON l.job=a.request_id LEFT JOIN claims c ON c.request_id=a.request_id
     WHERE a.status='queued' AND a.created_at<=? AND json_extract(l.body,'$.handOver')=1`).all(before)) {
     if(passed>=limit) break;
     const from=assignmentRow(store.db,row.request_id).target_worker, there=called(store,from,ms);
-    if(there&&store.limits.takeWaitingJobs!==true) continue;
-    const may=(to,{ledger})=>called(store,to,ms)&&(!there||freePlace(to)&&knownToFit(store,ledger,to));
+    if(there&&(store.limits.takeWaitingJobs!==true||prBlocked(store.db,row.request_id))) continue;
+    const may=(to,{ledger})=>called(store,to,ms)&&(!there||to===ledger.attempts[0].route.worker||freePlace(to)&&knownToFit(store,ledger,to));
     if(passUnclaimed(store,row.request_id,row.since,{ms,may,end:there?'not_started':'never_taken'})===true) passed++;
   }
   passAbandoned(store,before,ms,limit);
@@ -1225,13 +1232,14 @@ export function runsView(store,id,ending) {
     const note=[attempt?.unfenced&&`${run.worker} may still have acted outside Dalan (for example pushed a branch).`,kept,attempt&&late].filter(Boolean).join(' ');
     return {worker:run.worker,how,words,...partial,...(note?{note}:{})};
   });
-  // A worker the job passed to that has not taken it has no run, and is listed all the same.
+  // A worker the job passed to that has not taken it has no run, and is listed all the same, in the order of the attempts. A worker
+  // starts a job in one attempt only, so its runs all belong to that one.
   const openJob=['queued','claimed'].includes(assignmentRow(db,id)?.status);
-  attempts.forEach((attempt,i)=>{
-    if(attempt.grant||attempts.length<2) return;
-    const before=new Set(attempts.slice(0,i).map(x=>x.route.worker));
+  let at=0;
+  for(const attempt of attempts.length<2?[]:attempts) {
+    if(attempt.grant) { at=Math.max(at,shown.findLastIndex(run=>run.how!=='untaken'&&run.worker===attempt.route.worker)+1); continue; }
     const words=attempt.stage==='ended'?LEFT[attempt.endReason]??LEFT.never_taken:openJob?'has not taken it yet':'never took it';
-    shown.splice(shown.findLastIndex(run=>before.has(run.worker))+1,0,{worker:attempt.route.worker,how:'untaken',words});
-  });
+    shown.splice(at++,0,{worker:attempt.route.worker,how:'untaken',words});
+  }
   return shown;
 }
