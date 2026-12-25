@@ -183,7 +183,7 @@ async function dispatchDeadlineAlerts(store,status,send) {
     if(!items.length)continue;
     const details=items.map(row=>`${row.request_id} (${row.deadline}, ${minutes(Date.parse(now)-Date.parse(row.opened_at))} min)`).join(', ');
     if(await send('Dalan attention',`${worker}: ${count} missed pickup or start deadline(s): ${details}${count>items.length?` (+${count-items.length} more)`:''}.`,
-      `alert:${condition}:${started}`))store.inTransaction(()=>{
+      `alert:${condition}:${started}`,{routine:true}))store.inTransaction(()=>{ // every late job opens a new one, so it leaves places for real faults
         const changed=store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND started_at=? AND active=1').run(store.stamp(),condition,started).changes;
         if(changed)writeGrowth({started,sent:count});
       });
@@ -411,7 +411,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
         if(published)store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND active=1 AND attention_sent_at IS NULL').run(store.stamp(),name);
       }
     } else if(old?.active) {
-      // A routine alert asked nothing of the owner, so its end is no news either and takes none of the day's places.
+      // The end of a routine alert is no news and takes none of the day's places.
       if(old.attention_sent_at&&!unsaid&&!routine) {
         const idempotencyKey=`alert:recovery:${name}:${old.started_at??old.attention_sent_at}`;
         // Close the episode unless the recovered message did not go out, as far as Dalan can tell: an uncertain send may have
