@@ -33,7 +33,7 @@ If a hosted client stops each run after a fixed time, set its worker key and dur
 
 An unfinished claim loses authority at the deadline and returns to the queue on the next sweep, with its progress preserved. Existing checks for unsettled delivery or unverified host effects still apply. A lent command can continue under its own limits: reclaim the assignment in a new run and use `run_follow` rather than launching it again. Leave the setting absent for workers without a fixed cap. Set it before the next acquisition; it does not guess deadlines for work already claimed.
 
-This timer does not depend on a final call from the client. Leave it unset for Muse: Meta states no time limit for a run, and jobs that took longer than 10 minutes have finished there.
+This timer does not depend on a final call from the client. For Muse, runs that a wake hook starts were seen to end at about 10 minutes, which Meta does not document; a job that needs more continues in a later run. See [Muse](workers/muse.md#what-to-expect).
 
 
 ## Job format versions
