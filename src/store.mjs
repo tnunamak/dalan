@@ -1043,6 +1043,14 @@ export class Store {
     for(const effect of queue) { try { effect(); } catch(error) { this.afterCommitFailed?.(error); } }
     return result;
   }
+  // Runs fn on the database as it would be, then takes back all it wrote. Outside a transaction it takes the write lock at the
+  // start: SQLite never waits for the lock when a transaction that has already read wants to write, it answers "database is locked".
+  takenBack(fn) {
+    const inner=this.db.isTransaction;
+    this.db.exec(inner?'SAVEPOINT taken_back':'BEGIN IMMEDIATE');
+    try { return fn(); }
+    finally { if(inner) this.db.exec('ROLLBACK TO taken_back; RELEASE taken_back'); else if(this.db.isTransaction) this.db.exec('ROLLBACK'); }
+  }
   onArtifactTransactionEnd(effect) {
     if(!this.db.isTransaction||!Array.isArray(this.artifactTransactionEnd)||typeof effect!=='function')
       throw new Error('artifact cleanup requires a Store-owned transaction');
@@ -7306,8 +7314,7 @@ export class Store {
   // (within one discovery window) stands in for it, because any of its orders' claims continues the pass.
   w1PullHeads(worker,admit) {
     const heads=[], {m}=this.w1DiscoveryLimits();
-    this.db.exec('SAVEPOINT w1_pull_heads');
-    try {
+    this.takenBack(()=>{
       for(const execution of EXECUTIONS) {
         const key=this.w1PullDomain(worker,execution), pointer=this.w1Pointer(key);
         const one=id=>{ const c=this.pullQueue.w1Order(id,worker); return c&&c.execution===execution?c:null; };
@@ -7320,7 +7327,7 @@ export class Store {
         else { const index=w1RingPick(pointer,cls=>!!found.best[cls]); head=index===null?null:found.best[W1_SERVICE_RING[index]]; }
         if(head)heads.push(head);
       }
-    } finally { this.db.exec('ROLLBACK TO w1_pull_heads; RELEASE w1_pull_heads'); }
+    });
     return heads;
   }
   // v3 W1.1 persisted discovery pass for one domain (high-water H, strict forward cursor, at most `slices` windows of m
@@ -7405,13 +7412,12 @@ export class Store {
     if(!w1Live())return {choice:null,scan:null};
     route={...route,requeuedId:a.request_id};
     let choice, scan=null;
-    this.db.exec('SAVEPOINT w1_requeued');
-    try {
+    this.takenBack(()=>{
       this.db.prepare("UPDATE assignments SET status='queued' WHERE request_id=?").run(a.request_id);
       const row=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(a.request_id);
       choice=this.w1GateInTransaction(row,worker,route);
       if(choice?.w1_scan)scan=this.db.prepare('SELECT * FROM w1_scan WHERE domain=?').get(this.w1DomainOf(row).key)??null;
-    } finally { this.db.exec('ROLLBACK TO w1_requeued; RELEASE w1_requeued'); }
+    });
     return {choice,scan};
   }
   w1TakeoverGateInTransaction(a,worker,route) {
@@ -7651,8 +7657,8 @@ export class Store {
   // later candidates of its domain wait for the pass to end, so they are. Used by the job list and the work-order page.
   w1SimulatedRefusals(candidates,{domainOf,gate,grant}) {
     const refused=new Set(), scanning=new Set();
-    this.db.exec('SAVEPOINT w1_offer');
-    try {
+    if(!candidates.length)return refused;
+    this.takenBack(()=>{
       for(const c of candidates) {
         const domain=domainOf(c);
         if(scanning.has(domain)) { refused.add(c.request_id); continue; }
@@ -7663,7 +7669,7 @@ export class Store {
         this.w1CommitInTransaction(choice,c.request_id);
         grant(c);
       }
-    } finally { this.db.exec('ROLLBACK TO w1_offer; RELEASE w1_offer'); }
+    });
     return refused;
   }
   // Called for each list_pending answer to the worker: the first freeLanes assignments are the ones it could claim now. One that
@@ -10872,6 +10878,8 @@ export class Store {
       if(previous&&previous.worker!==worker)this.deadlines.closePickup(row.request_id,'rerouted',at);
     }
     this.deadlines.wake({worker,jobs,capacity,wakeId,at,bound:this.limits.dispatchBoundMs??defaultRedeliveryLimits.dispatchBoundMs});
+    // A worker's explicitly declared width may already be full, despite configured free lanes.
+    if(this.allDeadlineLanesStarted(worker,capacity)) this.deadlines.clock(worker,at,true);
   }
   // Whether the sender's deadline ends this job now, by the one rule that the list, the claim and the sweep use.
   deadlinePassed(id) { return !!this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id); }
@@ -10918,11 +10926,17 @@ export class Store {
   // The historical method name refers to pickup only: a held place prevents another pickup even before its start is observed.
   // Pending starts have their own independent deadline and still warn there.
   allDeadlineLanesStarted(worker,capacity=this.deadlineCapacity(worker)) {
-    if(capacity.state!=='known'||capacity.free_lanes!==0||!Number.isSafeInteger(capacity.lane_capacity)||capacity.lane_capacity<=0)return false;
+    if(capacity.state!=='known'||!Number.isSafeInteger(capacity.lane_capacity)||capacity.lane_capacity<=0)return false;
+    // Explicit max_jobs is the worker's stated width; the implicit finish-handoff
+    // default of one is not a declaration (see workers.mjs). This is pickup evidence only.
+    const declared=this.workers?.workers?.get(worker)?.finishHandoff?.declaredMaxJobs;
+    const narrower=Number.isSafeInteger(declared)&&declared>0&&declared<capacity.lane_capacity;
+    if(capacity.free_lanes!==0&&!narrower)return false;
+    const width=narrower?declared:capacity.lane_capacity;
     const active=this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id)
       WHERE c.worker=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).all(worker)
       .filter(claim=>!this.leaseExpired(claim)&&(capacity.scope!=='principal'||claim.lane_scope==='worker'||claim.lane_key===capacity.principal));
-    return active.length>=capacity.lane_capacity;
+    return active.length>=width;
   }
   updatePickupClock(worker,at=this.stamp()) {
     if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker))return;
@@ -10970,16 +10984,20 @@ export class Store {
     if(this.paused()) return 'held';
     const capacity=capacityOf(row.worker);
     if(capacity.state!=='known') return 'unknown';
-    if(!(capacity.free_lanes>0)) return this.allDeadlineLanesStarted(row.worker,capacity)?'held':'full';
+    if(this.allDeadlineLanesStarted(row.worker,capacity)) return 'held';
+    if(!(capacity.free_lanes>0)) return 'full';
     return 'eligible';
   }
   // Bounded due scan for the 180 s / 360 s pickup notices. It records notice intents only; it never moves work.
   scanPickupNotices() {
     if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE closed_at IS NULL LIMIT 1').get())return;
     this.inTransaction(()=>{
-      const capacities=new Map();
-      const capacityOf=worker=>{ if(!capacities.has(worker))capacities.set(worker,this.deadlineCapacity(worker)); return capacities.get(worker); };
-      const result=this.deadlines.evidence.scan(this.stamp(),row=>this.pickupStageState(row,capacityOf));
+      // The stage is worker-wide: check occupancy just once per worker per scan.
+      const stages=new Map();
+      const result=this.deadlines.evidence.scan(this.stamp(),row=>{
+        if(!stages.has(row.worker)) stages.set(row.worker,this.pickupStageState(row,worker=>this.deadlineCapacity(worker)));
+        return stages.get(row.worker);
+      });
       this.db.prepare(`INSERT INTO bridge_state(key,value) VALUES('pickup_scan',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(JSON.stringify(result));
     });
   }

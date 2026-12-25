@@ -290,7 +290,7 @@ function sameFiles(h,folder,read,home) {
 }
 const looksLikeDalan=(h,text)=>h==='codex'?/^[ \t]*\[marketplaces\.[^\]\n]*dalan/m.test(text):Object.keys(parse(text)??{}).some(name=>name.includes('dalan'));
 /** What each client has: `state` is found, none, several, elsewhere (from a folder of another Dalan), unreadable (its settings) or unrecognized (a set-up Dalan does not understand).
- *  Reads at most 4 MB for each client, never runs a program and never throws. */
+ *  For what it shows it reads at most 4 MB from each settings place; the look for `update_builds_folder` reads small files beside that. It never runs a program and never throws. */
 export function requesterPluginStatus(home,bridgeVersion,{account=accountHome(home)}={}) {
   const nothing={marketplace_version:null,installed_version:null,matches_bridge:null};
   const look=(h,settings)=>{
