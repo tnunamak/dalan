@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {test} from 'node:test';
+import {Store} from '../src/store.mjs';
+import {checkAlerts} from '../src/alerts.mjs';
+import {declareWorkerMode} from '../src/worker-mode.mjs';
+import {parseWorkers} from '../src/workers.mjs';
+import {formatStatusScreen} from '../src/status-summary.mjs';
+import {workerRhythm} from '../src/worker-rhythm.mjs';
+
+const MIN=60_000, HOUR=60, conn={issuer:'inert',subject:'w_subject',client_id:'fixture'};
+function fixture(t,worker='w') {
+  const dir=mkdtempSync(join(tmpdir(),'dalan-rhythm-'));
+  let now=Date.parse('2026-12-14T00:00:00.000Z');
+  const store=new Store(join(dir,'bridge.db'),{workers:parseWorkers({workers:{[worker]:{connections:[conn]}},default_execution:'none'}),now:()=>now});
+  t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
+  const sent=[];
+  const h={store,sent,get now(){return now;},
+    call:(tool='list_pending')=>store.recordWorkerCall(conn.subject,tool,worker),
+    tick:()=>checkAlerts(store,()=>{},{alert:async(title,body)=>{if(/worker_(silent|cannot_work|break)/.test(body))sent.push([title,body]);return true;}}),
+    // Dalan looks every minute; here every five, which is still "without a break", or every minute where a test counts them.
+    pass:async(minutes,step=5)=>{for(let i=0;i<minutes;i+=step){now+=step*MIN;await h.tick();}},
+    // `visits` calls, each `every` minutes after the one before.
+    visits:async(visits,every)=>{for(let i=0;i<visits;i++){await h.pass(every);h.call();}},
+    away:minutes=>{now+=minutes*MIN;},
+    rhythm:()=>workerRhythm(store.db,worker,now),
+    screen:()=>formatStatusScreen(store.status(),{home:'fixture',now})};
+  return h;
+}
+const titles=h=>h.sent.map(([title])=>title);
+
+test('a worker that comes once an hour is reported after two missed visits, once, and once when it is back',async t=>{
+  const h=fixture(t); h.call();
+  await h.visits(24,60);
+  assert.deepEqual(h.rhythm(),{usual:60,limit:130});
+  await h.pass(125);
+  assert.deepEqual(h.sent,[]);
+  await h.pass(15);
+  assert.deepEqual(titles(h),['Dalan attention']);
+  assert.match(h.sent[0][1],/^worker_silent: worker w asked Dalan for jobs regularly and stopped\. Its last call was 13\d min ago, at 2026-12-15T00:00:\d\d\.\d{3}Z\. Usually it is quiet for 60 min at most\. .*write "Take the next Dalan job\."/);
+  // Three days: its calls are pruned after two. Still one message.
+  await h.pass(3*24*HOUR);
+  assert.equal(h.sent.length,1);
+  h.call(); await h.pass(5);
+  assert.deepEqual(h.sent.slice(1),[['Dalan recovered','worker_silent:w resolved']]);
+});
+
+test('one missed visit, a new worker and a worker without a rhythm cause no message',async t=>{
+  const one=fixture(t); one.call(); await one.visits(24,60); await one.visits(1,120); await one.pass(60);
+  assert.deepEqual(one.sent,[]);
+  const young=fixture(t); young.call(); await young.visits(11,60); await young.pass(24*HOUR);
+  assert.deepEqual([young.sent,young.rhythm()],[[],null]);
+  const rare=fixture(t); rare.call(); await rare.visits(13,13*HOUR); await rare.pass(3*24*HOUR);
+  assert.deepEqual([rare.sent,rare.rhythm()],[[],null]);
+});
+
+test('a worker that Dalan wakes is reported with no job waiting, by its own pauses',async t=>{
+  const h=fixture(t); h.call();
+  h.store.db.prepare("INSERT INTO subscriptions(id,principal,url,args,secret,expires_at,verified_at,worker) VALUES('sub_fixture','p','https://worker.example.com/','{}','x','2027-12-01T00:00:00.000Z','2026-12-14T00:00:00.000Z','w')").run();
+  await h.visits(60,15);
+  assert.equal(h.store.workerMode('w').evidenced_mode,'push');
+  await h.pass(70);
+  assert.deepEqual(h.sent,[]);
+  await h.pass(10);
+  assert.deepEqual(titles(h),['Dalan attention']);
+  assert.match(h.screen(),/^Dalan is running, but w asked for jobs regularly and stopped\./);
+});
+
+test('the longest pause of the record never counts as usual, and a new rhythm is learned after a few messages',async t=>{
+  const h=fixture(t); h.call(); await h.visits(24,60); await h.visits(1,20*HOUR); h.sent.length=0;
+  assert.deepEqual(h.rhythm(),{usual:60,limit:130});
+  await h.visits(40,6*HOUR);
+  const said=titles(h).filter(x=>x==='Dalan attention').length;
+  assert.ok(said<=3,`${said} messages while the new rhythm was learned`);
+  assert.equal(h.rhythm().usual,6*HOUR);
+});
+
+test('time in which Dalan was away is neither silence nor a pause',async t=>{
+  const h=fixture(t); h.call(); await h.visits(24,60);
+  const pauses=()=>h.store.db.prepare('SELECT count(*) n FROM worker_pauses').get().n, before=pauses();
+  h.away(10*HOUR); await h.pass(5);
+  assert.deepEqual(h.sent,[],'the computer slept: the worker gets its whole usual time to call');
+  h.call();
+  assert.equal(pauses(),before);
+  h.away(10*HOUR); await h.pass(145);
+  assert.deepEqual(titles(h),['Dalan attention'],'after that time the silence is real');
+});
+
+test('no message for a worker that was switched off, is paused, on a break, declared manual, removed or at work',async t=>{
+  const quiet=async(name,after)=>{const h=fixture(t); h.call(); await h.visits(24,60); await after(h); await h.pass(8*HOUR); assert.deepEqual(h.sent,[],name);};
+  await quiet('no places',h=>h.store.setPoolCap('w',0,h.store.pools().pools.find(p=>p.pool==='w').generation,'fixture'));
+  await quiet('pause',h=>h.store.setPause('fixture',24*60*MIN));
+  await quiet('break',h=>h.store.setBreak('fixture',null,undefined,'w'));
+  await quiet('manual',h=>declareWorkerMode(h.store.db,'w','manual',h.now));
+  await quiet('removed',h=>h.store.workers.workers.delete('w'));
+  await quiet('a job in its hands',h=>{
+    const job={schema_version:1,request_id:'job_in_hand',brief:'Inert alert input',inputs:[],execution_scope:'read-only',expected_output:'one observation'};
+    h.store.submit(job,{mode:'none'},null,'fixture owner',false,null,'normal',null,job,null,'w');
+    h.store.claim('job_in_hand','claimer',conn.subject,8,undefined,'w');});
+});
+
+test('tool lists and thread reads by another program with the same login are no sign of the worker',async t=>{
+  const h=fixture(t); h.call(); await h.visits(24,60);
+  for(let i=0;i<30;i++){await h.pass(5);h.call(i%2?'list_tools':'t3_thread_list');}
+  assert.deepEqual(titles(h),['Dalan attention']);
+});
+
+test('a stop that Dalan also wrote down as a break gives one message, not two',async t=>{
+  const h=fixture(t,'dot'); h.call(); await h.visits(60,15);
+  const last=new Date(h.now).toISOString();
+  await h.pass(25);
+  h.store.startBreak({since:last,reason:'inferred: fixture',source:'inferred'});
+  await h.pass(60);
+  assert.deepEqual(h.sent.map(([,b])=>b.split(':')[0]),['worker_silent']);
+  h.store.hasQueuedFor=()=>true;
+  await h.pass(2*HOUR);
+  assert.equal(h.sent.length,1);
+});
+
+const report=(h,id,outcome,summary,ran=false)=>{
+  const at=new Date(h.now).toISOString();
+  h.store.db.exec('PRAGMA foreign_keys=OFF');
+  h.store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,worker) VALUES(?,?,?,?,'',?,?,'w')").run(id,'claim_'+id,outcome,summary,'receipt_'+id,at);
+  if(ran) h.store.db.prepare("INSERT INTO worker_runs(request_id,claim_id,seq,command,exit_code,output_tail,created_at) VALUES(?,?,1,'true',0,'',?)").run(id,'claim_'+id,at);
+};
+const FULL='reason: other, the shell does not start: No space left on device';
+
+test('a worker that asks but cannot work is reported once, after a second report, and once when a command ran again',async t=>{
+  const h=fixture(t); h.call();
+  report(h,'full_one','blocked',FULL); await h.pass(5); report(h,'full_two','blocked',FULL); await h.pass(5);
+  assert.deepEqual(h.sent,[],'two reports of the same few minutes');
+  await h.pass(5); report(h,'full_three','blocked',FULL); await h.pass(20);
+  assert.deepEqual(titles(h),['Dalan attention']);
+  assert.match(h.sent[0][1],/^worker_cannot_work: worker w asks for jobs, but its computer has no space left/);
+  report(h,'ran_one','completed','done',true); await h.pass(5);
+  assert.deepEqual(h.sent.slice(1),[['Dalan recovered','worker_cannot_work:w resolved']]);
+});
+
+test('without proof that a command ran, the end of that state is not announced',async t=>{
+  const h=fixture(t); h.call();
+  report(h,'full_one','blocked',FULL); await h.pass(15); report(h,'full_two','blocked',FULL); await h.pass(90);
+  assert.deepEqual(titles(h),['Dalan attention']);
+  assert.equal(h.store.db.prepare("SELECT active FROM alert_episodes WHERE condition='worker_cannot_work:w'").get().active,0);
+});
+
+test('a worker that asks and gets no job is a line in the status, never a message',()=>{
+  const now=Date.parse('2026-12-25T12:00:00.000Z'), ago=hours=>new Date(now-hours*3600_000).toISOString();
+  const screen=(ask,job)=>formatStatusScreen({by_worker:{w:{counts:[],last_call_at:ask,last_list_pending_at:ask,stall:{last_claim_at:job}}}},{home:'fixture',now});
+  assert.match(screen(ago(1),ago(24*6)),/\nw asks for jobs and gets none: its last one was 6 days ago\.\n/);
+  assert.doesNotMatch(screen(ago(1),ago(3)),/gets none/);
+  assert.doesNotMatch(screen(ago(30),ago(24*6)),/gets none/);
+});

@@ -31,6 +31,7 @@ import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
 import {workerPushDecision,parseWorkerPublished,WORKER_PUBLISHED_LABEL} from './worker-self-push.mjs';
 import {ensureWorkerModeTable,readOnlyWorkerMode,refreshWorkerMode} from './worker-mode.mjs';
+import {ensureWorkerPausesTable,pruneWorkerPauses,recordPause} from './worker-rhythm.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,recordWorkCheckpointProjection,projectWorkRecovery,workContinuity} from './work-recovery.mjs';
@@ -2084,6 +2085,8 @@ export class Store {
       }
       // The owner's declared and the evidenced wake mode per worker. Additive: older readers ignore it.
       ensureWorkerModeTable(this.db);
+      // The pauses between a worker's calls, from which its usual silence is learned. Additive: older readers ignore it.
+      ensureWorkerPausesTable(this.db);
       // Ordinary owner answer receipts carry digests only and have no delivery obligation.
       // Older readers ignore this additive table; no schema-version bump is needed.
       this.db.exec(`CREATE TABLE IF NOT EXISTS ordinary_question_answer_receipts(
@@ -4016,6 +4019,7 @@ export class Store {
   }
   recordWorkerCall(subject,tool,worker='dot',{completedPoll=true}={}) { return this.transaction(() => {
     const at=this.stamp();
+    recordPause(this.db,worker,tool,this.nowMs());
     this.db.prepare(`INSERT INTO worker_activity(worker,subject,last_call_at,last_list_pending_at) VALUES(?,?,?,?)
       ON CONFLICT(worker,subject) DO UPDATE SET last_call_at=excluded.last_call_at,last_list_pending_at=COALESCE(excluded.last_list_pending_at,last_list_pending_at)`).run(worker,subject,at,tool==='list_pending'&&completedPoll?at:null);
     this.db.prepare('INSERT INTO worker_calls(worker,subject,minute,tool,count,bytes) VALUES(?,?,?,?,1,0) ON CONFLICT(worker,subject,minute,tool) DO UPDATE SET count=count+1').run(worker,subject,Math.floor(this.nowMs()/60000),tool);
@@ -4081,6 +4085,7 @@ export class Store {
   pruneWorkerCalls() {return this.inTransaction(()=>{
     const before=Math.floor((this.nowMs()-48*HOUR)/60000);
     this.db.prepare('DELETE FROM worker_response_meters WHERE minute<?').run(before);
+    pruneWorkerPauses(this.db,this.nowMs());
     return this.db.prepare('DELETE FROM worker_calls WHERE minute<?').run(before).changes;
   });}
   // Rolling-hour usage and the throttle verdicts. Claims are new claim epochs (lifecycle 'claimed', not 'resume').

@@ -9,14 +9,29 @@ export const needsCommands = execution => execution === 'worker';
 // {at, reason} or null, from the newest report of the last hour in which this worker gave up a job as impossible for it. A report
 // that completed is no proof either way: reviews of code quote the same error, and a job can be done without any command.
 export function cannotRunCommands(db, worker, nowMs) {
-  const blocked = db.prepare(`SELECT created_at,summary,result FROM reports
+  const [newest] = fullDiskReports(db, worker, nowMs, 1);
+  return newest && !ranCommandSince(db, worker, newest) ? { at: newest, reason: 'no space left' } : null;
+}
+
+// The times, newest first, of the newest reports of the last hour in which the worker gave up a job as impossible for it, up to the
+// first one that names another cause.
+function fullDiskReports(db, worker, nowMs, most) {
+  const rows = db.prepare(`SELECT created_at,summary,result FROM reports
     WHERE created_at>=? AND worker=? AND outcome='blocked' AND (summary GLOB 'reason: other*' OR summary GLOB 'reason: tests_not_runnable*' OR summary GLOB 'reason: pin_unavailable*')
-    ORDER BY created_at DESC,request_id DESC LIMIT 1`).get(new Date(nowMs - CANNOT_RUN_MS).toISOString(), worker);
-  if (!blocked || !isDiskFull(blocked.summary) && !isDiskFull(blocked.result)) return null;
-  // The worker lists what it ran with its exit code. One such command since then shows that its shell works again.
-  const ran = db.prepare(`SELECT 1 FROM reports r WHERE r.created_at>? AND r.worker=?
-    AND EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=r.request_id AND w.claim_id=r.claim_id) LIMIT 1`).get(blocked.created_at, worker);
-  return ran ? null : { at: blocked.created_at, reason: 'no space left' };
+    ORDER BY created_at DESC,request_id DESC LIMIT ?`).all(new Date(nowMs - CANNOT_RUN_MS).toISOString(), worker, most);
+  const other = rows.findIndex(r => !isDiskFull(r.summary) && !isDiskFull(r.result));
+  return rows.slice(0, other < 0 ? rows.length : other).map(r => r.created_at);
+}
+
+// The worker lists what it ran with its exit code. One such command since then shows that its shell works again.
+export const ranCommandSince = (db, worker, at) => !!db.prepare(`SELECT 1 FROM reports r WHERE r.created_at>? AND r.worker=?
+    AND EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=r.request_id AND w.claim_id=r.claim_id) LIMIT 1`).get(at, worker);
+
+// Two such reports at least 10 minutes apart, and no command that ran after the first of them.
+const REPEATED_MS = 10 * 60_000;
+export function cannotRunRepeatedly(db, worker, nowMs) {
+  const times = fullDiskReports(db, worker, nowMs, 50), first = times.find(at => Date.parse(times[0]) - Date.parse(at) >= REPEATED_MS);
+  return !!first && !ranCommandSince(db, worker, first);
 }
 
 // Candidates without the workers that cannot run commands now. While someone is listening, one that has shown no sign of it is never

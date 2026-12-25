@@ -10,6 +10,8 @@ import { loadRedeliveryLimits } from './store.mjs';
 import { stewardHealth } from './steward-health.mjs';
 import { redactSinkText, registerSecret } from './redaction.mjs';
 import { classifyDisposition, runPickupDigests } from './pickup-digest.mjs';
+import { cannotRunRepeatedly, ranCommandSince } from './worker-commands.mjs';
+import { lastSignMinute, watchTick, workerRhythm } from './worker-rhythm.mjs';
 
 function config() {
   const file=readEnv('DALAN_ALERTS_FILE')||defaultPath(os.homedir(),'.config/dot-bridge/alerts.env');
@@ -120,6 +122,8 @@ async function breakAlerts(store,send,limits) {
     const scoped=b.id<0, named=scoped||workers.size>1;
     const key=scoped?`alert:scoped-break:${b.worker}:${b.id}`:`alert:break:${b.id}:${b.since}`;
     if(!b.until&&!b.attention_published_at) {
+      // The owner already read that this worker stopped: one stop, one message.
+      if(b.source!=='owner'&&silenceWasSaid(store,b.worker)) continue;
       if(!store.hasQueuedFor([b.worker])) {store.observeBreakAlert(b.id,null);continue;}
       const first=b.alert_first_observed_at??store.stamp();
       if(!b.alert_first_observed_at)store.observeBreakAlert(b.id,first);
@@ -224,34 +228,62 @@ function workerPushMissingConditions(store,status) {
     if(!conditions[condition])conditions[condition]={active:false};
   return conditions;
 }
-// A worker that asks for jobs by itself (no push, no runner of ours, not declared manual) and then stops tells nobody, and a
-// new job for it waits unseen. "Regularly" is a call for jobs in at least 20 of the 60 minutes before its last call, so a
-// worker that somebody asks now and then never raises this. Once open, only a new call ends it: the record of the regular
-// calls is pruned after two days, and that must not read as a return.
+// A worker that stops asking for jobs tells nobody, and a new job for it waits unseen. Two measures say that it stopped:
+// - it asks by itself all the time (a call for jobs in at least 20 of the 60 minutes before its last call) and is silent for 20 minutes;
+// - it is silent for longer than its own pauses usually are (worker-rhythm.mjs), whether Dalan wakes it or it comes once an hour.
+// Once open, only a new call ends it: the record of the calls is pruned after two days, and that must not read as a return.
 const WORKER_SILENT='worker_silent:', SILENT_AFTER_MS=15*60_000, REGULAR_MINUTES=20;
 // The computer may just have woken from sleep: give the worker this long to call before the message goes out.
 const SILENT_ATTENTION_DELAY_MS=5*60_000;
+const openEpisodes=(store,prefix)=>new Map(store.db.prepare("SELECT condition,started_at,attention_sent_at FROM alert_episodes WHERE active=1 AND substr(condition,1,?)=?").all(prefix.length,prefix).map(row=>[row.condition,row]));
+const silenceWasSaid=(store,worker)=>!!store.db.prepare('SELECT 1 FROM alert_episodes WHERE condition=? AND active=1 AND attention_sent_at IS NOT NULL').get(WORKER_SILENT+worker);
 function workerSilentConditions(store,status) {
-  const conditions={}, now=store.nowMs();
-  const open=new Map(store.db.prepare("SELECT condition,started_at FROM alert_episodes WHERE active=1 AND substr(condition,1,?)=?").all(WORKER_SILENT.length,WORKER_SILENT).map(row=>[row.condition,row.started_at]));
+  const conditions={}, now=store.nowMs(), watchedSince=watchTick(store.db,now), open=openEpisodes(store,WORKER_SILENT);
   for(const [worker,view] of Object.entries(status.by_worker??{})) {
     // A worker that was removed, or whose access ended, keeps its history in the status.
     if(!store.workers.workers.has(worker)||store.db.prepare('SELECT ended_at FROM relationships WHERE counterpart_ref=? ORDER BY rowid DESC LIMIT 1').get(worker)?.ended_at) continue;
-    const name=WORKER_SILENT+worker, started=open.get(name), mode=view.wake_mode;
+    const name=WORKER_SILENT+worker, started=open.get(name)?.started_at, mode=view.wake_mode;
     const last=store.db.prepare('SELECT max(last_call_at) at FROM worker_activity WHERE worker=?').get(worker).at;
-    const asks=!!last&&!mode.runner&&mode.declared_mode!=='manual'&&mode.evidenced_mode!=='push';
-    const hold=!!status.paused||!!store.activeBreak(worker), back=!!started&&last>=started;
-    const stopped=()=>{
-      // A worker with a job in its hands may work without a call; the limits of its claim watch over that.
-      if(hold||view.active_claims>0||now-Date.parse(last)<SILENT_AFTER_MS) return false;
+    // A limit of 0 places is how the owner switches a worker off.
+    const off=store.db.prepare('SELECT cap_k FROM w1_pools WHERE pool=?').get(worker)?.cap_k===0;
+    const asks=!!last&&!mode.runner&&mode.declared_mode!=='manual'&&!off;
+    const sign=asks?lastSignMinute(store.db,worker):null, back=!!started&&sign!==null&&(sign+1)*60_000>Date.parse(started);
+    // A break that Dalan inferred from the same silence is no reason to wait, unless its own message already went out.
+    const inferred=store.activeBreak(worker), hold=!!status.paused||!!inferred&&(inferred.source==='owner'||!!inferred.attention_published_at);
+    // A worker with a job in its hands may work without a call; the limits of its claim watch over that.
+    const quiet=asks&&!started&&!hold&&!(view.active_claims>0);
+    const constant=()=>{
+      if(mode.evidenced_mode==='push'||now-Date.parse(last)<SILENT_AFTER_MS) return false;
       const minute=Math.floor(Date.parse(last)/60_000);
       return store.db.prepare("SELECT count(DISTINCT minute) n FROM worker_calls WHERE worker=? AND tool='list_pending' AND minute>? AND minute<=?").get(worker,minute-60,minute).n>=REGULAR_MINUTES;
     };
-    conditions[name]={active:asks&&(started?!back:stopped()),delayMs:SILENT_ATTENTION_DELAY_MS,hold,unsaid:!back,
-      message:()=>`worker_silent: worker ${worker} asked Dalan for jobs regularly and stopped. Its last call was ${minutes(now-Date.parse(last))} min ago, at ${last}. A new job for it waits until it asks again. Start it again where it runs, or send the job to another worker.`};
+    const longerThanUsual=()=>{
+      const rhythm=sign===null?null:workerRhythm(store.db,worker,now);
+      return !!rhythm&&now-Math.max(sign*60_000,watchedSince)>=rhythm.limit*60_000-SILENT_ATTENTION_DELAY_MS;
+    };
+    conditions[name]={active:asks&&(started?!back:quiet&&(constant()||longerThanUsual())),delayMs:SILENT_ATTENTION_DELAY_MS,hold,unsaid:!back,
+      message:()=>{
+        const at=sign===null?last:new Date(Math.max(sign*60_000,Math.min(Date.parse(last),sign*60_000+59_999))).toISOString(), usual=workerRhythm(store.db,worker,now)?.usual;
+        return `worker_silent: worker ${worker} asked Dalan for jobs regularly and stopped. Its last call was ${minutes(now-Date.parse(at))} min ago, at ${at}.${usual?` Usually it is quiet for ${usual} min at most.`:''} A new job for it waits until it asks again. Start it again where it runs: in a chat, open the chat and write "Take the next Dalan job." Or send the job to another worker.`;
+      }};
   }
   // The episode of any other worker ends without a word: nobody came back.
   for(const name of open.keys()) conditions[name]??={active:false,unsaid:true};
+  return conditions;
+}
+// A worker that asks for jobs but whose computer is full takes them and hands them back empty. One report can be a passing shortage,
+// so two reports at least 10 minutes apart say it. It is over, with a word, when a command ran again; an hour without a new report
+// ends it without one, because nothing shows that the worker can work again.
+const WORKER_CANNOT_WORK='worker_cannot_work:';
+function workerCannotWorkConditions(store,status) {
+  const conditions={}, open=openEpisodes(store,WORKER_CANNOT_WORK);
+  for(const [worker,view] of Object.entries(status.by_worker??{})) {
+    if(!view.cannot_run_commands||!store.workers.workers.has(worker)) continue;
+    const name=WORKER_CANNOT_WORK+worker;
+    conditions[name]={active:open.has(name)||cannotRunRepeatedly(store.db,worker,store.nowMs()),delayMs:0,hold:!!status.paused,
+      message:()=>`worker_cannot_work: worker ${worker} asks for jobs, but its computer has no space left, so no command runs there. It said so at least twice, last at ${view.cannot_run_commands.at}. Jobs that only read or write code still work. Free space on that computer or start it again: in a chat, open the chat and ask for a new computer.`};
+  }
+  for(const [name,{started_at}] of open) conditions[name]??={active:false,unsaid:!ranCommandSince(store.db,name.slice(WORKER_CANNOT_WORK.length),started_at)};
   return conditions;
 }
 // One condition for each job: such a job can stay blocked for days, and must not hide the next one.
@@ -399,7 +431,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   // While a check runs, for example after a restart, nothing is known yet: an open episode stays open.
   if(['held','verified','not_required'].includes(recoveryPoint?.state)) conditions.backup_unproved={active:recoveryPoint.state==='held',
     message:()=>`backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};
-  Object.assign(conditions,workerPushMissingConditions(store,status),workerSilentConditions(store,status),deliveryBlocksJobConditions(store));
+  Object.assign(conditions,workerPushMissingConditions(store,status),workerSilentConditions(store,status),workerCannotWorkConditions(store,status),deliveryBlocksJobConditions(store));
   for(const [name,{active,message,delayMs=ALERT_ATTENTION_DELAY_MS,hold=false,unsaid=false,routine=false}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);
     const now=store.stamp();

@@ -235,6 +235,7 @@ function cancelledPlacesLine(status, cli) {
   const one = stay === 1;
   return `${taken}${held} ${stay < n ? stay : one ? 'It' : 'They'} ${one ? 'stays' : 'stay'} taken because nothing proves that ${one ? 'its run' : 'their runs'} stopped; to free ${one ? 'it' : 'them'}: ${cli} retire list, then ${cli} retire decide REVIEW_ID --generation N. If retirement is off for the worker, turn it on first: ${cli} retire policy set --pool WORKER --generation N --enabled true.`;
 }
+const DAY_MS = 24 * 60 * 60_000;
 // `dalan status` on a terminal: one screen that answers three questions. Is it working? What is waiting? What must I do?
 // Everything else is in `dalan status --all`. Pure, and no contract for scripts.
 // `elsewhere` is the command for another terminal, where a worker runs: it carries the home that this shell may only have in its environment.
@@ -245,7 +246,8 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
       sinceCall: Number.isFinite(last) ? Math.max(0, now - last) : null, stalled: w.stall?.state === 'stalled',
       waitingTurn:w.pickup?.waiting_turn??0,
       capacityFull:w.pickup?.capacity_full===true,
-      push: w.wake_mode?.evidenced_mode === 'push', stopped: w.wake_mode?.runner === 'stopped', silent: w.stopped_asking === true, noCommands: w.cannot_run_commands ?? null };
+      push: w.wake_mode?.evidenced_mode === 'push', stopped: w.wake_mode?.runner === 'stopped', silent: w.stopped_asking === true, noCommands: w.cannot_run_commands ?? null,
+      sinceAsk: now - Date.parse(w.last_list_pending_at ?? ''), sinceJob: now - Date.parse(w.stall?.last_claim_at ?? '') };
   });
   const paused = status?.paused === true, holding = status?.recovery_point?.code === 'recovery_point_unverified' && status.recovery_point.enforced !== false;
   const oldestMs = status?.oldest_queue_age_ms ?? null;
@@ -307,6 +309,8 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   if (workers.length) lines.push('', 'Workers', ...workers.map(w => `  ${w.name.padEnd(width)}  ${[
     w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${waitingDetail(w.queued && waiting.length === 1 ? oldestMs : null, w.waitingTurn)}`,
     `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
+  // Nothing is broken here, so this is a line and never a message.
+  for (const w of workers) if (!w.queued && !w.claimed && !w.silent && w.sinceAsk < DAY_MS && w.sinceJob >= DAY_MS) lines.push(`${w.name} asks for jobs and gets none: its last one was ${age(w.sinceJob)} ago.`);
   for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push('', cancelled);
