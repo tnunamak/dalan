@@ -8,7 +8,7 @@ The masking rules live in `src/redaction.mjs` and `src/diagnostic.mjs`. Every si
 
 1. **Known values.** Secrets the process holds (the bridge path secret, the operator key, the ntfy token, and environment variables whose names end in `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` and similar) are registered at startup. Each one is masked in its raw form and in its percent-encoded, JSON-escaped, shell-quoted and base64 forms.
 2. **Strong formats.** PEM armor and key bodies, and the forms of vendor tokens such as `ghp_`, `xoxb-`, `sk_live_`, `whsec_`, `SG.` and `hf_`, and an address with a user name and a password in it.
-3. **Credential fields.** Values under credential names (`password`, `token`, `api_key`, `Authorization`, `Cookie`, and names ending in `_token`, `_secret`, `_pass`, `_pwd`, `_pw` or `key_base`), and Bearer or Basic credentials.
+3. **Credential fields.** Values under credential names (`password`, `token`, `api_key`, `Authorization`, `Cookie`, and names ending in `_token`, `_secret`, `_pass`, `_pwd`, `_pw` or `key_base`, or joined names such as `PGPASSWORD` and `DBPASS`), and Bearer or Basic credentials.
 
 Text that parses as JSON is checked in its decoded form, so a secret or a credential field name written with a JSON escape (for example `\u0073` for `s`) is found like the plain spelling. JSON with nothing to mask keeps its original formatting.
 

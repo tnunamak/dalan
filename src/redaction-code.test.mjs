@@ -266,6 +266,21 @@ test('a password under a short name, in an address, or in the form of a known ke
     [`mail.key(${send})`, send], [`key: ${send}`, send], [`"${send}"`, send], [`login(${hug})`, hug], [`HF=${hug}`, hug],
   ]) for (const out of [maskText(line), redactOutput({ note: `See:\n${line}\nend` }).note, maskText(JSON.stringify({ brief: `Fix:\n${line}\nend` }))]) assert.ok(!out.includes(value), `${line} -> ${out}`);
   for (const key of [send, hug]) assert.equal(artifactSecretRule(Buffer.from(`+key = ${key}\n`)), 'token_format');
+  for (const length of [29, 30, 40, 41]) {
+    const key = 'hf' + '_' + 'aB3d'.repeat(11).slice(0, length);
+    assert.equal(maskText(`login ${key} now`).includes(key), length < 30 || length > 40, `${length} characters`);
+  }
+});
+
+test('a password under a joined name is hidden, and a word that ends in "pass" is no such name', () => {
+  const word = 'hunter' + '2abcZx9';
+  for (const name of ['PGPASSWORD', 'DBPASS', 'MYSQLPASSWORD', 'ADMINPASSWD', 'pgpassword', 'dbpass', 'userpass', 'app.dbpass', 'APP_DBPASS']) for (const line of [
+    `${name}=${word}`, `${name}=${word} psql -h db`, `docker run -e ${name}=${word} image`, `docker run --env ${name}=${word} image`, `export ${name}="${word}"`, `ENV ${name} ${word}`, `ENV ${name}=${word}`,
+    `    environment:\n      ${name}: ${word}`, `    environment:\n      - ${name}=${word}`, `      - "${name}=${word}"`, `"${name}": "${word}"`, `const c = { ${name.replaceAll('.', '_')}: '${word}' };`,
+  ]) for (const out of [maskText(line), redactOutput({ note: `See:\n${line}\nend` }).note, maskText(JSON.stringify({ brief: `Fix:\n${line}\nend` }))]) assert.ok(!out.includes(word), `${line} -> ${out}`);
+  for (const line of ['COMPASS=north', 'COMPASS=northwest42', 'bypass=enabled1', 'BYPASS: strictMode2', 'AUTH_BYPASS=local4dev', 'trespass = "allowed3x"', 'encompass: "all4things"', 'const underpass = "tunnel9b";', 'overpass: "bridge7c"',
+    'SSH_ASKPASS=/usr/lib/ssh/askpass1', 'renderpass = "shadow2map"', 'subpass: "depth16x"', 'lowpass = "butter4th"', 'firstpass: "loops2x"', 'multipass: ubuntu2404', 'npass=12', 'PGPASSWORD=$PGPASSWORD psql', 'DBPASS=${DBPASS}', 'DBPASS=', 'PGPASSFILE=/run/pgpass7'])
+    assert.equal(maskText(line), line);
 });
 
 test('ordinary code and example addresses near those shapes stay readable', () => {
@@ -328,7 +343,7 @@ test('a text of double length takes about double the time, for every rule', () =
   for (const unit of ['--token ', '--token=(', '"--token", "', 'sshpass -p ', 'machine a login b password ', 'mysql ', 'mysql -p', 'docker login -p ', 'mongosh ', 'redis-cli -a ', 'curl ', 'curl -u ', '\nENV token ', 'token := "', 'token["', 'token string = ',
     'token { get; } = ', 'token => "', 'token === "', 'a.token = "', '_token=', 'a.token=', '.set("token", "', '"token", ', 'token = a ?? ', 'token = a ? b ', 'token = a ? "b" : ', 'token = "a" + ', 'token = env("a", ', 'token = a(', 'token=[redacted secret]"a", ',
     'token=[redacted secret]  ', '\\ntoken: ', 'name: token\n value: ', 'WITH PASSWORD ', 'IDENTIFIED WITH a ', '<token>', '<token ', 'password: |\n x\n', 'front-end key ', 'token: [Bearer abcdefg ', 'token:\\"',
-    'a://b:c', 'a://:b@', 'a://b:c@localhost ', '"a:b', ',a:b@tcp(', 'AccountKey=', 'AccountKey=a1B2c3', 'SG.', 'SG.a1B2c3d4e5f6a7b8c9d0e1.', 'hf_', 'hf_a1B2c3d4', 'a_pass=', 'a_pass=x1y2z3 ', 'key_base: ', 'last_pass=a ', 'Basic abcdefgh ', 'Basic T3BlcmE6eA ', 'Authorization= Basic Operations ']) texts[unit] = n => fill(unit, n);
+    'a://b:c', 'a://:b@', 'a://b:c@localhost ', '"a:b', ',a:b@tcp(', 'AccountKey=', 'AccountKey=a1B2c3', 'SG.', 'SG.a1B2c3d4e5f6a7b8c9d0e1.', 'hf_', 'hf_a1B2c3d4', 'a_pass=', 'a_pass=x1y2z3 ', 'DBPASS=x1y2z3 ', 'dbpass', 'compass=x1y2z3 ', 'key_base: ', 'last_pass=a ', 'Basic abcdefgh ', 'Basic T3BlcmE6eA ', 'Authorization= Basic Operations ']) texts[unit] = n => fill(unit, n);
   const fields = {
     'spaces in a key row': n => ({ a: `${begin}\n${fill(' ', n)}x`, b: row }),
     'spaces in a key comment': n => ({ a: `${begin}\nComment:${fill(' ', n)}\rx`, b: row }),

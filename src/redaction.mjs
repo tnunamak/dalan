@@ -7,8 +7,9 @@ import {crc32,gunzipSync,inflateRawSync} from 'node:zlib';
 // (*.test, *.example, *.invalid, *.localhost) are fixtures, so a test that writes one is not refused. The reserved
 // name must end the host (a path, port, query, quote or the end follows) and no later @ may follow before a space, path,
 // query or fragment; tabs and line breaks do not end the search, as URL parsers drop them. So u:p@x.test@real.host is refused.
-// SendGrid and Hugging Face keys have one exact length, so a name such as msg.id or hf_hub_download is none.
-const tokenFamilies=/(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|\bsk-[A-Za-z0-9_-]{24,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|(?:xoxe\.)?(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}|xoxe-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|whsec_[A-Za-z0-9+/=_-]{8,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|(?:https:\/\/)?hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|GOCSPX-[A-Za-z0-9_-]{20,}|\bya29\.[A-Za-z0-9_-]{20,}|\b1\/\/[A-Za-z0-9_-]{30,}|\b\d{8,10}:[A-Za-z0-9_-]{35}|\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27})\b|(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])|hf_[A-Za-z0-9]{34}(?![A-Za-z0-9_])/i;
+// SendGrid and Hugging Face keys have a known length (hf_ is published with 34 characters; 30 to 40 count), so a name such
+// as msg.id or hf_hub_download is none.
+const tokenFamilies=/(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|\bsk-[A-Za-z0-9_-]{24,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|(?:xoxe\.)?(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}|xoxe-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|whsec_[A-Za-z0-9+/=_-]{8,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|(?:https:\/\/)?hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|GOCSPX-[A-Za-z0-9_-]{20,}|\bya29\.[A-Za-z0-9_-]{20,}|\b1\/\/[A-Za-z0-9_-]{30,}|\b\d{8,10}:[A-Za-z0-9_-]{35}|\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27})\b|(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])|hf_[A-Za-z0-9]{30,40}(?![A-Za-z0-9_])/i;
 const passwordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)(?:[-_][a-z0-9_-]*)?\.?(?=$|[\/:?#\s"'`)\]>,;])(?![^ \/?#]*@))[^\s\/]+/i;
 const refusablePasswordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)(?:[-_][a-z0-9_-]*)?\.?(?=$|[\/:?#\s"'`)\]>,;])|(?:[a-z0-9-]+\.)+(?:test|example|invalid|localhost)\.?(?=$|[\/:?#\s"'`)\]>,;]))(?![^ \/?#]*@))[^\s\/]+/i;
 const tokenContent=new RegExp(`${tokenFamilies.source}|${passwordUrl.source}`,'i');
@@ -549,10 +550,13 @@ const credentialKeys = new Set(['auth', 'authorization', 'proxy_authorization', 
 const credentialSuffix = /(?:^|_)(?:tokens?|secrets?|passwords?|passwd|api_?key|private_?key|access_?key|secret_?key|signing_?key|encryption_?key|credentials?|cookies?|auth_ident)$/;
 // Short endings, as in DB_PASS, MYSQL_PWD, admin_pw and SECRET_KEY_BASE. A "pass" is also a step or an outcome (render_pass,
 // tests_pass), and these words say so. Only the part after the last dot counts: result.pass is no DB_PASS.
-const shortSecretName = /[a-z0-9]_(?:pass|pwd|pw)$|(?:^|_)key_base$/;
-const ordinaryPass = new RegExp(`(?:^|_)(?:${['first|second|third|fourth|last|next|prev|previous|one|two|three|four|single|multi|double|nth|num|number|per|max|min|total|this|each|every|any|all|both|no|by|to|is|not|if|did|does|must|should|can|will',
+// Joined names count too, as in PGPASSWORD and DBPASS. No ordinary word ends in "password" or "passwd"; those that end in
+// "pass" (compass, bypass) are in the list, with or without a "_" before the "pass".
+const shortSecretName = /[a-z0-9]_(?:pwd|pw)$|[a-z0-9]_?pass$|[a-z0-9]passw(?:or)?d$|(?:^|_)key_base$/;
+const ordinaryPass = new RegExp(`(?:^|_)(?:${['com|encom|by|tres|over|under|sur|sub|ask|non|run|write|read',
+  'first|second|third|fourth|last|next|prev|previous|one|two|three|four|single|multi|double|nth|num|number|per|max|min|total|this|each|every|any|all|both|no|by|to|is|not|if|did|does|must|should|can|will',
   'tests?|checks?|lint|build|suite|ci|quality|gate|initial|final|full|quick|fast|slow|dry|main|pre|post|warmup|cleanup|canary|worker|bridge|unconfirmed|partial',
-  'render|renderer|shader|shadow|light|lighting|geometry|color|colour|depth|bloom|blur|effect|compute|forward|backward|low|high|band|optimi[sz]er|optimi[sz]ation|opt|compiler|llvm|mlir|module|function|loop|analysis|lowering|transform|rewrite|codegen'].join('|')})_pass$`);
+  'render|renderer|shader|shadow|light|lighting|geometry|color|colour|depth|bloom|blur|effect|compute|forward|backward|low|high|band|optimi[sz]er|optimi[sz]ation|opt|compiler|llvm|mlir|module|function|loop|analysis|lowering|transform|rewrite|codegen'].join('|')})_?pass$`);
 const isShortSecretName = key => {
   const name = fieldName(String(key).slice(String(key).lastIndexOf('.') + 1));
   return shortSecretName.test(name) && !ordinaryPass.test(name);
@@ -756,7 +760,7 @@ const lastPart = key => key.slice(Math.max(key.lastIndexOf('.'), key.lastIndexOf
 const withoutMarks = value => { let end = value.length; while (end > 0 && ',.;:)'.includes(value[end - 1])) end -= 1; return value.slice(0, end); };
 const names = key => isCredentialField(key) || isCredentialField(lastPart(key));
 // These names hold nothing but a secret. A "token", "session" or "pass" in code is often a word or a kind.
-const secretName = key => names(key) && /(?:pass(?:word|wd|phrase|code)|[a-z0-9]_pass|pwd|_pw|secret|(?:api|private|access|secret|signing|encryption)_?key|key_base)$/.test(fieldName(lastPart(key)));
+const secretName = key => names(key) && /(?:pass(?:word|wd|phrase|code)|[a-z0-9]_?pass|pwd|_pw|secret|(?:api|private|access|secret|signing|encryption)_?key|key_base)$/.test(fieldName(lastPart(key)));
 // Flags with such a word that take no secret: a count, an identifier or a kind, a reference, an action (--rotate-token).
 const plainFlag = /^(?:session|auth|refresh|signature)$|(?:tokens|secrets)$|^(?:no|with|without|reset|rotate|print|show|reject|ask|use|skip|require|allow|disable|enable|generate|create|list|delete|revoke)_/;
 const commonWord = /^(?:an?|and|any|are|argument|as|ascii|at|base64(?:url)?|basic|be|before|bigint|binary|boolean|but|by|can|does|email|empty|error|field|flag|flags|for|from|function|given|has|hashed|hex|hidden|if|in|input|instead|into|invalid|is|it|its|literal|may|missing|must|not|nullable|number|object|of|on|only|option|optional|or|parameter|required|should|so|string|symbol|text|than|that|the|then|this|to|undefined|unless|unsupported|updates|use|used|uses|using|utf-?8|value|via|was|when|where|which|will|with|without)$/i;
