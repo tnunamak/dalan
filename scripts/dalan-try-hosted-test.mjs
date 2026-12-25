@@ -1052,12 +1052,13 @@ test('a route whose address changes ends the trial as changed and prints a fresh
 test('two public identity failures interrupt an unanswered approval and ignore late yes', async () => {
   let failIdentity = false, failedChecks = 0;
   const fetchImpl = async (...args) => {
-    if (failIdentity) { failedChecks++; return new Response('', { status: 404 }); }
+    if (failIdentity) return new Response('', { status: 404 });
     return fetch(...args);
   };
   const run = await hostedRun('route-loss', {
     fetchImpl,
-    watchPublicIdentity: options => watchPublicIdentity({ ...options, intervalMs: 10, retryMs: 10, timeoutMs: 500 }),
+    // Only the watcher's own checks count: the log of the route asks the same address every few seconds.
+    watchPublicIdentity: options => watchPublicIdentity({ ...options, fetchImpl: (...args) => { if (failIdentity) failedChecks++; return options.fetchImpl(...args); }, intervalMs: 10, retryMs: 10, timeoutMs: 500 }),
   });
   try {
     const { url } = await run.handoff();
