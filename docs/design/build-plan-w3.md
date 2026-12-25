@@ -43,7 +43,7 @@ Contract: [W3 in v3](target-architecture-v3.md#w3-publish-the-verified-change-no
 
 ## 4. W3-D: Branch and optional immutable-intent draft simulation
 
-**Files:** `src/publication-github.mjs` (**new**, typed fixtureable adapter), `src/publication-egress.mjs`, `src/patch-apply.mjs` (consumer migration behind disabled-by-default gate), `scripts/publication-branch-draft-offline.test.mjs` (**new**). Test only throw-on-network fake forge and an isolated temporary bare Git repository that receives local file-only test operations; no real provider identity, credentials, repo or PR.
+**Files:** `src/publication-github.mjs` (**new**, typed fixtureable adapter), `src/publication-egress.mjs` (**new**; the earlier test model of that name is gone), `src/patch-apply.mjs` (consumer migration behind disabled-by-default gate), `scripts/publication-branch-draft-offline.test.mjs` (**new**). Test only throw-on-network fake forge and an isolated temporary bare Git repository that receives local file-only test operations; no real provider identity, credentials, repo or PR.
 
 **Invariant:** One deterministic create-if-absent branch, exact OID/actor attribution, and at most one separately authorized optional draft attempt. There is no automatic retarget, rebase, overwrite, suffix retry, rewrite, removal, merge or cross-repo misdelivery. Lease does not control future head/base reads; draft is simulated, never enabled in this slice.
 
