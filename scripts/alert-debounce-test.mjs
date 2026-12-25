@@ -97,7 +97,10 @@ await test('a queued job that no worker can take, because an earlier message may
   assert.deepEqual(h.store.jobsBlockedByUncertainDelivery(),['blocked']);
   assert.throws(()=>h.store.assertNoUncertainDelivery('blocked'),/reconcile first/);
   await h.tick();assert.equal(count('attention'),0);h.advance(30*MIN);await h.tick();await h.tick();
-  assert.equal(count('attention'),1);assert.match(h.accepted.find(n=>n.body.startsWith('delivery_blocks_job')).body,/no worker can take 1 queued job\(s\).*: blocked\. Run dalan reconcile ID/);
+  assert.equal(count('attention'),1);assert.match(h.accepted.find(n=>n.body.startsWith('delivery_blocks_job')).body,/no worker can take queued job blocked,.*Run dalan reconcile blocked:/);
+  // The first job stays blocked; a second one is named all the same.
+  h.queue('second');taken('second');notice('second','t3','uncertain_terminal');await h.tick();h.advance(30*MIN);await h.tick();await h.tick();
+  assert.equal(count('attention'),2);assert.match(h.accepted.at(-1).body,/queued job second,/);
   h.store.db.prepare("UPDATE notifications SET state='delivered' WHERE request_id='blocked'").run();await h.tick();
   assert.equal(count('recovered'),1);
 }));

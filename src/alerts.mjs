@@ -252,6 +252,16 @@ function workerSilentConditions(store,status) {
   for(const name of open.keys()) conditions[name]??={active:false,unsaid:true};
   return conditions;
 }
+// One condition for each job: such a job can stay blocked for days, and must not hide the next one.
+const DELIVERY_BLOCKS_JOB='delivery_blocks_job:';
+function deliveryBlocksJobConditions(store) {
+  const conditions={};
+  for(const id of store.jobsBlockedByUncertainDelivery()) conditions[DELIVERY_BLOCKS_JOB+id]={active:true,
+    message:()=>`delivery_blocks_job: no worker can take queued job ${id}, because an earlier run sent a message whose arrival is unknown. Run dalan reconcile ${id}: it frees the job when it finds that the message arrived. When it does not, send that work again as a new job.`};
+  const open=store.db.prepare('SELECT condition FROM alert_episodes WHERE active=1 AND substr(condition,1,?)=?').all(DELIVERY_BLOCKS_JOB.length,DELIVERY_BLOCKS_JOB);
+  for(const {condition} of open) conditions[condition]??={active:false};
+  return conditions;
+}
 export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log) {
   let attempt;
   try {
@@ -281,7 +291,7 @@ export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log)
       `alert:dot_liveness:${liveness.id}`,{routine:true});
     accepted=result.ok;
     // The limit of the day held it back before any send: the next sample tries again.
-    refused=String(result.disposition).startsWith('suppressed:');
+    refused=/^suppressed(?::|$)/.test(String(result.disposition));
   } catch { log({kind:'dot_liveness_alert_unconfirmed'}); }
   finally { settleDotLiveness(store.db,liveness.id,accepted,refused); }
 }
@@ -366,13 +376,11 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   // Estimated limits are metrics: reaching one pages once and holds nothing.
   const over=store.overEstimate(limits);
   const denied=status.claim_denied??{count:0,request_ids:[]};
-  const blocked=store.jobsBlockedByUncertainDelivery();
   let steward;try {steward=stewardHealth({nowMs:store.nowMs()});} catch {steward={enabled:false,errors:[],refused:[]};}
   const stewardFix=`Check systemctl --user status ${steward.timer} and run dalan steward status.`;
   const firstError=steward.errors[0];
   const conditions={
     claim_denied:{active:denied.count>0,message:()=>`claim_denied: the worker reported a claim denial for ${denied.count} queued assignment(s): ${denied.request_ids.join(', ')}.${denied.capacity_hold_until?` A bridge re-wake hold is active (at most until ${denied.capacity_hold_until}).`:''} Inspect with dalan get ID.`},
-    delivery_blocks_job:{active:blocked.length>0,message:()=>`delivery_blocks_job: no worker can take ${blocked.length} queued job(s), because an earlier run sent a message whose arrival is unknown: ${blocked.slice(0,5).join(', ')}${blocked.length>5?` and ${blocked.length-5} more`:''}. Run dalan reconcile ID for each: it frees the job when it finds that the message arrived. When it does not, send that work again as a new job.`},
     skipped_by_worker:{active:status.skipped_by_worker.count>0,message:()=>`skipped_by_worker: the worker listed but did not claim ${status.skipped_by_worker.count} queued assignment(s) despite free lanes: ${status.skipped_by_worker.request_ids.join(', ')}. They now list after their peers; cancel and re-issue, or take the work yourself.`},
     usage_over_estimate:{routine:true,active:over.length>0,message:()=>`usage_over_estimate: ${over.map(o=>`${o.name} ${o.used}/${o.limit}${o.learned!==undefined?` (configured ${o.configured}, learned ${o.learned} from break ${o.break_id}${o.learned<o.limit?', floored':''})`:''}`).join('; ')}. Estimates only; the bridge holds no work for them. Inspect with dalan learned.`},
     subscription_lapse:{active:status.subscriptions_active>0&&expiresAt&&expiresAt-store.nowMs()<=lead},
@@ -388,7 +396,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   // While a check runs, for example after a restart, nothing is known yet: an open episode stays open.
   if(['held','verified','not_required'].includes(recoveryPoint?.state)) conditions.backup_unproved={active:recoveryPoint.state==='held',
     message:()=>`backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};
-  Object.assign(conditions,workerPushMissingConditions(store,status),workerSilentConditions(store,status));
+  Object.assign(conditions,workerPushMissingConditions(store,status),workerSilentConditions(store,status),deliveryBlocksJobConditions(store));
   for(const [name,{active,message,delayMs=ALERT_ATTENTION_DELAY_MS,hold=false,unsaid=false,routine=false}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);
     const now=store.stamp();
