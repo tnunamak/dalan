@@ -6,6 +6,7 @@ import test from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { servicePlist } from '../src/service-launchd.mjs';
+import { serviceMain } from '../src/service.mjs';
 import { checkUpdateFence } from '../src/update-fence.mjs';
 import { updateService, serviceStatus, goBackService, recoverService, prune as pruneReleases } from '../src/service-update.mjs';
 import { updateWindowOpen } from '../src/service-update-gate.mjs';
@@ -408,14 +409,16 @@ test('a failed rehearsal refuses the update with candidate_migration_failed and 
 });
 
 test('a successful rehearsal is recorded, and a schema that differs from it rolls back', async t => {
-  const S = SUPPORTED_SCHEMA_VERSION, rehearsed = { schema_from: S, schema_to: S, ok: true };
+  const S = SUPPORTED_SCHEMA_VERSION, rehearsed = { schema_from: S, schema_to: S, ok: true, migration_ms: 6666 };
   const ok = fixture(t);
   seedDatabase(ok.home);
   ok.seams.rehearseMigration = async () => rehearsed;
   let up = false;
   ok.seams.controlService = async (_r, action) => { ok.calls.push(action); if (action === 'restart') up = true; };
   ok.seams.probeService = async () => ({ version: up ? '1.0.1' : '1.0.0', catalogs: ok.catalogs, schema_version: S, enable_workspace: false });
-  const done = await updateService({ home: ok.home }, ok.seams);
+  const said = [];
+  const done = await serviceMain(['update', '--home', ok.home], { ...ok.seams, out: line => said.push(line) });
+  assert.match(said.at(-1), /opened a copy of your data without a fault\. That took 6\.7 seconds\.$/, 'the owner reads how long the rehearsal took');
   assert.deepEqual(done.migration_rehearsal, rehearsed);
   assert.deepEqual(ok.result().migration_rehearsal, rehearsed);
 

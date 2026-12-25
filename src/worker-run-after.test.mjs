@@ -328,6 +328,11 @@ test('the command does not get the programs and libraries of the project you sta
   fs.symlinkSync('round', yours('round'));
   assert.deepEqual(commandEnv({ HOME: home, PATH: list(yours('link/later/bin'), yours('early/bin'), yours('round/bin'), '/usr/bin'), VIRTUAL_ENV: '', CONDA_PREFIX: '' }, [], null, at),
     { HOME: home, PATH: list(yours('round/bin'), '/usr/bin') });
+  // The project's node_modules can be a link to a folder outside it (a shared store); its programs are the project's all the same.
+  fs.mkdirSync(yours('store/.bin'), { recursive: true });
+  fs.symlinkSync(yours('store'), mine('node_modules'));
+  assert.deepEqual(commandEnv({ HOME: home, PATH: list(mine('node_modules/.bin'), yours('store/.bin'), '/usr/bin') }, [], null, at),
+    { HOME: home, PATH: list(yours('store/.bin'), '/usr/bin') });
 });
 
 test('the runner goes on when the folder you started it in is deleted, and finds no program without a PATH', () => {

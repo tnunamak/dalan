@@ -1,6 +1,6 @@
 {
   "name": "@tnunamak/dalan",
-  "version": "0.9.122",
+  "version": "0.9.123",
   "description": "Let Claude Code hand work to Muse or ChatGPT. The fix comes back into your terminal.",
   "repository": {
     "type": "git",

@@ -1195,11 +1195,20 @@ export function uploadedPatchRefusal(outcome,adoption,adoptionError=null) {
 }
 // After a verified stop, why a hosted owner check produced no exit (r091 W5): a timeout or cancel is
 // its own typed reason, never host unavailability; an observed exit is the result (null here).
-export function verificationHostedReason(hosted,phase) {
+export function verificationHostedReason(hosted,phase,spec=null) {
   if(hosted.timedOut) return 'verification_timed_out';
   if(hosted.cancelled) return 'verification_cancelled';
   if(!phase||hosted.error||!Number.isInteger(phase.exit?.code)) return 'host_execution_unavailable';
+  if(Number.isInteger(spec?.no_tests_exit_code)&&phase.exit.code===spec.no_tests_exit_code) return 'no_tests_selected';
   return null;
+}
+// The repository paths a change adds, edits or deletes, as a JSON list the check reads at DALAN_CHANGED_FILES. The sandbox has no git,
+// so this is the only sure way for a check to run just the tests a change touches. Null (unknown) mounts nothing.
+export function writeChangedFiles(directory,paths) {
+  if(!Array.isArray(paths)) return null;
+  const file=path.join(directory,'changed-files.json');
+  fs.writeFileSync(file,JSON.stringify([...paths].sort()),{mode:0o400,flag:'wx'});
+  return file;
 }
 // Recheck only the exact running authority; a phase check may never revive or
 // credit an expired claim. Undefined connection is reserved for internal paths.
@@ -2451,7 +2460,7 @@ export class Workspace {
         throw error;
       }
       assertPhaseAuthority();
-      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
+      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null,changedFilesFile:writeChangedFiles(scratch,preDiff?.paths)},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
         assertAuthority:assertPhaseAuthority,cancelled,
         onStarted:phase=>{
           if(phase==='check') try { assertCurrentAuthority(); this.store.recordCheckLaunchForDeadline(requestId,claimId,worker,checkRunId); }
@@ -2989,7 +2998,7 @@ export class Workspace {
       if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
         throw new Error('first_party_build_authority_changed');
     }
-    return runHostBudget({dir,budgets,singleAttempt,verifyDependencyInputs,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,
+    return runHostBudget({dir,budgets,singleAttempt,verifyDependencyInputs,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,changedFilesFile:spec.changedFilesFile??null,
       onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
@@ -3135,12 +3144,13 @@ export class Workspace {
           if(preLaunch.refusal||!matchesFrozenDefinition(frozen,check_id,preLaunch.spec))
             return notRun('verification_definition_changed');
           let hosted;
+          const changedFilesFile=writeChangedFiles(scratch,splitNames(git(['-C',materialized_path,'diff','--name-only','-z','--no-renames',candidate.base_sha,candidate.git_tree,'--'],{encoding:'buffer'})));
           // Keep launch/stop knowledge independent of whether this candidate or policy still qualifies.
           facts.host_stop='unverified';
           try {
             if(!stillOpen()) return notRun('verification_no_longer_open');
             hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[],
-              toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{
+              toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null,changedFilesFile},{
               repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled,
               verifyDependencyInputs:dir=>verifyOwnerCheckDependencyInputs(dir,originalBaseSha)});
           } catch(error) {return typedRefusal(error);}
@@ -3162,7 +3172,7 @@ export class Workspace {
             return notRun('host_execution_input_mismatch');
           if(hosted.executionInputSha256!==input) return notRun('host_immutable_snapshot_unavailable');
           const phase=hosted.phases.find(item=>item.name==='check');
-          const hostedReason=verificationHostedReason(hosted,phase);
+          const hostedReason=verificationHostedReason(hosted,phase,spec);
           if(hostedReason) return notRun(hostedReason);
           // The host saw the command exit. That says nothing about whether any test ran (v3 W5: attested exit).
           return {state:'exited',exit_code:phase.exit.code,execution_input_sha256:input,evidence:'attested_exit',

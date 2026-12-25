@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {spawnSync} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
+import {once} from 'node:events';
+import {createServer} from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -362,6 +364,53 @@ test('the report-only check follows its witnessed copy while new jobs and claims
   assert.match(restoreDatabase(h.dbFile,proof.file,h).witness.message,/rollback_past_new_commit/);
 });
 
+test('after a restart the report-only check unpacks only a copy that can pass, and still uses the newest one',t=>{
+  const h=setup(t);
+  let n=0;
+  const later=day=>new Date(Date.parse('2026-01-01T00:00:00Z')+day*86_400_000);
+  const work=()=>{
+    const store=new Store(h.dbFile);
+    try { qualifyFixtureClock(store);store.submit({schema_version:1,request_id:'kept-copy-fixture-'+(++n),brief:'synthetic work',inputs:[],
+      expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'fixture-owner'); } finally {store.db.close();}
+  };
+  const old=[];
+  for(let day=1;day<=3;day++){old.push(backupDatabase(h.dbFile,{...h,now:later(day)}).path);work();}
+  const newest=backupDatabase(h.dbFile,h).path;
+  const looked=[],made=[];
+  const seams={preview(db,copy,options){looked.push(copy);return restoreDatabase(db,copy,options);},
+    backup(file,options){made.push(options.out);return backupDatabase(file,options);}};
+  assert.equal(verifyServiceRecoveryPoint({...h,reportOnly:true},seams).file,newest);
+  assert.deepEqual([looked,made],[[newest],[]],'the newest copy passes and no other is unpacked');
+  fs.renameSync(newest,path.join(h.home,'taken-away.bak'));
+  looked.length=0;
+  const proof=verifyServiceRecoveryPoint({...h,reportOnly:true},seams);
+  assert.equal(made.length,1,'without a copy that can pass, one new copy is made');
+  assert.deepEqual(looked.filter(file=>old.includes(file)),[],'the old copies are not unpacked for nothing');
+  assert.ok(old.every(file=>fs.existsSync(file))&&!old.includes(proof.file),'and none of them is removed');
+});
+
+test('a backup that an update records while the check looks is used, and no other one is made',t=>{
+  const h=setup(t);
+  const first=backupDatabase(h.dbFile,{...h,now:new Date(Date.now()-60_000)}).path;
+  let second=null;
+  const looked=[],made=[];
+  const proof=verifyServiceRecoveryPoint({...h,reportOnly:true},{
+    preview(db,copy,options){
+      looked.push(copy);
+      if(!second) {
+        const store=new Store(h.dbFile);
+        try { qualifyFixtureClock(store);store.submit({schema_version:1,request_id:'update-backup-fixture',brief:'synthetic work',inputs:[],
+          expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'fixture-owner'); } finally {store.db.close();}
+        second=backupDatabase(h.dbFile,{...h,managedUpdate:true}).path;
+      }
+      return restoreDatabase(db,copy,options);
+    },
+    backup(file,options){made.push(options.out);return backupDatabase(file,options);},
+  });
+  assert.equal(proof.file,second);
+  assert.deepEqual([looked,made],[[first,second],[]]);
+});
+
 test('startup replaces the manifest-less recovery gap and reuses the verified point on restart',async t=>{
   const h=setup(t);
   // Construct the manifest-less release format while keeping a genuine
@@ -640,6 +689,52 @@ test('publishing content identical to an existing copy reuses it instead of addi
   });
   assert.equal(proof.file,first.file);
   assert.equal(listCopies(h.dbFile,supported).length,1,'identical content must not accumulate a second copy');
+});
+
+for(const mode of ['SIGTERM','SIGINT','normal','direct-kill']) test('shutdown stops a nested synchronous restore check: '+mode,{skip:process.platform==='win32'},async t=>{
+  const h=setup(t),socketPath=path.join(h.home,'nested.sock');
+  let peer,supervisor;
+  const server=createServer();
+  t.after(()=>{peer?.destroy();if(supervisor?.exitCode===null&&supervisor.signalCode===null)supervisor.kill();server.close();});
+  server.listen(socketPath);
+  await once(server,'listening');
+  const joined=once(server,'connection',{signal:AbortSignal.timeout(5000)});
+  const verify=new URL('../src/service-recovery-point.mjs',import.meta.url).href;
+  const signals=new URL('../src/shutdown-signal.mjs',import.meta.url).href;
+  const watcher=new URL('../src/restore-check-watch.mjs',import.meta.url).href;
+  const nested=`
+    import {existsSync} from 'node:fs';
+    import {connect} from 'node:net';
+    if(existsSync(new URL(${JSON.stringify(watcher)}))) (await import(${JSON.stringify(watcher)})).watchRestoreParent(4);
+    const socket=connect(process.argv[1],()=>socket.write('ready',()=>{
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,4000);
+      socket.end();
+    }));`;
+  const direct=`
+    import {spawnSync} from 'node:child_process';
+    spawnSync(process.execPath,['--input-type=module','-e',${JSON.stringify(nested)},process.argv[1]],
+      {stdio:['ignore','pipe','pipe','ignore','pipe'],timeout:5000});`;
+  const supervisorSource=`
+    import {execFile} from 'node:child_process';
+    import {runIsolatedRecoveryCheck,stopRecoveryChecks} from ${JSON.stringify(verify)};
+    import {logShutdownSignals} from ${JSON.stringify(signals)};
+    logShutdownSignals(()=>{},{beforeExit:stopRecoveryChecks});
+    let child;
+    runIsolatedRecoveryCheck({},(_file,_args,options,done)=>
+      child=execFile(process.execPath,['--input-type=module','-e',${JSON.stringify(direct)},process.argv[1]],options,done)).catch(()=>{});
+    process.on('message',mode=>{
+      if(mode==='direct-kill'){ child.once('exit',()=>process.exit(0));child.kill('SIGKILL'); }
+      else process.exit(0);
+    });`;
+  supervisor=spawn(process.execPath,['--input-type=module','-e',supervisorSource,socketPath],{stdio:['ignore','ignore','ignore','ipc']});
+  const exited=once(supervisor,'exit',{signal:AbortSignal.timeout(5000)});
+  void exited.catch(()=>{});
+  [peer]=await joined;
+  const [chunk]=await once(peer,'data',{signal:AbortSignal.timeout(5000)});
+  assert.equal(chunk.toString(),'ready');
+  const closed=once(peer,'close',{signal:AbortSignal.timeout(1500)});
+  if(mode==='normal'||mode==='direct-kill')supervisor.send(mode);else supervisor.kill(mode);
+  await Promise.all([exited,closed]);
 });
 
 test('a running backup check child is killed when the service stops', async ()=>{

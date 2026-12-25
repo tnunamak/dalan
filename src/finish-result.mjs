@@ -35,15 +35,25 @@ export function finishAttachmentUnavailable() {
   return new FinishResultInputError('finish_attachment_unavailable',
     'A declared upload could not be verified for this finish. No report was stored. Check the attachment and call finish again with the same claim_id.');
 }
-export function blockedReportReason(summary) {
-  if(typeof summary!=='string')return null;
+const exactReason=summary=>{
   const match=/^reason: ([a-z_]+),? ([\s\S]+)$/.exec(summary);
-  return match&&BLOCKED_CODES.has(match[1])&&match[2].trim()&&!match[2].trimStart().startsWith(',')?match[1]:null;
+  return match&&BLOCKED_CODES.has(match[1])&&match[2].trim()&&!match[2].trimStart().startsWith(',')?{code:match[1],summary}:null;
+};
+// A known code with other punctuation (`scope_denied: ...`, `Reason: scope_denied - ...`) still says that reason. Read as
+// `other`, a refusal by policy could pass the job on to another worker.
+const nearReason=summary=>{
+  const match=/^\s*(?:reason\s*:\s*)?([a-z_]+)(?:\s*[,:;]|[.-](?=\s)|\s+[\u2013\u2014-])[\s,:;.\u2013\u2014-]*([\s\S]+)$/i.exec(summary), code=match?.[1].toLowerCase();
+  return BLOCKED_CODES.has(code)&&match[2].trim()?{code,summary:`reason: ${code}, ${match[2]}`}:null;
+};
+const readReason=summary=>typeof summary==='string'?exactReason(summary)??nearReason(summary):null;
+export function blockedReportReason(summary) {
+  return readReason(summary)?.code??null;
 }
 // What a worker says in its own words counts as its reason: only a report that says nothing is turned back. The words come from
 // the summary, or else from the first line of the result.
 export function blockedSummary(summary,result) {
-  if(blockedReportReason(summary)) return summary;
+  const read=readReason(summary);
+  if(read) return read.summary;
   const words=text=>typeof text==='string'?text.replace(/^[\s,]+/,''):'';
   const said=words(summary)||[...words(result).split('\n')[0].trimEnd()].slice(0,300).join('');
   return said?`reason: other, ${said}`:summary;

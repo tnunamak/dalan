@@ -27,6 +27,7 @@ The bridge reports observations and labels, not diagnoses. `dalan status --json`
 | `stale_claims` | claim past its persisted lease deadline, the deadline the sweep uses (`lease_expires_at`); `get` does not extend it | per grant (60 min by default) |
 | `alive_not_claiming` | the worker called tools recently, slots free, item still queued after 2x the interval | interval 10 min (`assignment_reannounce_interval_ms`) |
 | `transport_failing` | no event for the item ever got a 2xx; separate path, no re-announce | 20 min (`pause_suspected_silence_ms`) |
+| `worker_silent` | a worker that asked for jobs by itself in at least 20 of the 60 minutes before its last call has not called since, also when no job waits; not for a worker with push, `dalan worker run`, a break or a declared manual mode | 15 min, message 5 min later |
 
 **Recover a claim.** Run `dalan claims` to inspect active grants. Automatic abandonment happens after the persisted lease expires; a usage break does not extend it. Regrant still requires verified host stop and resolved delivery/admission gates. `dalan abandon ID` needs the operator key and does not shorten the old deadline or prove that remote compute stopped. See [Claims and leases](operations.md#claims-and-leases).
 

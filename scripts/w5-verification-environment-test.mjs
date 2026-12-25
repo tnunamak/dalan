@@ -213,3 +213,20 @@ test('NoTestsRanIsNotRun: a check that exits 0 with a zero test count is not run
   assert.match(notRunFix('no_tests_ran', { id, repo: 'o/r' })[0], /ran no tests/);
 });
 
+
+// The sandbox has no git, so a check cannot work out what changed. The bridge tells it, as a read-only list outside the checkout.
+test('CheckSeesChangedFiles: the owner check reads the paths of the change, and cannot write to the list', { skip: sandbox, timeout: 300000 }, async t => {
+  const { verification, run } = await verifyWith(t, { argv: ['/usr/bin/sh', '-c',
+    'test "$(cat "$DALAN_CHANGED_FILES")" = \'["example.txt"]\' && ! (echo x >> "$DALAN_CHANGED_FILES") 2>/dev/null && echo listed'] });
+  assert.equal(verification.state, 'passed', JSON.stringify({ verification, run }));
+});
+
+test('NoTestsSelectedIsNotRun: the exit code the owner declared for "no tests selected" is not a failed owner check', { skip: sandbox, timeout: 300000 }, async t => {
+  const argv = ['/usr/bin/sh', '-c', 'exit 3'];
+  const declared = await verifyWith(t, { argv, no_tests_exit_code: 3 });
+  assert.equal(declared.verification.state, 'not_run', JSON.stringify(declared.verification));
+  assert.equal(declared.verification.reason, 'no_tests_selected');
+  assert.match(notRunFix('no_tests_selected', { id: declared.id, repo: 'o/r' })[0], /found no tests for this change/);
+  const undeclared = await verifyWith(t, { argv });
+  assert.equal(undeclared.verification.state, 'failed', 'without the declaration, any non-zero exit is a failure');
+});

@@ -133,6 +133,12 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
   } finally { liveKey?.fill(0);fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
+// The plain words after a finished update. The time is that of the new version opening the copy, without the time to make the copy.
+export function rehearsalLines(rehearsal) {
+  return Number.isFinite(rehearsal?.migration_ms)
+    ? [`Before the switch, the new version opened a copy of your data without a fault. That took ${(rehearsal.migration_ms / 1000).toFixed(1)} seconds.`] : [];
+}
+
 // A crash during a rehearsal leaves its copy of the database and storage key behind. The caller holds the update lock,
 // so no rehearsal is running: every rehearsal-* folder under update-backup/ is stale. The saved copy (snapshot) is left alone.
 export function removeStaleRehearsals(home) {

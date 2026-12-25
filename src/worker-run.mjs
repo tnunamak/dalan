@@ -121,7 +121,8 @@ function projectPath(home, from) {
   if (!start || inside(you, start)) return () => false;
   let project = start;
   for (let folder = start; !inside(you, folder); folder = path.dirname(folder)) if (fs.existsSync(path.join(folder, '.git'))) { project = folder; break; }
-  return file => inside(real(file), project);
+  // As written too: a linked node_modules leads to a place outside the project, and its programs are still the project's.
+  return file => inside(real(file), project) || inside(path.resolve(file), project);
 }
 
 // Read once: the folder can be deleted while the runner works on, and then nothing can say any more which one it was.

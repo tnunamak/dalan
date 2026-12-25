@@ -160,6 +160,20 @@ test('a record with a word such as "token" or "pass" in a field stays readable',
   }
 });
 
+test('a cancel reason that ends in a credential word does not hide the job it belongs to', () => {
+  for (const reason of ['cancelled from another session', 'wrong token', 'replaced by a newer job; new session']) {
+    const record = { request_id: 'job_example_1', status: 'cancelled', cancelled_reason: reason, cancelled_at: '2026-12-25T08:04:11.287Z',
+      payload_hash: `sha256:${'0b81f10d'.repeat(8)}`, failure_type: 'owner_cancelled', failure_type_source: 'bridge' };
+    assert.deepEqual(redactOutput(record), record, reason);
+    const listed = { group: 'cancelled_unread', request_id: 'job_example_1', status: 'cancelled', reason, updated_at: '2026-12-25T08:04:11.287Z' };
+    assert.deepEqual(redactOutput(listed), listed, reason);
+  }
+  // A secret in the reason, or in the field after it, is still hidden, and so is one after any other sentence.
+  assert.ok(!JSON.stringify(redactOutput({ cancelled_reason: `the password: ${secret}`, status: 'cancelled' })).includes(secret));
+  assert.ok(!JSON.stringify(redactOutput({ cancelled_reason: 'wrong session', token: secret })).includes(secret));
+  for (const field of ['note', 'reason']) assert.ok(!JSON.stringify(redactOutput({ [field]: 'the wrong session', x: secret })).includes(secret));
+});
+
 test('a very long text costs no more than its length', () => {
   const started = performance.now();
   for (const text of [`token: decode(${'a'.repeat(200000)})`, `const token = (${"a".repeat(200000)}`, "a:".repeat(100000), "a=".repeat(100000), "a:<".repeat(70000), "a:\n".repeat(70000)]) maskText(text);
