@@ -712,7 +712,8 @@ try {
   const forecastAnswer = textOf(forecast);
   assert.equal(forecastAnswer.verdict,'admissible');
   assert.ok(forecastAnswer.admission);
-  assert.ok(Object.keys(forecastAnswer).every(key=>['verdict','reasons','admission','track_record','execution','check_preparation'].includes(key)));
+  assert.ok(Object.keys(forecastAnswer).every(key=>['verdict','reasons','admission','track_record','execution','check_preparation','pickup_warning'].includes(key)));
+  assert.equal(forecastAnswer.pickup_warning?.code,'worker_not_listening','the forecast says that this worker has not started a job yet, as the send does');
   assert.equal(forecastAnswer.execution,'none','the forecast answers with the selected execution mode');
   assert.equal((await call('dalan_result', { request_id: requestId })).isError, true, 'forecast did not queue the request');
   const invalid = { ...assignment, brief: '' };

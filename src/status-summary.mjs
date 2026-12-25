@@ -113,6 +113,13 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   if(point?.enforced===false&&['checking','held'].includes(point.state))
     lines.push(terminalSafeLine(`Backup check: not yet verified (report only; new work is not held): ${point.reason??'No backup has been verified yet.'}`));
   else if(point?.code==='recovery_point_unverified') lines.push(terminalSafeLine(point.message));
+  else if(point?.state==='verified') {
+    const verified=Date.parse(point.verified_at);
+    if(Number.isFinite(verified)){
+      const days=Math.floor((now-verified)/86400000);
+      lines.push(terminalSafeLine(`Backup check: verified at ${new Date(verified).toISOString()}${now-verified>7*86400000?` (checked ${days} days ago)`:''}`));
+    } else lines.push('Backup check: verified (check time unknown)');
+  }
   if(status?.w1 && !status.w1.enforced) lines.push(terminalSafeLine(status.w1.notice ?? 'W1 order and caps are not enforced'));
   if(status?.worker_destinations_state==='unavailable') lines.push('Worker destination declarations: unavailable');
   for (const [name, fields] of Object.entries(status?.worker_destinations ?? {}).sort(([a], [b]) => a.localeCompare(b))) {

@@ -6,7 +6,8 @@ import { pathToFileURL } from 'node:url';
 // Keep the inode: deleting a lock file would let a new caller lock a different file.
 // SQLite's exclusive lock is released by the kernel even if the updater is killed.
 export function acquireUpdateLock(home) {
-  return acquirePrivateLock(path.join(home, 'update-lock.sqlite'), 'another service update is already running');
+  // The running service asks now and then who holds this lock, and that look must not make an update fail.
+  return acquirePrivateLock(path.join(home, 'update-lock.sqlite'), 'another service update is already running', { waitMs: 250 });
 }
 
 // The exception is a lock whose holder may delete it (`removable`): every caller then checks, once it has the lock, that the

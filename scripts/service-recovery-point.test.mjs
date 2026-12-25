@@ -15,6 +15,7 @@ import {formatStatusSummary} from '../src/status-summary.mjs';
 import {AsStore} from '../src/as-store.mjs';
 import {homeIdOf,latestBackupWitness} from '../src/restore-witness.mjs';
 import {DatabaseSync} from 'node:sqlite';
+import {acquireUpdateLock,privateLockHeld} from '../src/service-update-lock.mjs';
 
 test('isolated check allows twenty minutes without changing the child kill fence', async ()=>{
   const result=await runIsolatedRecoveryCheck({dbFile:'fixture'},(_node,_args,options,done)=>{
@@ -121,6 +122,74 @@ test('real backup unrelated preview failure retains six-hour cooldown',t=>{
   at+=5*60*60_000;
   assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs===60*60_000);
   assert.equal(runs,1);
+});
+
+for(const [what,make] of Object.entries({
+  'another backup before the look':(h,other)=>({preview(db,file,options){other();return restoreDatabase(db,file,options);}}),
+  'another backup during the look':(h,other)=>({preview(db,file,options){const plan=restoreDatabase(db,file,options);other();return plan;}}),
+  'another backup during the last look':(h,other)=>{let looks=0;return {preview(db,file,options){const plan=restoreDatabase(db,file,options);if(++looks===2)other();return plan;}};},
+}))test('the check looks again after fifteen minutes when '+what+' moved the record, and only when it may',t=>{
+  for(const retryChanged of [true,false]) {
+    const h=setup(t);
+    let at=Date.now(),made=false;
+    const other=()=>{if(made)return;made=true;
+      backupDatabase(h.dbFile,{out:h.dbFile+'.backup-20990101T000000Z.bak',configRoot:h.configRoot,witnessRoot:h.witnessRoot});};
+    const check=seams=>verifyServiceRecoveryPoint({...h,reportOnly:true,retryChanged},{now:()=>at,...seams});
+    assert.throws(()=>check(make(h,other)),e=>retryChanged?e.reportRetryKind==='backup_changed'&&e.reportRetryMs===15*60_000:e.reportRetryMs===undefined);
+    at+=15*60_000;
+    if(retryChanged)assert.ok(check().file,'the next look verifies');
+    else assert.throws(()=>check(),e=>e.reportRetryKind==='cooldown'&&e.reportRetryMs===5.75*60*60_000);
+  }
+});
+
+test('a backup that keeps moving gets three quick looks, then one every six hours',async t=>{
+  const h=setup(t),timers=[],allowed=[];
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,
+    check:options=>{allowed.push(options.retryChanged);return runIsolatedRecoveryCheck(options,(_node,_args,_opts,done)=>{
+      if(options.retryChanged)done(Object.assign(new Error('fixture'),{code:1}),'',JSON.stringify({kind:'backup_changed',retryAfterMs:15*60_000}));
+      else done(Object.assign(new Error('fixture'),{code:1}),'','fixture refusal');
+    });},schedule:(fn,ms)=>timers.push({fn,ms})});
+  await gate.attempt();
+  assert.match(gate.status().reason,/another backup was made/);
+  for(let n=0;n<4;n++){timers[n].fn();await gate.attempt();}
+  assert.deepEqual(allowed,[true,true,true,false,false]);
+  assert.deepEqual(timers.map(x=>x.ms/60_000),[15,15,15,360,360]);
+});
+
+test('no backup check begins while an update runs, and one that has begun may end',async t=>{
+  const h=setup(t),timers=[];
+  let updating=true,ran=0;
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,mayStart:()=>!updating,
+    check:async()=>{ran++;updating=true;throw Object.assign(new Error('fixture'),{reportRetryMs:15*60_000,reportRetryKind:'backup_changed'});},
+    schedule:(fn,ms)=>timers.push({fn,ms})});
+  assert.equal(gate.attempt(),null);
+  assert.equal(gate.blocked(),false,'waiting never holds new jobs');
+  assert.deepEqual([ran,timers.at(-1).ms],[0,30_000]);
+  updating=false;
+  timers.at(-1).fn();
+  await gate.attempt();
+  assert.deepEqual([ran,timers.at(-1).ms],[1,15*60_000],'the check that had begun reports its own end');
+  const quick=timers.at(-1);
+  quick.fn();
+  assert.deepEqual([ran,timers.at(-1).ms],[1,30_000],'the quick look waits for the update as well');
+  updating=false;
+  timers.at(-1).fn();
+  await gate.attempt();
+  assert.equal(ran,2);
+});
+
+test('the service sees that an update holds its lock, and asking does not make an update fail',t=>{
+  const h=setup(t),home=path.dirname(h.dbFile),file=path.join(home,'update-lock.sqlite');
+  const release=acquireUpdateLock(home);
+  assert.equal(privateLockHeld(file),true);
+  release();
+  assert.equal(privateLockHeld(file),false);
+  const reader=new DatabaseSync(file,{readOnly:true});
+  t.after(()=>{if(reader.isOpen)reader.close();});
+  reader.exec('BEGIN');reader.prepare('SELECT count(*) FROM sqlite_schema').get();
+  assert.throws(()=>acquireUpdateLock(home),/already running/,'a reader that stays is still a reason to stop');
+  reader.close();
+  acquireUpdateLock(home)();
 });
 
 test('isolated child settings refusal schedules only the remaining short delay',async t=>{

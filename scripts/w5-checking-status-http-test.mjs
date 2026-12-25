@@ -28,6 +28,11 @@ function finishedCheckedJob(store) {
   if (call()?.reason === 'sealed_patch_is_completed') call();
 }
 const setCheck = (file, state) => { const s = new Store(file); try {
+  // The fixture changed no file, so its finish opened no check; give it one the first time.
+  const at = s.stamp();
+  s.db.prepare(`INSERT INTO delegated_result_obligations(report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at)
+    SELECT report_id,request_id,'verification','open',report_id||':verification',NULL,?,? FROM delegated_results r WHERE request_id=?
+      AND NOT EXISTS(SELECT 1 FROM delegated_result_obligations o WHERE o.report_id=r.report_id AND o.kind='verification')`).run(at, at, id);
   s.db.prepare("UPDATE delegated_result_obligations SET state=? WHERE request_id=? AND kind='verification'").run(state, id);
 } finally { s.db.close(); } };
 

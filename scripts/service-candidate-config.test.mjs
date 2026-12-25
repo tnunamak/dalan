@@ -9,8 +9,23 @@ import { DEFAULT_CALLBACKS, initAsFiles } from '../src/as-files.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { probeCandidate } from '../src/service-update-runtime.mjs';
 
+function candidateHome(prefix, home=os.homedir()) {
+  const root=path.join(home,'.tmp');
+  fs.mkdirSync(root,{recursive:true,mode:0o700});
+  return fs.mkdtempSync(path.join(root,prefix));
+}
+
+test('candidate fixture creates its temporary parent in a clean home', t => {
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'candidate-clean-home-'));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  assert.equal(fs.existsSync(path.join(home,'.tmp')),false);
+  const first=candidateHome('candidate-',home), second=candidateHome('candidate-',home);
+  assert.equal(path.dirname(first),path.join(home,'.tmp'));
+  assert.notEqual(first,second);
+});
+
 test('the candidate configuration uses the public origin and fresh defaults', async t => {
-  const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'candidate-config-'));
+  const home = candidateHome('candidate-config-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = path.join(home, '.config', 'dot-bridge');
   fs.mkdirSync(config, { recursive: true, mode: 0o700 });
@@ -30,7 +45,7 @@ test('the candidate configuration uses the public origin and fresh defaults', as
 // An owner who set a non-default claim lease must still be able to update: the candidate runs with the same limits.json,
 // so its claim tools advertise the same bounds as the live service and the catalogs compare equal.
 test('the candidate self-check runs with the owner limits, so a non-default claim lease keeps the live catalog', async t => {
-  const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'candidate-limits-'));
+  const home = candidateHome('candidate-limits-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = path.join(home, '.config', 'dot-bridge');
   fs.mkdirSync(config, { recursive: true, mode: 0o700 });
@@ -55,7 +70,7 @@ test('the candidate self-check runs with the owner limits, so a non-default clai
 
 // A local-only service answers at http://127.0.0.1:PORT. Its update must pass the same self-check as a service with a public address.
 test('the candidate self-check passes for a local-only service', async t => {
-  const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'candidate-local-'));
+  const home = candidateHome('candidate-local-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = path.join(home, '.config', 'dot-bridge');
   fs.mkdirSync(config, { recursive: true, mode: 0o700 });

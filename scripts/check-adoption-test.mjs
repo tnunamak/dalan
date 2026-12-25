@@ -117,6 +117,24 @@ try {
     await assert.rejects(() => Workspace.prototype.prepareDependencies.call({}, dir, pin),
       { code: 'dependencies_changed_by_job', message: /package[.]json differs/ });
   });
+  for (const damage of ['deleted','invalid']) {
+    await dependencyCase(`${damage} pnpm lock is attributed before parsing`, async () => {
+      const {dir,pin}=dependencyFixture({
+        'package.json': JSON.stringify(manifest),
+        'pnpm-lock.yaml': "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
+      });
+      const lock=path.join(dir,'pnpm-lock.yaml');
+      if(damage==='deleted') fs.unlinkSync(lock); else fs.writeFileSync(lock,'not a lock');
+      await assert.rejects(() => Workspace.prototype.prepareDependencies.call({},dir,pin),
+        {code:'dependencies_changed_by_job',message:/pnpm-lock[.]yaml differs/});
+    });
+  }
+  await dependencyCase('a new go.work is attributed before workspace preparation is refused', async () => {
+    const {dir,pin}=dependencyFixture({'go.mod':'module example.test/fixture\n\ngo 1.23\n'});
+    fs.writeFileSync(path.join(dir,'go.work'),'go 1.23\n\nuse .\n');
+    await assert.rejects(() => Workspace.prototype.prepareDependencies.call({},dir,pin),
+      {code:'dependencies_changed_by_job',message:/go[.]work differs/});
+  });
   for (const [suffix, eol, current] of [['CRLF checkout', 'crlf', checkoutText], ['identical bytes', 'lf', cleanText]]) {
     await dependencyCase(`new filter is attributed with ${suffix}`, () => {
       const attrs = `package.json text eol=${eol}`;
