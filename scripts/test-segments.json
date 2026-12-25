@@ -993,6 +993,7 @@
   "node scripts/worker-tool-list-test.mjs",
   "node scripts/publication-proof-test.mjs",
   "node scripts/automatic-draft-test.mjs",
+  "node scripts/held-patch-e2e.mjs",
   "node --test src/public-text.test.mjs",
   "node scripts/mcp-after-update-test.mjs",
   "node scripts/host-sandbox-probe-test.mjs",

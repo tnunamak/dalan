@@ -32,7 +32,7 @@ import { dalanCommand, ownCommands } from './connect-cli.mjs';
 import { adviceFor, definiteAcceptanceCheckError, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES, AnswerJournalError, answerContinuingModel } from './answer-journal.mjs';
 import { REQUESTER_CANCEL_REASON_MAX_BYTES, validateRequesterCancelReason } from './protocol-owner-mutations.mjs';
-import { adminRequest } from './admin-http-client.mjs'; import { checkedHeld, heldText, HELD_NEXT } from './patch-parts.mjs'; import { SEND_WAIT_MS, sendAfterClockStop } from './w4-clock.mjs';
+import { adminRequest } from './admin-http-client.mjs'; import { heldAction } from './get-summary.mjs'; import { checkedHeld, heldNext, heldText, restText } from './patch-parts.mjs'; import { SEND_WAIT_MS, sendAfterClockStop } from './w4-clock.mjs';
 import { REFUSED_BEFORE_WRITE, publicationReasonHelp, shellWord } from './patch-apply.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
@@ -128,10 +128,9 @@ const artifactReadFailure = (failure, fallback) => failure?.code===ARTIFACT_INTE
 function heldPatchReply(ids,held,rest) {
   const sha256=rest&&createHash('sha256').update(rest).digest('hex');
   if(rest&&sha256!==held.rest_sha256) return asResult({isError:true,value:ARTIFACT_CHANGED});
-  const {rest_sha256:_,...facts}=held, value={...ids,code:'artifact_held_files',partial:rest!==null,error:heldText(held),...facts,next_step:HELD_NEXT};
-  if(!rest) return asResult({isError:true,value});
-  const {error,code,...said}=value, note=`${error} The patch here has the other ${held.files-held.held} only. ${HELD_NEXT}`;
-  return {structuredContent:{...said,note,sha256,size:rest.length,content_is:REPORT_NOTICE},content:[{type:'text',text:note},{type:'resource',resource:{
+  const note=`${heldText(held)} ${restText(held)}`, {rest_sha256:_,...facts}=held, next_step=heldNext(held,ids.request_id);
+  if(!rest) return asResult({isError:true,value:{error:note,code:'artifact_held_files',...ids,...facts,next_step}});
+  return {structuredContent:{note,...ids,...facts,next_step,checks_cover_this_patch:false,sha256,size:rest.length,content_is:REPORT_NOTICE},content:[{type:'text',text:`${note} ${next_step}`},{type:'resource',resource:{
     uri:'dalan://work/'+encodeURIComponent(ids.request_id)+'/artifact/'+encodeURIComponent(ids.artifact_id)+'?part=rest',mimeType:'application/octet-stream',
     blob:rest.toString('base64')}},FILE_NOTICE]};
 }
@@ -798,7 +797,8 @@ export function applyNext(job) {
     :delegated?.verification?.state==='failed'||(Array.isArray(job.checks)&&job.checks.some(failedCheck))?'A check of this change failed':null;
   return `${problem?`${problem}: tell your user that first. `:''}apply_command writes this change into a checkout and records it as applied for your user. Show your user what changed and ask first; if they have already asked you to apply it, that counts. With --dry-run it lists the files and writes nothing. If you have no shell, give the command to your user.`;
 }
-const applyFields = (id, job) => ({apply_command:applyCommand(id), apply_next:applyNext(job)});
+// A patch with a held file is not applied as it is.
+const applyFields = (id, job) => checkedHeld(job.patch_held) ? {patch_next:heldAction({...job,report:job.report??{workspace_evidence:{patch_artifact:{artifact_id:job.patch_held.from_artifact_id}}}},{id,cli:dalanCommand(process.env,CLI)})} : ({apply_command:applyCommand(id), apply_next:applyNext(job)});
 const unusableWait = id => `Dalan's reply was not usable. Call dalan_result with request_id ${id}. Do not send the job again.`;
 
 const handlers = {
@@ -847,7 +847,7 @@ const handlers = {
     // Agents stop at this reply and do not read dalan_result, so the command that applies the change is here too.
     const patch=finished&&value.delegated_result?.receipts?.candidate?.artifact_id;
     const first={...(patch?applyFields(args.request_id,value):{}),...(finished&&value.decision_open===true?{decide_next:decideNext(args.request_id)}:{})};
-    return asResult({value:Object.keys(first).length?{status:value.status,request_id:value.request_id,...first,...value}:value,
+    return asResult({value:Object.keys(first).length?{...(value.patch_incomplete?{patch_incomplete:value.patch_incomplete}:{}),status:value.status,request_id:value.request_id,...first,...value}:value,
       reportNotice:true,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
   },
   async dalan_result(args) {
@@ -888,7 +888,7 @@ const handlers = {
       const run=await runCli(['artifact',id,'--output',file]);
       const failure=run.code===0?null:run.termination==='deadline'?{kind:'transport'}:lastJsonLine(run.stderr??'');
       const held=checkedHeld(failure?.held_patch);
-      if(held) return heldPatchReply({request_id:work,artifact_id:id},held,held.rest_sha256?fs.readFileSync(file+'.without-held.patch'):null);
+      if(held) return heldPatchReply({request_id:work,artifact_id:id},held,held.rest_sha256?fs.readFileSync(file+'.INCOMPLETE.patch'):null);
       if(run.code!==0) return refused(artifactReadFailure(failure,folded));
       const bytes=fs.readFileSync(file);
       if(bytes.length!==size||createHash('sha256').update(bytes).digest('hex')!==sha256) return refused(ARTIFACT_CHANGED);

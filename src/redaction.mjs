@@ -1066,13 +1066,17 @@ export function artifactSecretPlace(bytes) {
   return spot?` in ${spot.file}, line ${spot.line}${spot.removed?' (removed)':''}`:'';
 }
 // A file name of a patch that may be repeated: short, on one line, and with nothing in it that looks like a secret.
-const safePatchName=name=>name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)&&artifactTextRule(Buffer.from(name))===null&&maskCredentialFields(name,{code:false})===name?name:null;
+export const safePatchName=name=>typeof name==='string'&&name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)&&artifactTextRule(Buffer.from(name))===null&&maskCredentialFields(name,{code:false})===name?name:null;
 const nameOfHeader=line=>line.slice(4).replace(/\t?\r?$/,'').replace(/^("?)[ab]\//,'$1');
-export function patchFileName(text) {
-  const head=text.slice(0,text.search(/^(?:@@ |GIT binary patch)/m)>>>0);
-  const names=[...head.matchAll(/^(?:---|\+\+\+) .*$/gm)].map(match=>nameOfHeader(match[0])).filter(name=>name!=='/dev/null');
-  const name=names.at(-1)??/^diff --git a\/(.+) b\/\1\r?$/m.exec(head)?.[1];
-  return name===undefined?null:safePatchName(name);
+// The paths a file of a patch touches, the old one first, and what becomes of it. Both forms of a name (plain and quoted) stay as
+// git wrote them, so that they can be compared.
+export function patchHeader(text) {
+  const end=text.search(/^(?:@@ |GIT binary patch|Binary files )/m), head=end<0?text:text.slice(0,end);
+  const line=name=>new RegExp(`^${name} (.+?)\\r?$`,'m').exec(head)?.[1];
+  const change=/^deleted file mode /m.test(head)?'deleted':/^new file mode /m.test(head)?'new':line('rename from')!==undefined?'renamed':line('copy from')!==undefined?'copied':null;
+  const same=/^diff --git a\/(.+) b\/\1\r?$/m.exec(head)?.[1]??/^diff --git (")a\/(.+") "b\/\2\r?$/m.exec(head)?.slice(1).join('');
+  const names=[line('rename from')??line('copy from'),...[...head.matchAll(/^(?:---|\+\+\+) .*$/gm)].map(match=>nameOfHeader(match[0])),line('rename to')??line('copy to'),same];
+  return {paths:[...new Set(names.filter(name=>name!==undefined&&name!=='/dev/null'))],change};
 }
 // The same place as fields: {file, line, removed}, or null.
 export function artifactSecretSpot(bytes) {
