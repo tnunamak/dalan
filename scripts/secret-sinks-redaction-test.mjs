@@ -143,20 +143,19 @@ test('the registered path secret in a URL and cookie attributes are masked',() =
   assert(!redactLogEntry('cookie: sid=ok; other='+OPAQUE).includes(OPAQUE),'cookie attribute value leaks');
 });
 
-test('pending-delivery alert log is sanitised like emit',async() => {
+test('the log line about a message of unknown arrival names neither its job nor its reason',async() => {
   const logs=[];
   const store={
-    pendingDeliveryAlerts:()=>[{request_id:HEX,notification_id:'n1',reason:'whsec_fixture9',logged_at:null}],
-    deliveryAlertLogged(){},deliveryAlertPublished(){},
+    unloggedUncertainDeliveries:()=>[{request_id:HEX,notification_id:'n1',reason:'whsec_fixture9'}],
+    uncertainDeliveryLogged(){},
     settlement:{unalertedFaults:()=>[],pendingIncidentNotices:()=>[]},
     pruneWorkerCalls(){},inferBreak(){},hasQueuedFor:()=>false,breakAlertsDue:()=>[],sweepDispatchDeadlines(){},
-    status:()=>{throw new Error('stop after pending alerts');},
+    unalertedStopUnprovedHolds:()=>[],deleteStaleStrandedRetryRows(){},strandedLegacyJobs:()=>[],pendingWorkerPushHeldAlerts:()=>[],
+    status:()=>{throw new Error('stop after the uncertain deliveries');},
   };
   await checkAlerts(store,e=>logs.push(e)).catch(()=>{});
-  const out=JSON.stringify(logs);
-  assert(logs.length,'pending alert logged');
-  assert(!out.includes(HEX),'request id hex leaks via direct log');
-  assert(!out.includes('whsec_fixture9'),'whsec leaks via direct log');
+  assert.deepEqual(logs.filter(line=>line.kind==='alert'),[{kind:'alert',alert_class:'uncertain_delivery'}]);
+  assert.ok(!JSON.stringify(logs).includes(HEX)&&!JSON.stringify(logs).includes('whsec_fixture9'));
 });
 
 test('a credential crossing the truncation cutoff leaks no prefix',() => {

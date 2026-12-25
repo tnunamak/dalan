@@ -95,7 +95,9 @@ export function beginDotLivenessAlert(db,{id,request_id}) {
     WHERE id=? AND request_id=? AND closed_ms IS NULL AND alert_state='reserved'`).run(id,request_id).changes===1;
 }
 
-export function settleDotLiveness(db,id,ok) {
+/** `refused` means that the send certainly did not start, so the reservation stands again. */
+export function settleDotLiveness(db,id,ok,refused=false) {
+  if(refused)db.prepare("UPDATE worker_liveness SET alert_state='reserved' WHERE id=? AND closed_ms IS NULL AND alert_state='unconfirmed'").run(id);
   if(ok)db.prepare("UPDATE worker_liveness SET alert_state='accepted' WHERE id=? AND alert_state='unconfirmed'").run(id);
 }
 

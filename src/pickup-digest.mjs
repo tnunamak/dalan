@@ -156,7 +156,7 @@ class Digests {
     }
     // A valid past miss remains open; never send its page while that worker's places are all held.
     if(this.store.allDeadlineLanesStarted(attempt.worker)) return 'held';
-    return this.settle(attempt,await this.send('Dalan attention',attempt.text,`alert:pickup-digest:${attempt.id}`));
+    return this.settle(attempt,await this.send('Dalan attention',attempt.text,`alert:pickup-digest:${attempt.id}`,{routine:true}));
   }
   async run() {
     const now=this.now();
