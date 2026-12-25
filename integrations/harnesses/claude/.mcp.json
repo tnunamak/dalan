@@ -5,7 +5,10 @@
       "command": "dalan",
       "args": [
         "mcp"
-      ]
+      ],
+      "env": {
+        "DALAN_TOOLS": "full"
+      }
     }
   }
 }

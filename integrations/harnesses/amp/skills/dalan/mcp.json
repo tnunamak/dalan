@@ -4,6 +4,9 @@
     "args": [
       "mcp"
     ],
+    "env": {
+      "DALAN_TOOLS": "full"
+    },
     "includeTools": [
       "dalan_work_offer",
       "dalan_work_recover",

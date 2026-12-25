@@ -13,16 +13,17 @@ export function codexFiles({toolTimeoutSec=335,sharedDir=join(here,'..','shared'
   const json=x=>JSON.stringify(x,null,2)+'\n';
   const budget=Math.min(toolTimeoutSec<=335?300:requesterWaitMaxSec,toolTimeoutSec-requesterWaitHostMarginSec);
   // Codex passes a tool server only a few variables: this one tells it that it runs inside a `dalan worker run` job.
-  const server={command:'dalan',args:['mcp'],env_vars:['DALAN_WORKER_RUN'],tool_timeout_sec:toolTimeoutSec,enabled_tools:c.tools};
-  const settings=`# Set DALAN_TOOLS to full in the env of this entry, because this agent calls tools that the short list hides.
+  const server={command:'dalan',args:['mcp'],env:{DALAN_TOOLS:'full'},env_vars:['DALAN_WORKER_RUN'],tool_timeout_sec:toolTimeoutSec,enabled_tools:c.tools};
+  const settings=`# This agent calls tools that the short list hides, so keep DALAN_TOOLS at full.
 [mcp_servers.dalan]
 command = "dalan"
 args = ["mcp"]
+env = { DALAN_TOOLS = "full" }
 env_vars = ["DALAN_WORKER_RUN"]
 tool_timeout_sec = ${toolTimeoutSec}
 enabled_tools = ${JSON.stringify(c.tools)}
 `;
-  const description="Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine without paid quota; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.";
+  const description="Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine, with that agent's own account and limits; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.";
   return {
     '.codex-plugin/plugin.json':json({name:'dalan',version:'1.0.0',description,skills:'./skills/',mcpServers:'./.mcp.json'}),
     '.mcp.json':json({mcpServers:{dalan:server}}),

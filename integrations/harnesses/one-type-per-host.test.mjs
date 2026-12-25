@@ -174,12 +174,17 @@ test('(d) one harness, one identity: only the dalan MCP server and no host crede
       const body=file in codexGenerated?codexGenerated[file]:file in generated?generated[file]:text(file);
       const json=JSON.parse(body);
       assert.deepEqual(Object.keys(servers(json)),['dalan'],file+' must name only the dalan server');
+      // The one setting: these agents call tools that the short list hides.
+      const setting=file.startsWith('opencode/')?'environment':'env', {[setting]:env,...entry}=servers(json).dalan;
+      assert.deepEqual(env,{DALAN_TOOLS:'full'},file);
+      servers(json).dalan=entry;
       keyed(json,(key,path)=>assert.doesNotMatch(key,credentialKey,file+path+' is a host credential or worker identity'));
     }
   }
   const goose=generated['goose/dalan.yaml'];
   assert.deepEqual([...goose.matchAll(/^ {4}name: (.*)$/gm)].map(match=>match[1]),['dalan']);
-  assert.doesNotMatch(goose,/^ {4}(env|envs|env_keys|uri):/m);
+  assert.match(goose,/^ {4}envs:\n {6}DALAN_TOOLS: full\n {4}\S/m);
+  assert.doesNotMatch(goose,/^ {4}(env|env_keys|uri):/m);
   // Codex's TOML manifest names the same single server.
   assert.deepEqual([...codexGenerated['codex/config/dalan.mcp.toml'].matchAll(/^\[mcp_servers\.([^\]]+)\]$/gm)].map(match=>match[1]),['dalan']);
   // Any credential-looking line in a host file is the one named Gemini placeholder.

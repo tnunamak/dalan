@@ -46,7 +46,7 @@ function rpc(id,method,params={}){return {jsonrpc:'2.0',id,method,params};}
 async function stdio(messages,{requesterWork,maxFrameBytes}={}){
   const out=[];
   await main({input:Readable.from(messages.map(x=>Buffer.from(typeof x==='string'?x:JSON.stringify(x)+'\n'))),
-    output:{write(text){out.push(JSON.parse(text));}},requesterWork,maxFrameBytes});
+    output:{write(text){out.push(JSON.parse(text));}},requesterWork,maxFrameBytes,env:{DALAN_TOOLS:'full'}});
   return out;
 }
 
@@ -70,7 +70,7 @@ for(const mode of ['legacy','auto'])test('official strict stdio client '+mode,as
   const client=new Client({name:'strict-fixture',version:'1.0.0'},{versionNegotiation:{mode}});
   const cwd=new URL('..',import.meta.url).pathname;
   const transport=new StdioClientTransport({command:process.execPath,args:['bin/dalan.mjs','mcp'],cwd,
-    env:{DALAN_NO_FOLLOW:'1'}});
+    env:{DALAN_NO_FOLLOW:'1',DALAN_TOOLS:'full'}});
   try {
     await client.connect(transport,{timeout:4000});
     const {tools}=await client.listTools();

@@ -139,6 +139,12 @@ function withoutToolsChoice(entry) {
   return plain;
 }
 
+// The entry for a client whose agent file calls tools that the short list hides.
+function withFullTools(entry) {
+  const key = entry.environment ? 'environment' : 'env';
+  return { ...entry, [key]: { ...entry[key], [TOOLS_ENV]: 'full' } };
+}
+
 // Merge only the `dalan` key under the client's server key. A conflicting entry carries no file contents.
 export function mergeClientConfig(text, profile, entry, file = 'the settings file', { replaceExisting = false } = {}) {
   const matches = current => util.isDeepStrictEqual(current, entry)
@@ -258,9 +264,9 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
   const agent = profile.agentFile?.({ env });
   const needsFull = Boolean(agent) && fs.existsSync(agent);
   if (needsFull) {
-    entry = withoutToolsChoice(entry);
+    entry = withFullTools(entry);
     // Printing, standard output is the fragment and nothing else.
-    (options.write ? say : warn)(`${agent} uses tools that the short list hides, so this entry needs the full list: ${TOOLS_ENV} left out or set to full.`);
+    (options.write ? say : warn)(`${agent} uses tools that the short list hides, so this entry asks for the full list: ${TOOLS_ENV} set to full.`);
   }
   if (detected && options.write) say(`This entry uses your ${detected.kind} bridge home ${detected.home}. Pass --home ABSOLUTE_BRIDGE_HOME to use another.`);
   if (!options.write) {
@@ -277,10 +283,10 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
   if (merged.action === 'conflict') {
     throw new Error(`The existing dalan entry in ${file} differs. Nothing was written. To preview the proposed entry, rerun with the same client, home and command but without --write or --path. To replace it, add --replace-existing to your original command${needsFull ? '' : '; the new entry also asks for the short tool list'}.`);
   }
-  // An entry that is kept as it is may still ask for the short list, which would hide the agent file's tools.
+  // An entry that is kept as it is may not ask for the full list, and then the agent file's tools are hidden.
   const kept = profile.config.key.reduce((at, key) => at?.[key], JSON.parse(merged.text))?.dalan;
-  const hidden = needsFull && (kept?.env ?? kept?.environment)?.[TOOLS_ENV] === 'short'
-    ? `The dalan entry in ${file} sets ${TOOLS_ENV} to short, and ${agent} uses tools that the short list hides. Remove ${TOOLS_ENV} from the entry, or run this command again with --replace-existing.`
+  const hidden = needsFull && (kept?.env ?? kept?.environment)?.[TOOLS_ENV] !== 'full'
+    ? `The dalan entry in ${file} does not set ${TOOLS_ENV} to full, and ${agent} uses tools that the short list hides. Set it in the entry, or run this command again with --replace-existing.`
     : null;
   if (merged.action === 'unchanged') {
     say(hidden ? `Nothing was written. ${hidden}` : `Already up to date: ${file}. Nothing was written.`);
