@@ -190,18 +190,27 @@ async function dispatchDeadlineAlerts(store,status,send) {
   }
 }
 // A job the steward ended for good and only the owner can take further (steward-health.mjs#cleanRefused). The pass lists it once, so it
-// pages at once (no 30-minute episode), one page per job for good: the alert_episodes row for steward_refused:<job> remembers that it was sent.
+// pages at once (no 30-minute episode), for good: the alert_episodes row for steward_refused:<job> remembers that it was sent. The first
+// jobs get a page each; when one pass ends many, one more page names the others.
+const STEWARD_REFUSED_PAGES=4, STEWARD_REFUSED_NAMED=20;
 async function stewardRefusedAlerts(store,steward,send) {
-  for(const {object:job,reason} of steward.refused??[]) {
-    const condition=`steward_refused:${job}`;
-    if(store.db.prepare('SELECT attention_sent_at FROM alert_episodes WHERE condition=?').get(condition)?.attention_sent_at)continue;
+  const told=job=>store.db.prepare('SELECT attention_sent_at FROM alert_episodes WHERE condition=?').get(`steward_refused:${job}`)?.attention_sent_at;
+  const remember=job=>store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,0,NULL,?,?) ON CONFLICT(condition) DO UPDATE SET attention_sent_at=excluded.attention_sent_at').run(`steward_refused:${job}`,store.stamp(),store.stamp());
+  const refused=steward.refused??[], single=refused.length>STEWARD_REFUSED_PAGES+1?STEWARD_REFUSED_PAGES:refused.length;
+  for(const {object:job,reason} of refused.slice(0,single)) {
+    if(told(job))continue;
     const why=reason==='check_failed'?'its owner host checks failed':'no passed owner host check is recorded for it';
     const text=reason==='github_files_changed'
       ?`its patch changes files under .github, which decide what runs on GitHub. Run dalan get ${job} and review it; then publish it yourself with dalan materialize ${job} --dir DIR, or apply it with dalan apply ${job} --dir DIR.`
       :`${why}. Run dalan get ${job}; ${process.platform==='darwin'?'owner host checks need Linux, so':'turn on owner checks with dalan checks enable OWNER/REPO and submit the work again, or'} apply it yourself with dalan apply ${job} --dir DIR.`;
     const published=await send('Dalan attention',`steward_publication_refused: the steward will not publish job ${job}: ${text}`,`alert:steward-refused:${job}`);
-    if(published)store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,0,NULL,?,?) ON CONFLICT(condition) DO UPDATE SET attention_sent_at=excluded.attention_sent_at').run(condition,store.stamp(),store.stamp());
+    if(published)remember(job);
   }
+  const rest=refused.slice(single).map(item=>item.object).filter(job=>!told(job));
+  if(!rest.length)return;
+  const named=rest.slice(0,STEWARD_REFUSED_NAMED).join(', ')+(rest.length>STEWARD_REFUSED_NAMED?` and ${rest.length-STEWARD_REFUSED_NAMED} more`:'');
+  if(await send('Dalan attention',`steward_publication_refused: the steward will not publish ${rest.length} more jobs, whose patches stay with Dalan: ${named}. Run dalan get ID for each one; dalan apply ID --dir DIR applies its patch.`,`alert:steward-refused:${rest[0]}`))
+    store.inTransaction(()=>rest.forEach(remember));
 }
 // One spaced digest page per (worker, stage), naming every waiting job; src/pickup-digest.mjs owns spacing, keys and marking.
 function pickupNoticeAlerts(store,sendResult,log) { return runPickupDigests(store,sendResult,log); }

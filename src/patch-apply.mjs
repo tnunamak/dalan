@@ -367,7 +367,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     // This does not make the branch harmless: it lies in the same repository, so the workflows that are already there run the changed code
     // before anyone reads it, with whatever secrets they get (docs/features/steward.md, "What runs on GitHub").
     const byOwnerSetting=frozen?.publication_by===OWNER_SETTING;
-    if(couldWrite && automatic && result.files.some(file=>/^\.github\//i.test(file))) return refused(result,decision,'github_files_changed');
+    if(couldWrite && automatic && changesGithubFiles(result.files)) return refused(result,decision,'github_files_changed');
     if(couldWrite && addsLocalIdentity(body.toString('utf8'),result.files)) return refused(result,decision,'private_content');
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       // Custody is for the actual, already-approved publication only. Preview
@@ -1431,6 +1431,10 @@ function patchPaths(dir, body, env, direction, runGit) {
   }
   return files;
 }
+
+// Files under .github decide what runs on GitHub. A name in other letters is the same file on some computers, and a link named .github
+// can stand for the whole folder.
+export const changesGithubFiles = files => files.some(file => /^\.github(\/|$)/i.test(file));
 
 export function listPatchFiles(dir, body, env, runGit=git) {
   // Some git apply versions report only the destination in forward numstat.

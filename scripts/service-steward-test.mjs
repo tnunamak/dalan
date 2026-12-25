@@ -10,6 +10,7 @@ import { installService, serviceMain } from '../src/service.mjs';
 import { checkAlerts } from '../src/alerts.mjs';
 import { Store } from '../src/store.mjs';
 import { writeLastPass } from '../src/steward-record.mjs';
+import { changesGithubFiles, listPatchFiles } from '../src/patch-apply.mjs';
 import { defaultPath } from '../src/paths.mjs';
 
 const scratch = path.join(os.homedir(), '.tmp');
@@ -203,6 +204,33 @@ test('what a real pass refuses reaches the owner, once: a patch that changes fil
       assert.match(alerts[0].message, /job-github-1: its patch changes files under \.github.*review it; then publish it yourself with dalan materialize job-github-1 --dir DIR/);
     });
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('when one pass refuses many jobs, each of them is named to the owner', async () => {
+  const f = fixture({ steward: true });
+  try {
+    await withAlerts(f, async h => {
+      const refused = Array.from({ length: 30 }, (_, i) => ({ object: `job-many-${String(i).padStart(2, '0')}`, reason: 'check_failed' }));
+      writePass(f, { finished_at: new Date(h.now() - MIN).toISOString(), refused });
+      await h.tick(); await h.tick();
+      const alerts = h.stewardAlerts();
+      assert.equal(alerts.length, 5, 'four alone and one for the others, once');
+      assert.match(alerts[4].message, /will not publish 26 more jobs.*job-many-04, .*job-many-23 and 6 more\. Run dalan get ID/);
+    });
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a patch that changes files under .github is seen: renamed out or in, in other letters, as a link', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'github-files-'));
+  const link = (name, target) => `diff --git a/${name} b/${name}\nnew file mode 120000\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${target}\n\\ No newline at end of file\n`;
+  const rename = (from, to) => `diff --git a/${from} b/${to}\nsimilarity index 100%\nrename from ${from}\nrename to ${to}\n`;
+  const added = name => `diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+on: push\n`;
+  const seen = patch => changesGithubFiles(listPatchFiles(dir, Buffer.from(patch), process.env));
+  try {
+    for (const patch of [added('.github/workflows/a.yml'), rename('ci/a.yml', '.github/workflows/a.yml'), rename('.github/workflows/a.yml', 'ci/a.yml'),
+      added('.GitHub/Workflows/a.yml'), link('.github/workflows/a.yml', '../../ci/a.yml'), link('.github', 'ci')]) assert.equal(seen(patch), true, patch);
+    for (const patch of [added('docs/.github/a.yml'), added('.githubby/a.yml'), rename('a.txt', 'b.txt')]) assert.equal(seen(patch), false, patch);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('the summary file is not trusted: a far-future time is stale, a missing ok is failing, errors are bounded', () => {
