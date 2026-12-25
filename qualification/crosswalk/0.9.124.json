@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "independent reviews of each part: #1106 at its final head, #1109 at fba2c6968 and #1107 at c393ff814; they are joined here with the changelog and the version; GitHub runs the whole test suite; no blocking finding left",
-    "head_sha": "975acffef91b3764495c41e8031464f1d82a9b38",
+    "review_id": "independent reviews of each part (#1106, #1109, #1107), then of all of them joined at 63964f7c6, then of the repairs of its findings; by reading and with single test files, GitHub runs the whole test suite; no blocking finding left",
+    "head_sha": "9f4e082dbd7b7352b724a9544e5bd2c2d925c593",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.124",
     "release_id": "v0.9.124",
-    "commit": "975acffef91b3764495c41e8031464f1d82a9b38"
+    "commit": "9f4e082dbd7b7352b724a9544e5bd2c2d925c593"
   },
   "rollback_proof": {
     "status": "not_observed",
