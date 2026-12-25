@@ -769,10 +769,10 @@ test('a pinned checkout prepares in a child; changed pnpm inputs name the first 
     const original = JSON.parse(fs.readFileSync(importerPath));
     put(dir, importer, { ...original, dependencies: { ...original.dependencies, 'tiny-a': '1.0.0' } });
     fs.appendFileSync(path.join(dir, lock), '\n');
-    await refused(importer); // The importer is compared before the lock, so report only the first difference.
-    git('checkout', '-q', '--', importer);
-    await refused(lock);
+    await refused(lock); // The lock is compared first, before anything reads it, so report only that difference.
     git('checkout', '-q', '--', lock);
+    await refused(importer);
+    git('checkout', '-q', '--', importer);
     fs.appendFileSync(path.join(dir, yaml), '# job edit\n');
     await refused(yaml);
     git('checkout', '-q', '--', yaml);
