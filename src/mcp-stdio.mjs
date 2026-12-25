@@ -6,8 +6,8 @@ import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,
 import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
-import { requesterTransportFields, safeSecretPlace } from './requester-advice.mjs';
-import { secretPlaceText } from './secret-place.mjs';
+import { requesterTransportFields, safeHeldPlace, safeSecretPlace } from './requester-advice.mjs';
+import { heldPlaceNext, heldPlaceText, secretPlaceText } from './secret-place.mjs';
 import { withAcceptability } from './refusal-acceptability.mjs';
 // `dalan mcp`: a local MCP server on stdio. It lets an agent on the bridge computer submit jobs, wait for them and read
 // their results as tool calls. It is not the worker-facing endpoint in server.mjs. Each tool runs the matching `dalan`
@@ -32,7 +32,7 @@ import { dalanCommand, ownCommands } from './connect-cli.mjs';
 import { adviceFor, definiteAcceptanceCheckError, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES, AnswerJournalError, answerContinuingModel } from './answer-journal.mjs';
 import { REQUESTER_CANCEL_REASON_MAX_BYTES, validateRequesterCancelReason } from './protocol-owner-mutations.mjs';
-import { adminRequest } from './admin-http-client.mjs'; import { heldAction } from './get-summary.mjs'; import { checkedHeld, heldNext, heldText, restText } from './patch-parts.mjs'; import { SEND_WAIT_MS, sendAfterClockStop } from './w4-clock.mjs';
+import { adminRequest } from './admin-http-client.mjs'; import { SEND_WAIT_MS, sendAfterClockStop } from './w4-clock.mjs';
 import { REFUSED_BEFORE_WRITE, publicationReasonHelp, shellWord } from './patch-apply.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
@@ -122,18 +122,10 @@ const ARTIFACT_SLOW = {code:'work_artifact_slow',error:'Dalan did not answer in 
   next_step:'Make the same call again. Reading an artifact changes nothing. After three failures stop and tell your user.'};
 const ARTIFACT_CHANGED = {code:'work_artifact_changed',error:'This artifact is no longer what was sealed for the job. No bytes were returned; do not use a copy of it.',
   next_step:'Ask for the job again with a new request ID.'};
+const heldArtifact = held => ({code:'artifact_held',error:heldPlaceText(held),held,next_step:heldPlaceNext(held,'dalan_correct')});
 const artifactReadFailure = (failure, fallback) => failure?.code===ARTIFACT_INTEGRITY_FAILURE ? ARTIFACT_CHANGED
+  : failure?.code==='artifact_secret_content'&&safeHeldPlace(failure.held) ? heldArtifact(safeHeldPlace(failure.held))
   : failure?.kind==='transport'||failure?.code==='bridge_quiescing' ? ARTIFACT_SLOW : fallback;
-// A patch with files held back: the text says so first, so that nobody takes the part for the whole change.
-function heldPatchReply(ids,held,rest) {
-  const sha256=rest&&createHash('sha256').update(rest).digest('hex');
-  if(rest&&sha256!==held.rest_sha256) return asResult({isError:true,value:ARTIFACT_CHANGED});
-  const note=`${heldText(held)} ${restText(held)}`, {rest_sha256:_,...facts}=held, next_step=heldNext(held,ids.request_id);
-  if(!rest) return asResult({isError:true,value:{error:note,code:'artifact_held_files',...ids,...facts,next_step}});
-  return {structuredContent:{note,...ids,...facts,next_step,checks_cover_this_patch:false,sha256,size:rest.length,content_is:REPORT_NOTICE},content:[{type:'text',text:`${note} ${next_step}`},{type:'resource',resource:{
-    uri:'dalan://work/'+encodeURIComponent(ids.request_id)+'/artifact/'+encodeURIComponent(ids.artifact_id)+'?part=rest',mimeType:'application/octet-stream',
-    blob:rest.toString('base64')}},FILE_NOTICE]};
-}
 export const TOOLS = [
   { name: 'dalan_submit', title: 'Submit a job',
     description: 'The tool for one ordinary job: queue a bounded job for a Dalan worker (same checks as `dalan submit`). For a repository, repo and brief are enough for a reading job (a report, no patch); when the worker must change files, also set execution_scope to implementation. For code that is in no GitHub repository, leave both out: put the error, the code and the tests in brief, ask for the whole fixed file back, and put it in yourself. Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe. If supplied, required_acceptance_checks must be an array of exact repository-owner check IDs.',
@@ -797,8 +789,7 @@ export function applyNext(job) {
     :delegated?.verification?.state==='failed'||(Array.isArray(job.checks)&&job.checks.some(failedCheck))?'A check of this change failed':null;
   return `${problem?`${problem}: tell your user that first. `:''}apply_command writes this change into a checkout and records it as applied for your user. Show your user what changed and ask first; if they have already asked you to apply it, that counts. With --dry-run it lists the files and writes nothing. If you have no shell, give the command to your user.`;
 }
-// A patch with a held file is not applied as it is.
-const applyFields = (id, job) => checkedHeld(job.patch_held) ? {patch_next:heldAction({...job,report:job.report??{workspace_evidence:{patch_artifact:{artifact_id:job.patch_held.from_artifact_id}}}},{id,cli:dalanCommand(process.env,CLI)})} : ({apply_command:applyCommand(id), apply_next:applyNext(job)});
+const applyFields = (id, job) => ({apply_command:applyCommand(id), apply_next:applyNext(job)});
 const unusableWait = id => `Dalan's reply was not usable. Call dalan_result with request_id ${id}. Do not send the job again.`;
 
 const handlers = {
@@ -847,7 +838,7 @@ const handlers = {
     // Agents stop at this reply and do not read dalan_result, so the command that applies the change is here too.
     const patch=finished&&value.delegated_result?.receipts?.candidate?.artifact_id;
     const first={...(patch?applyFields(args.request_id,value):{}),...(finished&&value.decision_open===true?{decide_next:decideNext(args.request_id)}:{})};
-    return asResult({value:Object.keys(first).length?{...(value.patch_incomplete?{patch_incomplete:value.patch_incomplete}:{}),status:value.status,request_id:value.request_id,...first,...value}:value,
+    return asResult({value:Object.keys(first).length?{status:value.status,request_id:value.request_id,...first,...value}:value,
       reportNotice:true,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
   },
   async dalan_result(args) {
@@ -886,10 +877,7 @@ const handlers = {
     try {
       const file=path.join(dir,'artifact');
       const run=await runCli(['artifact',id,'--output',file]);
-      const failure=run.code===0?null:run.termination==='deadline'?{kind:'transport'}:lastJsonLine(run.stderr??'');
-      const held=checkedHeld(failure?.held_patch);
-      if(held) return heldPatchReply({request_id:work,artifact_id:id},held,held.rest_sha256?fs.readFileSync(file+'.INCOMPLETE.patch'):null);
-      if(run.code!==0) return refused(artifactReadFailure(failure,folded));
+      if(run.code!==0) return refused(artifactReadFailure(run.termination==='deadline'?{kind:'transport'}:lastJsonLine(run.stderr??''),folded));
       const bytes=fs.readFileSync(file);
       if(bytes.length!==size||createHash('sha256').update(bytes).digest('hex')!==sha256) return refused(ARTIFACT_CHANGED);
       return {structuredContent:{request_id:work,artifact_id:id,sha256,size,content_is:REPORT_NOTICE},content:[{type:'resource',resource:{
@@ -1124,21 +1112,15 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     }
     if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||
       !Number.isSafeInteger(size)||size<0||size>MCP_ARTIFACT_MAX_BYTES)throw reject();
-    let body, held=null;
+    let body;
     const wrongIdentity=()=>unavailable(NATIVE_HTTP_IDENTITY_MISMATCH,artifactProjectionRefusal(NATIVE_HTTP_IDENTITY_MISMATCH).message);
-    const read=part=>call('/artifact?id='+esc(id)+'&work='+esc(work)+part,{method:'GET',token:holder.token,
-      responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});
-    try {
-      body=await read('').catch(error=>{held=checkedHeld(error?.held_patch);if(!held)throw error;});
-      if(held?.rest_sha256)body=await read('&part=rest');
-    } catch(error) {throw error?.code===NATIVE_HTTP_IDENTITY_MISMATCH?wrongIdentity():refusal(artifactReadFailure(error,folded));}
-    const ids={...(view.subagent_id===handle?{subagent_id:handle}:{}),request_id:work,artifact_id:id};
-    if(held&&!held.rest_sha256)return heldPatchReply(ids,held,null);
+    try {body=await call('/artifact?id='+esc(id)+'&work='+esc(work),{method:'GET',token:holder.token,
+      responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});}
+    catch(error) {throw error?.code===NATIVE_HTTP_IDENTITY_MISMATCH?wrongIdentity():refusal(artifactReadFailure(error,folded));}
     if(!matchesArtifactProjection(body,work,id))throw wrongIdentity();
-    if(held)return heldPatchReply(ids,held,body.bytes);
     if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
       createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw refusal(ARTIFACT_CHANGED);
-    const structuredContent={...ids,sha256,size,content_is:REPORT_NOTICE};
+    const structuredContent={...(view.subagent_id===handle?{subagent_id:handle}:{}),request_id:work,artifact_id:id,sha256,size,content_is:REPORT_NOTICE};
     return {structuredContent,content:[{type:'resource',resource:{
       uri:'dalan://work/'+esc(work)+'/artifact/'+esc(id),mimeType:'application/octet-stream',
       blob:body.bytes.toString('base64'),

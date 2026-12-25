@@ -22,7 +22,7 @@ test('the authenticated wait serializer joins original request and sealed receip
   let row={status:'finished',report:{summary:'fixture',result:exact,receipt_id:receipt,outcome:'completed',delegated_result}};
   let checking=false;
   const context={store:{get:id=>{assert.equal(id,request);return row;},verificationSettling:()=>checking,requesterResultStatus:(_id,status)=>checking&&status==='finished'?'checking':status,failureFields:()=>({}),continuingAttribution:()=>({selected_worker:'dot'}),ownerQuestionFields:()=>({})},
-    verificationFields:()=>({}),needsDecision:()=>false,requesterWaitDisposition,buildTestSummary,withHeldPatch:row=>row,PROVIDER_REFUSAL:'refused_by_provider',lifecycleAdvice:()=>[],artifactIdsFor:()=>[],artifactHostProjection:{},request,
+    verificationFields:()=>({}),needsDecision:()=>false,requesterWaitDisposition,buildTestSummary,PROVIDER_REFUSAL:'refused_by_provider',lifecycleAdvice:()=>[],artifactIdsFor:()=>[],artifactHostProjection:{},request,
     hostCheckSummary:(id,report)=>{assert.equal(id,request);assert.equal(report,row.report);return {checks:[],checks_summary:'fixture checks'};}};
   const project=()=>runInNewContext(source.slice(i,j)+'\nwaitSummary(request)',context);
   checking=true;
@@ -54,7 +54,7 @@ test('a reminder of an open question is Dalan\'s own text; the question itself i
   const source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
   const i=source.indexOf('function waitSummary('),j=source.indexOf('function notifyAttachedWaiter(',i);
   const context={store:{get:()=>({status:'claimed'}),verificationSettling:()=>false,failureFields:()=>({}),continuingAttribution:()=>({}),ownerQuestionFields:()=>({}),requesterResultStatus:(_id,status)=>status},
-    requesterWaitDisposition,buildTestSummary,withHeldPatch:row=>row,PROVIDER_REFUSAL:'refused_by_provider',REPORT_NOTICE,lifecycleAdvice:()=>[],artifactIdsFor:()=>[],artifactHostProjection:{}};
+    requesterWaitDisposition,buildTestSummary,PROVIDER_REFUSAL:'refused_by_provider',REPORT_NOTICE,lifecycleAdvice:()=>[],artifactIdsFor:()=>[],artifactHostProjection:{}};
   const reply=body=>runInNewContext(source.slice(i,j)+'\nwaitSummary("job",attention)',{...context,attention:{body:JSON.stringify({epoch:1,owner_note_seq:0,...body})}});
   const reminder=reply({note:'Question q on job job has been waiting.',question_id:'q',question_reminder:true});
   assert.equal(reminder.blocker_text,'Question q on job job has been waiting.');

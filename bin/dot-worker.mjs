@@ -8,7 +8,8 @@ import {INVALID_SUBMIT_CONTROLS,validateSubmitCliEarly,validateSubmitControls} f
 import {cancelJsonRequested,localCancelArguments} from '../src/protocol-owner-mutations.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
 import { ownerAccessConcealed, ownerActionProblem } from '../src/owner-http-problems.mjs';
-import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
+import { heldPlaceNext, heldPlaceText } from '../src/secret-place.mjs';
+import { safeHeldPlace, safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,hasInstallation,workspaceRoot,rootWarnings,ownerReceiptFile,workerRepoDenialFile } from '../src/paths.mjs';
 import { callerHome, readDefaultHome } from '../src/default-home.mjs';
@@ -71,7 +72,7 @@ import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
 import { FORGE_FOLLOW_MAX_MS } from '../src/forge-follow.mjs';
 import {forgeObservationHttpErrorFields, readForgeChecksBounded, readJobVerificationWithRecovery, resolveOwnerJobVerification, verificationEvidence, forgeObservationRouteMissing} from '../src/forge-verification.mjs';
 import {readW2InboxViaOwner,readW2ReportViaOwner,readW2AdmissionViaOwner,formatW2Inbox,formatW2Admission} from '../src/w2-owner-inbox.mjs';
-import {adminRequest} from '../src/admin-http-client.mjs'; import {checkedHeld,heldNext,heldText,restText} from '../src/patch-parts.mjs'; import {sendAfterClockStop} from '../src/w4-clock.mjs';
+import {adminRequest} from '../src/admin-http-client.mjs'; import {sendAfterClockStop} from '../src/w4-clock.mjs';
 import {entryRouteHeader} from '../src/requester-route.mjs';
 import {w2ReturnStatement} from '../src/w2-return-journal.mjs';
 import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt,assertW2OrdinarySubmission} from '../src/w2-submit-consent.mjs';
@@ -358,17 +359,21 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
   });
 }
 const submitBridgeRequest=request;
-// Whether the bridge holds this job, asked a few times: a busy bridge may store it some seconds after the sender gave up.
+// Whether the bridge holds this job, asked a few times: a busy bridge may store it some seconds after the sender gave up. Null
+// when the last question got no answer, because an older "no" may be out of date by then.
 async function sendArrived(id) {
+  let there=null;
   for(const pause of [0,1000,2000,3000]) {
     if(pause) await new Promise(resolve=>setTimeout(resolve,pause));
-    if((await request('/admission?id='+encodeURIComponent(id),'GET',undefined,{},1500,true).catch(()=>null))?.exists===true) return true;
+    there=(await request('/admission?id='+encodeURIComponent(id),'GET',undefined,{},1500,true).catch(()=>null))?.exists??null;
+    if(there===true) return true;
   }
-  return false;
+  return there;
 }
 
-const jobOfArtifact=id=>{ try { return fs.readFileSync(path.join(root,'artifact-index',id),'utf8').trim(); } catch { return undefined; } };
-function download(id,output,ownerHeaders,part) {
+// The job that a listed artifact belongs to, as `get` and `wait` recorded it.
+const jobOfArtifact=id=>{ try { return fs.readFileSync(path.join(root,'artifact-index',id),'utf8').trim(); } catch { return 'REQUEST_ID'; } };
+function download(id,output,ownerHeaders) {
   return new Promise((resolve,reject)=>{
     const socketPathError=adminSocketPathError(socket);
     if(socketPathError) return reject(socketPathError);
@@ -376,7 +381,7 @@ function download(id,output,ownerHeaders,part) {
     // Settle once: a response error, abort, stall or late end after any of those must neither
     // write a file nor settle again. The socket timeout bounds a stalled stream, as in request().
     let settled=false;
-    const req=http.request({socketPath:socket,path:'/artifact?id='+encodeURIComponent(id)+(part?`&part=${part}`:''),headers:ownerHeaders??{'x-owner-capability':receiptForArtifact(id).token}},res=>{
+    const req=http.request({socketPath:socket,path:'/artifact?id='+encodeURIComponent(id),headers:ownerHeaders??{'x-owner-capability':receiptForArtifact(id).token}},res=>{
       const fail=error=>{ if(settled) return; settled=true; req.setTimeout(0); reject(error); };
       const done=value=>{ if(settled) return; settled=true; req.setTimeout(0); resolve(value); };
       const cut=error=>fail(Object.assign(error,{kind:'transport'}));
@@ -388,14 +393,14 @@ function download(id,output,ownerHeaders,part) {
         res.on('data',chunk=>{
           if(tooLarge) return;
           body+=chunk;
-          if(body.length>65536){ body=''; tooLarge=true; }
+          if(body.length>8192){ body=''; tooLarge=true; }
         });
         res.on('end',()=>{
           let error, code, held=null;
-          try { const value=JSON.parse(body); ({error,code}=value); if(code==='artifact_secret_content') held=checkedHeld(value); } catch { /* status fallback */ }
-          fail(Object.assign(new Error((typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`)+(held?`. ${heldText(held)} Nothing was written.`:'')),
+          try { const value=JSON.parse(body); ({error,code}=value); if(code==='artifact_secret_content') held=safeHeldPlace(value.held); } catch { /* status fallback */ }
+          fail(Object.assign(new Error(typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`),
             ['artifact_integrity_failure','bridge_quiescing'].includes(code)?{local_code:code}:{},
-            held?{local_code:code,held_patch:held,fix:[...(held.rest_sha256?[`get the other files with: ${cli} artifact ${id} --output NEW_FILE`]:[]),heldNext(held,jobOfArtifact(id))]}:{}));
+            held?{local_code:code,held,message:`${heldPlaceText(held)} (${code})`,fix:[heldPlaceNext(held,`${cli} correct ${jobOfArtifact(id)}`)]}:{}));
         });
         return;
       }
@@ -414,23 +419,6 @@ function download(id,output,ownerHeaders,part) {
     req.on('error',error=>{ if(settled) return; settled=true; req.setTimeout(0); reject(Object.assign(error,{kind:'transport'})); });
     req.end();
   });
-}
-// The whole artifact; or, when files of a patch are held back, the patch without them in a file of its own name, and a refusal
-// that names both. The exit code stays an error, so nobody takes a part for the whole.
-async function downloadOrRest(id,output) {
-  const part=output+'.INCOMPLETE.patch';
-  try { return await download(id,output); }
-  catch(error) {
-    const held=error.held_patch;
-    if(!held) throw error;
-    let rest=null;
-    if(held.rest_sha256) {
-      rest=await download(id,part,undefined,'rest');
-      if(rest.sha256!==held.rest_sha256) { fs.unlinkSync(rest.output); throw Object.assign(new Error('artifact digest mismatch'),{local_code:'artifact_integrity_failure'}); }
-    }
-    throw Object.assign(error,{message:`${heldText(held)} (artifact_secret_content) ${restText(held)}${rest?` It is in ${rest.output} (sha256 ${rest.sha256}), taken from artifact ${id} (sha256 ${held.from_sha256}).`:''}`,fix:[heldNext(held,jobOfArtifact(id))],
-      held_patch:{...held,...(rest?{rest_output:rest.output,rest_bytes:rest.bytes}:{})}});
-  }
 }
 const artifactIdPattern=/^art_[-\w]{8,128}$/;
 function receiptForArtifact(id) { if(!artifactIdPattern.test(id)) throw new Error('invalid artifact ID');let requestId;try{requestId=fs.readFileSync(path.join(root,'artifact-index',id),'utf8').trim();}catch{throw new Error('artifact owner unknown; run dalan get REQUEST_ID or wait REQUEST_ID first');}return receipt(requestId); }
@@ -1427,8 +1415,10 @@ async function main() {
         if(dryRun) return sendOnce();
         try { return await sendAfterClockStop(()=>sendOnce(),{tell:line=>console.error(`dalan: ${line}`)}); }
         catch(error) {
-          if(activeW2||error.request_certainty!=='unconfirmed'||!await sendArrived(id)) throw error;
-          const reply=await sendOnce(10000).catch(()=>{ throw Object.assign(error,{arrived:true}); });
+          if(activeW2||error.request_certainty!=='unconfirmed') throw error;
+          error.arrived=await sendArrived(id);
+          if(error.arrived!==true) throw error;
+          const reply=await sendOnce(10000).catch(()=>{ throw error; });
           console.error(`dalan: the first reply was lost; the job was sent once, as ${id}`);
           return reply;
         }
@@ -1463,10 +1453,13 @@ async function main() {
         if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
         if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
         if(!dryRun&&!activeW2&&error.refusal_code==='send_not_stored') { error.local_code='send_not_stored';error.fix=['wait a minute, then run the same dalan submit command again; if it fails three times, look with dalan doctor']; }
-        else if(!dryRun&&!activeW2&&error.request_certainty==='unconfirmed') Object.assign(error,error.arrived
-          ?{arrived:true,message:`The job was sent and Dalan has it, as ${id}. Only its reply was lost.`,fix:[`do not send it again; read it with: ${cli} get ${id}`]}
-          :{message:`Dalan gave no clear answer. The job is not there yet; it may still arrive, as ${id}.`,
-            fix:[`find out with: ${cli} get ${id}`,`to send it again, keep request_id ${id}: the same ID never makes a second job`]});
+        else if(!dryRun&&!activeW2&&error.arrived===true) {
+          delete error.request_certainty;
+          Object.assign(error,{message:`The job was sent and Dalan has it, as ${id}. Only its reply was lost.`,fix:[`do not send it again; read it with: ${cli} get ${id}`]});
+        } else if(!dryRun&&!activeW2&&error.request_certainty==='unconfirmed') Object.assign(error,{
+          message:error.arrived===false?`Dalan gave no clear answer. The job is not there yet; it may still arrive, as ${id}.`
+            :`Dalan does not answer. Whether the job arrived is not known; its ID is ${id}.`,
+          fix:[`find out with: ${cli} get ${id}`,`to send it again, keep request_id ${id}: the same ID never makes a second job`]});
         if(activeW2&&error.request_certainty==='unconfirmed') {
           const recovery=`check original admission without resubmitting: ${cli} get ${id} --w2-admission`;
           error.fix=[recovery,...(Array.isArray(error.fix)?error.fix:[])];
@@ -1605,7 +1598,7 @@ async function main() {
       result=await request('/cancel-if-queued','POST',payload,{'x-owner-capability':receipt(id).token});
       break;
     }
-    case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await downloadOrRest(artifactId,output);break; }
+    case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
     case 'delete': { const id=refuseUnknownOptions('delete',{flags:['--json'],requestId:true,multipleIds:true}); if(!id) throw new Error('delete requires request id'); if(args.filter(positionalRequestId).length>1) throw new Error(`delete takes one request ID, so nothing was deleted. Run it once for each job, for example: dalan delete ${id}`); result=await request('/delete','POST',{id},{'x-owner-capability':receipt(id).token}); if(!json&&result?.deleted) console.error('Deleted the stored result and notices; result files may remain if cleanup is pending. The original job text remains in the database and may remain in backups or requester receipts. To remove the service data, run dalan service uninstall and inspect and remove the folder it names. The worker’s provider may keep its own copy.'); break; }
     case 'cancel': { const {id,reason}=localCancelArguments(args); result=await request('/cancel','POST',{id,reason},{'x-owner-capability':receipt(id).token}); break; }
     case 'status': {
@@ -2535,6 +2528,6 @@ function humanError(e) {
     const action=e.action&&e.request_id?` (${e.action}, request ${e.request_id})`:'';
     if(e.kind==='transport')return `dalan: ${message} [${e.local_code}, ${e.request_certainty}]${action}${(fix??[]).map(line=>'\ndalan: fix: '+line).join('')}`;
   }
-  return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}${e.held_patch?'':'\ndalan: nothing was queued or changed'}`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
+  return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}\ndalan: nothing was queued or changed`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
 }
-main().catch(e => { if(isDiskFull(e?.message)) e.message=plainDiskFull(e.message); console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.held_patch?{held_patch:e.held_patch}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : ownCommands(humanError(e))); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
+main().catch(e => { if(isDiskFull(e?.message)) e.message=plainDiskFull(e.message); console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.held?{held:e.held}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : ownCommands(humanError(e))); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
