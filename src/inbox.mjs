@@ -212,6 +212,7 @@ export function formatInbox(inbox,own=text=>text) {
   gaps.push(...waiting,...(inbox.verification_pending??[]).filter(h=>!heldIds.has(h.request_id)).map(h=>terminalSafeLine(`checking  ${h.request_id}  ${verificationSummary(h.verification_evidence)}`)));
   // A wake or alert the bridge could not send stays parked with the reason it recorded; the result itself is still listed.
   gaps.push(...(inbox.inbox_parked_effects??[]).map(p=>terminalSafeLine(`parked  ${p.requestId??'-'}  ${p.state}  ${p.reason}  (a ${p.kind} the bridge did not send; the result is not lost)`)));
+  if(Number.isSafeInteger(inbox.inbox_parked_more)&&inbox.inbox_parked_more>0) gaps.push(`and ${inbox.inbox_parked_more} more parked`);
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
   const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
   const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';

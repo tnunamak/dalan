@@ -11,6 +11,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { readdirSync } from 'node:fs';
 import { buildInbox, formatInbox } from '../src/inbox.mjs';
+import { completionFacts } from '../src/build-test-summary.mjs';
 import { readLines } from '../src/request-log.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { startAdapter } from './acp-client.mjs';
@@ -73,6 +74,13 @@ import { startAdapter } from './acp-client.mjs';
   assert.notEqual(formatInbox(lost),'inbox empty');
   const many=buildInbox(Array.from({length:7},(_,i)=>({request_id:`gone-${i}`,error:'not_owned'})),'owner fixture');
   assert.match(formatInbox(many),/7 receipts .*: gone-0, gone-1, gone-2, gone-3, gone-4 and 2 more$/);
+  const parked={...lost,unknown:[],inbox_gaps:[{requestId:'gap-fixture',reason:'unavailable'}],
+    inbox_parked_effects:[{requestId:'parked-fixture',state:'parked',kind:'notice',reason:'unknown'}],inbox_parked_more:3};
+  assert.match(formatInbox(parked),/parked-fixture[^\n]*\nand 3 more parked$/);
+  for(const summary of ['Partially addressed','Partially resolved','Partially working','Partial results','Partial fixes','Partial/incomplete','Partial [2/3]','Partial implementation of the parser','PARTIAL done, tests are now green'])
+    assert.ok(completionFacts({report:{outcome:'completed',summary}}).partial,summary);
+  for(const summary of ['Partial fix for refunds was already there','Partially completed orders can now be cancelled','Partial progress is now shown'])
+    assert.equal(completionFacts({report:{outcome:'completed',summary}}).partial,null,summary);
 }
 
 const repo=resolve(new URL('..',import.meta.url).pathname);
