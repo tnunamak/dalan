@@ -2507,6 +2507,14 @@ test('a resumed publication never changes its candidate, and never starts where 
   const late = await w.pass(); assert.equal(late.counts.needs_owner, 1); assert.deepEqual(w.sent.draft, []);
 });
 
+test('the setting taken out before anything was sent: the stopped publication ends as a patch', async () => {
+  const w = publishingWorld(), id = 'job-resume-off'; w.addJob(silentJob(id)); w.stopAt = 'prepared'; await w.pass();
+  w.materializeImpl = async () => ({ published: false, reason: 'automatic_draft_off' }); w.advance(3_600_001);
+  assert.equal(w.said(await w.pass(), id), 'stays a patch: automatic_draft_off'); assert.equal(w.record.get(`publish:${id}`).state, 'terminal');
+  w.addJob(silentJob('job-resume-off-2')); w.materializeImpl = async () => ({ published: false, reason: 'other' }); w.calls.materialize.length = 0;
+  await w.pass(); assert.equal(w.calls.materialize.length, 1, 'its place is free again');
+});
+
 test('the steward waits for a check that still runs, and a silent job that failed does not page the owner', async () => {
   const w = publishingWorld(), id = 'job-checking-1', job = silentJob(id);
   job.report.delegated_result.verification = { state: 'not_run', reason: 'verification_pending' }; w.addJob(job);

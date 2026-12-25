@@ -828,6 +828,7 @@
   "node scripts/publication-grant-test.mjs": 45.0,
   "node scripts/publication-operations-test.mjs": 166.6,
   "node scripts/publication-proof-test.mjs": 54.4,
+  "node scripts/automatic-draft-test.mjs": 60,
   "node scripts/publication-readback-test.mjs": 48.4,
   "node scripts/publication-target-admission-test.mjs": 11.3,
   "node scripts/publish-draft-policy-test.mjs": 20.4,

@@ -323,7 +323,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(checkState!=='passed' && couldWrite) return refused(result,decision,checkState==='failed'?'check_failed':'check_receipt_absent');
   if(couldWrite && checkReceiptProblem(got,{id,sha256:art.sha256,baseSha:base_sha})) return refused(result,decision,'check_receipt_absent');
   // W3-09: publish only what the requester declared at admission and the bridge froze with the check plan (v3:551).
-  // Nothing declared publishes nothing; patch_only never pushes; branch never opens a pull request; draft needs a draft.
+  // Nothing declared publishes nothing, unless the owner's auto_draft setting was frozen with the job (publication_by); patch_only never pushes; branch never opens a pull request; draft needs a draft.
   const frozen=got.report?.delegated_result?.requirements;
   const intent=frozen?.publication;
   if(couldWrite && intent===undefined) return refused(result,decision,'publication_intent_not_declared');

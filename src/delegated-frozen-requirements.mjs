@@ -30,6 +30,7 @@ const refuse = (code, message) => Object.assign(new Error(message), { code });
 // What the requester asks Dalan to do with a checked patch (v3:551). patch_only: the patch only, never pushed.
 // branch: a branch, never a pull request. draft: a draft pull request. Absent means nothing was declared,
 // and it stays absent in the frozen record: publication then refuses with publication_intent_not_declared.
+// The one exception is the owner's auto_draft setting, frozen as its own field (ownerSettingDraftTarget).
 // The intent is frozen with the job whether or not an owner verification plan exists (W3-09): see freezePublication.
 export const PUBLICATION_INTENTS = Object.freeze(['patch_only', 'branch', 'draft']);
 export function publicationIntent(assignment) {

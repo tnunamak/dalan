@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Finished and tested work can open its own draft pull request.** You can turn on `auto_draft` for a repository in `steward.json`. When a job that asked for no publication passes your check, Dalan then opens a draft against the branch you listed, and the person who handed the job over is told so beforehand. The draft shows the changed files and the check result, and nothing from the request. It is off by default, needs the publishing permission you already gave, never merges, and stops at 5 open drafts unless you choose another number. See [Drafts for jobs that ask for nothing](docs/features/steward.md#drafts-for-jobs-that-ask-for-nothing). **If the steward's timer is on and a repository has `"publish": true`, the steward now also opens the drafts that jobs asked for by name.** Before, it only said why it could not. It waits for a check that still runs, and finishes a pull request that a restart interrupted, without opening a second one. `dalan get` shows the link of the draft.
+
 ## 0.9.123
 
 Dalan tells you when a worker stops asking for jobs, and a cancelled job reads as cancelled.

@@ -50,7 +50,8 @@
     "node scripts/protocol-service-http-test.mjs",
     "node scripts/sandbox-probe-e2e.mjs",
     "node --test scripts/artifact-durability-test.mjs",
-    "node scripts/publication-proof-test.mjs"
+    "node scripts/publication-proof-test.mjs",
+    "node scripts/automatic-draft-test.mjs"
   ],
   "local": [
     "node scripts/quiesce-admission-test.mjs",
