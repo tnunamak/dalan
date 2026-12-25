@@ -13,6 +13,7 @@ A job that you cancel stays cancelled, and a job whose question you answer goes 
 - **A result that arrives just after a restart is taken.** If a job's time ran out while Dalan was down, Dalan refused the finished result of its worker for a while. Now the worker that holds the job can deliver it at once.
 - **Waiting on a job that a correction replaced ends at once,** not at the time limit.
 - **Alerts come again.** After one "recovered" message that may not have arrived, Dalan stayed silent when the same problem came back. Notices of deleted jobs no longer hold up newer ones.
+- **`dalan worker run` no longer calls a job over while its command still works.** On a busy computer this could happen when one of the command's programs ended at the moment Dalan looked and had just started the next one.
 - **On a Mac, `dalan service` no longer reports an error when the service stops a moment late.**
 - **`dalan service go-back` checks the saved release first,** and changes nothing if it is not the one in the record.
 - **Letters such as é or 你 in a long answer are no longer damaged** on the way to your terminal or agent.
