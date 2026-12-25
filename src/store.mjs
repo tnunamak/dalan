@@ -8431,6 +8431,12 @@ export class Store {
     else this.assertLiveConnection(id,worker,connectionId);
     return true;
   }
+  // The answer to a release that says no for safety after its run had ended. Its place can still be taken then, until Dalan's own
+  // next check or longer; the answer says so for this run's place only, and frees nothing.
+  lateReleaseReply(id,claimId,epoch) {
+    const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=? AND claim_id=? AND epoch=?').get(id,claimId,epoch);
+    return sameJobAttempts.lateReleaseReply(id,claimId,epoch,claim?this.cancelledPlaceUntil(claim):null);
+  }
   releaseWorkerClaim(id,claimId,epoch,note,{subject='local-principal',worker='dot',connectionId=null,endContext=undefined}={}) {
     const disposition=normalizeReleaseEndContext(endContext);
     if(!Number.isSafeInteger(epoch)||epoch<1) throw new Error('invalid claim epoch');
@@ -8440,7 +8446,7 @@ export class Store {
     const connectionKey=createHash('sha256').update(JSON.stringify([id,claimId,epoch,connectionId])).digest('hex');
     if(disposition?.detail!=='refused') sameJobAttempts.copyForMove(this,id);
     if(disposition?.detail==='refused'&&this.lateSafetyRefusal(id,claimId,{subject,worker},'safety',{release:true,words:note}))
-      return {request_id:id,claim_id:claimId,epoch,released:true,end_context:disposition,...sameJobAttempts.lateRefusalReply(id,claimId)};
+      return {...this.lateReleaseReply(id,claimId,epoch),end_context:disposition};
     const done=this.transaction(()=>{
       const prior=this.db.prepare(`SELECT subject,worker,connection_key,release_kind,end_context_json FROM voluntary_release_receipts
         WHERE request_id=? AND claim_id=? AND epoch=?`).get(id,claimId,epoch);

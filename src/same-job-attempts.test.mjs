@@ -3034,3 +3034,26 @@ test('only a run that asked a question is told so: one whose lease ended for ano
   g.release('lark',d,'I will not do this.',{end_kind:'handed_back',detail:'refused'});
   assert.notEqual(g.job('job_unsafe').status,'queued');
 });
+
+test('a release that says no for safety after its run ended says "released" only when its place is free, and frees nothing',t=>{
+  const unsafe={end_kind:'handed_back',detail:'refused'};
+  const openHold=(f,id)=>f.store.db.prepare('SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND resolved_at IS NULL').get(id)!==undefined;
+  const seen=new Set();
+  for(const unmediated_effects of [false,true]) for(const swept of [false,true]) {
+    const f=bridge(t,{worker:{lark:{unmediated_effects}}});
+    f.submit('job_other'); f.claim('lark','job_other');
+    f.submit('job_no'); const c=f.claim('lark','job_no'); asks(f,'lark',c);
+    if(swept) f.store.sweepStaleLeases();
+    const places=f.store.workerOccupiedClaims('lark');
+    for(let i=0;i<2;i++) {
+      const answer=f.release('lark',c,'I will not do this.',unsafe);
+      const held=openHold(f,'job_no'); seen.add(held);
+      assert.equal(answer.released,!held); assert.equal('place_held' in answer,held);
+      assert.match(answer.guidance,/[Nn]othing more is needed/); assert.doesNotMatch(JSON.stringify(answer),/job_other|heron/);
+      if(held) assert.match(answer.guidance,/keeps the place of this ended run until [^.]*nothing more is needed from you for it/);
+    }
+    assert.equal(f.job('job_no').status,'cancelled');
+    if(openHold(f,'job_no')) assert.equal(f.store.workerOccupiedClaims('lark'),places,'asking frees no place');
+  }
+  assert.deepEqual([...seen].sort(),[false,true]);
+});

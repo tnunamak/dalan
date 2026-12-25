@@ -117,7 +117,7 @@ import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
 import {openResultsNote} from './open-results.mjs';
-import {movedFinishReplay,lateRefusalReply,allowedNow,finishEnds,preferredWorkers,workerRecord as sameJobWorkerRecord,takeWaiting,handOverNote} from './same-job-attempts.mjs';
+import {movedFinishReplay,allowedNow,finishEnds,preferredWorkers,workerRecord as sameJobWorkerRecord,takeWaiting,handOverNote} from './same-job-attempts.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
@@ -2516,7 +2516,7 @@ function lateRefusalCall(name,a,{worker,subject}) {
   let reply=null;
   if(call==='release'&&sent.end_context?.detail==='refused') {
     if(store.lateSafetyRefusal(sent.request_id,sent.claim_id,actor,'safety',{release:true,words:sent.note}))
-      reply={...lateRefusalReply(sent.request_id,sent.claim_id),released:true,epoch:sent.epoch};
+      reply=store.lateReleaseReply(sent.request_id,sent.claim_id,sent.epoch);
   } else if(call==='finish') {
     reply=store.lateRefusedFinish(sent.request_id,sent.claim_id,
       {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type},actor);
