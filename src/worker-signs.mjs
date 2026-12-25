@@ -13,10 +13,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-// The agents that Dalan prints a command for, best known first. `run` is the README's command for the agent that does the jobs.
+// The agents that Dalan prints a command for, in the order of the README: opencode does the jobs, and Claude Code is the way on
+// when opencode has met its limit.
 export const AGENTS = [
-  { program: 'claude', name: 'Claude Code', run: 'claude -p --permission-mode acceptEdits', instead: 'If you are signed in to it, it can do the job instead; it then uses your own plan.' },
   { program: 'opencode', name: 'opencode', run: 'opencode run --standalone --auto', instead: 'It can do the job instead; its free model has a usage limit of its own.', older: { name: 'opencode 1', run: 'opencode run --auto' } },
+  { program: 'claude', name: 'Claude Code', run: 'claude -p --permission-mode acceptEdits', instead: 'If you are signed in to it, it can do the job instead; it then uses your own plan.' },
 ];
 
 // The sender's wait ends with this text. It is fixed, so that the bridge knows it from anything that a worker wrote itself.
