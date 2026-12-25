@@ -47,19 +47,21 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
     async materialize({ id, clone, prBase, recordPrepared }) {
       const h = headers(id);
+      // Every question and every write of the steward says that no person asked for it.
+      const ask = (route, payload) => deps.request(route, 'POST', { ...payload, automatic: true }, h);
       // The Store's proof, as `dalan materialize` asks for it: with every read of the job, so also right before each write.
       let proof = null;
       const readJob = async () => {
         const job = await getJob(id), effect = job?.report?.delegated_result?.requirements?.publication;
         proof = null;
         if (effect === 'branch' || effect === 'draft') {
-          const answer = await deps.request('/publication/proof', 'POST', { id, effect }, h).catch(() => null);
+          const answer = await ask('/publication/proof', { id, effect }).catch(() => null);
           proof = answer?.proof?.effect === effect ? answer.proof : answer?.code ? { refusal: answer.code } : null;
         }
         return job;
       };
       const got = await readJob();
-      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, defaultPrBase: prBase, recordPrepared, ledger: publicationLedgerOver((route, payload) => deps.request(route, 'POST', payload, h)),
+      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, automatic: true, defaultPrBase: prBase, recordPrepared, ledger: publicationLedgerOver(ask),
         recheck: readJob, download: art => deps.downloadBytes(art.artifact_id, h) }, { verifyW4: () => proof });
     },
     async readPublicationReceipt(id, operation) {

@@ -980,12 +980,12 @@ export class Store {
     return this.publicationLedger??=createPublicationOperations({db:this.db,clock:()=>this.nowMs(),transaction:fn=>this.inTransaction(fn),readSealedPatch:id=>readPublicationSealedPatch(this.db,id),verifyOwner:(id,capability)=>this.owner(id,capability),
       // Amendment 15: the Store issues the proof itself, in the same transaction as the reserve or the check. A request's owner
       // token grants inspection and reconciliation, not this proof. Never accept a caller-supplied replacement.
-      writeRefusal:write=>this.publicationProof(write.request_id,write.effect,write).code??null});
+      writeRefusal:({automatic,...write})=>this.publicationProof(write.request_id,write.effect,{write,automatic}).code??null});
   }
   // May this job be published now, and with what proof? {proof} or {code}. A Store without the owner's rule never issues one.
-  publicationProof(id,effect,write=null) {
+  publicationProof(id,effect,{write=null,automatic=false}={}) {
     if(typeof this.publicationBar!=='function') return {code:'w4_class_missing'};
-    try { return this.inTransaction(()=>issuePublicationProof({db:this.db,got:this.get(id),effect,bar:this.publicationBar,write,autoDraft:this.readAutoDraft})); }
+    try { return this.inTransaction(()=>issuePublicationProof({db:this.db,got:this.get(id),effect,bar:this.publicationBar,write,autoDraft:this.readAutoDraft,decision:this.latestDecision(id)?.decision,automatic})); }
     catch { return {code:'w4_class_missing'}; }
   }
   // The one W2 action ledger (v3:347). The root of a chain and the readiness of an event are read here, never taken from a caller.

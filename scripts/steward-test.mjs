@@ -2538,3 +2538,56 @@ test('the setting taken out, a branch taken off the list, a result already dealt
   await w.pass(); assert.deepEqual(w.sent.draft, ['job-accepted-1']);
   assert.equal(without.sent.branch.length + other.sent.branch.length, 0);
 });
+
+const byName = id => { const job = silentJob(id); delete job.report.delegated_result.requirements.publication_by; return job; };
+test('a result that was used or declined is not published, whoever asked for the draft, and an accepted one is', async () => {
+  for (const make of [silentJob, byName]) for (const decision of ['applied', 'useful_no_change', 'useful_negative', 'not_useful', 'stale', 'accepted']) {
+    const w = publishingWorld(autoEntry(5)), id = `job-decided-${decision.replaceAll('_', '-')}`;
+    w.addJob({ ...make(id), decision: { decision } }); await w.pass();
+    assert.deepEqual(w.sent.draft, decision === 'accepted' ? [id] : [], `${make.name} ${decision}`); assert.equal(w.sent.branch.length, w.sent.draft.length);
+  }
+});
+
+test('declined while a publication is stopped: nothing sent stays a patch, and a sent branch stays without a draft and is told once', async () => {
+  // The bridge refuses each write after the decision; the stand-in does the same at its two writes.
+  const deciding = w => { const send = w.materializeImpl; w.materializeImpl = async args => w.jobs.get(args.id).decision ? { published: false, reason: 'result_already_decided' } : send(args); return w; };
+  for (const make of [silentJob, byName]) {
+    const before = deciding(publishingWorld()), id = 'job-declined-early'; before.addJob(make(id)); before.stopAt = 'prepared'; await before.pass();
+    before.jobs.get(id).decision = { decision: 'not_useful' }; before.advance(3_600_001);
+    assert.equal(before.said(await before.pass(), id), 'stays a patch: result_already_decided'); assert.deepEqual(before.sent, { branch: [], draft: [] });
+    const between = deciding(publishingWorld()), late = 'job-declined-late'; between.addJob(make(late)); between.stopAt = 'branch'; await between.pass();
+    between.jobs.get(late).decision = { decision: 'not_useful' }; between.advance(300_000);
+    const told = await between.pass(); assert.match(between.said(told, late), /^no draft: .*dalan\/v1\/[a-f0-9]+ stays on GitHub/); assert.equal(told.counts.needs_owner, 1);
+    between.advance(3_600_001); assert.equal((await between.pass()).counts.needs_owner, 0, 'told once'); assert.deepEqual(between.sent, { branch: [late], draft: [] });
+  }
+  // Decided in the middle of one pass: it is no error of the pass.
+  const w = publishingWorld(), id = 'job-declined-now', send = w.materializeImpl; w.addJob(silentJob(id));
+  w.materializeImpl = async args => { w.stopAt = 'branch'; try { return await send(args); } catch (error) { w.jobs.get(id).decision = { decision: 'applied' }; throw error; } };
+  const pass = await w.pass(); assert.deepEqual(pass.errors, []); assert.match(w.said(pass, id), /^no draft: /); assert.deepEqual(w.sent.draft, []);
+  const early = 'job-declined-prep'; w.addJob(silentJob(early));
+  w.materializeImpl = async () => { w.jobs.get(early).decision = { decision: 'applied' }; throw new Error('publication authority is no longer verified'); };
+  const other = await w.pass(); assert.deepEqual(other.errors, []); assert.equal(w.said(other, early), 'stays a patch: result_already_decided');
+});
+
+test('a stopped job asks for a place again before it resumes, and is not called stuck while it will be tried again', async () => {
+  const w = publishingWorld(autoEntry(1)), first = 'job-first-1', second = 'job-second-1';
+  w.addJob(silentJob(first)); w.stopAt = 'prepared'; await w.pass(); w.addJob(silentJob(second));
+  for (let minute = 5; minute <= 180; minute += 5) {
+    w.advance(300_000); const pass = await w.pass();
+    assert.equal(pass.counts.needs_owner, 0, `minute ${minute}`); assert.ok([...w.open.values()].filter(item => item.state === 'open').length <= 1, `minute ${minute}`);
+  }
+  assert.deepEqual(w.sent.draft, [second], 'the place was free after 30 minutes');
+  assert.equal(w.said(await w.pass(), first), 'waiting: max_open_drafts_reached');
+  w.open.get(1).state = 'merged'; await w.pass(); assert.deepEqual(w.sent, { branch: [second, first], draft: [second, first] });
+});
+
+test('a job that started again holds its place from that start', async () => {
+  const w = publishingWorld(autoEntry(1)), first = 'job-again-1', second = 'job-again-2';
+  w.addJob(silentJob(first)); w.stopAt = 'prepared'; await w.pass();
+  w.advance(3_600_001); w.stopAt = 'branch'; await w.pass(); assert.deepEqual(w.sent, { branch: [first], draft: [] }, 'an hour later it sent its branch and stopped');
+  // The bridge does not answer for the first job, so only the record says that its draft can still open.
+  const receipt = w.ops.readPublicationReceipt; w.ops.readPublicationReceipt = async id => { if (id === first) throw new Error('no answer'); return receipt(id); };
+  w.addJob(silentJob(second)); w.advance(300_000);
+  assert.equal(w.said(await w.pass(), second), 'waiting: max_open_drafts_reached');
+  w.ops.readPublicationReceipt = receipt; w.advance(300_000); await w.pass(); assert.deepEqual(w.sent.draft, [first]);
+});

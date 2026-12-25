@@ -155,6 +155,7 @@ Amendment 13 is reserved for same-job hand-over on its separate candidate. This 
    | --- | --- | --- |
    | Asked for at hand-over: this effect, for this one repository, base commit and target branch | The publication frozen at admission, matched against the job as stored | `publication_not_requested` |
    | Current result: finished and completed, on time, not replaced, not cancelled, its authority not withdrawn | Assignment and report rows | `result_not_current` |
+   | Not dealt with, when no person asks for the write (the steward): the latest decision is none or `accepted` | Decision rows | `result_already_decided` |
    | Exactly this patch passed the owner's check | Sealed patch digest and the owner check receipt of this report | `check_receipt_absent` |
    | Destination is the input's repository (the 0.9.90 rule, kept) | The frozen source and the publication's own repository | `destination_not_input` |
    | The only content the job received from Dalan is that one GitHub input: no unpublished diff, no attached file or local context, no earlier job's result, in this job or any job it continues | Inputs, attachment bindings, follow, revision and replacement rows | `content_origin_not_public` |

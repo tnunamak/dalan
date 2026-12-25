@@ -40,6 +40,7 @@ A job can become a branch or a draft only when all of this is true. The bridge r
 - You permit it for that repository in `materialize.json`, and the work relationship grants it too.
 - The job started from that repository alone. A job with an inline diff, an attached file or an uncommitted snapshot, and a job that follows, corrects or replaces another one, stays a patch: it can hold text that was never public (`content_origin_not_public`).
 - The result is complete and current: not cancelled, replaced or corrected (`result_not_current`).
+- The steward also needs a result that nobody dealt with yet: not applied, declined or filed as stale (`result_already_decided`). When you publish by hand, that is your newer choice.
 - Exactly this patch passed the check that you approved.
 - It goes to the repository, branch and commit that the job named (`destination_not_input`).
 - The patch, the title and the text hold no known secret, and the patch does not add your home folder or the name of your computer (`private_content`).
@@ -100,6 +101,7 @@ The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the
 | `check_receipt_absent`, `check_failed` | No passed owner host check is recorded for this result, or it failed. See *Checks before publishing*. |
 | `publication_intent_not_declared` | The requester did not say at submit what to do with the patch. See *The requester says what to publish*. Apply it yourself, or submit the work again with `--publication branch` or `--publication draft`. |
 | `automatic_draft_off` | The requester asked for no publication, and the owner's `auto_draft` setting no longer opens a draft for this job. Apply it yourself with `dalan apply`. |
+| `result_already_decided` | The result was already applied, declined or filed as stale, so the steward does not publish it. To publish it all the same, run `dalan materialize REQUEST_ID --dir DIR` yourself. |
 | `github_files_changed` | The requester asked for no publication, and the patch changes files under `.github`. Dalan never opens a draft for that by itself. Review it and apply it with `dalan apply`. |
 | `publication_not_requested` | The requester asked for the patch only (`--publication patch_only`). Apply it yourself with `dalan apply`. |
 | `draft_not_requested` | `--require-draft` was given for a job whose requester asked for a branch only. Publish the branch with `--branch-only`. |

@@ -52,8 +52,16 @@ A job that declares no publication can still get a draft, when `steward.json` ha
 1. **Decided at admission** (`src/store.mjs#ownerSettingDraft`). Every condition of a draft must hold already, and the timer must be on, because the answer to the hand-over tells the requester. Any doubt admits the job as a patch, never refuses it. The choice is frozen as `owner_setting_draft`, beside the declared intent and not as one: an older version reads a job that declared nothing.
 2. **Read again at every write.** `src/publication-proof.mjs#issuePublicationProof` reads the setting through the Store at reserve and at check.
 3. **No private word.** `src/patch-apply.mjs#materialize` builds the title, body and commit message from the patch, the commits and the check result alone. The branch name is a hash.
-4. **`max_open`** counts the recorded drafts of this kind, each read by its number, and those under way. An unknown answer opens none. A daily limit was considered and dropped: it lets drafts pile up unread, and stops work on a day when each one is merged.
+4. **`max_open`** counts the recorded drafts of this kind, each read by its number, and those under way: 30 minutes from the last start, after which GitHub is asked. A job that was stopped before it sent anything asks for a place again before it resumes. `spec/tla/StewardPlaces.tla` checks the count. An unknown answer opens none. A daily limit was considered and dropped: it lets drafts pile up unread, and stops work on a day when each one is merged.
 5. **One draft for each result** is checked in `spec/tla/StewardPublication.tla`.
+
+#### The requester's decision
+
+`issuePublicationProof` also reads the latest decision, in the transaction of each reserve and check. So a start, a resume and the step from the branch to the draft share one rule: after a decision other than `accepted`, nothing is published on its own (`result_already_decided`). The steward marks each of its questions and writes `automatic`; the mark can only add this refusal, never remove one.
+
+A person's `dalan materialize` or an agent's `dalan_publish` is not marked, on purpose. It names one job after the decision, so it is the newer choice, and it is in use: apply a result, try it, then publish it. A job of the owner's setting is refused there, because the steward alone counts those drafts.
+
+A decision between the branch and the draft ends the publication. The branch stays, because the steward has no right to delete on GitHub, and the owner is told once.
 
 Commits onto an existing branch were dropped: the result would no longer be the exact commit that the owner's check ran on. Work is joined by drafts against the joining branch (`branches`).
 

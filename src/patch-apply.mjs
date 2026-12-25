@@ -97,6 +97,7 @@ const reasonHelp = {
   publication_intent_not_declared: ['the requester did not say at submit what to do with this patch, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR, or submit the work again with dalan submit --publication branch (or draft), or with "publication": "branch" (or "draft") in the assignment or the dalan_submit tool'],
   publication_not_requested: ['the requester asked for the patch only, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
   automatic_draft_off: ['the job asked for no publication, and the owner\'s auto_draft setting does not (or no longer) open a draft for it, so it stays a patch', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
+  result_already_decided: ['the result was already applied, declined or filed as stale, so Dalan does not publish it on its own', id => 'if you still want it, publish it by hand with dalan materialize ' + id + ' --dir DIR, or apply it with dalan apply ' + id + ' --dir DIR'],
   github_files_changed: ['the job asked for no publication and its patch changes files under .github, which Dalan never publishes on its own, so it stays a patch', id => 'review it and apply it with dalan apply ' + id + ' --dir DIR'],
   draft_not_requested: ['the requester asked for a branch only, not a draft pull request', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
   publisher_credential_missing: ['the owner has no dedicated publisher login installed in single custody, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner installs the publisher login in the publisher-gh folder beside materialize.json with GH_CONFIG_DIR=<that folder> gh auth login --insecure-storage --with-token < TOKEN_FILE (folder 0700, hosts.yml 0600 holding the token) and records it in publisher.json'],
@@ -240,7 +241,7 @@ export function w4DisclosureGate(got,{inputRepo,destinations,verify=null}={}) {
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export const OWNER_BRANCH_ONLY_NOTE='owner chose branch-only; the requester asked for a draft';
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), routeQualified=undefined, routeRecordFile=undefined, ledger=null, recordPrepared=null, fetchBase=undefined, quietFetch=undefined}, {verifyW4=null}={}) {
+  dryRun=false, approve=false, standingOnly=false, automatic=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), routeQualified=undefined, routeRecordFile=undefined, ledger=null, recordPrepared=null, fetchBase=undefined, quietFetch=undefined}, {verifyW4=null}={}) {
   // R-006: these two options were removed when the base fetch moved into Dalan's private repository (it always fetches there and never writes the
   // checkout's FETCH_HEAD). A caller that still passes one must hear that it does nothing, not have it silently ignored.
   if(fetchBase!==undefined||quietFetch!==undefined) throw new TypeError('materialize: fetchBase and quietFetch are no longer options; the base is always fetched into the private repository and the checkout is left alone');
@@ -326,7 +327,8 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   // Nothing declared publishes nothing, unless the owner's auto_draft setting was frozen with the job (publication_by); patch_only never pushes; branch never opens a pull request; draft needs a draft.
   const frozen=got.report?.delegated_result?.requirements;
   const intent=frozen?.publication;
-  if(couldWrite && intent===undefined) return refused(result,decision,'publication_intent_not_declared');
+  // Only the steward (automatic) acts on that setting and counts its drafts. For everyone else such a job asked for nothing.
+  if(couldWrite && (intent===undefined || frozen.publication_by===OWNER_SETTING && !automatic)) return refused(result,decision,'publication_intent_not_declared');
   if(couldWrite && intent==='patch_only') return refused(result,decision,'publication_not_requested');
   if(couldWrite && intent==='branch' && requireDraft && !branchOnly) return refused(result,decision,'draft_not_requested');
   // W3-17: the owner may choose branch-only for a requested draft, but never silently: it is recorded as consent and shown in the result.
@@ -361,7 +363,9 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     const inScope=got.assignment?.execution_scope?writableScope(got.assignment):null;
     const edited=inScope?patchEditedFiles(body.toString('utf8')):null,outside=inScope?result.files.filter(file=>!inScope(file,edited)):[];
     if(outside.length) return refused(result,decision,'patch_outside_scope',{outside_scope:outside});
-    // The owner's setting speaks for a job that asked for nothing. What runs on GitHub with the repository's rights is not opened that way.
+    // The owner's setting speaks for a job that asked for nothing. A changed workflow file is not opened that way.
+    // This does not make the branch harmless: it lies in the same repository, so the workflows that are already there run the changed code
+    // before anyone reads it, with whatever secrets they get (docs/features/steward.md, "What runs on GitHub").
     const byOwnerSetting=frozen?.publication_by===OWNER_SETTING;
     if(couldWrite && byOwnerSetting && result.files.some(file=>/^\.github\//i.test(file))) return refused(result,decision,'github_files_changed');
     if(couldWrite && addsLocalIdentity(body.toString('utf8'),result.files)) return refused(result,decision,'private_content');

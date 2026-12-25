@@ -7,7 +7,7 @@ import path from 'node:path';
 import { draftBridge, draftBridgeMissing, REPO } from './lib/draft-bridge-fixture.mjs';
 
 if (draftBridgeMissing) { console.log('SKIP automatic drafts: this computer cannot run host checks'); process.exit(0); }
-const { config, bare, work, base, git, json, creates, moment, merged, lost, dalan, agentTool, task, db, branches, drafts, deliver, checked, close } = await draftBridge();
+const { config, bare, work, base, git, json, creates, moment, merged, lost, dalan, agentTool, task, db, branches, drafts, deliver, checked, publish, decideWhen, close } = await draftBridge();
 try {
   const steward = (auto = { branches: ['main'] }) => ({ schema_version: 1, publish_since: '2026-01-01T00:00:00Z', repos: { [REPO]: { clone: work, publish: true, ...(auto ? { auto_draft: auto } : {}) } } });
   const receiptFile = path.join(config, 'service-install.json'), installed = fs.existsSync(receiptFile) ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')) : {};
@@ -98,5 +98,28 @@ try {
   const quiet = await submit(); await deliver(quiet.request_id, 'four'); assert.equal(await checked(quiet.request_id), 'passed');
   fs.rmSync(merged); fs.writeFileSync(lost, ''); ticked(); ticked(); assert.equal(drafts().length, 3); assert.equal(branches().length, 3);
   console.log('PASS a lost answer is one draft');
+
+  // Someone dealt with the result. It is never published on its own after that: not a draft that was asked for by name, and not when the
+  // decision comes while the steward publishes.
+  const silentOne = async text => { const job = await submit(); await deliver(job.request_id, text); assert.equal(await checked(job.request_id), 'passed'); return job.request_id; };
+  const named = async text => { const job = await submit({ publication: 'draft' }); assert.equal(job.automatic_draft, undefined); await deliver(job.request_id, text); assert.equal(await checked(job.request_id), 'passed'); return job.request_id; };
+  const count = (b, d, what) => { assert.equal(branches().length, b, `${what}: branches`); assert.equal(drafts().length, d, `${what}: drafts`); };
+  fs.writeFileSync(merged, '');
+  const declined = await named('five'); assert.equal(dalan('decide', declined, 'not_useful').code, 0);
+  ticked(); count(3, 3, 'declined before the pass');
+  for (const [make, text] of [[named, 'six'], [silentOne, 'seven']]) {
+    const id = await make(text); decideWhen('read', id, 'not_useful'); ticked(); assert.ok(!fs.existsSync(moment)); count(3, 3, 'declined before the first write'); ticked(); count(3, 3, 'and later');
+  }
+  let sent = 3;
+  for (const [make, text] of [[named, 'eight'], [silentOne, 'nine']]) for (const stop of [false, true]) {
+    const id = await make(text + stop); decideWhen('pushed', id, 'applied', { stop }); const run = tick(); assert.equal(run.code !== 0, stop, run.err); sent++;
+    const pass = stop ? ticked() : JSON.parse(run.out);
+    assert.match(said(pass, id), stop ? /^no draft: .* may be on GitHub/ : /^no draft: .* stays on GitHub/, JSON.stringify(pass)); count(sent, 3, 'decided between the branch and the draft'); ticked(); count(sent, 3, 'and later');
+  }
+  // By hand it is a newer choice than the decision. A job that asked for nothing is not published by hand.
+  fs.rmSync(merged); const byHand = await publish(declined); assert.match(byHand.pr_url ?? '', /\/pull\/1$/, JSON.stringify(byHand)); count(sent + 1, 4, 'by hand');
+  const nothingAsked = await silentOne('ten'), answer = await publish(nothingAsked);
+  assert.match(JSON.stringify(answer), /publication_intent_not_declared/); count(sent + 1, 4, 'nothing asked');
+  console.log('PASS a decision stops the next write, and a person can still publish what was asked for');
 } finally { await close(); }
 console.log('automatic-draft-test: PASS');

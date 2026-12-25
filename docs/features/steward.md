@@ -30,11 +30,24 @@ A job that says nothing about publication comes back as a patch, and someone has
 - **Which jobs.** A code change that asks for no publication, is tested on your computer by your [owner check](check-setup.md), starts from one public GitHub repository, and does not continue an earlier job. Its target branch must be one of `branches`; a job that names no branch gets the first one. The permission in `materialize.json`, the publisher login and the worker's publication grant must already cover the repository. `auto_draft` adds no permission.
 - **The requester knows.** The answer to the hand-over says that a draft will be opened and against which branch (`automatic_draft`). To refuse it, send the job with `--publication patch_only`. A job handed over while the setting or the steward's timer was off stays a patch, also when you turn them on later.
 - **What the public sees.** The changed files, the base and head commits, and the result of your check. The title is made from the file names. The job's title, brief, ID, report and notes are not shown, because nobody wrote them for the public. A patch with a secret, or with a path or the name of this computer, is not published.
-- **What stays a patch.** A patch that changes anything under `.github`, one whose check failed, one that you already applied or declined, and one whose worker was asked to push by itself.
+- **What stays a patch.** A patch that changes anything under `.github`, one whose check failed, and one whose worker was asked to push by itself.
+- **What runs on GitHub.** The branch is in your repository, not in a fork. As soon as it is pushed, before anyone reads the change, the workflows that run on `push` or `pull_request` run the code that the worker wrote, and they can get your repository's secrets. Refusing changes under `.github` does not prevent this: a test, a build script or `package.json` that a workflow runs is enough. Before you turn the setting on, look at which of these workflows get a secret or a token that can write, and take it away from them or run them only after an approval. The same holds for a draft that a job asked for by name.
 - **Not too many.** At most `max_open` of these drafts are open at one time (default 5). The next job waits until you merge or close one, and after 3 days it stays a patch. When GitHub does not say how many are open, none is opened.
 - **To stop.** Take `auto_draft` out of `steward.json`. Dalan reads it again right before each write, so no further draft is opened. A job that waited stays a patch.
+- **By hand.** `dalan materialize` and `dalan_publish` do not publish a job that asked for nothing (`publication_intent_not_declared`); only the steward does, because it counts these drafts.
 
-Dalan opens one draft for each result, also when the computer stops halfway: the next pass finishes what was not sent, within 15 minutes. After that it sends nothing more and lists the job for you. It never merges.
+### A result you already dealt with
+
+The steward never publishes a result whose latest decision is `applied`, `useful_no_change`, `useful_negative`, `not_useful` or `stale`. This also holds for a job that asked for a draft by name. Dalan reads the decision again right before each write, so it counts at any moment:
+
+- Before the branch is sent, the job stays a patch.
+- Between the branch and the draft, no draft is opened. The steward deletes nothing on GitHub, so the branch stays there. The pass names it once, under `needs_owner`; delete the branch if you do not want it.
+
+You can still publish by hand what a job asked for: `dalan materialize` or `dalan_publish` after a decision is your newer choice.
+
+### After a stop
+
+Dalan opens one draft for each result, also when the computer stops halfway: the next pass finishes what was not sent, within 15 minutes of its first step. After that it sends nothing more and lists the job for you. A job that was stopped before it sent anything starts again within an hour, when there is a free place. It never merges.
 
 Dalan 0.9.124 and earlier do not know `auto_draft`. If you go back to one of them, take it out first: they stop the steward and refuse jobs that ask for a draft without naming a branch until you do.
 

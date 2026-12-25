@@ -25,6 +25,9 @@ test('the title of a draft that nobody named comes from the changed files alone'
   assert.equal(changedFilesTitle(['src/a.mjs', 'b']), 'Change src/a.mjs and 1 more file');
   assert.equal(changedFilesTitle(['b', 'c', 'd']), 'Change b and 2 more files');
   assert.equal(changedFilesTitle(['a file\nwith words', '`x`']), 'Change 2 files');
+  // A worker chooses the names: none may call a person or link an issue on GitHub.
+  assert.equal(changedFilesTitle(['@octocat/a.txt']), 'Change 1 file'); assert.equal(changedFilesTitle(['docs/GH-12']), 'Change 1 file');
+  assert.equal(changedFilesTitle(['@octocat/a.txt', 'gh-7.md', 'b']), 'Change b and 2 more files');
   assert.ok(changedFilesTitle([`${'d/'.repeat(30)}a`, 'x'.repeat(4000)]).length <= 120);
 });
 

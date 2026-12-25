@@ -29,16 +29,26 @@ npx -y everystate@0.4.2 -config PublicationProof.cfg PublicationProof.tla
 
 ### The steward's record on top of it
 
-`StewardPublication.tla` models one finished job that the steward publishes by the owner's `auto_draft` setting: the steward's own record, a computer that can stop between any two steps (at most three times), and an owner who takes the setting out and puts it back. Run it the same way with `StewardPublication.cfg`.
+`StewardPublication.tla` models one finished job that the steward publishes by the owner's `auto_draft` setting: the steward's own record, a computer that can stop between any two steps (at most three times), an owner who takes the setting out and puts it back, and a requester who decides on the result at any moment. Run it the same way with `StewardPublication.cfg`.
 
 | Configuration | Expected |
 | --- | --- |
-| `StewardPublication`, `StewardPublicationForgeNotUnique` | no error: 386 distinct states. One branch, one draft, the setting read before every write, and every job ends |
+| `StewardPublication`, `StewardPublicationForgeNotUnique`, `StewardPublicationNamed` | no error: 714, 714 and 707 distinct states. One branch, one draft, the setting and the decision read before every write, and every job ends |
 | `StewardPublicationBlindResume` | `OneOfEach` violated: a later pass sends again without looking |
 | `StewardPublicationLateFreeze` | `PatchIsSilent` violated: the candidate is recorded after the push, so a branch is left behind for a job called a patch |
 | `StewardPublicationNoResume` | `CanFinish` violated: a stop between the branch and the draft is never finished |
 | `StewardPublicationTrustAdmission` | `SettingAtEveryWrite` violated: the setting is not read again |
-| `StewardPublicationResumedWitness`, `StewardPublicationHalfwayWitness` | violated on purpose: the model reaches a resumed draft, and a branch without its draft |
+| `StewardPublicationDecisionAtStart` | `NoWriteAfterDecision` violated: the decision is read when a publication starts and not before each write |
+| `StewardPublicationResumedWitness`, `StewardPublicationHalfwayWitness`, `StewardPublicationLeftWitness` | violated on purpose: the model reaches a resumed draft, a branch without its draft, and a branch that stays after a decision |
+
+`StewardPlaces.tla` models `max_open` for three jobs and two places.
+
+| Configuration | Expected |
+| --- | --- |
+| `StewardPlaces` | no error: 189 distinct states. Never more open drafts than allowed, and no two stopped jobs block each other |
+| `StewardPlacesResumeUncounted` | `NotTooMany` violated: a stopped job starts again without counting the others |
+| `StewardPlacesAgeFromFirstStart` | `NotTooMany` violated: a job that started again loses its place too early |
+| `StewardPlacesWitness` | violated on purpose: a stopped job beside an open draft |
 
 ## Current status
 

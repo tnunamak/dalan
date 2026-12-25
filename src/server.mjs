@@ -4727,7 +4727,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/publication/proof'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
       if(!['branch','draft'].includes(body.effect)) throw new Error('effect must be branch or draft');
-      return json(res,200,store.publicationProof(requestId,body.effect));
+      return json(res,200,store.publicationProof(requestId,body.effect,{automatic:body.automatic===true}));
     }
     if(url.pathname==='/publication/reserve'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
@@ -4736,7 +4736,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(!/^[a-f0-9]{64}$/.test(patch??'')||body.binding.sealed_patch_sha256!==patch)
           return json(res,200,{ok:false,code:'sealed_patch_mismatch'});
       }
-      return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields,binding:body.binding,link:body.link,sealed_patch_sha256:body.sealed_patch_sha256}));
+      return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields,binding:body.binding,link:body.link,sealed_patch_sha256:body.sealed_patch_sha256,automatic:body.automatic===true}));
     }
     if(['/publication/check','/publication/settle','/publication/observe','/publication/complete','/publication/resolve','/publication/peek'].includes(url.pathname)&&req.method==='POST') {
       const opId=str(body.op_id,'op_id',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op_id');
