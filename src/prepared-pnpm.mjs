@@ -29,7 +29,7 @@ const workspaceShapeReason = 'pnpm-workspace.yaml has a shape this reader does n
 const workspaceSettingReason = key => 'pnpm-workspace.yaml has an unsupported ' + key + ' setting';
 // A rule about a setting takes only a real true or false: the text 'false' counts as true in some versions of pnpm.
 const isBoolean = value => value === true || value === false;
-// pnpm also looks for packages outside the repository when a glob says so. A group such as `.{.,}/x` can spell `..` too, so a group with a dot counts.
+// pnpm also looks for packages outside the repository when a glob says so. A group such as `.{.,}/x` can spell `..` too, so a group and a full stop together count.
 const leavesRepository = glob => /^!?\s*(?:\/|~|[A-Za-z]:)|\\|\.\./.test(glob) || /[{([]/.test(glob) && glob.includes('.');
 function parseWorkspaceYaml(yaml) {
   const { docs, error } = readYaml(String(yaml));
