@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "independent review of all changes since 0.9.121 up to efa8bc0e8, then of the repairs up to 80307a70d; the faster GitHub tests (#1099) had their own independent review; all by reading, GitHub runs the whole test suite; no blocking finding left",
-    "head_sha": "80307a70d6793edf1d0bc175af2cc2b79fbc2c8d",
+    "review_id": "independent review of all changes since 0.9.121 up to efa8bc0e8, then of the repairs up to 80307a70d; the faster GitHub tests (#1099) had their own independent review; the front page (#1101) was joined last and changes only the README, its pictures, docs/demo.md and the package description; all by reading, GitHub runs the whole test suite; no blocking finding left",
+    "head_sha": "77ce268b9ec428c12db351a9f09650466f91fd13",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.122",
     "release_id": "v0.9.122",
-    "commit": "80307a70d6793edf1d0bc175af2cc2b79fbc2c8d"
+    "commit": "77ce268b9ec428c12db351a9f09650466f91fd13"
   },
   "rollback_proof": {
     "status": "not_observed",
