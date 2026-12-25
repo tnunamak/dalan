@@ -24,7 +24,7 @@ const SHORT_RETRIES=Object.freeze({
   backup_changed:{ms:REPORT_CHANGED_RETRY_MS,detail:'The backup or its record changed during the check, for example because another backup was made; retrying.'},
 });
 const shortRetryMs=(kind,value)=>Object.hasOwn(SHORT_RETRIES,kind??'')&&Number.isSafeInteger(value)&&value>0&&value<=SHORT_RETRIES[kind].ms;
-const MOVED_DURING_CHECK=new Set(['recovery_backup_changed','recovery_witness_changed','recovery_serving_state_changed']);
+const MOVED_DURING_CHECK=new Set(['recovery_backup_changed','recovery_witness_changed']);
 const reportRetryMs=value=>Number.isSafeInteger(value)&&value>0&&value<=REPORT_ONLY_RETRY_MS;
 const reportRemedy = 'The backup check has not verified a recovery point. Run `dalan backup` for this service home if a fresh backup is needed.';
 export const RECOVERY_POINT_REQUIRED = 'recovery_point_unverified';
@@ -290,7 +290,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
             JSON.stringify({file:path.basename(file),reason,at:new Date().toISOString()})+'\n',{mode:0o600});
         } catch { /* the note explains the hold; failing to write it must not delete the copy */ }
         throw Object.assign(operatorError(`The backup ${file} was published and kept, but its post-publish recheck did not verify, so ${reportOnly?'the backup check remains unverified':'new work stays on hold'} until the next recovery check re-verifies it. ${reason}.`),
-          {ownerConfigurationChanged:recheckError?.ownerConfigurationChanged===true});
+          {ownerConfigurationChanged:recheckError?.ownerConfigurationChanged===true,movedDuringCheck:MOVED_DURING_CHECK.has(recheckError?.code)});
       }
       return finalProof;
     };
@@ -400,7 +400,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     if(reportOnly&&cooldownFile) {
       const record=newestRecord();
       if(error?.code==='owner_configuration_changed'||error?.ownerConfigurationChanged===true)shortRetry='owner_configuration_changed';
-      else if(retryChanged&&(MOVED_DURING_CHECK.has(error?.code)||record!==null&&record!==knownRecord))shortRetry='backup_changed';
+      else if(retryChanged&&(MOVED_DURING_CHECK.has(error?.code)||error?.movedDuringCheck===true||record!==null&&knownRecord!==null&&record!==knownRecord))shortRetry='backup_changed';
       if(shortRetry)Object.assign(error,{reportRetryMs:SHORT_RETRIES[shortRetry].ms,reportRetryKind:shortRetry});
     }
     throw error;

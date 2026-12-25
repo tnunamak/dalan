@@ -126,6 +126,7 @@ test('real backup unrelated preview failure retains six-hour cooldown',t=>{
 for(const [what,make] of Object.entries({
   'another backup before the look':(h,other)=>({preview(db,file,options){other();return restoreDatabase(db,file,options);}}),
   'another backup during the look':(h,other)=>({preview(db,file,options){const plan=restoreDatabase(db,file,options);other();return plan;}}),
+  'another backup during the last look':(h,other)=>{let looks=0;return {preview(db,file,options){const plan=restoreDatabase(db,file,options);if(++looks===2)other();return plan;}};},
 }))test('the check looks again after fifteen minutes when '+what+' moved the record, and only when it may',t=>{
   for(const retryChanged of [true,false]) {
     const h=setup(t);

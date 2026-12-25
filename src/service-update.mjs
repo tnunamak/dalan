@@ -377,7 +377,7 @@ export function prune(home, active, previous, receiptRepo) {
 async function probeStarting(probe, home, receipt, healthTimeoutMs, { extraMs, pid, lookMs = SLOW_START_LOOK_MS }) {
   let failure;
   try { return await probeReady(probe, home, receipt, healthTimeoutMs); } catch (error) { failure = error; }
-  const started = await pid(receipt);
+  const started = extraMs > 0 ? await pid(receipt) : null;
   for (const end = performance.now() + extraMs; started && performance.now() < end && await pid(receipt) === started;) {
     try { return await probeReady(probe, home, receipt, Math.min(lookMs, Math.max(1, end - performance.now()))); }
     catch { /* the first failure names the window that every update has */ }
@@ -1613,7 +1613,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         }
         await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
         const restored = await probeStarting(probe, home, { ...receipt, repo: oldRepo }, healthTimeoutMs,
-          { extraMs: Math.min((seams.slowStartMs ?? SLOW_START_MS) - healthTimeoutMs, deadline - now()), pid, lookMs: seams.slowStartLookMs });
+          { extraMs: Math.min((seams.slowStartMs ?? SLOW_START_MS) - healthTimeoutMs, deadline - now() - healthTimeoutMs), pid, lookMs: seams.slowStartLookMs });
         readback = restored;
         if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
         discardJournal(home, { ...tx, fence_release: oldVersion });
