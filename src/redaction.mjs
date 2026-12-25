@@ -658,7 +658,19 @@ const labelStart = /(^|[^A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_.-]*)(\\*["']?\s*(?::
 const labelValue = /\\+"[^"\n]*"|"[^"\n]*"|'[^'\n]*'|<[^<>\n]*>|(?:Bearer|Basic|Token)\s+[^\s,;"'&]+|[^\s,;"'&]+/y;
 const headerName = /^(?:proxy-authorization|authorization|set-cookie|cookie)$/i;
 const bearerText = /\b(Bearer\s+)(?!\[redacted)([A-Za-z0-9._~+/=-]{16,})/gi;
-const basicText = /\b(Basic\s+)([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])/g;
+const basicText = /\b(Basic\s+)([A-Za-z0-9+/_-]{8,}={0,2})(?![A-Za-z0-9+/=])/g;
+// "Basic authentication" is prose; a login is base64 of name:password, with or without padding, in either alphabet. Either
+// part may be empty, and bytes that are no UTF-8 count, as in old Latin-1 passwords. Control characters are in no login,
+// except the line end that `echo name:password | base64` adds. A few ordinary words decode to a colon too (Operations,
+// Overview), so letters in the shape of plain words count only after a name such as Authorization or token, or after curl's option.
+const loginBytes = /^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$/;
+const plainWords = /^[A-Z]?[a-z]+(?:[-_/][A-Z]?[a-z]+)*$/;
+const loginPlace = /(?:(?:auth[\w-]{0,30}|credentials?|token|login|password|secret)["'\\\]]{0,4}\s{0,9}(?:[:=]|=>|,)\s{0,9}["'`[\\]{0,4}|\s(?:-H|--header|-u|--user)[ =]?["'\\]{0,3})$/i;
+const isBasicLogin = (value, before) => {
+  const decoded = Buffer.from(value, 'base64').toString('latin1');
+  return decoded.includes(':') && loginBytes.test(decoded) && (!plainWords.test(value) || loginPlace.test(before));
+};
+const basicLogin = match => isBasicLogin(match[2], match.input.slice(Math.max(0, match.index - 80), match.index));
 // Source code names credentials without holding one: `const token = plainObject(body)`, `token: string`, `token: grant.token`.
 // These shapes are not a secret value. A quoted or backquoted literal is none of them and stays masked, and so does
 // everything in the `NAME=value` form of settings files and shell commands.
@@ -882,7 +894,7 @@ export function maskCredentialFields(text, { code = true } = {}) {
   // Header names were judged by the header rule, which reads the whole header value.
   const labels = headers.replace(labelText, (match, prefix, key, separator, value, at, whole) => isValue(key, value) &&
     !(code && readsAsCode(key, separator, value, whole.slice(Math.max(0, at - 12), at) + prefix, whole.slice(at + match.length, at + match.length + 40))) ? `${prefix}${key}=[redacted secret]` : match);
-  const known = labels.replace(bearerText, '$1[redacted secret]').replace(basicText, '$1[redacted secret]');
+  const known = labels.replace(bearerText, '$1[redacted secret]').replace(basicText, (match, basic, value, at, whole) => isBasicLogin(value, whole.slice(Math.max(0, at - 80), at)) ? `${basic}[redacted secret]` : match);
   // Last, so that it can only add to what the rules before it hide.
   return code ? maskOtherShapes(maskMissedLabels(known)) : known;
 }
@@ -1020,6 +1032,37 @@ export function artifactSecretRule(bytes) {
   catch(error){return archiveRefusal(error.archiveReason??'invalid_archive');}
 }
 
+// Where in a patch the scan above finds something, for the person who has to change it: " in FILE, line N", and never the
+// text. Empty when the bytes are no patch, or when what was found lies in no single line or is the file name itself.
+export function artifactSecretPlace(bytes) {
+  const lines=Buffer.from(bytes).toString('utf8').split('\n');
+  const found=(from,to)=>artifactTextRule(Buffer.from(lines.slice(from,to).join('\n')))!==null;
+  let from=0,to=lines.length;
+  if(!found(from,to)) return '';
+  while(to-from>1) {
+    const middle=(from+to)>>1;
+    if(found(from,middle)) to=middle; else if(found(middle,to)) from=middle; else return '';
+  }
+  let file=null,oldLine=0,newLine=0,oldLeft=0,newLeft=0;
+  for(let i=0;i<=from;i++) {
+    const line=lines[i],mark=line[0];
+    if(oldLeft>0||newLeft>0) {
+      if(i===from) return file?` in ${file}, line ${mark==='-'?`${oldLine} (removed)`:newLine}`:'';
+      if(mark!=='+'&&mark!=='\\') { oldLine++;oldLeft--; }
+      if(mark!=='-'&&mark!=='\\') { newLine++;newLeft--; }
+      continue;
+    }
+    const hunk=/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if(hunk) { oldLine=+hunk[1];oldLeft=+(hunk[2]??1);newLine=+hunk[3];newLeft=+(hunk[4]??1); }
+    else if(line.startsWith('diff --git ')) file=null;
+    else if(/^(?:---|\+\+\+) /.test(line)) {
+      const name=line.slice(4).replace(/\t?\r?$/,'').replace(/^("?)[ab]\//,'$1');
+      if(name!=='/dev/null') file=name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)&&artifactTextRule(Buffer.from(name))===null?name:null;
+    }
+  }
+  return '';
+}
+
 const opaqueChallengeValue=value=>/[A-Za-z0-9_.~+\/=:\-]{16,}/.test(value);
 const standardMetadataSegments=new Set(['.well-known','oauth-protected-resource','oauth-authorization-server','openid-configuration']);
 export function publicChallengeParameterValue(name,value) {
@@ -1055,7 +1098,7 @@ function artifactTextRule(bytes,scanEncoded=true) {
     }
     return 'bearer_credential';
   }
-  if(text.search(basicText)!==-1) return 'basic_credential';
+  for(const match of text.matchAll(basicText)) if(basicLogin(match)) return 'basic_credential';
   if(tokenContent.test(text)) return 'token_format';
   if(scanEncoded) for(const match of text.matchAll(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/_-])/g)) {
     const encoded=match[0];

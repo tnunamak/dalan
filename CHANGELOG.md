@@ -8,6 +8,7 @@ Files with passwords and keys are better protected from the agents that work for
 
 - **More files with secrets are withheld from workers.** Dalan now also withholds files such as `prod.env`, `env.production`, `terraform.tfvars`, `_netrc`, `.vault_pass`, `.dev.vars`, `serviceAccountKey.json`, `client_secret_….json`, `wp-config.php`, `local.settings.json`, `deploy_key` and database dumps such as `dump.sql`. In files that a worker may read, it now also hides values with names such as `SMTP_PASS`, `MYSQL_PWD` or `SECRET_KEY_BASE`, more passwords in database addresses, and SendGrid and Hugging Face keys. Before, a worker could read these in a repository that you allowed; if yours holds one, change that password or key. This still works from [a list of names and forms](docs/usage.md#what-counts-as-sensitive), so keep secrets out of the repository.
 - **`.env.example`, `.env.sample` and `.env.template` are ordinary files.** A worker can read and change them, and a job that names one is no longer refused. Recognized passwords in them are still hidden.
+- **A finished change near the words "Basic authentication" can be used.** `dalan apply` and `dalan artifact` refused such a change, because Dalan took "Basic" and the next word for a login. Now only a real login counts. When Dalan does refuse a change because of a password or key, it names the file and the line.
 
 ## 0.9.120
 

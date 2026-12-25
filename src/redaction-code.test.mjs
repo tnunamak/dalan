@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
-import { artifactSecretRule, maskText, redactLogEntry, redactOutput } from './redaction.mjs';
+import { artifactSecretPlace, artifactSecretRule, maskText, redactLogEntry, redactOutput } from './redaction.mjs';
 
 const secret = ['hunter2', 'Zx9', 'kQ7'].join('-');
 
@@ -277,6 +277,36 @@ test('ordinary code and example addresses near those shapes stay readable', () =
     assert.equal(maskText(line), line);
 });
 
+test('"Basic" before ordinary words is prose, before a login it is hidden', () => {
+  // The last ones decode to text with a colon in it, by chance.
+  for (const line of ['## Basic authentication', '// Basic authentication is not supported', 'Basic configuration of the server', '## Basic Installation', 'Basic understanding', 'Basic information', '### Basic Constraints',
+    'Basic Input/Output System', 'Basic day-to-day work', 'Basic knowledge-base', 'class BasicAuthentication', 'Basic Operations', '## Basic Overview', 'title: Basic Organization', '<h2 title="Basic Overview">', 'Basic Oklahoma', 'Basic Operations/Options']) {
+    assert.equal(maskText(line), line);
+    assert.equal(artifactSecretRule(Buffer.from(`+${line}\n`)), null, line);
+  }
+  for (const login of [`reader:${secret}`, `x:${secret}`, `:${secret}`, `${secret}:`, `ren\u00e9:${secret}`, `user:p\u00e4ss-${secret}`, `user:${secret}\n`, `a-very-long-account-name:${secret}`, 'user:password']) {
+    const plain = Buffer.from(login).toString('base64');
+    for (const encoded of [plain, plain.replace(/=+$/, ''), Buffer.from(login).toString('base64url'), Buffer.from(login, 'latin1').toString('base64')])
+      for (const line of [`curl -H "Authorization: Basic ${encoded}" https://h`, `Basic ${encoded}`, `{"header":"Basic ${encoded}"}`, `const h = 'Basic ${encoded}';`]) {
+        assert.ok(!maskText(line).includes(encoded), `${line} -> ${maskText(line)}`);
+        assert.equal(artifactSecretRule(Buffer.from(line)), 'basic_credential', line);
+      }
+  }
+  // Letters alone, which may be a word: a header, a credential name or an option before it says that it is a login.
+  const letters = 'Operations';
+  for (const line of [`Authorization: Basic ${letters}`, `curl -H "Authorization: Basic ${letters}"`, `auth = "Basic ${letters}"`, `{"authorization":"Basic ${letters}"}`]) assert.equal(artifactSecretRule(Buffer.from(line)), 'basic_credential', line);
+});
+
+test('a refused patch names the file and the line, and never the text', () => {
+  const login = `Basic ${Buffer.from(`reader:${secret}`).toString('base64')}`;
+  const patch = (...rows) => Buffer.from(['diff --git a/x.md b/x.md', '--- a/x.md', '+++ b/x.md', '@@ -1 +1 @@', '-a', '+b', 'diff --git a/docs/my guide.md b/docs/my guide.md', '--- a/docs/my guide.md\t', '+++ b/docs/my guide.md\t', '@@ -10,3 +11,3 @@ head', ' one', ...rows, ''].join('\n'));
+  assert.equal(artifactSecretPlace(patch('-two', `+${login}`, ' three')), ' in docs/my guide.md, line 12');
+  assert.equal(artifactSecretPlace(patch(`-${login}`, '+two', ' three')), ' in docs/my guide.md, line 11 (removed)');
+  assert.equal(artifactSecretPlace(patch('-two', '+++ b/other.md', ` ${login}`)), ' in docs/my guide.md, line 13');
+  assert.equal(artifactSecretPlace(patch('-two', '+2', ' three')), '');
+  assert.equal(artifactSecretPlace(Buffer.from(`a report\n${login}\n`)), '', 'no patch, no place');
+});
+
 // Processor time, not time on the clock, and one length against the double: about twice for a good rule, four times for one that
 // reads the text again from every place in it. A busy machine changes neither.
 test('a text of double length takes about double the time, for every rule', () => {
@@ -298,7 +328,7 @@ test('a text of double length takes about double the time, for every rule', () =
   for (const unit of ['--token ', '--token=(', '"--token", "', 'sshpass -p ', 'machine a login b password ', 'mysql ', 'mysql -p', 'docker login -p ', 'mongosh ', 'redis-cli -a ', 'curl ', 'curl -u ', '\nENV token ', 'token := "', 'token["', 'token string = ',
     'token { get; } = ', 'token => "', 'token === "', 'a.token = "', '_token=', 'a.token=', '.set("token", "', '"token", ', 'token = a ?? ', 'token = a ? b ', 'token = a ? "b" : ', 'token = "a" + ', 'token = env("a", ', 'token = a(', 'token=[redacted secret]"a", ',
     'token=[redacted secret]  ', '\\ntoken: ', 'name: token\n value: ', 'WITH PASSWORD ', 'IDENTIFIED WITH a ', '<token>', '<token ', 'password: |\n x\n', 'front-end key ', 'token: [Bearer abcdefg ', 'token:\\"',
-    'a://b:c', 'a://:b@', 'a://b:c@localhost ', '"a:b', ',a:b@tcp(', 'AccountKey=', 'AccountKey=a1B2c3', 'SG.', 'SG.a1B2c3d4e5f6a7b8c9d0e1.', 'hf_', 'hf_a1B2c3d4', 'a_pass=', 'a_pass=x1y2z3 ', 'key_base: ', 'last_pass=a ']) texts[unit] = n => fill(unit, n);
+    'a://b:c', 'a://:b@', 'a://b:c@localhost ', '"a:b', ',a:b@tcp(', 'AccountKey=', 'AccountKey=a1B2c3', 'SG.', 'SG.a1B2c3d4e5f6a7b8c9d0e1.', 'hf_', 'hf_a1B2c3d4', 'a_pass=', 'a_pass=x1y2z3 ', 'key_base: ', 'last_pass=a ', 'Basic abcdefgh ', 'Basic T3BlcmE6eA ', 'Authorization= Basic Operations ']) texts[unit] = n => fill(unit, n);
   const fields = {
     'spaces in a key row': n => ({ a: `${begin}\n${fill(' ', n)}x`, b: row }),
     'spaces in a key comment': n => ({ a: `${begin}\nComment:${fill(' ', n)}\rx`, b: row }),

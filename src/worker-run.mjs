@@ -618,7 +618,7 @@ export async function runWorker(options, deps = {}) {
         else if (atLimit) cause = undone(`printed only a usage-limit message after ${span(elapsed)}`, output, errors);
         else if (exit.code !== 0) cause = undone(`stopped with an error (${exit.signal ?? `status ${exit.code}`}) after ${span(elapsed)}`, output, errors);
       }
-      let files = [], have = null, unsent = false, withheld = false;
+      let files = [], have = null, unsent = false, withheld = false, place = '';
       if (running && input && changesCode(assignment)) {
         try {
           const made = await folderPatch(folder, start, yours);
@@ -630,7 +630,7 @@ export async function runWorker(options, deps = {}) {
             if (missing) throw fault('patch_does_not_apply', `Dalan does not keep all of it: ${missing}`);
           }
           // Dalan keeps a change that its download refuses, so the sender does not have it.
-          withheld = made.withheld;
+          ({ withheld, place } = made);
           if (!withheld) have = made.tree;
         } catch (error) {
           if (error.fatal || stop.aborted && !error.refused || !(error.refused || error.blocked || error.code || error.stderr)) throw error;
@@ -652,7 +652,7 @@ export async function runWorker(options, deps = {}) {
       let args = cause ?? { outcome: 'completed', summary: output.split('\n').filter(line => line.trim()).at(-1)?.slice(0, 500) ?? `${files.length} files changed`, result: output || `${files.length} files changed.` };
       // Ignored files of a job whose result is delivered stay only until a later such job (see `settle`).
       const passing = !withheld && !left.kept.length && !unsent && (!cause || files.length > 0) && !noChange;
-      const note = withheld ? `${NOT_HANDED_OUT} The work is still on the worker's computer.`
+      const note = withheld ? `${NOT_HANDED_OUT}${place && ` Look${place}.`} The work is still on the worker's computer.`
         : !anything(left) || noChange ? null
           : passing ? `Not sent, because the repository ignores them: ${left.ignored}. They are in ${folder} on the worker's computer until a later job leaves such files.`
             : `Not sent, and kept in ${folder} on the worker's computer: ${some(left)}`;
