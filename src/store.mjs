@@ -43,6 +43,7 @@ import { statusEvidence } from './status-evidence.mjs';
 import {associateFinishPatch} from './finish-patch-association.mjs';
 import { assertPreflight, queuedPrReviewWithdrawalReason } from './pr-preflight.mjs';
 import * as sameJobAttempts from './same-job-attempts.mjs';
+import { startsOver } from './runner-claim.mjs';
 import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, controlTypes, testFailureEventSql } from './lifecycle.mjs';
 import { objectiveSources, metaFields, normalizeMeta, toStoredSource, fromStoredSource, canonicalMetaValue, canonicalKindSql, canonicalKindLabel, storedObjectiveKey, storedTaskKind, verifyObjective } from './objectives.mjs';
 import { legacyFixLoopName } from './legacy-names.mjs';
@@ -5277,7 +5278,7 @@ export class Store {
     return notices+questions;
   }
   assertNoUncertainDelivery(id) { if(this.uncertainDeliveries(id)) throw new Error('uncertain_delivery: reconcile first'); }
-  // A new claim_id carries the worktree and the SEALED uploads over (artifacts keep origin_claim_id and origin_epoch); check jobs, check runs and their outputs keep the claim_id they ran under.
+  // A new claim_id carries the worktree (unless it starts the work over: runner-claim.mjs) and the SEALED uploads over (artifacts keep origin_claim_id and origin_epoch); check jobs, check runs and their outputs keep the claim_id they ran under.
   // Unsealed staging stays bound to the old claim: it cannot be continued, cited or sealed. Its client alias is released (client_artifact_id NULL)
   // so the new epoch can upload a fresh artifact under the same alias. The old row and its bytes stay as evidence until retention cleanup removes them.
   rebindClaim(id,claimId) {
@@ -5295,9 +5296,12 @@ export class Store {
     // Nothing of an ended attempt carries over, however late the claim: only a checkout held by a claim of this attempt and
     // uploads made in it move. The ended attempt's checkout is set aside at the move, and its uploads stay with it as evidence.
     const work=this.attemptWork(id), floor=sameJobAttempts.attemptFloor(this.db,id);
+    // The worktree is not an artifact: it is mutable working state. A claim that continues the work takes it along; one that
+    // starts over leaves it with the claim that made it, and the Workspace sets it aside.
+    const over=startsOver(this.db.prepare('SELECT claimant,worker FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId));
     const held=this.db.prepare('SELECT claim_id FROM workspaces WHERE request_id=?').get(id);
-    // The worktree is not an artifact: it is mutable working state the new epoch is meant to continue, so it moves with the claim.
-    if(held&&work.has(held.claim_id)) this.db.prepare('UPDATE workspaces SET claim_id=? WHERE request_id=?').run(claimId,id);
+    if(held&&over) this.afterCommit(()=>this.onAttemptEnded?.(id));
+    else if(held&&work.has(held.claim_id)) this.db.prepare('UPDATE workspaces SET claim_id=? WHERE request_id=?').run(claimId,id);
     // An ended attempt's upload names are free for the next worker.
     if(floor) this.db.prepare("UPDATE artifacts SET client_artifact_id=NULL WHERE request_id=? AND kind='upload' AND origin_epoch<=?").run(id,floor);
     // Release only mutable alias heads; immutable upload history and old bytes stay.

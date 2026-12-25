@@ -19,6 +19,7 @@ import { humanSeam } from './human-confirmation.mjs';
 import { defaultPath } from './paths.mjs';
 import { shellWord } from './patch-apply.mjs';
 import { redactOutput, registerSecret } from './redaction.mjs';
+import { runnerClaimant } from './runner-claim.mjs';
 import { COMMAND_AT_LIMIT, COMMAND_SAID } from './release-end-context.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
@@ -70,6 +71,17 @@ export function parseRunArgs(argv) {
 
 const repositoryOf = assignment => assignment.inputs?.find(input => input.github_repo);
 const changesCode = assignment => assignment.execution_scope === 'implementation' && !assignment.review;
+
+// What Dalan's copy of the job changes before this run has sent anything, apart from the changes that the sender gave with the
+// job, and from `known`, files that differ in an untouched copy too: null, or the files in words. The view
+// shows the start of a long change only, so without such changes its size counts.
+export function notFromThisRun(view, inputPatch, known = []) {
+  const given = new Set([...known, ...[...(inputPatch ?? '').matchAll(/^(?:---|\+\+\+) [^/\n]+\/([^\t\n]+)/gm)].map(match => match[1])]);
+  for (const match of (inputPatch ?? '').matchAll(/^diff --git a\/(.+) b\/\1$/gm)) given.add(match[1]);
+  const named = [...(view.diff_preview ?? '').matchAll(/^diff --git a\/(.+) b\/\1$/gm)].map(match => match[1]), files = named.filter(file => !given.has(file));
+  if (files.length) return `${files.slice(0, 5).map(terminalSafeLine).join(', ')}${files.length > 5 ? `, and ${files.length - 5} more` : ''}`;
+  return !inputPatch && (view.diff_bytes > 0 && !named.length || view.diff_omissions_total > 0) ? 'files that it does not name' : null;
+}
 
 const NUL_REMOVED = '(NUL characters were removed from this text: no program can take them.)';
 // The job as the command reads it. The first line is Dalan's, so a brief that starts with "-" is never read as an option.
@@ -448,6 +460,13 @@ export async function runWorker(options, deps = {}) {
     await call('progress', { ...ids(job), note: `Work that was not sent is kept in ${record.folder} on the worker's computer: ${some(left)}`.slice(0, 1000) })
       .catch(error => { if (error.fatal) throw error; });
   };
+  // The work cannot be delivered, and the command is not at fault: running it again at once would end the same way.
+  const giveUp = async (job, note) => {
+    await tellSender(job, state);
+    await handBack(job, note);
+    say(`The job is back in the queue, and no job is taken until you start the runner again. It takes this job again then. To drop the job instead: ${dalan} cancel ${job.request_id}`);
+    halt = true;
+  };
   // A patch is not safe to send twice, so after a lost answer the workspace says whether it arrived.
   const sendPatch = async (job, patch) => {
     for (const piece of patchPieces(patch)) {
@@ -618,19 +637,26 @@ export async function runWorker(options, deps = {}) {
         else if (atLimit) cause = undone(`printed only a usage-limit message after ${span(elapsed)}`, output, errors);
         else if (exit.code !== 0) cause = undone(`stopped with an error (${exit.signal ?? `status ${exit.code}`}) after ${span(elapsed)}`, output, errors);
       }
-      let files = [], have = null, unsent = false, withheld = false;
+      let files = [], have = null, unsent = false, withheld = false, place = '';
       if (running && input && changesCode(assignment)) {
         try {
           const made = await folderPatch(folder, start, yours);
           files = made.files;
           if (made.patch) {
+            const foreign = notFromThisRun(await answered('workspace_result', ids(job)), input.input_patch, start.known);
+            if (foreign) {
+              // Finished now, the job would hand out edits that this command never saw. The next claim starts from a clean copy.
+              report(`Dalan's copy of this job already holds changes that this run did not make: ${foreign}. Nothing was sent.`);
+              await giveUp(job, 'Dalan already held changes that this run did not make, so nothing was sent.');
+              return;
+            }
             await sendPatch(job, made.patch);
             const view = await answered('workspace_result', ids(job));
             const missing = view.diff_unavailable ?? (view.diff_omissions_total ? view.diff_omissions.map(entry => `${entry.path} (${entry.reason})`).join(', ') : null);
             if (missing) throw fault('patch_does_not_apply', `Dalan does not keep all of it: ${missing}`);
           }
           // Dalan keeps a change that its download refuses, so the sender does not have it.
-          withheld = made.withheld;
+          ({ withheld, place } = made);
           if (!withheld) have = made.tree;
         } catch (error) {
           if (error.fatal || stop.aborted && !error.refused || !(error.refused || error.blocked || error.code || error.stderr)) throw error;
@@ -652,7 +678,7 @@ export async function runWorker(options, deps = {}) {
       let args = cause ?? { outcome: 'completed', summary: output.split('\n').filter(line => line.trim()).at(-1)?.slice(0, 500) ?? `${files.length} files changed`, result: output || `${files.length} files changed.` };
       // Ignored files of a job whose result is delivered stay only until a later such job (see `settle`).
       const passing = !withheld && !left.kept.length && !unsent && (!cause || files.length > 0) && !noChange;
-      const note = withheld ? `${NOT_HANDED_OUT} The work is still on the worker's computer.`
+      const note = withheld ? `${NOT_HANDED_OUT}${place && ` Look${place}.`} The work is still on the worker's computer.`
         : !anything(left) || noChange ? null
           : passing ? `Not sent, because the repository ignores them: ${left.ignored}. They are in ${folder} on the worker's computer until a later job leaves such files.`
             : `Not sent, and kept in ${folder} on the worker's computer: ${some(left)}`;
@@ -670,10 +696,7 @@ export async function runWorker(options, deps = {}) {
         if (status) { fate = { cancelled: status === 'cancelled' }; over(status, false); return; }
         // Taking the same job again would run the command again for a result that may be refused again.
         report(`Dalan would not take the result: ${error.message}`);
-        await tellSender(job, state);
-        await handBack(job, 'The result could not be delivered.');
-        say(`The job is back in the queue, and no job is taken until you start the runner again. It takes this job again then. To drop the job instead: ${dalan} cancel ${job.request_id}`);
-        halt = true;
+        await giveUp(job, 'The result could not be delivered.');
         return;
       }
       // A finish of a cancelled job does not say who cancelled it.
@@ -763,7 +786,7 @@ export async function runWorker(options, deps = {}) {
           await pause(timing.pollMs);
           continue;
         }
-        const claim = { request_id: next.request_id, claimant: `worker-run-${name}`, acquisition_id: `run-${randomUUID()}` };
+        const claim = { request_id: next.request_id, claimant: runnerClaimant(name), acquisition_id: `run-${randomUUID()}` };
         // Saved before asking: a lost answer is asked again and never becomes a second job.
         forget(); save({ claim });
         try { job = await answered('claim', claim); }

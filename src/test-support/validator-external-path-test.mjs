@@ -51,12 +51,16 @@ for(const mention of ['$CONFIG_DIR/client.toml','$'+'{CONFIG_DIR}/client.toml',
   });
 }
 for(const mention of ['~/.codex/config.toml','$HOME/.codex/config.toml','$'+'{HOME}/.codex/config.toml']) {
-  test('home-directory prose is refused: '+mention,()=>{
-    assert.throws(()=>check('Describe the client setting at '+mention+'.'),/undeclared instruction path/);
+  test('home-directory prose warns without expanding scope: '+mention,()=>{
+    const {value,warnings}=check('Describe the client setting at '+mention+'.');
+    assert.deepEqual(value.scope_paths,['docs/guide.md']);
+    assert.match(warnings.join(),/a path on a computer and not in the repository.*changes nothing/);
   });
 }
-test('plain absolute POSIX paths stay refused (pinned by submission-policy-e2e: /etc/hosts)',()=>{
-  assert.throws(()=>check('Describe the client setting at /etc/client/config.toml.'),/undeclared instruction path/);
+test('plain absolute POSIX paths warn without expanding scope',()=>{
+  const {value,warnings}=check('Describe the client setting at /etc/client/config.toml.');
+  assert.deepEqual(value.scope_paths,['docs/guide.md']);
+  assert.match(warnings.join(),/names \/etc\/client\/config\.toml, a path on a computer.*changes nothing/);
 });
 for(const [brief,pattern] of [['Explain how the client uses client.toml.',/unknown bare filename/],['Describe config.toml.',/ambiguous bare filename/],['Describe app/config.toml.',/ambiguous abbreviated path/],['Edit client.toml.',/unknown bare filename/]]) {
   test('unresolved prose name warns without access: '+brief,()=>{
@@ -68,8 +72,10 @@ for(const [brief,pattern] of [['Explain how the client uses client.toml.',/unkno
 }
 for(const mention of ['~/.ssh/id_rsa','$HOME/.ssh/id_rsa','$'+'{CONFIG_DIR}/credentials.json',
   'C:\\Users\\reader\\.ssh\\id_rsa']) {
-  test('sensitive external references remain refused: '+mention,()=>{
-    assert.throws(()=>check('Read '+mention+'.'),/hard sensitive path exclusion/);
+  test('sensitive external references warn and give nothing: '+mention,()=>{
+    const {value,warnings}=check('Read '+mention+'.');
+    assert.deepEqual(value.scope_paths,['docs/guide.md']);
+    assert.match(warnings.join(),/naming it in the text changes nothing/);
   });
 }
 test('explicit scope list still rejects absolute paths',()=>{

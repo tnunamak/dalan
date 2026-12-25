@@ -1525,6 +1525,20 @@ export function applyConflict(error, { dir, patch, again, aside }) {
   });
 }
 
+// The same refusal for a job that is recorded as applied. The record says that, not the files: they show only whether they
+// hold the change now, never who put it there. Any other refusal comes back unchanged.
+export function appliedBefore(error, { id, at, dir, patch }) {
+  const detail = /^not applied: ((?:git apply --check failed|base \S+ is not an ancestor of HEAD |patch touches untracked path )[\s\S]*)$/.exec(error.message)?.[1];
+  const root = detail && worktreeRoot(dir);
+  if (!root) return error;
+  const day = /^\d{4}-\d\d-\d\d(?=T)/.exec(at ?? '')?.[0];
+  return Object.assign(error, {
+    message: `${id} is already recorded as applied${day ? `, on ${day}` : ''}. Nothing was written now. ${patchMatchesWorktree(root, patch)
+      ? `The files in ${root} already hold this change` : `The change does not fit the files in ${root} as they are now`}. (${detail})`,
+    fix: ['to put the change into another checkout, add --dir PATH'],
+  });
+}
+
 // Read-only reverse-applicability check. A match does not establish who applied
 // the change, its origin or its value. Empty patches never count as a match.
 export function patchMatchesWorktree(dir, patch) {

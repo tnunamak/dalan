@@ -29,6 +29,15 @@ export function mergeManagedEntries(existing, fresh) {
   return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
+// `dalan service workspace on|off` turns this one setting in the service file, and releases up to 0.9.120 did not record the new
+// fingerprint. So a file that differs from its fingerprint in this setting only is still Dalan's own.
+const workspaceSetting = /((?:^|\n)Environment=DALAN_ENABLE_WORKSPACE=|<key>DALAN_ENABLE_WORKSPACE<\/key>\s*<string>)([01])(?=\r?\n|<\/string>|$)/;
+function onlyWorkspaceTurned(entry) {
+  const text = fs.readFileSync(entry.path, 'latin1');
+  const turned = text.replace(workspaceSetting, (_, before, flag) => `${before}${flag === '1' ? '0' : '1'}`);
+  return turned !== text && createHash('sha256').update(turned, 'latin1').digest('hex') === entry.sha256;
+}
+
 // 'unrecorded': the receipt predates the manifest, so nothing can be compared. Never a mismatch.
 export function verifyManagedEntries(receipt) {
   if (!Array.isArray(receipt?.managed_entries)) return { status: 'unrecorded', drifted: [] };
@@ -36,7 +45,8 @@ export function verifyManagedEntries(receipt) {
   for (const entry of receipt.managed_entries) {
     if (isDropIn(entry.path ?? '')) continue;
     const actual = fingerprint(entry.path);
-    if (actual !== entry.sha256) drifted.push({ id: entry.id, path: entry.path, expected: entry.sha256, actual });
+    const readable = actual !== null && actual !== NOT_REGULAR && actual !== UNREADABLE;
+    if (actual !== entry.sha256 && !(readable && onlyWorkspaceTurned(entry))) drifted.push({ id: entry.id, path: entry.path, expected: entry.sha256, actual });
   }
   return { status: drifted.length ? 'drift' : 'ok', drifted };
 }

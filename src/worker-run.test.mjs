@@ -27,7 +27,7 @@ import { PATCHED, bin, build, collected, jobFolders, pidOfCommand, runner, world
 import { startAdapter } from '../scripts/acp-client.mjs';
 import { bootId, endCommand, startCommand, whatIsLeft } from './worker-command.mjs';
 import { patchPieces } from './worker-folder.mjs';
-import { commandEnv, jobText, limitMessage, parseRunArgs, runWorker, workTime } from './worker-run.mjs';
+import { commandEnv, jobText, limitMessage, notFromThisRun, parseRunArgs, runWorker, workTime } from './worker-run.mjs';
 
 // Exercise the actual no-room polling loop with deterministic replies and no socket or worker process.
 test('room notice gives actionable namespaced commands once per changed state and preserves paused wording',async()=>{
@@ -750,6 +750,53 @@ test('a result that Dalan will not take keeps the work and stops the runner', as
   assert.equal(run.out().match(/ {2}started$/gm).length, 1);
   assert.equal((await w.job(id)).status, 'queued');
   fs.rmSync(folder, { recursive: true });
+});
+
+test('a job done again after a refused result delivers the second try only', async t => {
+  const w = await world();
+  const id = await w.send(t, 'script\nBEGIN\nif [ -e "$SEEN/once" ]; then echo second > second.txt; else : > "$SEEN/once"; echo first > first.txt; fi; echo Done.\nEND');
+  t.after(() => fs.rmSync(path.join(w.seen, 'once'), { force: true }));
+  w.refuse.add('finish');
+  t.after(() => w.refuse.clear());
+  const first = runner(t, w);
+  assert.equal(await first.exited, 1, first.out() + first.err());
+  const folder = kept(first.out(), /The work is kept in (.+)$/m);
+  w.refuse.clear();
+  const second = runner(t, w);
+  await second.says(/done: 1 file changed/);
+  await second.says(/second\.txt/);
+  assert.deepEqual([...(await w.patch(id)).matchAll(/^diff --git a\/(\S+)/gm)].map(match => match[1]), ['second.txt']);
+  assert.match(JSON.stringify(await w.job(id)), /Set aside: what w1 changed before it started this job again is not part of it\./);
+  fs.rmSync(folder, { recursive: true });
+});
+
+test('a change that Dalan already holds and this run did not make stops the runner before it sends or finishes', async t => {
+  const w = await world(), id = await w.send(t, 'edit');
+  w.answers.set('workspace_result', { result: { diff_bytes: 90, diff_omissions_total: 0, diff_sha256: 'a'.repeat(64), diff_preview: 'diff --git a/left.txt b/left.txt\nnew file mode 100644\n' } });
+  t.after(() => w.answers.clear());
+  const run = runner(t, w);
+  assert.equal(await run.exited, 1, run.out() + run.err());
+  assert.match(run.out(), /Dalan's copy of this job already holds changes that this run did not make: left\.txt\. Nothing was sent\./);
+  assert.match(run.out(), /no job is taken until you start the runner again\./);
+  const folder = kept(run.out(), /The work is kept in (.+)$/m);
+  assert.equal((await w.job(id)).status, 'queued');
+  fs.rmSync(folder, { recursive: true });
+});
+
+test('only changes that neither this run nor the sender made count as left by someone else', () => {
+  const clean = { diff_bytes: 0, diff_omissions_total: 0, diff_preview: '' };
+  const holds = (...files) => ({ ...clean, diff_bytes: 9, diff_preview: files.map(file => `diff --git a/${file} b/${file}\n`).join('') });
+  assert.equal(notFromThisRun(clean), null);
+  assert.equal(notFromThisRun(holds('a.txt', 'b.txt')), 'a.txt, b.txt');
+  assert.equal(notFromThisRun({ ...holds(), diff_bytes: 9 }), 'files that it does not name');
+  assert.equal(notFromThisRun({ ...clean, diff_omissions_total: 1 }), 'files that it does not name');
+  const given = '--- a/sent.txt\n+++ b/sent.txt\n@@ -1 +1 @@\n-one\n+two\n';
+  assert.equal(notFromThisRun(holds('sent.txt'), given), null);
+  assert.equal(notFromThisRun(holds('sent.txt', 'other.txt'), given), 'other.txt');
+  // Files that differ in an untouched copy as well: stored with other line ends, or named in quotes in the sender's patch.
+  assert.equal(notFromThisRun(holds('run.bat'), undefined, ['run.bat']), null);
+  assert.equal(notFromThisRun(holds('run.bat', 'left.txt'), undefined, ['run.bat']), 'left.txt');
+  assert.equal(notFromThisRun(holds('café.txt'), '--- "a/caf\\303\\251.txt"\n+++ "b/caf\\303\\251.txt"\n', ['café.txt']), null);
 });
 
 test('a job too long for one argument is handed back as one this worker cannot do, then finished as such', async t => {

@@ -157,6 +157,7 @@ import { hasLocalAttachment } from './local-attachment-result.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
 import { runCapFields } from './worker-claim-projection.mjs';
 import { projectWorkerStatus } from './worker-status-read.mjs';
+import { createEmptyLookTracker } from './worker-empty-look.mjs';
 import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} from './worker-starvation.mjs';
 import { normalizeMeta } from './objectives.mjs';
 import { createRequestLog } from './request-log.mjs';
@@ -1747,6 +1748,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
 }
 // Stored only for this process and only for the currently verified grant.
 const lastOwnerOffer=new Map();
+const emptyLooks=createEmptyLookTracker({knownWorker:worker=>workers.workers.has(worker),now:()=>store.nowMs()});
 const offerKey=({worker,connection_id})=>JSON.stringify([worker,connection_id]);
 const ownerBoundOffer=principal=>Boolean(as&&ownerBoundPullWorker(principal,releaseTargets()));
 // Measure the same admission intersection we advertise, never learned/hosted
@@ -1764,7 +1766,7 @@ function ownerOfferStatus(){
     // briefly for its prior generation counts here even though another generation cannot claim it yet.
     const {free_lanes,ready_queued:ready_queued_gross,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
     const eligible_queued_gross=store.listPending(pin.worker,{batch:true,signalCount:true,includeDeferred:true});
-    return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued_gross,eligible_queued_gross,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
+    return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued_gross,eligible_queued_gross,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null,last_empty_look:emptyLooks.snapshot(pin.worker)}];
   }));
 }
 function logPendingReply(reply,{worker,subject},callId,batch={}) {
@@ -1851,6 +1853,19 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     : action;
   const guidance=[`Free slots: ${free_lanes}. Eligible ready jobs: ${ready_queued}.`,instruction,rest.guidance].filter(Boolean).join(' ');
   const response={next_action:action,...(handoffs.length?{handoff_claims:handoffs}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,guidance,...(name==='list_pending'?{claim_offer:evidence}:{})};
+  // Observe only facts already computed for the reply. Never alter it.
+  if(principal.scopes?.has('dalan.work') && workers.workers.has(worker)) {
+    try {
+      const granted=handoffs.length>0||(name==='claim'&&(reply.claim_id||reply.claims?.some(claim=>claim.claim_id)));
+      if(granted) emptyLooks.granted(worker);
+      else if(recordListing&&!reserved&&recommended_claims===0)
+        emptyLooks.refused(worker,{reason,free_lanes,ready_queued});
+      else if(name==='claim'&&!reserved) {
+        const notGranted=[...(Array.isArray(reply.claims)?reply.claims:[]),...(Array.isArray(reply.acquisition_receipt?.slots)?reply.acquisition_receipt.slots:[])].find(slot=>slot.status==='not_granted');
+        if(notGranted) emptyLooks.refused(worker,{reason:notGranted.reason,free_lanes,ready_queued});
+      }
+    } catch { /* observation cannot override dispatch */ }
+  }
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
     recordStarvation(()=>workerStarvation.observe(principal,freeSlots===undefined?undefined:Math.max(0,freeSlots-reserved)));
@@ -2569,6 +2584,12 @@ function withClaimErrorAdvice(result,args,principal,recovery) {
     const {free_lanes,ready}=batchRoom(principal);
     room={free_lanes,ready_queued:ready.length};
   } catch { /* diagnostics cannot override a refusal or claim unknown facts */ }
+  if(room&&claim_state==='queued_no_grant'&&principal.scopes?.has('dalan.work')) {
+    try {
+      const reason=result.structuredContent?.code;
+      if(reason) emptyLooks.refused(principal.worker,{reason,...room});
+    } catch { /* observation cannot override a refusal */ }
+  }
   const detail=recovery??{claim_state,retry:claim_state==='original_grant_observed'?
     'same_claim_arguments':'resolve_refusal_before_retry'};
   const stateText=recovery?'':claim_state==='queued_no_grant'?

@@ -280,10 +280,10 @@ try {
   assert.match(visibility, /1 unpushed commit touching 1 path: "a\.txt"/);
   assert.doesNotMatch(visibility, /new\.txt|auth-helper\.mjs|final worktree|ghp_X/);
   assert.doesNotMatch(safe.brief, /DO_NOT_INLINE|ghp_X|outside\/requester/);assert.match(safe.brief, /\+final worktree/);admitted(safe);
-  await assert.rejects(pack({ brief: 'Read .env.production for this review.' }), /hard sensitive path/);
-  assert.throws(() => admitted({ ...safe, brief: safe.brief + '\nRead .env.production.' }), /hard sensitive path/);
+  // Naming a withheld file in the brief packs nothing of it.
+  assert.doesNotMatch((await pack({ brief: 'Read .env.production for this review.' })).brief, /DO_NOT_INLINE/);
   assert.throws(() => admitted({ ...safe, scope_paths: ['.env.production'] }), /hard sensitive path/);
-  pass('sensitive paths/content, binary and symlink data are omitted; an unsafe requester brief is still refused');
+  pass('sensitive paths/content, binary and symlink data are omitted; naming one in the brief packs nothing of it, and a scope entry is still refused');
 
   fs.mkdirSync(join(process.env.HOME, '.config/dot-bridge'), { recursive: true });
   const policy = join(process.env.HOME, '.config/dot-bridge/submission-policy.json');

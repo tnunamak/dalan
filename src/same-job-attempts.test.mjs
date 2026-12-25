@@ -1414,6 +1414,39 @@ test('what an ended attempt changed never reaches the next worker, however and w
   }
 });
 
+// `dalan worker run` makes its change in a new folder of its own; every other worker edits in Dalan's copy and goes on there.
+test('a runner that takes its job again starts from a clean copy, and any other worker finds its edits',t=>{
+  const base=fixtureRepo(), inputs=[{github_repo:repo,base_sha:base}];
+  for(const variant of ['runner','missed','hosted','resumed']) {
+    const f=bridge(t,{names:['lark'],worker:{lark:{workspaceAllowed:true}},copyRepositoryPin:copyPinnedSource});
+    prepareGithubRepo(inputs[0],{worker:'lark'});
+    const space=new Workspace(f.store,false), id=`job_again_${variant}`, runner=variant==='runner'||variant==='missed';
+    const take=n=>f.store.claim(id,runner?'worker-run-lark':'lark',subject,8,null,'lark',`try-${variant}-${n}`,3_600_000,null,conn.lark);
+    f.submit(id,{inputs,execution_scope:'implementation'});
+    const first=take(1);
+    space.apply(id,first.claim_id,subject,newFile('left.txt','from the first try'),'lark');
+    // The answer to the claim was lost: the same claim again is no new start.
+    assert.equal(take(1).claim_id,first.claim_id,variant);
+    assert.equal(space.read(id,first.claim_id,subject,'left.txt',1,5,'lark').text,'from the first try\n',variant);
+    // A crash right after the claim: the next use of the copy does what was missed.
+    if(variant==='missed') f.store.onAttemptEnded=null;
+    if(variant!=='resumed') f.release('lark',first,'the report was refused');
+    // A worker that lost its connection goes on once its lease ran out.
+    if(variant==='resumed') f.tick(f.store.limits.leaseMs+1);
+    const second=variant==='resumed'?f.store.resume(id,subject,conn.lark):take(2);
+    assert.notEqual(second.claim_id,first.claim_id,variant);
+    space.apply(id,second.claim_id,subject,newFile('right.txt','from the second try'),'lark');
+    const patch=space.result(id,second.claim_id,subject,'lark').diff_preview;
+    assert.match(patch,/from the second try/,variant);
+    assert.equal(/from the first try/.test(patch),!runner,`${variant}: ${patch}`);
+    const aside=f.store.db.prepare("SELECT id FROM artifacts WHERE request_id=? AND kind='set-aside-patch'").all(id);
+    assert.equal(aside.length,runner?1:0,variant);
+    if(!runner) continue;
+    assert.match(String(space.artifact(aside[0].id,id).bytes),/from the first try/,variant);
+    assert.ok(f.store.db.prepare('SELECT note FROM progress WHERE request_id=? AND note LIKE ?').get(id,'[bridge] Set aside: what lark changed before it started this job again is not part of it.%'),variant);
+  }
+});
+
 test('a token or a left-out file in what an ended attempt changed keeps its folder, and the sender is told why',t=>{
   const base=fixtureRepo(), inputs=[{github_repo:repo,base_sha:base}], token=['gh','p_'].join('')+'a1B2'.repeat(9);
   const cases={

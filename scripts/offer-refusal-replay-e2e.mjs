@@ -35,8 +35,8 @@ try {
   fs.mkdirSync(path.join(fixture, 'connectors/gmail'), { recursive: true });
   git('init'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.test');
   fs.writeFileSync(path.join(fixture, 'connectors/gmail/manifest.json'), '{"streams":[{"name":"threads"}]}\n');
-  const environmentExample = '.env' + '.example';
-  fs.writeFileSync(path.join(fixture, environmentExample), 'API_URL=http://localhost\n');
+  const secretFile = '.env' + '.local';
+  fs.writeFileSync(path.join(fixture, secretFile), 'API_URL=http://localhost\n');
   fs.writeFileSync(path.join(fixture, 'README.md'), '# fixture\n');
   git('add', '-A'); git('commit', '-m', 'fixture');
   const sha = git('rev-parse', 'HEAD');
@@ -69,7 +69,7 @@ try {
   assert.equal(storedReview?.request_id, review.request_id);
   assert.ok(Array.isArray(storedReview.scope_excluded), 'the stored review must record its excluded files');
   const excludedPaths = storedReview.scope_excluded.map(entry => entry.path);
-  assert.ok(excludedPaths.includes(environmentExample), 'the stored review must withhold the environment example file');
+  assert.ok(excludedPaths.includes(secretFile), 'the stored review must withhold the environment file');
   for (const allowedPath of ['README.md', 'connectors/gmail/manifest.json']) {
     const covers = scopePath => scopePath === '.' || scopePath === allowedPath || allowedPath.startsWith(scopePath + '/');
     assert.ok(storedReview.scope_paths.some(covers), allowedPath + ' must remain in the review scope');
@@ -77,7 +77,7 @@ try {
   }
 
   // 2. Through `dalan submit`, whose brief is checked for file names (an offer's brief is the owner's own text and is not),
-  //    a recipe with a key file name in the brief is refused naming it and the brief, not scope_paths.
+  //    a recipe with a key file name in the brief is accepted, with a warning that naming it changes nothing.
   //    (The name is built, not written out: a review of this file's diff would itself be refused for it.)
   const keyFileName = 'record' + '.key';
   const job = path.join(home, 'record-key.json');
@@ -85,13 +85,9 @@ try {
     inputs: [{ github_repo: 'test/fixture', base_sha: sha }], brief: reviewBrief(sha) + ' Check how ' + keyFileName + ' is built.', expected_output: reviewOutput }));
   const cli = spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'submit', '--worker', 'dot', '--execution', 'none', '--deliver', 'none', '--file', job, '--json'],
     { cwd: home, encoding: 'utf8', env: { ...env, DALAN_HOME: home } });
-  const refused = JSON.parse(cli.stdout || cli.stderr);
-  const reason = refused.reasons?.find(r => r.code === 'sensitive_path_hard');
-  assert.ok(reason, cli.stdout + cli.stderr);
-  assert.equal(reason.field, 'brief');
-  assert.equal(reason.excluded_path, keyFileName);
-  assert.ok(reason.message.startsWith(keyFileName + ' (in brief) names credential, key or signing material'), reason.message);
-  assert.ok(reason.fix.startsWith('remove ' + keyFileName + ' from brief, or reword it'), reason.fix);
+  assert.equal(cli.status, 0, cli.stdout + cli.stderr);
+  const named = JSON.parse(cli.stdout);
+  assert.ok(named.submission_warnings.some(w => w.includes('the brief names ' + keyFileName) && w.includes('changes nothing')), cli.stdout);
 
   // 3. A build that only names new files gets the whole repository as scope instead of a missing_scope refusal.
   const build = await offer({ repo: 'test/fixture', base: sha, worker: 'dot', execution: 'none',

@@ -164,7 +164,7 @@ const cases=[
   ["infra/service_account.py",false,true],
   ["db/private_key.sql",false,true],
   ["db/seed.sql",false,true],
-  [".env.example",true,false],
+  [".env.example",false,false],
   ["config/.npmrc",true,false],
 ];
 for(const [file,sensitive,exempt] of cases) {
@@ -189,4 +189,30 @@ assert.equal(withheldRepoPath('apps/site/src/lib/signing/private-key.pem'),true)
 assert.equal(withheldRepoPath('apps/site/src/lib/signing/.env'),true);
 assert.equal(withheldRepoPath('apps/site/src/lib/signing/sign.ts',['apps/site/src/lib/signing']),true);
 assert.equal(withheldRepoPath('apps/site/src/lib/signing',['apps/site/src/lib/signing'],{directory:true}),true);
+// Settings with passwords, key files and database dumps, known by the file name alone; also as a backup and in capitals.
+const secretNames=['prod.env','production.env','config.env','docker.env','app.env.local','env.production','env.local','env.prod.local','.dev.vars','.dev.vars.production',
+  'terraform.tfvars','prod.auto.tfvars','prod.tfvars.json','.terraformrc','terraform.rc','credentials.tfrc.json','.vault_pass','.vault_pass.txt','vault-password.txt','.vault-token',
+  '_netrc','.my.cnf','.dockercfg','.s3cfg','.boto','local.settings.json','wp-config.php','deploy_key','id_deploy-key','gcp-key.json','google-credentials.json','sa-key.json',
+  'serviceAccountKey.json','service-account-prod.json','my-app-firebase-adminsdk-ab1cd-0123456789.json','client_secret_123.json','client_secret_1-a.apps.googleusercontent.com.json',
+  'application_default_credentials.json','dump.sql','backup.sql','prod_dump.sql.gz','dump-2026-01-31.sql','db-backup-20260131.sql','pg_dump_users.sql','mysqldump.sql','pgdump.sql'];
+for(const name of secretNames) for(const file of [name,`deploy/config/${name}`,name.toUpperCase(),`${name}.bak`,`${name}~`]) {
+  assert.equal(isSensitiveRepoPath(file),true,'withheld: '+file);
+  assert.equal(withheldRepoPath(file),true,'withheld: '+file);
+  assert.equal(isSourceExemptionPath(file),false,'never exempt as source: '+file);
+}
+// Templates, and names that an ordinary repository has. The content filter still reads them.
+const ordinaryNames=['.env.example','.env.sample','.env.template','.env.local.example','prod.env.example','example.env','terraform.tfvars.example','client_secret.example.json','config/.env.example',
+  'src/env.ts','env.d.ts','env.mjs','env.example','src/env/production.ts','environment.prod.ts','docker-compose.override.yml','.yarnrc.yml','application-prod.properties','appsettings.Production.json',
+  'auth.json','locales/en/auth.json','db/seed.sql','db/schema.sql','migrations/20260131_backup_table.sql','dump.ts','backup.sh','wp-config-sample.php','google-services.json','firebase.json',
+  'src/deploy_key.ts','docs/deploy-key.md','variables.tf','settings.json','docs/service-account.md','package.json','netrc.py','vault_pass.py'];
+for(const file of ordinaryNames) {
+  assert.equal(isSensitiveRepoPath(file),false,'ordinary: '+file);
+  assert.equal(withheldRepoPath(file),false,'ordinary: '+file);
+}
+for(const file of ['.env.examples','.env.example.local','.envexample','.env.production','.env.dist']) assert.equal(withheldRepoPath(file),true,'no template: '+file);
+// A directory of such a name holds ordinary files; only a file is withheld.
+for(const file of ['deploy_key','prod.env','dump.sql']) {
+  assert.equal(withheldRepoPath(file,[],{directory:true}),false,'directory: '+file);
+  assert.equal(withheldRepoPath(`${file}/index.ts`),false,'inside a directory: '+file);
+}
 console.log('PASS sensitive path boundaries: '+cases.length+' recorded paths');

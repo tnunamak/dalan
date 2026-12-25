@@ -79,7 +79,7 @@ import { parseDelivery, routeQualification } from '../src/destinations/index.mjs
 import { cliCommand, serviceInstallCommand } from '../src/cli-name.mjs'; import { isDiskFull,plainDiskFull } from '../src/disk-full.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
-import {REFUSED_BEFORE_WRITE, applyConflict, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
+import {REFUSED_BEFORE_WRITE, appliedBefore, applyConflict, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs'; import { warnLater } from '../src/runs-later.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, lenderNames, ownWorkers } from '../src/workers.mjs';
@@ -2085,7 +2085,12 @@ async function main() {
           ({artifact:art,patch}=selected);
         }
         const patchArgs={dir,patch,sha256:art.sha256,baseSha:ev?.base_sha??got.assignment?.inputs?.[0]?.base_sha};
-        if(dryRun) { preview(dir,applyPatch({...patchArgs,checkOnly:true}),art.artifact_id); break; }
+        const recorded=open?null:got.decision?(got.decision.decision==='applied'?got.decision:null):got.apply?.state==='applied'?got.apply:null;
+        const refusal=(e,otherwise)=>recorded?appliedBefore(e,{id,at:recorded.at,dir,patch}):otherwise(e);
+        if(dryRun) {
+          let files; try { files=applyPatch({...patchArgs,checkOnly:true}); } catch(e) { throw refusal(e,same=>same); }
+          preview(dir,files,art.artifact_id); break;
+        }
         // Two phases, so the bridge never records an effect before it happens, and a fencing token so that only the run that
         // reserved last can write or confirm. Every run reserves, fresh or resumed: the bridge's stale check and the new token
         // share one transaction, so a correction that landed since any earlier read makes it refuse and nothing is written. The
@@ -2136,8 +2141,8 @@ async function main() {
           catch(e) {
             // An open reservation and a tree that fits neither the base nor the patch: a run may have died mid-write.
             const own=json?cli:dalanCommand(); // in a trial it names the trial's home
-            if(!open||!/git apply --check failed/.test(e.message)) throw open?e:applyConflict(e,{dir,patch,again:`${own} apply ${id}${args.includes('--dir')?` --dir ${shellQuote(dir)}`:''}`,
-              aside:{base:patchArgs.baseSha,apply:`${own} apply ${id}`,name:`dalan-${id.replace(/[^A-Za-z0-9]/g,'').slice(-8)}`}});
+            if(!open||!/git apply --check failed/.test(e.message)) throw open?e:refusal(e,same=>applyConflict(same,{dir,patch,again:`${own} apply ${id}${args.includes('--dir')?` --dir ${shellQuote(dir)}`:''}`,
+              aside:{base:patchArgs.baseSha,apply:`${own} apply ${id}`,name:`dalan-${id.replace(/[^A-Za-z0-9]/g,'').slice(-8)}`}}));
             let names; try { names=listPatchFiles(worktreeRoot(dir)??dir,patch); } catch { names=[]; }
             const top=worktreeRoot(dir)??dir;
             const list=names.map(n=>/^[\w@%+=:,./-]+$/.test(n)?n:`'${n.replace(/'/g,"'\\''")}'`).join(' ');

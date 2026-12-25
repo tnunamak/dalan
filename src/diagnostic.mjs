@@ -7,7 +7,7 @@ export function safeDiagnostic(text, max = 300) {
   const stripped = String(text ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
   const redacted = maskText(stripped)
     // A parser or a clip can cut a token short; a recognizable prefix is still a leak.
-    .replace(/\b(?:gh[pousr]_|github_pat_|xox[abposr]-|xoxe-|AKIA|sk-|sk_live_|sk_test_|sk_|glpat-|npm_|whsec_|GOCSPX-|ya29\.)[A-Za-z0-9_-]{4,}/g, '[redacted secret]');
+    .replace(/\b(?:gh[pousr]_|github_pat_|xox[abposr]-|xoxe-|AKIA|sk-|sk_live_|sk_test_|sk_|glpat-|npm_|whsec_|GOCSPX-|ya29\.)[A-Za-z0-9_-]{4,}|\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{4,}|\bhf_[A-Za-z0-9]{20,}/g, '[redacted secret]');
   return redacted.length > max ? redacted.slice(0, max) + '…[truncated]' : redacted;
 }
 

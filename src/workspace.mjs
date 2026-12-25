@@ -43,6 +43,7 @@ import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts
 import { uploadedArtifactId, decodeUploadedPatch, UPLOADED_PATCH_MAX_BYTES } from './uploaded-apply-patch.mjs';
 import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
+import { startsOver } from './runner-claim.mjs';
 import { WorkspaceReclaimer, registerWorkspaceDirectory } from './workspace-reclaim.mjs';
 import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
 import { completeDeletedCandidates as completeCandidateRecords, observeArtifactCleanup, pendingArtifactDeletion, retireAgedArtifactStage, retireArtifactGeneration } from './job-delete.mjs';
@@ -1376,9 +1377,10 @@ export class Workspace {
     if(this.activeChecks.has(requestId)&&!allowActive) throw new Error('check still running');
     const ctx=this.context(requestId,claimId,subject,false,worker),dir=path.join(worktrees,requestId),checkoutSha=(ctx.a.assignment.execution_scope==='read-only'||ctx.a.review)&&ctx.input.head_sha?ctx.input.head_sha:ctx.input.base_sha;
     let row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
-    // A job handed to another worker starts from the pinned commit. A claim of the same attempt moves the row along with it
-    // (rebindClaim), so another claim on the row, or a tree with no row, is what an ended attempt left.
-    if(attemptFloor(this.store.db,requestId)&&(row?row.claim_id!==claimId:fs.existsSync(dir))) {
+    // A job handed to another worker starts from the pinned commit, and so does a claim that starts the work over. Any other
+    // claim moves the row along with it (rebindClaim), so another claim on the row, or a tree with no row, is what was left.
+    if((attemptFloor(this.store.db,requestId)||row&&startsOver(ctx.claim))&&(row?row.claim_id!==claimId:fs.existsSync(dir))) {
+      if(this.activeChecks.has(requestId)) throw new Error('check still running');
       this.dropEndedCheckout(requestId,row,dir,ctx.mirror);
       row=undefined;
     }
@@ -1428,8 +1430,8 @@ export class Workspace {
     if(fs.existsSync(cache)) void evictDir(cache).catch(error=>console.error(`cache cleanup failed for ${cache}: ${error.message}`));
     this.forgetCheckout(requestId);
   }
-  // Removes the checkout an ended attempt left, so no later claim and no older release of Dalan can hand it to the next
-  // worker. What that worker changed is kept for the owner first, outside the job's result.
+  // Removes the checkout that an ended attempt left, or an earlier claim of a job that now starts over, so no later claim and
+  // no older release of Dalan can hand it on. What that worker changed is kept for the owner first, outside the job's result.
   dropEndedCheckout(requestId,row,dir,mirror) {
     if(row&&row.path!==dir) throw new Error('workspace binding mismatch');
     if(row&&pathExistsOrThrow(dir)) this.setAsideChanges(requestId,row,dir);
@@ -1455,13 +1457,14 @@ export class Workspace {
     const why=withheld?'. Dalan does not hand out a patch of them, because it holds something that looks like a password or token.'
       :left?`. Dalan made no patch of them, because it would leave out: ${left}.`:'';
     const where=whole?`Read it with: dalan artifact ${id} --output ${requestId}-set-aside.patch`:`Its files are in ${kept}${why}`;
+    const when=attemptWork(this.store.db,requestId).has(row.claim_id)?'it started this job again':'the job moved';
     const rollback=[];
     try {
       this.store.inTransaction(()=>{
         // Not the 'patch' kind: that is the job's result, which apply and decide read.
         if(whole) this.writeArtifactInTransaction(requestId,row.claim_id,'set-aside-patch',Buffer.from(diff.patch),id,cleanup=>rollback.push(cleanup));
         this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
-          .run(requestId,`[bridge] Set aside: what ${worker} changed before the job moved is not part of it. ${where}`,this.store.stamp(),worker);
+          .run(requestId,`[bridge] Set aside: what ${worker} changed before ${when} is not part of it. ${where}`,this.store.stamp(),worker);
       });
     } catch(error) { for(const cleanup of rollback) cleanup(); throw error; }
     if(!whole) {
@@ -1471,12 +1474,13 @@ export class Workspace {
       if(!mirror||spawnSync('git',['-C',mirror,'worktree','move',dir,kept],{timeout:60000,env:gitEnv()}).status!==0) fs.renameSync(dir,kept);
     }
   }
-  // Right after a job moves, and at start for a move that a crash cut short.
+  // Right after a job moves or a claim starts it over, and at start for one that a crash cut short.
   setAsideEndedCheckouts(requestId=null) {
-    const rows=this.store.db.prepare(`SELECT w.* FROM workspaces w JOIN same_job_attempt_ledgers l ON l.job=w.request_id
-      WHERE ? IS NULL OR w.request_id=?`).all(requestId,requestId);
-    for(const row of rows) {
-      if(attemptWork(this.store.db,row.request_id).has(row.claim_id)||this.activeChecks.has(row.request_id)) continue;
+    const rows=this.store.db.prepare(`SELECT w.*,c.claim_id now_claim,c.claimant,c.worker FROM workspaces w LEFT JOIN claims c ON c.request_id=w.request_id AND c.state='active'
+      WHERE (? IS NULL OR w.request_id=?) AND (EXISTS(SELECT 1 FROM same_job_attempt_ledgers l WHERE l.job=w.request_id) OR c.claim_id<>w.claim_id)`).all(requestId,requestId);
+    for(const {now_claim,claimant,worker,...row} of rows) {
+      const startedOver=!!now_claim&&now_claim!==row.claim_id&&startsOver({claimant,worker});
+      if(attemptWork(this.store.db,row.request_id).has(row.claim_id)&&!startedOver||this.activeChecks.has(row.request_id)) continue;
       try {
         const dir=path.join(worktrees,row.request_id);
         this.dropEndedCheckout(row.request_id,row,dir,pathExistsOrThrow(dir)?savedWorkspaceMirror(dir,row.request_id):null);

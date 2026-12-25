@@ -385,8 +385,9 @@ try {
     const pidsControl1 = markerPids(m1).length; killMarkers();
     const m2 = newMarker(), cdir2 = path.join(home, 'ctl-hb2'); fs.mkdirSync(cdir2); fs.copyFileSync(payloadSrc, path.join(cdir2, 'probe.mjs')); fs.writeFileSync(path.join(cdir2, 'manifest.json'), '{}');
     await new Promise(r => spawn(process.execPath, ['probe.mjs', 'hb', 'root-exits', m2], { cwd: cdir2, stdio: 'ignore' }).on('exit', r));
-    const n2 = hbRead(path.join(cdir2, 'hb.txt'))?.n ?? 0; await sleep(1000);
-    const survived2 = (hbRead(path.join(cdir2, 'hb.txt'))?.n ?? 0) > n2 + 2; killMarkers();
+    const n2 = hbRead(path.join(cdir2, 'hb.txt'))?.n ?? 0;
+    // On a busy machine the detached chain may need longer than a second to start, so this waits for the beats, not for a time.
+    const survived2 = await waitBeats(path.join(cdir2, 'hb.txt'), n2 + 3); killMarkers();
 
     // 4.1 root stays alive, bridge cancels through the store
     const mk = newMarker(), a = await newAssignment();

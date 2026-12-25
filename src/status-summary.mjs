@@ -6,6 +6,7 @@ import { docsUrl } from './docs-url.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { trustLines } from './service-trust.mjs';
 import { callerRouteLines } from './caller-route-status.mjs';
+import { emptyLookReason } from './worker-empty-look.mjs';
 
 const CONNECT_URL = docsUrl('README.md', 'connect-your-own-worker');
 
@@ -156,6 +157,8 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;
     lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued_gross ?? offer.ready_queued} ready (gross, all generations), last hint ${hint ?? 'unknown'}`);
+    const look=emptyLookReason(offer,now);
+    if(look) lines.push(terminalSafeLine(`${name} looked ${age(look.elapsed)} ago and got no job: ${look.reason} (${look.ready} eligible then, ${look.consecutive} such looks)`));
   }
   const decisions=status?.result_decisions;
   const unreadLine=decisions?.undecided>0 ? null : unreadByReaderLine(status?.unconsumed_by_reader);

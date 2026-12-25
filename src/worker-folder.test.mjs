@@ -421,7 +421,7 @@ async function keptAndTold(w, id, before, name) {
   assert.ok(fs.existsSync(path.join(w.runnerFiles, 'jobs', made[0], 'work', `${name}.ini`)), name);
   await assert.rejects(w.patch(id), /artifact_secret_content/);
   const { result } = (await w.job(id)).report;
-  assert.ok(result.endsWith(`\n\n${WITHHELD} The work is still on the worker's computer.`), result);
+  assert.ok(result.endsWith(`\n\n${WITHHELD} Look in ${name}.ini, line 1. The work is still on the worker's computer.`), result);
   assert.doesNotMatch(result, /a1B2a1B2|jobs\//);
 }
 
