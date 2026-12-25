@@ -141,6 +141,23 @@ test('worker notes have their own budget: 12 notes cannot suppress a bridge aler
   assert.ok(h.sent.some(x=>x.message.includes('uncertain_delivery')),'the alert reached the owner');
 });
 
+test('routine alerts take half of the places at most; the other half stays free for real faults, whichever comes first',async t=>{
+  const h=setup(t), a=await withNotes(t,h,'thread-a');
+  const routine=i=>a.alertResult('Dalan attention',`digest ${i}`,`alert:pickup-digest:${i}`,{routine:true}), fault=i=>a.alert('Dalan attention',`fault ${i}`,`alert:fault:${i}`);
+  for(let i=0;i<3;i++) assert.equal((await routine(i)).ok,true);
+  assert.match((await routine(3)).disposition,/attention_cap_routine/);
+  assert.equal((await routine(3)).ok,false,'the next pass gets the same answer and writes nothing');
+  assert.equal(h.db.prepare("SELECT count(*) n FROM w2_effects WHERE event_id='alert:pickup-digest:3'").get().n,1);
+  for(let i=0;i<3;i++) assert.equal(await fault(i),true);
+  assert.equal(await fault(3),false,'six a day stays the limit');
+  h.clock.now+=25*60*60*1000;
+  for(let i=4;i<7;i++) assert.equal(await fault(i),true);
+  assert.equal((await routine(3)).ok,false,'faults that came first leave no place for a routine one');
+  assert.equal(await fault(7),true);
+  h.clock.now+=25*60*60*1000;
+  assert.equal((await routine(3)).ok,true,'a routine alert that was held back goes out once there is a place');
+});
+
 test('a note held back by the cap is sent once the window reopens, and a suppressed alert is re-raised once',async t=>{
   const h=setup(t);
   const a=await withNotes(t,h,'thread-a');

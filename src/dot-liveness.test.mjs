@@ -47,6 +47,11 @@ test('observed alternates, inbox, one alert, then recovery',t=>{
   assert.equal(inboxItem({request_id:id,status:'queued',inbox:{target_worker:'dot',dot_pickup_stall:notice}}).group,'dot_pickup_stall');
   const page=f.run(60_000);
   assert.equal(page.request_id,id);
+  // Held back by the limit of the day: nothing was sent, so the next sample tries again.
+  assert.equal(beginDotLivenessAlert(f.db,page),true);
+  settleDotLiveness(f.db,page.id,false,true);
+  assert.equal(f.last().alert_state,'reserved');
+  assert.equal(f.run(60_000).id,page.id);
   // Inert receiver. A lost acknowledgement is not resent and is not accepted.
   assert.equal(beginDotLivenessAlert(f.db,page),true);
   settleDotLiveness(f.db,page.id,false);
@@ -101,6 +106,28 @@ test('Store rechecks immutable alternate authority and the queued row at the run
   assert.equal(advance(60_000),null);
   assert.equal(store.db.prepare('SELECT alert_state FROM worker_liveness').get().alert_state,null);
   assert.equal(dotLivenessInbox(store.db,id),null);
+});
+
+test('a page that the limit of the day holds back is tried until it goes out, and then once',async t=>{
+  const {sendDotLivenessAlert}=await import('./alerts.mjs');
+  const f=setup(t);
+  f.run(); f.run(60_000); f.run(60_000);
+  const page=f.run(60_000);
+  const store={db:f.db,nowMs:()=>f.now,inTransaction:fn=>fn(),deadlineEligibility:()=>null,
+    dotLivenessSnapshot:()=>({capacity:{state:'known',free_lanes:1},ready:new Set([page.request_id])})};
+  // The ledger names the limit the first time, and says only 'suppressed' while it still holds.
+  const answers=['suppressed:suppressed:attention_cap_routine','suppressed','suppressed'],keys=[];
+  const send=async(title,message,key)=>{keys.push(key);const held=answers.shift();return held?{ok:false,disposition:held}:{ok:true,disposition:'host_accepted'};};
+  let next=page;
+  for(let i=0;i<3;i++) {
+    await sendDotLivenessAlert(store,next,policy,send,()=>{});
+    assert.equal(f.last().alert_state,'reserved');
+    next=f.run(60_000);assert.equal(next.id,page.id);
+  }
+  await sendDotLivenessAlert(store,next,policy,send,()=>{});
+  assert.equal(f.last().alert_state,'accepted');
+  assert.equal(f.run(60_000),null);
+  assert.equal(keys.length,4);assert.equal(new Set(keys).size,1);
 });
 
 test('a known pre-send loss of readiness or capacity closes the unsent episode',async t=>{
