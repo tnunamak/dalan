@@ -500,6 +500,90 @@ test('a change of the data format keeps the full copy from before, and go-back r
   assert.match(serviceStatus({ home: f.home }).kept_updates[0].remedy, /Release 1\.0\.0 runs now\. Delete that folder/);
 });
 
+// The possible orders of two runs that record an outcome. Each start time is given, never waited for: the order of the
+// records must not depend on it.
+const NOON = Date.UTC(2026, 0, 1, 12), CLOCKS = { 'the same millisecond': 0, 'a clock set back': -60_000, 'a later time': 60_000 };
+const at = (f, ms, more = {}) => ({ ...f.seams, now: () => ms, ...more });
+const lastOutcome = f => serviceStatus({ home: f.home }).last_result?.outcome;
+// A release lookup that waits until the test answers it.
+function parkedLookup(f) {
+  let answer, asked;
+  const started = new Promise(resolve => { asked = resolve; });
+  const latestRelease = () => { asked(); return new Promise((resolve, reject) => { answer = { release: async () => resolve(await f.seams.latestRelease()), fail: () => reject(new Error('registry unreachable')) }; }); };
+  return { latestRelease, started, release: () => answer.release(), fail: () => answer.fail() };
+}
+function updatableFixture(t) {
+  const f = fixture(t);
+  f.seams.probeService = async (_home, r) => ({ version: JSON.parse(fs.readFileSync(path.join(r.repo, 'package.json'), 'utf8')).version, catalogs: f.catalogs, enable_workspace: false });
+  return f;
+}
+
+test('status tells the last of two go-backs, at whatever time each started', async t => {
+  for (const [label, offset] of Object.entries(CLOCKS)) {
+    const f = await updatedWithNewerData(t);
+    await assert.rejects(goBackService({ home: f.home, yes: true }, at(f, NOON, { freeBytes: () => 1e6 })), /Free some space/);
+    assert.equal(lastOutcome(f), 'go_back_failed', label);
+    assert.equal((await goBackService({ home: f.home, yes: true }, at(f, NOON + offset))).outcome, 'went_back');
+    assert.equal(lastOutcome(f), 'went_back', label);
+  }
+});
+
+test('an update or check that starts after the last record replaces it, also a record of an installed release', async t => {
+  for (const [label, offset] of Object.entries(CLOCKS)) for (const check of [false, true]) {
+    const f = updatableFixture(t);
+    f.writeJson(path.join(f.home, 'update-result.json'), { outcome: 'go_back_failed', message: 'fixture', started_at_ms: NOON, timestamp: new Date(NOON).toISOString() });
+    assert.equal(lastOutcome(f), 'go_back_failed', 'the record of an installed release is still read');
+    const done = await updateService({ home: f.home, check }, at(f, NOON + offset));
+    assert.equal(done.outcome, check ? 'update_available' : 'updated');
+    assert.equal(lastOutcome(f), done.outcome, `${label}, check ${check}`);
+    assert.equal(f.result().started_at_ms, NOON + offset, 'an installed release still finds the start time it orders by');
+  }
+});
+
+test('a slow check never replaces the record of an update that finished after the check started', async t => {
+  for (const [label, offset] of Object.entries(CLOCKS)) for (const end of ['release', 'fail']) for (const earlier of [false, true]) {
+    const f = updatableFixture(t), slow = parkedLookup(f), name = `${label}, ${end}, earlier record ${earlier}`;
+    if (earlier) f.writeJson(path.join(f.home, 'update-result.json'), { outcome: 'up_to_date', started_at_ms: NOON - 1, timestamp: new Date(NOON - 1).toISOString() });
+    const check = updateService({ home: f.home, check: true }, at(f, NOON + offset, { latestRelease: slow.latestRelease }));
+    await slow.started;
+    assert.equal((await updateService({ home: f.home }, at(f, NOON))).outcome, 'updated', name);
+    slow[end]();
+    if (end === 'fail') await assert.rejects(check, /registry unreachable/); else await check;
+    assert.equal(lastOutcome(f), 'updated', name);
+  }
+});
+
+test('nothing that starts while an update runs replaces its record', async t => {
+  for (const [label, offset] of Object.entries(CLOCKS)) {
+    const f = updatableFixture(t), slowUpdate = parkedLookup(f), slowCheck = parkedLookup(f);
+    const update = updateService({ home: f.home }, at(f, NOON, { latestRelease: slowUpdate.latestRelease }));
+    await slowUpdate.started;
+    const check = updateService({ home: f.home, check: true }, at(f, NOON + offset, { latestRelease: slowCheck.latestRelease }));
+    await slowCheck.started;
+    await assert.rejects(updateService({ home: f.home }, at(f, NOON + offset)), /already running/);
+    await assert.rejects(goBackService({ home: f.home, yes: true }, at(f, NOON + offset)), /already running/);
+    await updateService({ home: f.home, check: true }, at(f, NOON + offset));
+    assert.equal(lastOutcome(f), undefined, `${label}: only the holder of the lock records`);
+    slowUpdate.release();
+    assert.equal((await update).outcome, 'updated');
+    slowCheck.fail();
+    await assert.rejects(check, /registry unreachable/);
+    assert.equal(lastOutcome(f), 'updated', label);
+  }
+});
+
+test('of two checks that overlap, the one that finishes last does not replace the record', async t => {
+  for (const [label, offset] of Object.entries(CLOCKS)) {
+    const f = updatableFixture(t), slow = parkedLookup(f);
+    const check = updateService({ home: f.home, check: true }, at(f, NOON + offset, { latestRelease: slow.latestRelease }));
+    await slow.started;
+    await updateService({ home: f.home, check: true }, at(f, NOON));
+    slow.fail();
+    await assert.rejects(check, /registry unreachable/);
+    assert.equal(lastOutcome(f), 'update_available', label);
+  }
+});
+
 test('a go-back killed at any point is finished by the next service start or by the same command', async t => {
   const points = {
     copying: `const copy=fs.copyFileSync;fs.copyFileSync=(from,to,...rest)=>{copy(from,to,...rest);if(to.includes('.local.restore-'))stop();};`,
