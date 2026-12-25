@@ -135,7 +135,7 @@ Any other agent that supports MCP: put this in its MCP settings, with your own h
 
 </details>
 
-**To keep it.** The trial stops when you close it. [Install Dalan as a background service](docs/getting-started.md) when you want it there every day.
+**To keep it.** The trial stops when you close it. [Install Dalan as a background service](docs/getting-started.md) when you want it there every day. Then remove the trial from the agent that you work in, or it goes on asking the stopped trial: `claude mcp remove dalan --scope local` in the project where you added it, or `codex mcp remove dalan`.
 
 **To leave.** After a trial, stop it and delete `~/.local/share/dalan-trial`. For the service, run `dalan service uninstall`: it stops Dalan and moves your jobs and settings to `~/.local/share/dalan-service.removed-<date>`. Delete that folder to erase them ([everything that can be left](docs/operations.md#remove-an-installation)). What another agent has read stays with the company behind it.
 

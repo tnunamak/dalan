@@ -130,6 +130,8 @@ Optionally pass `--source-db PATH` for each old job database. The helper opens i
 
 A service needs a fresh home; do not point it at a trial home. To keep trial results, save them first while `dalan try` still runs: with `DALAN_HOME` set to the trial home that `try` printed, run `dalan inbox --all --json` to list request IDs, then `dalan get REQUEST_ID --json > result-REQUEST_ID.json` for each result you want, replacing `REQUEST_ID` with each ID. Then stop the trial with Ctrl-C, install the service, and pair the worker again. Pairing replaces the worker client's old connection; remove the old entry first with `codex mcp remove NAME` or `claude mcp remove --scope user NAME`, where `NAME` is the connector name you gave the client.
 
+The agent that sends the jobs has an entry of its own, named `dalan`, that still points at the trial. Remove it with `claude mcp remove dalan --scope local` in the project where you added it, or with `codex mcp remove dalan`. Then [connect that agent to the service](getting-started.md#send-jobs-from-your-local-agent).
+
 ### Keep the service running
 
 On Linux the service starts when the systemd user manager starts. Without lingering, that may be your first login after a reboot. If the bridge must start before login, ask an administrator to run `loginctl enable-linger USER`, replacing `USER` with the account that owns the bridge. Install checks `loginctl show-user $USER -p Linger` and, when it says `Linger=no`, prints a warning with that fix and the reason: the bridge stops when you log out and stays down after a reboot until you log in. The warning never fails the install. On macOS the LaunchAgent starts when you log in and stops when you log out, so it does not run unattended after a reboot until someone logs in.
