@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { COMMANDS } from '../src/cli-help.mjs';
+import { COMMANDS, resolveHelp as helpFor } from '../src/cli-help.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
 import { handleFrame } from '../src/mcp-stdio.mjs';
 import { SHORT_LIST } from '../src/mcp-short-list.mjs';
@@ -351,4 +351,12 @@ test('Gemini CLI requester profile uses ordinary tools and does not acquire nati
   });
   assert.equal(denied.status,0,denied.stderr);
   assert.equal(JSON.parse(denied.stdout).error.code,-32021);
+});
+
+test('service help names every service command, and delete help does not promise that files are gone',()=>{
+  const service=helpFor(['service','--help']).text, remove=helpFor(['delete','--help']).text;
+  assert.match(service,/\|update\|recover\|go-back\|/);
+  assert.match(service,/dalan service recover \[--home DIR\][^\n]*Stop the service first and start it again afterwards/);
+  assert.doesNotMatch(remove,/removed at once/);
+  assert.match(remove,/can finish later/);
 });

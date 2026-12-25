@@ -99,6 +99,26 @@ const seamsFor = (name, platform, extra = {}) => {
 const options = (box, extra = {}) => ({ home: path.join(box.userHome, '.local/share/dalan-service'), auto: true, origin: null, port: null, target: null, lanPort: null,
   enableWorkspace: false, enableT3: false, workers: ['muse'], verifyCmd: null, route: 'work', autoUpdate: undefined, writeUnitsOnly: false, json: false, ...extra });
 
+{
+  const box=seamsFor('route-stop-before-close','darwin');
+  const installed=await installService(options(box),box.seams);
+  const file=path.join(defaultPath(installed.home,'.config/dot-bridge'),'service-install.json');
+  const receipt=JSON.parse(fs.readFileSync(file,'utf8'));
+  assert.ok(receipt.route_handle);
+  const cleanup={home:installed.home,confirmRouteStop:async()=>true};
+  const baseline=box.seams.launchd;
+  const refusing={...baseline,spawn(command,args){
+    if(args[0]==='bootout')return {status:1,stderr:'fixture stop refused'};
+    return baseline.spawn(command,args);
+  }};
+  await assert.rejects(uninstallService(cleanup,{...box.seams,launchd:refusing}),/bootout/);
+  assert.deepEqual(box.closed,[],'the verified route must not be released before the local stop');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')).route_handle,receipt.route_handle);
+  assert.ok(fs.existsSync(installed.home),'failed stop preserves service home');
+  await uninstallService(cleanup,box.seams);
+  assert.equal(box.closed.length,1);
+}
+
 try {
   {
     const box = seamsFor('unknown-install', 'darwin');
@@ -743,6 +763,34 @@ try {
   assert.equal(fs.statSync(homePointerPath(pointer.env)).mode & 0o777, 0o600);
   fs.writeFileSync(homePointerPath(pointer.env), 'relative/path\n'); assert.equal(readDefaultHome(pointer.env), null, 'a relative record is ignored');
   fs.writeFileSync(homePointerPath(pointer.env), `${path.join(pointer.userHome, 'missing')}\n`); assert.equal(readDefaultHome(pointer.env), null, 'a record with no Dalan home is ignored');
+
+  // A second install with --home keeps the working default and says how to reach the new one. A default that is gone is replaced.
+  for (const platform of ['linux', 'darwin']) {
+    const two = seamsFor(`second-home-${platform}`, platform), said = [];
+    const install = (...flags) => { said.length = 0; return serviceMain(['install', '--accept-same-uid', '--worker', 'muse', '--route', 'work', ...flags], { ...two.seams, out: line => said.push(line) }); };
+    const one = await install();
+    assert.equal(readDefaultHome(two.env), one.home);
+    assert.ok(said.includes('Plain dalan commands use this install.'), said.join('\n'));
+    const secondHome = path.join(two.userHome, 'second');
+    const other = await install('--home', secondHome);
+    assert.equal(readDefaultHome(two.env), one.home, 'the working install stays the default');
+    assert.equal(other.default_home, one.home);
+    assert.ok(said.includes(`Plain dalan commands still use the install in ${one.home}. To use this one, run this first in your terminal: export DALAN_HOME='${secondHome}'`), said.join('\n'));
+    // Each next step works as printed: it names the new install, because a plain command reaches the first one.
+    const here = `DALAN_HOME='${secondHome}' dalan`;
+    for (const line of [`Next: ${here} connect start --worker muse`, `Check: ${here} doctor --auth`]) assert.ok(said.includes(line), said.join('\n'));
+    assert.ok(said.some(line => line === 'Updates: automatic, once a day' || line === `Dalan does not update itself. To turn that on: ${here} service auto-update on`), said.join('\n'));
+    assert.deepEqual(said.filter(line => /(?<!' )\bdalan (?:connect|doctor|service|worker)\b/.test(line)), [], 'no plain command is printed');
+    fs.renameSync(one.home, `${one.home}.gone`);
+    const only = await install('--home', secondHome);
+    assert.equal(only.default_home, secondHome);
+    assert.equal(readDefaultHome(two.env), secondHome, 'a default that no longer exists is replaced');
+    assert.ok(said.includes('Next: dalan connect start --worker muse'), 'the default install needs no prefix');
+    said.length = 0;
+    const removed = await serviceMain(['uninstall', '--home', secondHome], { ...two.seams, confirmRouteStop: async () => true, out: line => said.push(line) });
+    assert.equal(removed.was_default, true);
+    assert.ok(said.some(line => /^Plain dalan commands used this install and now reach none\..*export DALAN_HOME=/.test(line)), said.join('\n'));
+  }
 
   // ---- the CLI on PATH follows the service's current version ------------------------------------------------------------------------
   const follow = sandbox('follow'), fhome = path.join(follow.userHome, 'svc'), pkg = path.join(fhome, 'versions/9.9.9/bin');

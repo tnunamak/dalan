@@ -246,6 +246,29 @@ export function setUpdateAgent({ receipt, home, node, enabled }, seams = {}) {
   return { timer: update };
 }
 
+// launchd can still list an agent for a moment after bootout, while its program shuts down.
+const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function goneSoon(label, seams) {
+  for (let checks = 0; checks < 20; checks++) {
+    if (!isLoaded(label, seams)) return true;
+    (seams.pause ?? pause)(500);
+  }
+  return !isLoaded(label, seams);
+}
+
+// Stop the installed agents while the exact route, receipt and plist are
+// still retained. A failed or unverifiable stop must not release custody.
+export function stopAgentsForRemoval({unit,unit_dir:dir},seams={}) {
+  const {service,update}=launchdLabels(unit), labels=[update,service], stopped=[];
+  for(const label of labels)readOwnedAgentFile(path.join(dir,`${label}.plist`));
+  for(const label of labels)isLoaded(label,seams);
+  for(const label of labels) {
+    if(unloadAgent({label},seams))stopped.push(`unloaded ${label}`);
+    if(!goneSoon(label,seams))fail(`Could not confirm ${label} stopped; service files and home were retained.`);
+  }
+  return stopped;
+}
+
 export function removeAgents({ unit, unit_dir: dir }, seams = {}) {
   const { service, update } = launchdLabels(unit), removed = [];
   const targets = [update, service].map(label => ({ label, file: path.join(dir, `${label}.plist`) }));

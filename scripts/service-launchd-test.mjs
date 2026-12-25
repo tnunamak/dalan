@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { queryAgent, isLoaded, removeAgents, setUpdateAgent, launchdLabels, MARKER, lintPlist, writeAgentFile, loadAgent } from '../src/service-launchd.mjs';
+import { queryAgent, isLoaded, removeAgents, stopAgentsForRemoval, setUpdateAgent, launchdLabels, MARKER, lintPlist, writeAgentFile, loadAgent } from '../src/service-launchd.mjs';
 
 const label = 'xyz.dalan.fixture';
 const seams = result => ({ uid: 501, spawn(command, args) {
@@ -54,6 +54,30 @@ test('unknown state on either label preserves both plists before teardown', t =>
     uid: 501, spawn: () => ({ status: 1, stderr: 'Operation not permitted' }),
   }), /Cannot determine whether launchd service/);
   for (const label of labels) assert.equal(fs.readFileSync(path.join(dir, `${label}.plist`), 'utf8'), MARKER);
+});
+
+test('removal waits about 10 seconds for a stopped agent to leave launchd, and no longer', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'launchd-stop-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const unit = 'fixture', labels = Object.values(launchdLabels(unit));
+  for (const label of labels) fs.writeFileSync(path.join(dir, `${label}.plist`), MARKER);
+  // Each agent stays listed for `linger` ms after its bootout.
+  const run = linger => {
+    let now = 0; const goneAt = new Map();
+    const spawn = (_command, args) => {
+      const label = args[1].split('/').at(-1);
+      if (args[0] === 'bootout') { goneAt.set(label, now + linger); return { status: 0 }; }
+      return goneAt.has(label) && now >= goneAt.get(label) ? { status: 113, stderr: `Could not find service "${label}" in domain for user/501` } : { status: 0 };
+    };
+    try { return { stopped: stopAgentsForRemoval({ unit, unit_dir: dir }, { uid: 501, spawn, pause: ms => { now += ms; } }) }; }
+    catch (error) { return { error, now }; }
+  };
+  assert.equal(run(0).stopped.length, 2);
+  assert.equal(run(9000).stopped.length, 2, 'an agent that needs some seconds to stop is not a failure');
+  const never = run(Infinity);
+  assert.match(never.error.message, /Could not confirm .* stopped; service files and home were retained/);
+  assert.equal(never.now, 10_000);
+  for (const label of labels) assert.ok(fs.existsSync(path.join(dir, `${label}.plist`)));
 });
 
 test('updating an agent preserves its existing plist when launchd state is unknown or bootout fails', t => {

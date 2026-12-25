@@ -116,7 +116,8 @@ if (help) {
     const { fix } = explainRouteError(error);
     const { ownCommands } = await import('../src/connect-cli.mjs');
     const { plainDiskFull } = await import('../src/disk-full.mjs');
-    process.stderr.write(ownCommands(`dalan: service: ${plainDiskFull(error.message)}\n${fix ? `Next: ${fix}\n` : ''}`));
+    process.stderr.write(process.argv.slice(4).includes('--json') ? `${JSON.stringify({ error: plainDiskFull(error.message), kind: 'local', ...(fix ? { fix: [fix] } : {}) })}\n`
+      : ownCommands(`dalan: service: ${plainDiskFull(error.message)}\n${fix ? `Next: ${fix}\n` : ''}`));
     process.exitCode = automaticRecovery ? RECOVERY_FAILED_EXIT : 1;
   }
 } else if (process.argv[2] === 'try') {

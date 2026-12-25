@@ -151,7 +151,15 @@ try {
   assert.equal(on.restart, `systemctl --user daemon-reload && systemctl --user restart ${unit}.service`);
   assert.deepEqual(calls, [], 'no restart without --yes');
   assert.match(on.message, /counts after the restart/, 'a written setting is not a running one');
-  assert.equal(hostChecksStep(opts).state, 'on', 'second run changes nothing');
+  const repeated = hostChecksStep(opts);
+  assert.deepEqual([repeated.state, repeated.wrote], ['on', null], 'second run changes nothing');
+  assert.equal(repeated.restart, on.restart, 'and it still names the restart that the first run asked for');
+  assert.deepEqual(calls, []);
+  const failedRestart = hostChecksStep({ ...opts, restart: true, run: () => ({ status: 1 }) });
+  assert.deepEqual([failedRestart.restarted, failedRestart.restart], [false, on.restart]);
+  const applied = hostChecksStep({ ...opts, restart: true });
+  assert.deepEqual([applied.state, applied.wrote, applied.restarted, applied.restart], ['on', null, true, null]);
+  assert.deepEqual(calls.splice(0).map(c => c[1].join(' ')), ['--user daemon-reload', `--user restart ${unit}.service`], '--yes restarts a service that may not use the setting yet');
   assert.deepEqual(fs.readdirSync(path.dirname(on.wrote)), ['20-dalan-checks.conf']);
   const changed = hostChecksStep({ ...opts, env: { PATH: '/usr/bin' }, restart: true });
   assert.match(changed.message, /^turned host checks on for the service/);

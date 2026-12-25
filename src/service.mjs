@@ -35,7 +35,7 @@ import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME, findLostKeys } from './lost-keys
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { REVOKE_KINDS, readRolesLeftActive, revokeRoles, assertExistingRoleStore } from './service-roles.mjs';
 import { requireRecoveryReadback } from './service-recovery-custody.mjs';
-import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
+import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, stopAgentsForRemoval, lintPlist, isLoaded } from './service-launchd.mjs';
 
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const SAFE_PATH = /^[A-Za-z0-9_@+=:,./-]+$/;
@@ -921,7 +921,9 @@ async function installServiceLocked(o, seams) {
   // A new node path or home changes the steward units, so an install that had the schedule on writes them again.
   if (previous?.steward === true && platform === 'linux') await setSteward({ home: o.home, enabled: true, refresh: true }, { ...seams, env, spawn, platform });
   const installed = checkedReceipt();
-  if (!env.DALAN_HOME) recordDefaultHome(o.home, env);
+  // A second install with --home does not take plain `dalan` commands away from a working install.
+  const usedHome = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : (o.homeExplicit && readDefaultHome(env)) || o.home;
+  if (!env.DALAN_HOME && usedHome === o.home) recordDefaultHome(o.home, env);
   writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   // Record the milestone only after the existing install finished publishing
   // its local connector file. This receipt does not assert current readiness.
@@ -947,7 +949,7 @@ async function installServiceLocked(o, seams) {
   } catch (error) {
     warnings.push(`Could not check for leftover install files (${error.code ?? 'I/O error'}).`);
   }
-  return { schema_version: 1, origin: routeReply.published, home: o.home, unit: mac ? labels.service : `${name}.service`, already_installed: homeScope.hasReceipt && !needsEnrollmentRestart, units: Object.keys(files), port: o.port,
+  return { schema_version: 1, origin: routeReply.published, home: o.home, default_home: usedHome, unit: mac ? labels.service : `${name}.service`, already_installed: homeScope.hasReceipt && !needsEnrollmentRestart, units: Object.keys(files), port: o.port,
     workers: profile.workers, public_url: `${o.origin}/<secret>/mcp`, resource_url_file: homeFiles.resourceFile,
     target: o.target.value, ...(o.local ? { local: true } : {}), started: true, managed_readiness: 'unqualified', worker_mcp: 'not_checked', requester_mcp: 'not_checked', route: o.useGozar ? routeReply : null, route_checked: o.useGozar, auto_update: autoUpdate,
     ...(warnings.length ? { warnings } : {}) };
@@ -1033,6 +1035,8 @@ async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams)
       const absent = loadState === 'not-found' && activeState === undefined;
       if (!stopped && !absent) fail(`Could not confirm ${unit} stopped; service files and home were retained.`);
     }
+  } else {
+    removed.push(...stopAgentsForRemoval({unit:receipt.unit,unit_dir:unitDir},seams.launchd));
   }
   await releasePending?.();
   if (receipt.route_handle) {
@@ -1064,13 +1068,14 @@ async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams)
   const roles_left_active = readRolesLeftActive(configDir);
   const revoked = revoke.length ? revokeRoles(configDir, revoke) : null;
   for (const kind of revoke) roles_left_active[kind] = [];
+  const was_default = readDefaultHome(env) === path.resolve(home);
   forgetDefaultHome(home, env);
   // The home holds secrets, grants and data, so it is moved aside, never deleted. A new install then starts from a fresh home at the same path.
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12);
   let aside = `${home}.removed-${stamp}`;
   for (let n = 2; fs.existsSync(aside); n++) aside = `${home}.removed-${stamp}-${n}`;
   fs.renameSync(home, aside);
-  return { home, removed, kept: `${aside} (secrets and data, moved aside; delete it yourself to remove them)`, moved_to: aside, roles_left_active, ...(recovery?{recovery}:{}), ...(revoked ? { revoked } : {}) };
+  return { home, removed, kept: `${aside} (secrets and data, moved aside; delete it yourself to remove them)`, moved_to: aside, was_default, roles_left_active, ...(recovery?{recovery}:{}), ...(revoked ? { revoked } : {}) };
 }
 
 // One line per role kind that stays authorized. `unknown` says why; it is never shown as an empty list.
@@ -1194,6 +1199,7 @@ export async function serviceMain(argv, seams = {}) {
       for (const [kind, names] of Object.entries(result.revoked ?? {})) out(`Revoked ${kind}: ${names.length ? names.join(', ') : 'none were active'}`);
       for (const line of rolesLeftLines(result.roles_left_active)) out(line);
       out(`Kept: ${result.kept}`);
+      if (result.was_default) out("Plain dalan commands used this install and now reach none. If you have another install, run this first in your terminal, with its folder: export DALAN_HOME='/its/folder'");
     }
     return result;
   }
@@ -1256,7 +1262,10 @@ export async function serviceMain(argv, seams = {}) {
   }
   if (o.json) (seams.out ?? console.log)(JSON.stringify(result));
   else {
-    const print = seams.out ?? console.log, out = line => print(ownCommands(line, seams.env ?? process.env));
+    const print = seams.out ?? console.log, env = seams.env ?? process.env;
+    // When plain commands reach another install, each command printed here names this one.
+    const other = Boolean(result.default_home) && result.default_home !== result.home, dalan = other ? `DALAN_HOME='${result.home}' dalan` : 'dalan';
+    const out = line => print(ownCommands(line, other ? { ...env, DALAN_HOME: undefined } : env));
     if (result.started) {
       // The install ends only after the service took a connection. Who is connected is read, and left out when it cannot be read.
       const { workers: connected } = readRolesLeftActive(defaultPath(result.home, '.config/dot-bridge'));
@@ -1269,19 +1278,21 @@ export async function serviceMain(argv, seams = {}) {
       out('No service was started. No public route or connector URL was created.');
       return result;
     }
+    if (result.default_home) print(result.default_home === result.home ? 'Plain dalan commands use this install.'
+      : `Plain dalan commands still use the install in ${result.default_home}. To use this one, run this first in your terminal: export DALAN_HOME='${result.home}'`);
     out(result.local ? `Address: ${result.origin} (this computer only)` : `Public address: ${result.origin ?? o.origin ?? result.public_url}`);
     out(`Connector URL (keep private): in ${result.resource_url_file ?? path.join(result.home, 'resource-url')}`);
     if (result.route) out(`Route: ${result.route.verification?.status ?? 'unknown'}`);
     else if (result.route_checked === false && !result.local) out(`Route: not checked. Dalan did not contact a route service for your own address. Make sure ${result.origin} reaches 127.0.0.1:${result.port}.`);
     for (const warning of result.warnings ?? []) out(`Warning: ${warning}`);
     if (result.started) {
-      out(result.auto_update ? 'Updates: automatic, once a day' : 'Dalan does not update itself. To turn that on: dalan service auto-update on');
+      out(result.auto_update ? 'Updates: automatic, once a day' : `Dalan does not update itself. To turn that on: ${dalan} service auto-update on`);
       const worker = o.workers?.[0] ?? result.workers?.[0] ?? 'WORKER';
       if (result.local) {
-        for (const line of localNextLines({ worker, home: result.home, env: seams.env ?? process.env })) print(line);
+        for (const line of localNextLines({ worker, home: result.home, env })) print(line);
       } else {
-        out(`Next: dalan connect start --worker ${worker}`);
-        out('Check: dalan doctor --auth');
+        out(`Next: ${dalan} connect start --worker ${worker}`);
+        out(`Check: ${dalan} doctor --auth`);
       }
     }
   }
