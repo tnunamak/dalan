@@ -22,7 +22,7 @@ export const bin = fileURLToPath(new URL('../../bin/dalan.mjs', import.meta.url)
 export const PATCHED = 'one more line';
 const AGENT = `
 import fs from 'node:fs';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 const text = process.argv.at(-1), mode = /mode:([a-z]+)/.exec(text)?.[1], seen = process.env.SEEN;
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 1 << 26 });
 const edit = () => fs.appendFileSync('README.md', '${PATCHED}\\n');
@@ -43,11 +43,48 @@ if (mode === 'hold') { fs.writeFileSync(seen + '/pid', String(process.pid)); set
 if (mode === 'keep') { edit(); fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => { if (fs.existsSync(seen + '/go')) { console.log('I added a line.'); process.exit(0); } }, 50); }
 if (mode === 'nothing') console.log('I looked and did nothing.');
 if (mode === 'limit') console.log("You've hit your session limit · resets 3:45pm");
+// OpenCode 2 at its limit: its model's name, then the message, and it ends with an error. 'limitlate' is that in the middle of the work.
+if (mode === 'limiterror' || mode === 'limitlate') setTimeout(() => { console.error('> build · some-model\\n\\nError: Free usage limit reached. Connect a provider or switch models.'); process.exit(1); }, mode === 'limitlate' ? 3500 : 0);
 if (mode === 'quota') console.log('The free quota of this account is used up.');
 if (mode === 'fail') { console.error('You have used up your free quota.'); process.exit(3); }
 if (mode === 'killed') fs.writeSync(2, 'File not found\\n'), process.kill(process.pid, 'SIGKILL');
 if (mode === 'stubborn') { process.on('SIGTERM', () => {}); console.log('still here'); setInterval(() => {}, 1000); }
 if (mode === 'crash') setTimeout(() => { console.error('It broke half way.'); process.exit(3); }, 3500);
+// OpenCode 1 at its limit: a line in its log, no word, no end. 'loglimit' is that; in 'logon' its log then shows an answer. In 'loglate' the
+// limit comes in the middle of the work. In 'logcopy'
+// a tool prints such a line from another run.
+if (mode?.startsWith('log')) {
+  const line = (run, rest) => console.error('timestamp=2026-01-01T00:00:00.000Z level=INFO run=' + run + ' ' + rest);
+  const limit = 'message="stream error" providerID=opencode modelID=m session.id=s small=false agent=build mode=primary error.error="AI_APICallError: Free usage limit reached. Private words of the log."';
+  if (process.env.OPENCODE_PRINT_LOGS !== '1') { console.log('the log was not asked for'); process.exit(4); }
+  line('aaaa1111', 'message=loop session.id=s step=0');
+  if (mode === 'logcopy') { line('bbbb2222', limit); setTimeout(() => console.log('The copied line is no limit.'), 2500); }
+  else if (mode === 'loglate') { line('aaaa1111', 'message=loop session.id=s step=1'); setTimeout(() => line('aaaa1111', limit), 3300); setInterval(() => {}, 1000); }
+  else {
+    line('aaaa1111', limit);
+    if (mode === 'logon') setTimeout(() => { line('aaaa1111', 'message=loop session.id=s step=1'); }, 200), setTimeout(() => console.log('Another model answered.'), 2500);
+    else {
+      // The output ends inside a log line.
+      process.stderr.write('timestamp=2026-01-01T00:00:00.000Z level=INFO run=aaaa1111 message="Private words of the log');
+      setInterval(() => {}, 1000);
+    }
+  }
+}
+// Quotes a limit message from its job as all that it has said so far, while it runs one tool after another.
+if (mode === 'quoting') {
+  console.log('Free usage limit reached. Connect a provider or switch models.');
+  setInterval(() => spawn('sleep', ['1'], { stdio: 'ignore' }), 100);
+  setTimeout(() => { console.log('That is what the file says.'); process.exit(0); }, 3000);
+}
+if (mode === 'silent') setInterval(() => { if (fs.existsSync(seen + '/go')) { console.log('I was thinking.'); process.exit(0); } }, 50);
+if (mode === 'silentwork') { setTimeout(() => fs.writeFileSync('new.txt', 'work\\n'), 300); setTimeout(() => console.log('I wrote a file.'), 2500); }
+// Claude Code: a transcript in its own settings folder, named after the folder that it works in; its words come at the end.
+if (mode === 'transcript') {
+  const dir = process.env.HOME + '/.claude/projects/' + process.cwd().replace(/[^A-Za-z0-9]/g, '-');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(dir + '/s.jsonl', '{"type":"assistant"}\\n');
+  setTimeout(() => console.log('I read the files.'), 2500);
+}
 if (mode === 'wait') { console.log('working on it'); fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => {}, 1000); }
 if (mode === 'look') {
   const files = fs.readdirSync('..', { recursive: true }).map(name => '../' + name).filter(name => fs.statSync(name).isFile()).map(name => fs.readFileSync(name, 'latin1'));
@@ -66,8 +103,8 @@ if (mode === 'look') {
 export const collected = stream => { let text = ''; stream.on('data', chunk => { text += chunk; }); return () => text; };
 
 // `first` and `second` are added to the two workers' settings before the bridge starts; `files` to the repository;
-// `server` to the bridge's Node options. A `legacy` bridge has no workers.json: its one worker is "dot".
-export async function build(first = {}, files = {}, { second = {}, server: serverArgs = [], legacy = false } = {}) {
+// `server` to the bridge's Node options; `submodules` (name: commit) to the repository, with no place to get them from. A `legacy` bridge has no workers.json: its one worker is "dot".
+export async function build(first = {}, files = {}, { second = {}, server: serverArgs = [], legacy = false, submodules = {} } = {}) {
   const home = scratchDir('wr-home-'), user = scratchDir('wr-user-'), host = scratchDir('wr-host-'), seen = scratchDir('wr-seen-');
   markTestHuman(home); markTestHuman(user);
   const source = path.join(host, 'source');
@@ -76,7 +113,9 @@ export async function build(first = {}, files = {}, { second = {}, server: serve
   fs.writeFileSync(path.join(source, 'README.md'), '# Hello\n');
   fs.writeFileSync(path.join(source, '.env'), 'WITHHELD_VALUE=do-not-copy-me\n');
   for (const [name, bytes] of Object.entries(files)) fs.writeFileSync(path.join(source, name), bytes);
-  git('-C', source, 'add', '-A', '-f'); git('-C', source, 'commit', '-qm', 'one');
+  git('-C', source, 'add', '-A', '-f');
+  for (const [name, commit] of Object.entries(submodules)) git('-C', source, 'update-index', '--add', '--cacheinfo', `160000,${commit},${name}`);
+  git('-C', source, 'commit', '-qm', 'one');
   const sha = git('-C', source, 'rev-parse', 'HEAD');
   git('clone', '-q', '--bare', source, path.join(host, 'ex', 'repo'));
   git('-C', path.join(host, 'ex', 'repo'), 'config', 'uploadpack.allowAnySHA1InWant', 'true');
@@ -145,7 +184,7 @@ export async function build(first = {}, files = {}, { second = {}, server: serve
   // Installed as npm installs it: the texts name the command `dalan`.
   const installed = scratchDir('wr-bin-');
   fs.symlinkSync(bin, path.join(installed, 'dalan'));
-  const shared = { PATH: `${installed}${path.delimiter}${process.env.PATH}`, TMPDIR: process.env.TMPDIR, NODE_OPTIONS: process.env.NODE_OPTIONS, DALAN_HOME: home, DALAN_CONSUMER: 'owner-digest' };
+  const shared = { PATH: `${installed}${path.delimiter}${process.env.PATH}`, ...Object.fromEntries(['TMPDIR', 'NODE_OPTIONS'].filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])), DALAN_HOME: home, DALAN_CONSUMER: 'owner-digest' };
   const env = { ...shared, HOME: home, DALAN_AUTH_MODE: 'builtin', DALAN_TEST_OAUTH: '1', DALAN_ENABLE_WORKSPACE: '1', DALAN_WORKSPACE_ROOT: path.join(home, 'ws'), DALAN_MIN_FREE_BYTES: '1000000', DALAN_PORT: '0', [githubCloneOverrideKey('ex/repo')]: source };
   const cli = async (...args) => (await promisify(execFile)(node, [bin, ...args], { env, encoding: 'utf8' })).stdout;
   const url = `http://127.0.0.1:${frontPort}`;
@@ -173,7 +212,7 @@ export async function build(first = {}, files = {}, { second = {}, server: serve
     home, user, seen, sha, lose, lost, silent, unsent, refuse, answers, cli, gitConfig, runnerFiles, command: [node, agent],
     url, cliEnv: env,
     env: { ...shared, HOME: user, SEEN: seen, DALAN_TEST_WORKER_RUN_MS: '100', USER_GIT_CONFIG: path.join(user, '.gitconfig'),
-      NODE_OPTIONS: `${shared.NODE_OPTIONS} --import=data:text/javascript,process.env.GIT_CONFIG_GLOBAL=process.env.USER_GIT_CONFIG` },
+      NODE_OPTIONS: `${shared.NODE_OPTIONS ?? ''} --import=data:text/javascript,process.env.GIT_CONFIG_GLOBAL=process.env.USER_GIT_CONFIG` },
     secret: () => /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'env'), 'utf8'))[1],
     // `worker: null` sends without naming one, so Dalan may give the job to another one later.
     async send(t, mode, extra = { inputs: [{ github_repo: 'ex/repo', base_sha: sha }], scope_paths: ['.'], execution_scope: 'implementation' }, worker = 'w1') {

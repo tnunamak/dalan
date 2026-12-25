@@ -1,3 +1,4 @@
+import { NO_WORK_YET } from './worker-signs.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { ownerActionProblem } from './owner-http-problems.mjs';
 import { secretContentRule } from './redaction.mjs';
@@ -100,6 +101,7 @@ const facts = new Map(Object.entries({
   check_prerequisites_unmet:['runner','The checks for this job cannot start: something they need is missing.','Ask your user to run `dalan doctor`, which shows what is missing.'],
   check_metadata_unreadable:['runner','Dalan could not read how the checks for this repository are set up.','Ask your user to look at the checks they set up for this repository.'],
   check_failed:['runner','A check failed.','Read the result with dalan_result and tell your user which check failed.'],
+  no_work_visible:['runner','No work of the agent is visible yet. The job still runs.','Tell your user, then keep waiting with dalan_wait. Or cancel it with dalan_cancel, and after that do the task yourself or send it to another worker.'],
   worker_blocked:['runner','The worker says that it cannot go on.','Read its report with dalan_result: it says what is missing. Then tell your user.'],
   provider_refused:['runner','The service that runs the worker refused the work.','Read the refusal with dalan_result and tell your user. Do not send the same work to another worker to get around it.'],
   lease_expired:['runner','The worker stopped answering before it finished.','Do not send a second job. Read this one with dalan_result: if it is queued, wait with dalan_wait; if it has ended, tell your user.'],
@@ -241,7 +243,7 @@ export function safeRequesterAdvice(value) {
 export function lifecycleAdvice(row) {
   const codes=[];
   if(row?.status==='worker_break')codes.push('worker_break');
-  if(row?.status==='blocker')codes.push('worker_blocked');
+  if(row?.status==='blocker')codes.push(row.note===NO_WORK_YET?'no_work_visible':'worker_blocked');
   // Text inference is not authority. Only observed transitions or the actual report classification drive advice.
   if(row?.failure_type_source==='bridge_observed_transition'||row?.failure_type_source==='worker_reported_outcome'||row?.failure_type_source==='worker_reported_structured')
     codes.push(row.failure_type_source==='worker_reported_outcome'&&row.failure_type==='provider_refusal'?'provider_refused':row.failure_type);
