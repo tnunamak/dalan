@@ -542,6 +542,8 @@
   "node --test src/worker-audit-policy.test.mjs": 0.2,
   "node --test src/worker-declared-idle.test.mjs": 0.3,
   "node --test src/worker-folder.test.mjs": 203.9,
+  "node --test src/agent-confinement.test.mjs": 40,
+  "node --test src/reading-starts-nothing.test.mjs": 10,
   "node --test src/worker-handback.test.mjs": 2.5,
   "node --test src/worker-migration-help.test.mjs": 0.2,
   "node --test src/worker-push-status.test.mjs": 1.4,
