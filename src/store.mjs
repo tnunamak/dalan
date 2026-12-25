@@ -185,6 +185,14 @@ export function validateProtocol(value) {
 
 // Dalan's own notes start with "[bridge]"; a worker's note that does so is shown as the worker's.
 const asWorkerNote=note=>/^\s*\[bridge\]/i.test(note)?`The worker wrote: ${note}`:note;
+// A note that the next claim of the job may read, or null: no blocker, question or telemetry, and never a note that looks sensitive.
+const BLOCKER_NOTE=/^\s*(?:BLOCKED:|QUESTION:)/im;
+const handoverNote=note=>{
+  const text=typeof note==='string'?note.trim():'';
+  if(!text||text.startsWith('dispatched_at=')||BLOCKER_NOTE.test(text))return null;
+  return hasSecretContent(text)||hasCredentialFieldText(text)||artifactSecretRule(Buffer.from(text))||redactOutput(text)!==text
+    ?null:Store.clipBytes(asWorkerNote(text),2048);
+};
 const questionError=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
 // Who is answering. A purpose other than clarification marks a question only a human may answer, so the Store refuses it
 // unless the caller states 'operator' authority. A caller that states nothing, or 'owner', has owner authority only.
@@ -8413,6 +8421,8 @@ export class Store {
       const work=this.handbackProgress(claim);
       const checkpoint=this.handbackCheckpoint(claim);
       const handback=work||checkpoint?'handback_with_progress':'handback_without_progress';
+      // The words of the release say what is saved and what comes next, so they go before the last progress note.
+      const nextNote=work||checkpoint?(this.isProtocolJob(id)?null:handoverNote(note))??work?.note??null:null;
       const generationKey=this.handbackGenerationKey(claimGeneration(claim));
       const holdUntil=handback==='handback_with_progress'&&generationKey!==null&&!w1Live()&&!this.pullQueue.row(id)?
         iso(this.nowMs()+(this.limits.workerHandbackHoldMs?.[worker]??600_000)):null;
@@ -8422,7 +8432,7 @@ export class Store {
       this.db.prepare(`INSERT INTO voluntary_release_receipts
         (request_id,claim_id,epoch,subject,worker,connection_key,release_kind,released_at,generation_key,hold_until,checkpoint_note,end_context_json,work_observation_json)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(id,claimId,epoch,subject,worker,connectionKey,handback,this.stamp(),generationKey,released.handed_over?null:holdUntil,work?.note??null,
+        .run(id,claimId,epoch,subject,worker,connectionKey,handback,this.stamp(),generationKey,released.handed_over?null:holdUntil,nextNote,
           disposition===null?null:JSON.stringify(disposition),workObservation===null?null:JSON.stringify(workObservation));
       if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(continuity??''))
         this.enqueueProgressBlocker(id,claimId,claim,continuity,null);
@@ -9020,10 +9030,9 @@ export class Store {
     this.recordClaimDenials(id,note,worker);
     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
     if(changed)this.db.prepare('UPDATE claims SET last_substantive_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
-    if(changed&&!blocker&&!/^\s*(?:BLOCKED:|QUESTION:)/im.test(text)) {
+    if(changed&&!blocker&&!BLOCKER_NOTE.test(text)) {
       // A sensitive note can count as work without being copied into a successor's recovery context.
-      const safe=hasSecretContent(text)||hasCredentialFieldText(text)||artifactSecretRule(Buffer.from(text))||redactOutput(text)!==text
-        ?null:Store.clipBytes(text,2048);
+      const safe=handoverNote(text);
       this.db.prepare(`INSERT INTO handback_progress(request_id,claim_id,epoch,note) VALUES(?,?,?,?)
         ON CONFLICT(request_id) DO UPDATE SET claim_id=excluded.claim_id,epoch=excluded.epoch,note=excluded.note`)
         .run(id,claimId,claim.epoch,safe);
