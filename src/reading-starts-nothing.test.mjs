@@ -49,9 +49,11 @@ async function start() {
   const base = git(work, ['rev-parse', 'HEAD']);
   return { folder, work, marker: path.join(scratchDir('rs-mark-'), 'ran'), begin: { base, commits: [...made.commits, base], known: [] } };
 }
-const every = async (folder, begin, using = env) => {
-  const patch = await folderCalls.folderPatch(folder, begin, using).catch(error => error);
-  for (const have of [null, ...(patch.tree ? [patch.tree] : [])]) await folderCalls.folderLeft(folder, begin, have, using).catch(() => {});
+// Both calls succeed, except where git cannot see a part of the folder: then Dalan sends nothing and says so (`unseen`).
+const every = async (folder, begin, using = env, unseen = null) => {
+  const read = (call, ...args) => folderCalls[call](folder, begin, ...args, using).catch(error => { if (unseen?.test(error.message)) return null; throw error; });
+  const patch = await read('folderPatch');
+  for (const have of [null, ...(patch ? [patch.tree] : [])]) await read('folderLeft', have);
   return patch;
 };
 
@@ -60,10 +62,10 @@ for (const [name, { plant, control, at = '', unseen }] of Object.entries(CASES))
   plant(work, `touch '${marker}'`);
   fs.writeFileSync(path.join(work, 'README.md'), '# Two\n');
   fs.rmSync(marker, { force: true });
-  const patch = await every(folder, begin);
+  const patch = await every(folder, begin, env, unseen);
   assert.equal(fs.existsSync(marker), false);
-  // Where git cannot open a folder (a Mac allows shorter paths), Dalan sends nothing and says so.
-  if (!at && !unseen?.test(patch.message)) assert.match(patch.patch, /^\+# Two$/m, String(patch.stack));
+  if (patch) assert.match(patch.patch, /^\+# Two$/m);
+  if (at) assert.match(patch.patch, /^\+Subproject commit /m, 'a new repository is one entry, and nothing in it is read');
   spawnSync('git', ['-C', path.join(work, at), ...control], { env, stdio: 'ignore' });
   assert.equal(fs.existsSync(marker), true, 'the control');
 });

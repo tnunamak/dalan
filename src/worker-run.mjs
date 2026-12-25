@@ -310,7 +310,7 @@ export async function runWorker(options, deps = {}) {
     try { return await readConfined(call, args, { folder, mine, env: commandEnv(yours), userHome, signal: over.signal }); }
     finally { clearTimeout(timer); force.removeEventListener('abort', end); stop.removeEventListener('abort', soon); }
   };
-  const { ask, inspect, note, settle } = folderKeeper({ mine, env: yours, report, confinedly });
+  const { ask, inspect, note, settle, unread } = folderKeeper({ mine, env: yours, report, confinedly });
   // In a trial, when the agent met its limit: another one that this computer has. Only its command is shown, because it would
   // use the person's own plan; running it is their yes.
   const offerAnother = () => {
@@ -854,7 +854,7 @@ export async function runWorker(options, deps = {}) {
 
   try {
     // First what an earlier run left: its command is stopped before anything else happens.
-    const left = state;
+    const left = state, waiting = unread().filter(({ record }) => record.folder !== left?.folder);
     if (left?.command) await stopped(left.command);
     dropAgentHome();
     removeOldReadings(mine);
@@ -890,6 +890,8 @@ export async function runWorker(options, deps = {}) {
       await settle(left, { ...(sent ? { have: left.sent, delivered: left.passing } : {}), cancelled, withheld: left.withheld });
       forget();
     }
+    // Folders that an earlier run could not read for want of the protection: looked at once in each start.
+    for (const { record, fate } of waiting) if (!stop.aborted) await settle(record, fate);
     say(`Waiting for jobs for "${name}". Ctrl-C stops it.`);
     if (toolsOff()) say(`Repository tools are off for "${name}": it can answer, but not change code. ${turnOn}`);
     let told = '';

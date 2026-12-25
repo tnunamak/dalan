@@ -216,13 +216,14 @@ for (const shutIn of [true, false]) test(`${shutIn ? 'no program that the agent 
   spawnSync('git', ['-C', work, 'status', '--porcelain'], { env: { ...process.env, HOME: w.user } });
   assert.equal(fs.existsSync(path.join(w.user, 'after')), !shutIn);
   assert.deepEqual(['.git/config', 'lib/.git/config', 'lib/f'].map(name => fs.existsSync(path.join(work, name))), [!shutIn, !shutIn, true]);
+  assert.equal(/Git's settings and hooks in .* have a new name, with "\.set-aside-by-dalan"/.test(run.out()), shutIn);
   assert.equal(/Do not use Git in/.test(run.out()), shutIn && !linux, 'on a Mac a program that is left can write them again');
   removeAgentFolder(path.dirname(work));
 });
 
 // The protection is a fact of the folder. The next start has none here (it is hidden) and is asked for none, so all that it can do
 // with a folder of a shut-in agent is keep it. That it does not look shows that it would not look outside the protection either.
-const UNREAD = /The work is kept in .*\n +Not sent: what Dalan cannot read in it \(it is read only inside the protection, which does not work here/;
+const UNREAD = /The work is kept in .*\n +Not sent: what Dalan cannot read in it \(it is read only inside the protection, which does not work here: bubblewrap is not installed .* To repair: .*bubblewrap/;
 const again = (t, w, hidden = true) => runner(t, w, { options: ['--unconfined'], env: hidden ? { DALAN_TEST_HIDE_BWRAP: '1' } : {} });
 const stopRunner = async run => { run.child.kill('SIGINT'); await run.exited; };
 test('after the runner stopped by itself, a kept folder is read only inside the protection, whatever the next start says', { skip: skip || !linux && 'only on Linux can the protection be hidden' }, async t => {
@@ -238,7 +239,17 @@ test('after the runner stopped by itself, a kept folder is read only inside the 
   fs.rmSync(note); await next(UNREAD); // a note that was lost, or an older version's folder
   fs.writeFileSync(note, '{"shut_in":false}'); await next(/Not sent: changed files: README\.md/); // the control
   assert.equal(fs.existsSync(path.join(w.user, 'after')), false);
-  removeAgentFolder(path.join(w.runnerFiles, 'jobs', kept));
+  // The runner forgets the job then, and takes others. The folder waits for the protection: it is named once in each start until then.
+  fs.writeFileSync(note, '{"shut_in":true}'); await next(UNREAD);
+  const other = await w.send(t, 'edit'), busy = again(t, w), named = out => out.split('\n').filter(line => line.includes('The work is kept in') && line.endsWith(kept)).length;
+  assert.equal(await busy.exited, 1);
+  assert.match(busy.out(), /The command ended at once with an error/);
+  assert.equal(named(busy.out()), 1, busy.out());
+  await w.cli('cancel', other);
+  const repaired = again(t, w, false); await repaired.says(/Waiting for jobs/); await stopRunner(repaired);
+  assert.match(repaired.out().split(`${kept}\n`)[1] ?? '', /^ +Not sent: changed files: README\.md/, repaired.out());
+  assert.deepEqual(JSON.parse(fs.readFileSync(note, 'utf8')), { shut_in: true });
+  for (const name of jobFolders(w)) removeAgentFolder(path.join(w.runnerFiles, 'jobs', name)); // the tests share one trial
 });
 
 test('after the runner was killed during a job, the folder is read only inside the protection', { skip: skip || !linux && 'only on Linux can the protection be hidden' }, async t => {

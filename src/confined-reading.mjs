@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { confined, noProtection, programRoots, removeAgentFolder } from './agent-confinement.mjs';
+import { sandboxRefusal } from './host-sandbox-probe.mjs';
 import { artifactSecretPlace, artifactSecretRule } from './redaction.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 
@@ -25,12 +26,19 @@ const names = value => Array.isArray(value) && value.every(name => typeof name =
 const SHAPES = {
   folderPatch: value => /^[0-9a-f]{40,64}$/.test(value?.tree) && names(value.files) && typeof value.patch === 'string' && typeof value.withheld === 'boolean' && typeof value.place === 'string',
   folderLeft: value => names(value?.kept) && typeof value.ignored === 'string',
-  disarm: value => value === null,
+  disarm: value => typeof value?.aside === 'boolean' && typeof value.project === 'string' && typeof value.whole === 'boolean',
 };
 const failed = (message, more = {}) => Object.assign(new Error(message), { code: 'READING_FAILED', ...more });
 
 // Short enough for a line on the terminal and in a report, whatever the folder made of it.
 const line = (text, most = 1000) => { const safe = terminalSafeLine(String(text ?? '').slice(0, most)); return safe.length > most ? `${safe.slice(0, most)}…` : safe; };
+
+// Without the protection a folder stays unread for now: `later` says that a later start can read it. The repair is said too, with its
+// commands on the same line.
+export function unprotected(refusal) {
+  const [why, ...commands] = refusal.split('\n').map(part => part.trim()).filter(Boolean);
+  return failed(line(`it is read only inside the protection, which does not work here: ${[why, commands.join(' && ')].filter(Boolean).join(' ')}`), { later: true });
+}
 
 // What a run that was cut off left of its readings.
 export function removeOldReadings(mine) {
@@ -45,7 +53,7 @@ export async function readConfined(call, args, options) {
 }
 async function read(call, args, { folder, mine, env, userHome, signal }) {
   const none = noProtection();
-  if (none) throw failed(`it is read only inside the protection, which does not work here: ${line(none.split('\n')[0])}`);
+  if (none) throw unprotected(none);
   const home = fs.mkdtempSync(path.join(mine, HOME));
   try {
     fs.mkdirSync(path.join(home, 'tmp'), { mode: 0o700 });
@@ -73,7 +81,11 @@ async function answer(box, request, { folder, signal }) {
   finally { clearTimeout(timer); signal?.removeEventListener('abort', ended); }
   let reply;
   try { reply = JSON.parse(Buffer.concat(said).toString('utf8')); } catch { /* said below */ }
-  if (status !== 0 || !reply) throw failed(`the folder could not be read (${why || line(Buffer.concat(errors).toString('utf8').trim().split('\n').at(-1) || `status ${status}`, 300)})`);
+  if (status !== 0 || !reply) {
+    const words = Buffer.concat(errors).toString('utf8').trim(), refusal = !why && process.platform === 'linux' && /^bwrap: /m.test(words) && sandboxRefusal();
+    if (refusal) throw unprotected(refusal);
+    throw failed(`the folder could not be read (${why || line(words.split('\n').at(-1) || `status ${status}`, 300)})`, { later: Boolean(signal?.aborted) });
+  }
   if (reply.error) {
     const { message, stderr, blocked } = reply.error;
     throw failed(line(message), { ...(stderr ? { stderr: line(stderr) } : {}), ...(blocked === 'patch_does_not_apply' ? { blocked } : {}) });
@@ -85,7 +97,7 @@ async function answer(box, request, { folder, signal }) {
 export function checked(call, value) {
   if (!SHAPES[call](value)) throw failed('the folder could not be read (the answer has another form)');
   if (call === 'folderLeft') return { kept: value.kept.slice(0, 20).map(text => line(text)), ignored: line(value.ignored) };
-  if (call !== 'folderPatch') return value;
+  if (call === 'disarm') return { ...value, project: line(value.project) };
   const place = line(value.place);
   // The keys that this runner knows, such as the agent's pass, stay out of there, so the change is looked at for them here.
   if (!value.withheld && value.patch && artifactSecretRule(Buffer.from(value.patch))) return { ...value, withheld: true, place: artifactSecretPlace(Buffer.from(value.patch)) };

@@ -44,7 +44,8 @@ export async function prepareFolder(assignment, folder, env, { allowAgentSetting
   // Git never looks above the job's folder, also when the command has removed `.git`.
   const own = { GIT_CEILING_DIRECTORIES: folder, GIT_DEFAULT_REF_FORMAT: 'files', GIT_AUTHOR_NAME: 'Dalan', GIT_AUTHOR_EMAIL: 'dalan@localhost', GIT_COMMITTER_NAME: 'Dalan', GIT_COMMITTER_EMAIL: 'dalan@localhost' };
   const plain = { ...gitEnv(env), ...own };
-  const raw = (dir, args, extra = {}, base = plain) => git(dir, args, { ...base, ...extra });
+  // Git tidies up in the background after some calls. That would still run, and read the folder's settings, when the command has started.
+  const raw = (dir, args, extra = {}, base = plain) => git(dir, ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], { ...base, ...extra });
   const out = async (...call) => (await raw(...call)).trim();
   await out(work, ['init', '-q']);
   const input = repositoryOf(assignment), known = [];
@@ -302,22 +303,36 @@ export async function folderLeft(folder, start, have, env) {
   }
 }
 
-// Takes from every git folder below `folder` what can start a program: its settings and its hooks. The command wrote them, and a person
-// who looks at a kept folder with git would run them; Dalan itself never uses them. The files, commits and stashes stay. Follows no
-// link, and goes on after a folder that it cannot open, which it says at the end.
+// Gives a new name to what can start a program in every git folder below `folder`: its settings and its hooks. The command wrote them,
+// and a person who looks at a kept folder with git would run them; Dalan itself never uses them. Nothing is deleted: a project can
+// hold git repositories or folders with such names as its own files, and the kept folder can have the only copy of a change to them.
+// Follows no link, and goes on after what it cannot open or rename. The answer: `aside` some have such a name now, `project` those
+// that are files of the project, in words, `whole` nothing was passed over.
+const ASIDE = '.set-aside-by-dalan', SETTINGS = ['config', 'config.worktree', 'hooks'];
 export async function disarm(folder) {
   const there = file => Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
-  const dirs = [folder];
-  let failed;
+  const dirs = [folder], aside = [];
+  let whole = true;
   for (const dir of dirs) try {
     const { mode } = fs.lstatSync(dir);
     if ((mode & 0o700) !== 0o700) fs.chmodSync(dir, mode & 0o777 | 0o700);
     // Git takes a folder for its own by two of these names, and the one with the settings need not have `HEAD`.
-    if (['HEAD', 'commondir', 'objects', 'refs'].filter(name => there(path.join(dir, name))).length > 1)
-      for (const name of ['config', 'config.worktree', 'hooks']) fs.rmSync(path.join(dir, name), { recursive: true, force: true });
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) if (entry.isDirectory()) dirs.push(path.join(dir, entry.name));
-  } catch (error) { failed ??= error; }
-  if (failed) throw failed;
+    const gits = ['HEAD', 'commondir', 'objects', 'refs'].filter(name => there(path.join(dir, name))).length > 1;
+    if (gits) for (const name of SETTINGS) try {
+      if (!there(path.join(dir, name))) continue;
+      let to = `${name}${ASIDE}`;
+      for (let next = 2; there(path.join(dir, to)); next++) to = `${name}${ASIDE}-${next}`; // a rename would replace what is there
+      fs.renameSync(path.join(dir, name), path.join(dir, to));
+    } catch { whole = false; }
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (gits && SETTINGS.some(name => entry.name.startsWith(`${name}${ASIDE}`))) aside.push(path.relative(folder, file).split(path.sep));
+      if (entry.isDirectory()) dirs.push(file);
+    }
+  } catch { whole = false; }
+  const theirs = aside.filter(([top, next]) => top !== OWN || !OWN_FILES.has(next));
+  const project = theirs.filter(parts => !parts.includes('.git')).map(parts => (parts[0] === 'work' ? parts.slice(1) : parts).join('/'));
+  return { aside: theirs.length > 0, project: project.length ? few(project) : '', whole };
 }
 
 // What reads or changes a job's folder after its command. Each takes the environment for git last.
@@ -343,12 +358,20 @@ export const some = left => [...left.kept, ...(left.ignored ? [`files that the r
 // The folders of one runner, under `mine`: what Dalan does not have of one, and the one place that deletes one.
 // Whether a command was shut in is a FACT OF ITS FOLDER: a note that is written before the command starts, where neither the command
 // nor what reads its folder can write. It outlives the record and the run. Without a note that says otherwise a folder counts as
-// shut in, and `confinedly(call, args, folder)` does each call above, whatever the present run was started with.
+// shut in, and `confinedly(call, args, folder)` does each call above, whatever the present run was started with. When that cannot read
+// a folder only for now (`later` on its error), the note also keeps what a later start needs to do it: `unread` gives those folders.
 export function folderKeeper({ mine, env, report, confinedly = async () => { throw new Error('Dalan does not know how it was made'); } }) {
   const jobs = path.join(mine, 'jobs'), notes = path.join(mine, 'folders'), ignoredKept = path.join(mine, 'ignored-kept.json');
   const noteOf = folder => path.join(notes, `${path.basename(folder)}.json`);
-  const note = (folder, shutIn) => { fs.mkdirSync(notes, { recursive: true, mode: 0o700 }); writeAtomic(noteOf(folder), `${JSON.stringify({ shut_in: shutIn })}\n`); };
-  const shutIn = folder => { try { return JSON.parse(plainText(noteOf(folder))).shut_in !== false; } catch { return true; } };
+  const note = (folder, shutIn, more = {}) => { fs.mkdirSync(notes, { recursive: true, mode: 0o700 }); writeAtomic(noteOf(folder), `${JSON.stringify({ shut_in: shutIn, ...more })}\n`); };
+  const noted = folder => { try { return JSON.parse(plainText(noteOf(folder))) ?? {}; } catch { return {}; } };
+  const shutIn = folder => noted(folder).shut_in !== false;
+  const unread = () => (fs.existsSync(notes) ? fs.readdirSync(notes) : []).filter(name => name.endsWith('.json')).flatMap(name => {
+    const folder = path.join(jobs, name.slice(0, -'.json'.length)), { later } = noted(folder);
+    if (!later?.start) return [];
+    if (!fs.existsSync(folder)) { fs.rmSync(noteOf(folder), { force: true }); return []; }
+    return [{ record: { folder, start: later.start }, fate: later.fate }];
+  });
   const ask = async (call, folder, ...args) => shutIn(folder) ? confinedly(call, [folder, ...args], folder) : folderCalls[call](folder, ...args, env);
   // Removes one job's folder, and nothing outside this runner's own jobs folder.
   const remove = folder => {
@@ -359,20 +382,24 @@ export function folderKeeper({ mine, env, report, confinedly = async () => { thr
   // What is in a job's folder that differs from its start and is not in `have`. What cannot be read counts as such.
   const inspect = async (record, have = null) => {
     try { return await ask('folderLeft', record.folder, record.start, have); }
-    catch (error) { return { kept: [`what Dalan cannot read in it (${firstLine(error.stderr || error.message)})`], ignored: '' }; }
+    catch (error) { return { kept: [`what Dalan cannot read in it (${firstLine(error.stderr || error.message)})`], ignored: '', unread: true, later: Boolean(error.later) }; }
   };
   // A job's folder is deleted only when Dalan has everything in it that differs from the start, or nothing differs.
   // `have` is the tree of the files that Dalan has; `delivered` says that it has the result and that only ignored files
   // may stay behind. A job that its sender cancelled is the one exception.
   // `unconfirmed` says that the result was sent and no answer came, so what Dalan has is not known.
-  const settle = async (record, fate) => {
-    await decide(record, fate);
+  const settle = async (record, fate = {}) => {
+    const left = await decide(record, fate);
     const { folder } = record;
     if (!folder || !fs.existsSync(folder) || !shutIn(folder)) return;
-    const removed = await ask('disarm', folder).then(() => true, () => false);
+    if (left?.later) note(folder, true, { later: { start: record.start, fate } });
+    else if (left && noted(folder).later) note(folder, true);
+    const { aside, project, whole } = await ask('disarm', folder).catch(() => ({ whole: false }));
+    if (aside) report(`Git's settings and hooks in ${folder} have a new name, with "${ASIDE}" at the end, so that Git starts nothing that they name.${project ? ` Some are files of the project itself: ${project}. Look at them before you give them their old names back.` : ''}`);
     // On a Mac a program that the command left can write them again.
-    if (!removed || process.platform === 'darwin') report(`Do not use Git in ${folder}: ${removed ? 'a program that the command left can still write settings there that start programs' : 'the command could write settings there that start programs, and Dalan could not remove them'}. You can open and copy its files.`);
+    if (!whole || process.platform === 'darwin') report(`Do not use Git in ${folder}: ${whole ? 'a program that the command left can still write settings there that start programs' : 'the command could write settings there that start programs, and Dalan could not rename them all'}. You can open and copy its files.`);
   };
+  // The answer is what was found in a folder that stays; nothing when nobody looked.
   const decide = async (record, { have = null, delivered = false, cancelled = false, unconfirmed = false, withheld = false } = {}) => {
     const { folder } = record;
     if (!folder || !fs.existsSync(folder)) return;
@@ -390,13 +417,14 @@ export function folderKeeper({ mine, env, report, confinedly = async () => { thr
     }
     const left = await inspect(record, have);
     if (!anything(left)) { remove(folder); return; }
-    if (left.kept.length || !delivered) { report(withheld ? `${NOT_HANDED_OUT} The work is kept in ${folder}` : `The work is kept in ${folder}\n       ${unconfirmed ? 'Delivery not confirmed' : 'Not sent'}: ${some(left)}`); return; }
+    if (left.kept.length || !delivered) { report(withheld ? `${NOT_HANDED_OUT} The work is kept in ${folder}` : `The work is kept in ${folder}\n       ${left.unread && delivered ? 'The result was sent. The folder stays because of' : unconfirmed ? 'Delivery not confirmed:' : 'Not sent:'} ${some(left)}`); return left; }
     // Only ignored files are left, of a job whose result Dalan has. One such folder stays, so they cannot fill the disk.
     let before;
     try { before = JSON.parse(fs.readFileSync(ignoredKept, 'utf8')).folder; } catch (error) { if (error.code !== 'ENOENT') throw error; }
     if (before !== folder) remove(before);
     writeAtomic(ignoredKept, `${JSON.stringify({ folder })}\n`);
     report(`Files that the repository ignores were not sent (${left.ignored}). They stay in ${folder} until a later job leaves such files.`);
+    return left;
   };
-  return { ask, inspect, note, settle };
+  return { ask, inspect, note, settle, unread };
 }
