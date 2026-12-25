@@ -18,7 +18,7 @@ const realHome = process.env.HOME;
 const thaw = dir => { try { const st = fs.lstatSync(dir); if (!st.isDirectory() || st.isSymbolicLink()) return; fs.chmodSync(dir, 0o700); for (const name of fs.readdirSync(dir)) thaw(path.join(dir, name)); } catch {} };
 process.on('exit', () => { thaw(root); fs.rmSync(root, { recursive: true, force: true }); });
 const { preparePnpm, resolvePreparedPnpm, pnpmUnsupportedReason, pnpmUnsupported, pnpmInputFiles, parseLock, workspaceGlobs, workspaceYamlReason } = await import('../src/prepared-pnpm.mjs');
-const { parseYamlStrict } = await import('../src/yaml-subset.mjs');
+const { PlainWord, readYaml } = await import('../src/strict-yaml.mjs');
 const { validateTree, freezeTree, npmCliPath } = await import('../src/prepared-node-modules.mjs');
 const { markUsed } = await import('../src/prepared-node-modules.mjs');
 const { pruneNodeStore } = await import('../src/prepared-store-prune.mjs');
@@ -92,22 +92,98 @@ const lockText = (importers = ['.', 'packages/w1']) => `lockfileVersion: '9.0'\n
 const reasonOf = (files) => pnpmUnsupportedReason(name => files[name] === undefined ? null : Buffer.from(files[name]));
 const base = (extra = {}) => ({ 'pnpm-lock.yaml': lockText(), 'package.json': JSON.stringify({ packageManager: 'pnpm@12.0.0' }), 'pnpm-workspace.yaml': 'packages:\n  - "packages/*"\n', ...extra });
 
-test('ambiguous policy-sensitive lock keys are refused before preparation',()=>{
-  const root=lockText();
-  for(const key of ['specifier','version','patchedDependencies','integrityTarget']) {
-    const quoted=root+'\n"'+key+'": literal\n';
-    const spaced=root+'\n'+key+' : literal\n';
-    assert.match(parseLock(quoted).error,/non-canonical/);
-    assert.match(parseLock(spaced).error,/non-canonical/);
-  }
-  assert.match(parseLock(root+'\nsettings: { harmless: true }\n').error,/inline pnpm lock settings/);
-  assert.match(parseLock(root+'\nsettings:\n  { harmless: true }\n').error,/inline pnpm lock settings/);
-  assert.match(parseLock(root+'\n"settings":\n  harmless: true\n').error,/non-canonical settings/);
-  assert.equal(parseLock('\uFEFF'+root).error,undefined);
-  assert.equal(parseLock('\uFEFFpatchedDependencies: {}\n'+root).patched,true);
-  assert.equal(parseLock(root).error,undefined);
+// Each of these hides an outside source, a patch or a weaker hash from a reader that looks at lines (#640, #641, #643). pnpm reads them all.
+const importerLine = '    dependencies:\n      x:\n        specifier: 1.0.0\n        version: 1.0.0\n';
+const respelled = (from, to) => { const text = lockText(['.']); assert.ok(text.includes(from), from); return text.replace(from, () => to); };
+const importerWith = to => respelled(importerLine, to);
+const packageWith = to => respelled('  x@1.0.0:\n    resolution: {integrity: sha512-aaa}\n', to);
+test('a source outside the repository is refused however its key or value is spelled', () => {
+  const spelled = value => [
+    importerWith(`    dependencies:\n      x:\n        specifier: 1.0.0\n        'version': ${value}\n`),
+    importerWith(`    dependencies:\n      x:\n        specifier: 1.0.0\n        "version": ${value}\n`),
+    importerWith(`    dependencies:\n      x:\n        specifier: 1.0.0\n        version : ${value}\n`),
+    importerWith(`    dependencies:\n      x:\n        specifier: 1.0.0\n        version:\n          ${value}\n`),
+    importerWith(`    dependencies:\n      x:\n        specifier: 1.0.0\n        version: '${value}'\n`),
+    importerWith(`    dependencies:\n      x:\n        specifier: 1.0.0\n        version: ${value} # as before\n`),
+    importerWith(`    dependencies:\n      x: {specifier: 1.0.0, version: ${value}}\n`),
+    importerWith(`    dependencies: {x: {specifier: 1.0.0, version: ${value}}}\n`),
+    importerWith(`    'dependencies':\n      x:\n        specifier: 1.0.0\n        version: ${value}\n`),
+    importerWith(`     dependencies:\n         x:\n             specifier: 1.0.0\n             version: ${value}\n`),
+    respelled('importers:\n\n  .:\n' + importerLine, `importers: {.: {dependencies: {x: {specifier: 1.0.0, version: ${value}}}}}\n`),
+    lockText(['.']) + `snapshots:\n  x@1.0.0:\n    dependencies:\n      'z': ${value}\n`,
+    lockText(['.']) + `snapshots:\n  x@1.0.0: {dependencies: {z: ${value}}}\n`,
+    lockText(['.']) + `'snapshots':\n    x@1.0.0:\n        optionalDependencies:\n            z: ${value}\n`,
+  ];
+  for (const lock of spelled('1.0.0')) assert.equal(reasonOf(base({ 'pnpm-lock.yaml': lock })), null, 'the spelling itself is read: ' + lock);
+  for (const value of ['link:../outside', 'link:/outside', 'link:..', 'portal:../outside', 'file:../outside.tgz', 'https://example.invalid/y.tgz', 'http://example.invalid/y.tgz',
+    'git+https://example.invalid/y.git#abc', 'git+ssh://git@example.invalid/y.git#abc', 'github:o/y#abc', 'https://codeload.github.com/o/y/tar.gz/abc', 'y@https://example.invalid/y.tgz', 'runtime:22.0.0', 'workspace:../outside'])
+    for (const lock of spelled(value)) assert.ok(reasonOf(base({ 'pnpm-lock.yaml': lock })), lock);
+  for (const lock of spelled("'link:../out side'")) assert.ok(reasonOf(base({ 'pnpm-lock.yaml': lock })), lock);
 });
-
+test('a package resolution names one registry hash and nothing else, however it is spelled', () => {
+  for (const good of ["  x@1.0.0:\n    'resolution': {'integrity': sha512-aaa}\n", '  x@1.0.0: {resolution: {integrity: sha512-aaa}, engines: {node: ">=18"}, hasBin: true}\n', "  'url@1.0.0':\n    resolution:\n        integrity: sha512-aaa\n    deprecated: moved to file:x, see https://example.invalid\n"])
+    assert.equal(reasonOf(base({ 'pnpm-lock.yaml': packageWith(good) })), null, good);
+  for (const bad of ["resolution: {'tarball': 'https://example.invalid/x.tgz', integrity: sha512-aaa}", 'resolution : {tarball : https://example.invalid/x.tgz}', "'resolution':\n      'type':\n        git\n      'repo': https://example.invalid/x.git\n      commit: abc",
+    'resolution: {integrity: sha512-aaa, path: ../x}', 'resolution: {integrity: sha512-aaa, "type": variations, variants: []}', 'resolution: {integrity: [sha512-aaa]}', 'resolution: 1', 'engines: {node: 18}', 'resolution: {integrity: sha512-aaa}\n    x: file:../y'])
+    assert.ok(reasonOf(base({ 'pnpm-lock.yaml': packageWith('  x@1.0.0:\n    ' + bad + '\n') })), bad);
+  for (const key of ["'x@https://example.invalid/x.tgz'", 'x@runtime:22.0.0', "'x@git+ssh://git@example.invalid/x.git#abc'", "'x@link:../x'", 'x', "'@../x@1.0.0'"])
+    assert.ok(reasonOf(base({ 'pnpm-lock.yaml': packageWith('  ' + key + ':\n    resolution: {integrity: sha512-aaa}\n') })), key);
+});
+test('patches, settings and unknown sections of a lock are seen however they are spelled', () => {
+  for (const key of ['patchedDependencies:', "'patchedDependencies':", '"patchedDependencies":', 'patchedDependencies :', 'patchedDependencies:\n ']) {
+    const lock = lockText() + '\n' + key + ' {x@1.0.0: {hash: abc, path: patches/x.patch}}\n';
+    assert.equal(parseLock(lock).patched, true, key);
+    assert.match(reasonOf(base({ 'pnpm-lock.yaml': lock })), /patchedDependencies are unsupported/, key);
+  }
+  const files = localArchiveFixture(), settings = 'settings:\n  integrityTarget: resource\n';
+  assert.ok(files['pnpm-lock.yaml'].includes(settings));
+  const withSettings = text => pnpmUnsupportedReason(localRead({ ...files, 'pnpm-lock.yaml': files['pnpm-lock.yaml'].replace(settings, text + '\n') }));
+  for (const spell of [v => `settings:\n  'integrityTarget': ${v}`, v => `settings:\n  integrityTarget : ${v}`, v => `settings: {integrityTarget: ${v}}`, v => `'settings':\n    "integrityTarget": '${v}'`, v => `settings:\n  {integrityTarget: ${v}} # note`]) {
+    assert.equal(withSettings(spell('resource')), null, spell('resource'));
+    assert.match(withSettings(spell('tar')), /compressed resource/, spell('tar'));
+  }
+  assert.match(reasonOf(base({ 'pnpm-lock.yaml': lockText() + '\nnewSection: {}\n' })), /unsupported newSection section/);
+  assert.equal(parseLock('\uFEFF' + lockText()).error, undefined);
+});
+test('a lock holds one document, or the two that pnpm writes, with the border where pnpm looks for it', () => {
+  const release = (extra = '') => `---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n    packageManagerDependencies:\n      pnpm:\n        specifier: 12.0.0\n        version: 12.0.0\n\npackages:\n\n  pnpm@12.0.0:\n    resolution: {integrity: sha512-aaa}\n${extra}\n---\n`;
+  assert.equal(parseLock(release() + lockText()).error, undefined);
+  for (const [name, lock] of Object.entries({
+    'three documents': release() + lockText() + '\n---\n' + lockText(), 'no marker at the start': (release() + lockText()).slice(4),
+    'a border with a comment': (release() + lockText()).replace('\n---\n', '\n--- # project\n'), 'a document end': lockText() + '...\n', 'one document behind a marker': '---\n' + lockText(),
+    'an outside tarball in front': release('  y@1.0.0:\n    resolution: {tarball: https://example.invalid/y.tgz}\n') + lockText(),
+    'a local path in front': release('snapshots:\n  y@1.0.0: {dependencies: {z: file:../z}}\n') + lockText(), 'an unknown section in front': release('patchedDependencies: {}\n') + lockText(),
+    'config dependencies': (release() + lockText()).replace('configDependencies: {}', 'configDependencies: {hook: {specifier: 1.0.0, version: 1.0.0}}'),
+  })) assert.ok(parseLock(lock).error, name);
+});
+test('a setting that counts takes only a real true or false, with or without a comment', () => {
+  for (const key of ['linkWorkspacePackages', 'preferWorkspacePackages', 'verifyDepsBeforeRun']) {
+    for (const value of ['true', 'false # as pnpm did', '\n  false']) assert.equal(workspaceYamlReason(`'${key}' : ${value}\n`), null, key + value);
+    for (const value of ['"false"', 'no', 'off', 'False', '0', '', 'install', '[false]']) assert.match(workspaceYamlReason(`${key}: ${value}\n`), /unsupported/, key + value);
+  }
+  assert.equal(workspaceYamlReason("linkWorkspacePackages: 'deep' # all\n"), null);
+  for (const value of ['yes', '"false"', 'on', '1']) assert.match(workspaceYamlReason(`permissions: {a: {skills: ${value}}}\n`), /unsupported permissions/, value);
+  assert.match(workspaceYamlReason('permissions: {a: {"skills" : true}}\n'), /cannot enable skill linking/);
+  for (const yaml of ['packages: [no]\n', 'packages: [012]\n', 'on: x\n', '012: x\n', 'null: x\n', 'true: x\n']) assert.ok(workspaceYamlReason(yaml), yaml);
+});
+test('local tarballs in a flow mapping or a catalog are checked like the block spelling', () => {
+  const files = localArchiveFixture(), ws = extra => pnpmUnsupportedReason(localRead({ ...files, 'pnpm-workspace.yaml': 'packages: [packages/*]\n' + extra + '\n' }));
+  const spelled = file => `{'${archiveName}': 'file:${file}'}`;
+  assert.equal(ws('overrides: ' + spelled(archivePath)), null);
+  assert.match(ws('overrides: ' + spelled('vendor/other.tgz')), /does not match/);
+  assert.match(ws('overrides: ' + spelled('../outside.tgz')), /relative in-tree/);
+  for (const bad of ['catalog: ' + spelled(archivePath), 'catalogs: {a: ' + spelled('../x.tgz') + '}', "publicHoistPattern: ['file:x']", `overrides: {'a>b': 'file:${archivePath}'}`, `overrides: {'a': ['file:${archivePath}']}`, `onlyBuiltDependencies: ['${archiveName}@file:${archivePath}']`])
+    assert.match(ws(bad), /unsupported local \.tgz/, bad);
+});
+test('a lock of a large repository is read in a moment, and a hostile one ends with a reason', () => {
+  const names = Array.from({ length: 6000 }, (_, i) => `pkg-${i}@1.0.${i}`);
+  const lock = lockText(['.']) + names.map(name => `\n  ${name}:\n    resolution: {integrity: sha512-${'a'.repeat(86)}==}\n    engines: {node: '>=18'}\n`).join('') + '\nsnapshots:\n' + names.map(name => `\n  ${name}: {}\n`).join('');
+  const started = performance.now();
+  assert.equal(parseLock(lock).error, undefined);
+  assert.ok(performance.now() - started < 5000, 'about a third of a second on the machine this was written on');
+  for (const bad of ['a: ' + '['.repeat(200000), 'a: ' + '{b: '.repeat(20000), '- '.repeat(20000)]) assert.ok(parseLock(lockText() + bad).error);
+  assert.match(parseLock('#'.repeat(9 * 1024 * 1024)).error, /exceeds the supported size/);
+});
 
 test('metadata readers refuse YAML features outside the supported literal format', () => {
   const reason = /YAML anchors, aliases, tags, explicit keys and block scalars are unsupported/;
@@ -121,17 +197,18 @@ test('metadata readers refuse YAML features outside the supported literal format
     'colors: [blue, &label green]', 'colors: {"first":*label}', 'colors: {"first"\n  :*label}', 'colors: {? first: blue}',
   ];
   for (const yaml of neutral) {
+    if (yaml === '*label: blue') { assert.ok(readYaml(yaml + '\n').error); continue; } // the colon belongs to the name of the alias
     assert.match(parseLock(lockText() + '\n' + yaml + '\n').error, reason, yaml);
-    assert.ok(parseYamlStrict(yaml + '\n').error, yaml);
+    assert.ok(readYaml(yaml + '\n').error, yaml);
     assert.match(workspaceYamlReason(yaml + '\n'), reason, yaml);
     assert.match(reasonOf(base({ 'pnpm-workspace.yaml': yaml + '\n' })), reason, yaml);
   }
   assert.match(parseLock('---\ncolor: &label blue\n---\n' + lockText()).error, reason, 'the lock guard covers both documents');
 });
 test('workspace metadata requires an unindented mapping before indented content', () => {
-  assert.match(parseYamlStrict('  packages: []\n').error, /must start without indentation/);
-  assert.deepEqual(parseYamlStrict('- packages/*\n').docs, [['packages/*']]);
-  const reason = /must start with an unindented mapping key/;
+  assert.match(readYaml('  packages: []\n').error, /must start without indentation/);
+  assert.deepEqual(readYaml('- packages/*\n').docs, [['packages/*']]);
+  const reason = /must start without indentation|must be a mapping|at node end/;
   for (const yaml of ['  packages:\n    - packages/*\n', '# comment\n\n  shade: blue\npackages:\n  - packages/*\n',
     '---\n  packages:\n    - packages/*\n', '- packages/*\n', 'packages: []\n---\n  shade: blue\n']) {
     assert.match(workspaceYamlReason(yaml), reason, yaml);
@@ -140,7 +217,7 @@ test('workspace metadata requires an unindented mapping before indented content'
 });
 test('metadata readers keep plain globs, quoted stars and literal indicator characters', () => {
   const yaml = "# comment: &literal\n---\npackages:\n  - packages/*\n  - '*'\n  - 'packages/!color'\npublicHoistPattern: ['*', \"? * & ! | >\", 'it''s *'] # *literal\n";
-  assert.deepEqual(parseYamlStrict(yaml).docs, [new Map([
+  assert.deepEqual(readYaml(yaml).docs, [new Map([
     ['packages', ['packages/*', '*', 'packages/!color']],
     ['publicHoistPattern', ['*', '? * & ! | >', "it's *"]],
   ])]);
@@ -178,22 +255,27 @@ test('strict workspace YAML parser refuses out-of-subset and malformed inputs wi
     ['%YAML 1.2\n---\ncolors: []\n', /directives/],
     ['colors:\n\t- blue\n', /tab indentation/],
     ['colors: {[blue, green]: bright}\n', /non-scalar mapping keys/],
-    ['colors: [blue, green\n', /flow collection/],
-    ['colors: "blue\n', /unterminated quoted scalars/],
+    ['colors: [blue, green\n', /end with a \]/],
+    ['colors: "blue\n', /closing "quote/],
+    ['colors: "blue\n  green"\n', /multiline scalars/],
+    ['colors: blue\n  green\n', /multiline scalars/],
+    ['colors: [blue: light]\n', /mapping without braces/],
+    ['colors: {blue}\n', /expected a colon/],
+    ['---colors: blue\n', /document marker/], ['colors: []\n...shade: blue\n', /document marker/],
     ['colors:\r  - blue\n', /line breaks other than LF/],
     ['colors:\u2028  - blue\n', /line breaks other than LF/],
     ['colors: "bl\\u0075e"\n', /escape sequences/],
     ['colors: ' + '['.repeat(55) + 'blue' + ']'.repeat(55), /nesting/],
-  ]) assert.match(parseYamlStrict(yaml).error, reason, yaml);
-  assert.match(parseYamlStrict(null).error, /must be text/);
+  ]) assert.match(readYaml(yaml).error, reason, yaml);
+  assert.match(readYaml(null).error, /must be text/);
 });
 
 test('strict workspace YAML parser preserves single-document values and separates documents', () => {
-  assert.deepEqual(parseYamlStrict('\uFEFF---\r\ncolors:\r\n- blue\r\n- "green # leaves"\r\n').docs,
+  assert.deepEqual(readYaml('\uFEFF---\r\ncolors:\r\n- blue\r\n- "green # leaves"\r\n').docs,
     [new Map([['colors', ['blue', 'green # leaves']]])]);
-  assert.deepEqual(parseYamlStrict('---\ncolors: ["blue", green]\n---\ncount: 2\n').docs,
-    [new Map([['colors', ['blue', 'green']]]), new Map([['count', '2']])]);
-  assert.deepEqual(parseYamlStrict('choose: {"color":"blue # sky", shade: bright}\nnone:\n').docs,
+  assert.deepEqual(readYaml('---\ncolors: ["blue", green]\n---\ncount: 2\n').docs,
+    [new Map([['colors', ['blue', 'green']]]), new Map([['count', new PlainWord('2')]])]);
+  assert.deepEqual(readYaml('choose: {"color":"blue # sky", shade: bright}\nnone:\n').docs,
     [new Map([['choose', new Map([['color', 'blue # sky'], ['shade', 'bright']])], ['none', null]])]);
   assert.match(workspaceYamlReason('preferWorkspacePackages: "false"\n'), /unsupported preferWorkspacePackages setting/);
 });
@@ -214,7 +296,7 @@ test('repository settings that run code or reach other hosts are refused however
   for (const bad of ['"pnpmfile": ./hook.cjs\n', "'registry': https://evil.example/\n", '"configDependencies":\n  x: 1.0.0\n', 'registry : https://evil.example/\n', 'globalPnpmfile: x.cjs\n', 'hooks: {}\n', 'patchedDependencies:\n  x: p\n', 'storeDir: /tmp/x\n'])
     assert.match(yamlReason(pkg + bad), /unsupported|does not understand/, bad);
   for (const bad of ['{packages: [a], registry: https://evil.example/}\n', '? pnpmfile\n: x.cjs\n', '<<: *x\n'])
-    assert.match(yamlReason(bad), /does not understand/, bad);
+    assert.match(yamlReason(bad), /does not understand|sets registry/, bad);
   // pdpp's own settings stay supported.
   assert.equal(yamlReason(pkg + "overrides:\n  a: 1.0.0\n  \"@pdpp/x\": \"workspace:*\"\n# comment\npublicHoistPattern:\n  - \"@types/react\"\nchildConcurrency: 1\nallowBuilds:\n  \"esbuild\": true\nminimumReleaseAgeExclude:\n  - a@1.0.0\n"), null);
   const manifestReason = pnpm => reasonOf(base({ 'package.json': JSON.stringify({ packageManager: 'pnpm@12.0.0', pnpm }) }));
@@ -227,12 +309,12 @@ test('strict workspace YAML parser reads the pdpp-style settings fixture as valu
   const yaml = 'packages:\n  - "packages/*"\noverrides:\n  a: 1.0.0\n  "@pdpp/x": "workspace:*"\n' +
     '# comment\npublicHoistPattern:\n  - "@types/react"\nchildConcurrency: 1\nallowBuilds:\n  "esbuild": true\n' +
     'minimumReleaseAgeExclude:\n  - a@1.0.0\n';
-  assert.deepEqual(parseYamlStrict(yaml).docs, [new Map([
+  assert.deepEqual(readYaml(yaml).docs, [new Map([
     ['packages', ['packages/*']],
     ['overrides', new Map([['a', '1.0.0'], ['@pdpp/x', 'workspace:*']])],
     ['publicHoistPattern', ['@types/react']],
-    ['childConcurrency', '1'],
-    ['allowBuilds', new Map([['esbuild', 'true']])],
+    ['childConcurrency', new PlainWord('1')],
+    ['allowBuilds', new Map([['esbuild', true]])],
     ['minimumReleaseAgeExclude', ['a@1.0.0']],
   ])]);
 });
