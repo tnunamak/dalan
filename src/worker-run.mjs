@@ -23,12 +23,13 @@ import { defaultPath, hasInstallation } from './paths.mjs';
 import { shellWord } from './patch-apply.mjs';
 import { redactOutput, registerSecret } from './redaction.mjs';
 import { runnerClaimant } from './runner-claim.mjs';
-import { COMMAND_AT_LIMIT, COMMAND_SAID } from './release-end-context.mjs';
+import { COMMAND_AT_LIMIT, COMMAND_MET_LIMIT, COMMAND_SAID, LIMIT_IN_LOG } from './release-end-context.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { cliCommand, serviceInstallCommand } from './cli-name.mjs';
-import { endCommand, startCommand } from './worker-command.mjs';
+import { endCommand, startCommand, whatIsLeft } from './worker-command.mjs';
+import { AGENTS, NO_WORK_YET, filesChanged, logReader, saidSomething, signsEnv, transcriptWorked } from './worker-signs.mjs';
 import { signInEnding } from './client-approval.mjs';
 import { tryCommand } from './try-command.mjs';
 import { passingStop } from './w4-clock.mjs';
@@ -49,7 +50,7 @@ export const RUN_USAGE = 'usage: dalan worker run NAME [--max 60m] [--quiet|--sh
 const ARGUMENT_BYTES = 131_071; // the longest single argument Linux accepts
 const RESULT_BYTES = 262_144; // the longest result finish takes
 const SAID_BYTES = 120 * 1024; // of the start of what the command says, and as much of its end
-const TIMING = { pollMs: 10_000, tickMs: 5_000, beatMs: 20_000, retryMs: 5_000, waitMs: 60_000, graceMs: 10_000, stopMs: 5_000, fastMs: 30_000, hintMs: 30_000, silentMs: 120_000 };
+const TIMING = { pollMs: 10_000, tickMs: 5_000, beatMs: 20_000, retryMs: 5_000, waitMs: 60_000, graceMs: 10_000, stopMs: 5_000, fastMs: 30_000, hintMs: 30_000, silentMs: 60_000, settleMs: 5_000 };
 
 export function parseRunArgs(argv) {
   const split = argv.indexOf('--');
@@ -208,6 +209,7 @@ const capture = () => {
   let head = Buffer.alloc(0), end = Buffer.alloc(0), total = 0;
   const printable = bytes => stripVTControlCharacters(bytes.toString('utf8')).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
   return {
+    size: () => total,
     add: chunk => {
       total += chunk.length;
       const room = Math.max(0, SAID_BYTES - head.length);
@@ -241,7 +243,7 @@ export async function runWorker(options, deps = {}) {
   const env = deps.env ?? process.env, out = deps.out ?? process.stdout, stop = deps.stop ?? new AbortController().signal, force = deps.force ?? new AbortController().signal;
   const err = deps.err ?? process.stderr;
   const quick = Number(readFixtureEnv('DALAN_TEST_WORKER_RUN_MS', env)) || 0;
-  const timing = { ...TIMING, ...(quick ? { pollMs: quick, tickMs: quick, beatMs: quick * 2, retryMs: quick, waitMs: quick * 20, fastMs: quick * 30, hintMs: quick * 100, silentMs: quick * 10 } : {}), ...deps.timing };
+  const timing = { ...TIMING, ...(quick ? { pollMs: quick, tickMs: quick, beatMs: quick * 2, retryMs: quick, waitMs: quick * 20, fastMs: quick * 30, hintMs: quick * 100, silentMs: quick * 10, settleMs: quick * 5 } : {}), ...deps.timing };
   // The command's own output is captured, and reaches the terminal as it comes only with --show-output. A line of the
   // runner's starts on a new line, or takes the place of the "still running" line.
   let midLine = false, running_line = '';
@@ -309,6 +311,13 @@ export async function runWorker(options, deps = {}) {
     finally { clearTimeout(timer); force.removeEventListener('abort', end); stop.removeEventListener('abort', soon); }
   };
   const { ask, inspect, note, settle } = folderKeeper({ mine, env: yours, report, confinedly });
+  // In a trial, when the agent met its limit: another one that this computer has. Only its command is shown, because it would
+  // use the person's own plan; running it is their yes.
+  const offerAnother = () => {
+    if (!trial) return;
+    const other = AGENTS.find(agent => agent.program !== path.basename(program) && findProgram(agent.program, env.PATH));
+    if (other) say(`${other.name} is on this computer too. ${other.instead} To start it:\n  ${dalan} worker run ${name} -- ${other.run}${other.older ? `\n  With ${other.older.name}: ${dalan} worker run ${name} -- ${other.older.run}` : ''}`);
+  };
   // Stops what is left of a command, or ends the runner: a job is not given back while its command may still run.
   const stopped = async (record, how) => {
     const end = await endCommand(record, { graceMs: timing.graceMs, ...how });
@@ -606,7 +615,7 @@ export async function runWorker(options, deps = {}) {
     // What Dalan has of the folder, until a report is stored: nothing. So whatever goes wrong, work stays.
     let fate = {}, refusedForTools = false;
     try {
-      let start, cause, exit = null, output = '', errors = '', elapsed = 0, running;
+      let start, cause, given, exit = null, output = '', errors = '', elapsed = 0, running;
       try {
         refusedForTools = changesCode(assignment) && toolsOff();
         // The sender reads this: no path of yours, so no DALAN_HOME. Your terminal gets the line with it.
@@ -629,7 +638,8 @@ export async function runWorker(options, deps = {}) {
             save({ agent_home: makeAgentHome(folder) });
             box = confined(box.argv, { cwd, home: state.agent_home, env: box.env, userHome, named: command.slice(1), signIn: agentPass.env });
           }
-          running = startCommand(box.argv, { cwd, env: box.env, files: box.filter === null ? [] : [box.filter], marker: randomUUID(), note: command_ => save({ command: command_ }) });
+          given = { ...box.env, ...signsEnv([program]) };
+          running = startCommand(box.argv, { cwd, env: given, files: box.filter === null ? [] : [box.filter], marker: randomUUID(), note: command_ => save({ command: command_ }) });
         }
         catch (error) {
           // Nothing was started, so nothing is left to look for.
@@ -641,16 +651,35 @@ export async function runWorker(options, deps = {}) {
       }
       if (running) {
         const { child, record } = running, active = workTime();
-        // Some agents say nothing and do not end once their free limit is used up: a long silence is said, and stops nothing.
-        let heard = active.read();
+        // Some agents say nothing and do not end once their limit is used up (see worker-signs.mjs).
+        let heard = active.read(), limitAt = null;
+        const log = logReader([program]);
         const silence = () => active.read() - heard >= timing.silentMs ? span(active.read() - heard) : '';
         child.stdout.on('data', chunk => { heard = active.read(); stdout.add(chunk); pass(out, chunk); });
-        child.stderr.on('data', chunk => { heard = active.read(); stderr.add(chunk); pass(err, chunk); });
+        child.stderr.on('data', chunk => {
+          const rest = log.take(chunk);
+          if (rest.length) { heard = active.read(); stderr.add(rest); pass(err, rest); }
+        });
+        // Whether anything shows that the agent works. The dearer looks come last, and only while nothing has shown it.
+        // Agents start their helpers in the first seconds; a process that is new after half of the time is a tool at work.
+        const place = path.join(folder, 'work'), since = Date.now(), processes = () => whatIsLeft(record, { own: true }).pids ?? [];
+        let first = null;
+        const busy = () => processes().some(pid => !first.has(pid)) || filesChanged(place, since);
+        const worked = () => saidSomething([program], stdout.text(), stderr.text()) || log.worked || transcriptWorked([program], place, given) || busy();
+        // Known for certain: its log says so; or all that it has said is a known message, and it neither runs a tool nor has changed
+        // a file, because such words can also be quoted from the job. A moment more, in case it goes on or ends.
+        const onlyLimit = () => first && stdout.size() + stderr.size() <= 2000
+          && limitMessage([stdout.text(), stderr.text()].filter(Boolean).join('\n')) === 'only' && !busy();
+        const metLimit = () => {
+          if (!log.limit && !onlyLimit()) limitAt = null;
+          else limitAt ??= active.read();
+          return limitAt !== null && active.read() - limitAt >= timing.settleMs;
+        };
         const ended = new AbortController();
         const closed = new Promise(resolve => child.once('close', resolve));
         child.once('error', error => { exit = { error: error.code ?? error.message }; ended.abort(); });
         child.once('exit', (code, signal) => { exit = { code, signal }; ended.abort(); });
-        let why = null, beat = Date.now(), told = false;
+        let why = null, beat = Date.now(), told = false, looked = false;
         job.given = new Set((job.owner_notes ?? []).map(note => note.id));
         try {
           while (!exit && !why) {
@@ -658,13 +687,23 @@ export async function runWorker(options, deps = {}) {
             if (stop.aborted) why = 'stopped';
             else if (exit) break;
             else if (active.read() >= maxMs) why = 'time';
+            else if (metLimit()) why = 'limit';
             else {
               // Only a terminal can rewrite a line; a log file gets nothing while the command runs.
               const quietFor = silence();
-              const now = out.isTTY && !quiet && !showOutput ? `${clock()}  still running, ${span(active.read())}${quietFor ? `; nothing said for ${quietFor} (the agent may be at its limit)` : ''}` : '';
+              const now = out.isTTY && !quiet && !showOutput ? `${clock()}  still running, ${span(active.read())}${quietFor ? `; nothing said for ${quietFor} (it may be thinking, or stuck)` : ''}` : '';
               if (now && now !== running_line) { out.write(`\r${now}\x1b[K`); running_line = now; }
               const status = await jobStatus(job);
               if (status) why = `over:${status}`;
+              else if (!first && active.read() >= timing.silentMs / 2) first = new Set(processes());
+              else if (first && !looked && active.read() >= timing.silentMs) {
+                looked = true;
+                if (!worked()) {
+                  // This ends the sender's wait, so that the sender can decide. The job goes on.
+                  report('No work of the command is visible yet. The sender is told, and the job goes on.');
+                  await answered('progress', { ...ids(job), note: NO_WORK_YET }).catch(error => { if (!error.refused) throw error; });
+                }
+              }
               else if (Date.now() - beat >= timing.beatMs || job.unread && !told) {
                 told = !!job.unread;
                 beat = Date.now();
@@ -682,32 +721,40 @@ export async function runWorker(options, deps = {}) {
         const exited = Boolean(exit) && why !== 'stopped' && !why?.startsWith('over:');
         await Promise.race([closed, delay(2000, undefined, { ref: false })]);
         child.stdout.destroy(); child.stderr.destroy();
+        stderr.add(log.end());
         output = redactOutput(stdout.text()); errors = redactOutput(stderr.text().slice(-4000));
         if (!why && !stop.aborted) { const status = await jobStatus(job); if (status) why = `over:${status}`; }
         if (why?.startsWith('over:')) { fate = { cancelled: why === 'over:cancelled' }; over(why.slice(5), !exited); return; }
         if (why === 'stopped') { await stopping(); return; }
         // Some agents end without an error when their allowance is used up. Their message is then all that they say.
-        const atLimit = !why && !exit.error && exit.code === 0 && limitMessage(output || errors.trim()) === 'only';
+        const atLimit = why === 'limit' || !why && (log.limit && (exit.code !== 0 || !output) || !exit.error && exit.code === 0 && limitMessage(output || errors.trim()) === 'only');
         if (why === 'time') cause = undone(`was stopped at the time limit of ${max}`, output, errors);
-        else if ((exit.error || exit.code !== 0 || atLimit) && elapsed < timing.fastMs) {
+        else if ((exit?.error || exit?.code !== 0 || atLimit) && elapsed < timing.fastMs) {
           // Not this job's fault, most likely: a used-up allowance, a missing sign-in. Only the command's own words could
           // tell which, so none is guessed. The job goes back, and no job is taken until a person starts the runner again.
-          const said = wasKilled(exit) ? KILLED : lastLine([errors, output]) || exit.error || exit.signal || `status ${exit.code}`;
-          const what = atLimit ? COMMAND_AT_LIMIT : 'The command ended at once with an error';
+          const said = log.limit ? LIMIT_IN_LOG : !atLimit && wasKilled(exit) ? KILLED : lastLine([errors, output]) || exit.error || exit.signal || `status ${exit.code}`;
+          const what = atLimit && log.limit ? COMMAND_MET_LIMIT : atLimit ? COMMAND_AT_LIMIT : 'The command ended at once with an error';
           await tellSender(job, state);
           await handBack(job, `${what}.${COMMAND_SAID}${said}`, { end_kind: 'handed_back', detail: 'no_worker_started' });
           // With --quiet none of the command's words are shown, and with --show-output they have been shown.
           const repeat = !quiet && !showOutput;
-          report(`${what}. The job is back in the queue, and no job is taken until you start the runner again.${wasKilled(exit) ? ` ${KILLED}` : repeat ? ' The command said:' : ''}`);
-          const last = repeat ? lastLines(output, errors) : [];
-          if (repeat && !wasKilled(exit)) say(indented(last.length ? last : [said]));
+          report(`${what}. The job is back in the queue, and no job is taken until you start the runner again.${!atLimit && wasKilled(exit) ? ` ${KILLED}` : repeat ? ' The command said:' : ''}`);
+          const last = repeat && !(atLimit && log.limit) ? lastLines(output, errors) : [];
+          if (repeat && (atLimit || !wasKilled(exit))) say(indented(last.length ? last : [said]));
           say(`The runner takes this job again when you start it. To drop the job instead: ${dalan} cancel ${job.request_id}`);
+          if (atLimit) offerAnother();
           if (shutIn && !atLimit) say(`${agent} was kept in the job's folder, so it had none of your settings${agent === 'claude' ? '' : ' or sign-ins'}. If it needs them, put "--unconfined" before the two dashes: it can then read and change all your files.`);
           halt = true;
           return;
         }
+        else if (atLimit) {
+          cause = undone(`${log.limit ? 'met its usage limit' : 'printed only a usage-limit message'} after ${span(elapsed)}`, output, errors);
+          // The next job would meet the same limit, whatever becomes of this one's report.
+          halt = true;
+          report(`${log.limit ? COMMAND_MET_LIMIT : COMMAND_AT_LIMIT}. No job is taken until you start the runner again.`);
+          offerAnother();
+        }
         else if (exit.error) cause = blocked('needs_decision', `the command could not be started (${exit.error})`);
-        else if (atLimit) cause = undone(`printed only a usage-limit message after ${span(elapsed)}`, output, errors);
         else if (exit.code !== 0) cause = undone(`stopped with an error (${exit.signal ?? `status ${exit.code}`}) after ${span(elapsed)}${wasKilled(exit) ? `. ${KILLED.slice(0, -1)}` : ''}`, output, errors);
       }
       let files = [], have = null, unsent = false, withheld = false, place = '';

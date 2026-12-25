@@ -22,7 +22,7 @@ export const bin = fileURLToPath(new URL('../../bin/dalan.mjs', import.meta.url)
 export const PATCHED = 'one more line';
 const AGENT = `
 import fs from 'node:fs';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 const text = process.argv.at(-1), mode = /mode:([a-z]+)/.exec(text)?.[1], seen = process.env.SEEN;
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 1 << 26 });
 const edit = () => fs.appendFileSync('README.md', '${PATCHED}\\n');
@@ -48,6 +48,41 @@ if (mode === 'fail') { console.error('You have used up your free quota.'); proce
 if (mode === 'killed') fs.writeSync(2, 'File not found\\n'), process.kill(process.pid, 'SIGKILL');
 if (mode === 'stubborn') { process.on('SIGTERM', () => {}); console.log('still here'); setInterval(() => {}, 1000); }
 if (mode === 'crash') setTimeout(() => { console.error('It broke half way.'); process.exit(3); }, 3500);
+// OpenCode 1 at its limit: a line in its log, no word, no end. 'loglimit' is that; in 'logon' its log then shows an answer. In 'loglate' the
+// limit comes in the middle of the work. In 'logcopy'
+// a tool prints such a line from another run.
+if (mode?.startsWith('log')) {
+  const line = (run, rest) => console.error('timestamp=2026-01-01T00:00:00.000Z level=INFO run=' + run + ' ' + rest);
+  const limit = 'message="stream error" providerID=opencode modelID=m session.id=s small=false agent=build mode=primary error.error="AI_APICallError: Free usage limit reached. Private words of the log."';
+  if (process.env.OPENCODE_PRINT_LOGS !== '1') { console.log('the log was not asked for'); process.exit(4); }
+  line('aaaa1111', 'message=loop session.id=s step=0');
+  if (mode === 'logcopy') { line('bbbb2222', limit); setTimeout(() => console.log('The copied line is no limit.'), 2500); }
+  else if (mode === 'loglate') { line('aaaa1111', 'message=loop session.id=s step=1'); setTimeout(() => line('aaaa1111', limit), 3300); setInterval(() => {}, 1000); }
+  else {
+    line('aaaa1111', limit);
+    if (mode === 'logon') setTimeout(() => { line('aaaa1111', 'message=loop session.id=s step=1'); }, 200), setTimeout(() => console.log('Another model answered.'), 2500);
+    else {
+      // The output ends inside a log line.
+      process.stderr.write('timestamp=2026-01-01T00:00:00.000Z level=INFO run=aaaa1111 message="Private words of the log');
+      setInterval(() => {}, 1000);
+    }
+  }
+}
+// Quotes a limit message from its job as all that it has said so far, while it runs one tool after another.
+if (mode === 'quoting') {
+  console.log('Free usage limit reached. Connect a provider or switch models.');
+  setInterval(() => spawn('sleep', ['1'], { stdio: 'ignore' }), 100);
+  setTimeout(() => { console.log('That is what the file says.'); process.exit(0); }, 3000);
+}
+if (mode === 'silent') setInterval(() => { if (fs.existsSync(seen + '/go')) { console.log('I was thinking.'); process.exit(0); } }, 50);
+if (mode === 'silentwork') { setTimeout(() => fs.writeFileSync('new.txt', 'work\\n'), 300); setTimeout(() => console.log('I wrote a file.'), 2500); }
+// Claude Code: a transcript in its own settings folder, named after the folder that it works in; its words come at the end.
+if (mode === 'transcript') {
+  const dir = process.env.HOME + '/.claude/projects/' + process.cwd().replace(/[^A-Za-z0-9]/g, '-');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(dir + '/s.jsonl', '{"type":"assistant"}\\n');
+  setTimeout(() => console.log('I read the files.'), 2500);
+}
 if (mode === 'wait') { console.log('working on it'); fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => {}, 1000); }
 if (mode === 'look') {
   const files = fs.readdirSync('..', { recursive: true }).map(name => '../' + name).filter(name => fs.statSync(name).isFile()).map(name => fs.readFileSync(name, 'latin1'));

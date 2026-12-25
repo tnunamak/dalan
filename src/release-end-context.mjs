@@ -2,6 +2,9 @@
 export const COMMAND_SAID=' It said: ';
 // How that release begins when the agent printed only its own message about a used-up allowance.
 export const COMMAND_AT_LIMIT='The command printed only a usage-limit message';
+// The same when the agent said it only in its own log. The reason is Dalan's text; nothing of the log is passed on.
+export const COMMAND_MET_LIMIT='The command met its usage limit';
+export const LIMIT_IN_LOG='The usage limit of its model is reached.';
 const DETAILS=Object.freeze({
   handed_back:Object.freeze(['run_ending','no_worker_started','refused','checkpoint_partial','unspecified']),
   tool_unavailable:Object.freeze(['workspace_unavailable','required_tool_missing','unspecified']),

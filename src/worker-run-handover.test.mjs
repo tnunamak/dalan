@@ -225,7 +225,7 @@ test('a terminal shows the title, that the job runs, what came out and which fil
   t.after(async () => { stop.abort(); await ended; });
   await saying(/still running, /);
   // A command that says nothing for a while is said to, on the same line and to the sender; it is not stopped.
-  await saying(/still running, \d+ seconds; nothing said for \d+ seconds? \(the agent may be at its limit\)/);
+  await saying(/still running, \d+ seconds; nothing said for \d+ seconds? \(it may be thinking, or stuck\)/);
   let told = false;
   for (let i = 0; i < 100 && !told; i++) told = /The command is running \(\d+ s\)\. It has said nothing for /.test(JSON.stringify(await w.job(held)));
   assert.ok(told, 'the sender reads of the silence');

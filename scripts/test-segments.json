@@ -1022,6 +1022,8 @@
   "node --test src/wait-on-withdrawn.test.mjs",
   "node --test src/worker-run-report-label.test.mjs",
   "node --test src/worker-run-unstarted.test.mjs",
+  "node --test src/worker-signs.test.mjs",
+  "node --test src/first-send.test.mjs",
   "node --test scripts/mcp-short-list.test.mjs",
   "node --test scripts/mcp-short-list-correction.test.mjs",
   "node --test scripts/dalan-try-return-test.mjs",
