@@ -8470,7 +8470,23 @@ export class Store {
     return {available,gap_wait_ms};
   }
   // A claimed assignment left its lane: the next reannounceQueued tick may wake the worker at once instead of waiting out rewakeMs.
-  laneFreed() { this.dispatchWake=true; }
+  laneFreed() {
+    this.dispatchWake=true;
+    // A caller can free a lane before its final assignment write. Observe
+    // the committed state, never a transient or rolled-back capacity change.
+    const refresh=()=>this.inTransaction(()=>{
+      if(this.paused())return;
+      const at=this.stamp();
+      for(const {worker} of this.db.prepare("SELECT DISTINCT worker FROM pickup_deadlines WHERE closed_at IS NULL AND paused_since IS NOT NULL").all()) {
+        const capacity=this.deadlineCapacity(worker);
+        if(capacity.state==='known'&&capacity.free_lanes>0)this.updatePickupClock(worker,at);
+      }
+    });
+    // Observation failure must not undo a lane release. The sweep remains
+    // the conservative fallback (a later clock resume, not a fabricated one).
+    if(this.db.isTransaction&&Array.isArray(this.afterCommitQueue))this.afterCommit(refresh);
+    else if(!this.db.isTransaction)try{refresh();}catch(error){this.afterCommitFailed?.(error);}
+  }
   // Up to `free` live queued assignments in list_pending order (oldest, normal work first), never `exceptId`, with the one-line prompt to claim them.
   // The claim count the bridge suggests to a worker (limits.json worker_claim_hint), or null. A suggestion only: free_lanes and every claim check stay as they are.
   claimHint(worker) { const hints=this.limits.workerClaimHint??{}; return Object.hasOwn(hints,worker)?hints[worker]:null; }
@@ -11005,11 +11021,16 @@ export class Store {
   }
   dispatchObligations() {
     // Keep the old status key; project the new open deadlines rather than the old per-worker row.
-    return this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,paused_ms,paused_since,
+    const eligible=this.deadlineEligibility(),rows=[];
+    // Limit the displayed live obligations, not the unfiltered candidates.
+    for(const {paused_ms,paused_since,...row} of this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,paused_ms,paused_since,
       CASE WHEN lapsed_at IS NULL THEN 'open' ELSE 'overdue' END state
-      FROM pickup_deadlines WHERE closed_at IS NULL ORDER BY opened_at,id LIMIT 100`).all()
-      .filter((eligible=>row=>!this.pickupDeadlineClosure(row,eligible))(this.deadlineEligibility()))
-      .map(({paused_ms,paused_since,...row})=>({...row,age_ms:pickupAge({opened_at:row.opened_at,paused_ms,paused_since},this.nowMs())}));
+      FROM pickup_deadlines WHERE closed_at IS NULL ORDER BY opened_at,id`).iterate()) {
+      if(this.pickupDeadlineClosure(row,eligible))continue;
+      rows.push({...row,age_ms:pickupAge({opened_at:row.opened_at,paused_ms,paused_since},this.nowMs())});
+      if(rows.length===100)break;
+    }
+    return rows;
   }
   eventResult(subscriptionId,status) { this.db.prepare('UPDATE subscriptions SET last_event_2xx_at=CASE WHEN ? BETWEEN 200 AND 299 THEN ? ELSE last_event_2xx_at END,auth_failures=CASE WHEN ? IN (401,403) THEN auth_failures+1 ELSE 0 END WHERE id=?').run(status,this.stamp(),status,subscriptionId); }
   adopt(id,ownerToken) { return this.transaction(() => { const row=this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id); if(!row) throw new Error('assignment not found'); if(row.owner_hash) throw new Error('request already owned'); this.db.prepare('UPDATE assignments SET owner_hash=? WHERE request_id=?').run(hash(ownerToken),id); return {request_id:id,adopted:true}; }); }
