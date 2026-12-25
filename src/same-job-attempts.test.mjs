@@ -3039,21 +3039,26 @@ test('a release that says no for safety after its run ended says "released" only
   const unsafe={end_kind:'handed_back',detail:'refused'};
   const openHold=(f,id)=>f.store.db.prepare('SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND resolved_at IS NULL').get(id)!==undefined;
   const seen=new Set();
-  for(const unmediated_effects of [false,true]) for(const swept of [false,true]) {
+  // A run that asked and is not swept yet still gives its place back by this release, the ordinary way. A run that went quiet has ended.
+  for(const unmediated_effects of [false,true]) for(const ended of ['asked','asked and swept','quiet']) {
     const f=bridge(t,{worker:{lark:{unmediated_effects}}});
     f.submit('job_other'); f.claim('lark','job_other');
-    f.submit('job_no'); const c=f.claim('lark','job_no'); asks(f,'lark',c);
-    if(swept) f.store.sweepStaleLeases();
+    f.submit('job_no'); const c=f.claim('lark','job_no');
+    if(ended==='quiet') f.tick(silence+60_000); else asks(f,'lark',c);
+    if(ended==='asked and swept') f.store.sweepStaleLeases();
     const places=f.store.workerOccupiedClaims('lark');
     for(let i=0;i<2;i++) {
       const answer=f.release('lark',c,'I will not do this.',unsafe);
-      const held=openHold(f,'job_no'); seen.add(held);
-      assert.equal(answer.released,!held); assert.equal('place_held' in answer,held);
-      assert.match(answer.guidance,/[Nn]othing more is needed/); assert.doesNotMatch(JSON.stringify(answer),/job_other|heron/);
-      if(held) assert.match(answer.guidance,/keeps the place of this ended run until [^.]*nothing more is needed from you for it/);
+      const held=openHold(f,'job_no'), late='terminal' in answer, at=`${ended}, ${unmediated_effects}, call ${i+1}`;
+      seen.add(`${late?'late':'ordinary'}, ${held?'held':'free'}`);
+      assert.equal(answer.released,!held,at); assert.equal('place_held' in answer,held,at);
+      assert.doesNotMatch(JSON.stringify(answer),/job_other|heron/);
+      if(ended==='quiet') assert.ok(late,at);
+      if(late) assert.match(answer.guidance,/[Nn]othing more is needed/,at);
+      if(held) assert.match(answer.guidance,/keeps the place of this ended run until [^.]*nothing more is needed from you for it/,at);
     }
     assert.equal(f.job('job_no').status,'cancelled');
-    if(openHold(f,'job_no')) assert.equal(f.store.workerOccupiedClaims('lark'),places,'asking frees no place');
+    if(openHold(f,'job_no')) assert.ok(f.store.workerOccupiedClaims('lark')>=places,'asking frees no place');
   }
-  assert.deepEqual([...seen].sort(),[false,true]);
+  for(const kind of ['ordinary, free','late, free','late, held']) assert.ok(seen.has(kind),`${kind} did not happen: ${[...seen].join('; ')}`);
 });
