@@ -33,7 +33,7 @@ for time-dependent behavior.
 
 ## Hosted PR checks
 
-Every PR runs the full manifest on eight GitHub-hosted runners. The account can
+Every PR runs the full manifest on nine GitHub-hosted runners. The account can
 run about 20 jobs at once, so the number of jobs per run sets how many PRs can
 be tested at the same time. `scripts/hosted-test-shards.mjs` balances the
 ordinals by the measured times in `scripts/test-hosted-timings.json` and by

@@ -3,12 +3,12 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 // A GitHub-hosted runner has 4 vCPUs. Each runner runs one shared-network lane
-// and `loopbackLanes` private-network lanes at once, then its unreviewed
-// segments alone. Fewer runners per run leave room for other PRs under the
-// account's concurrent-job limit. Four lanes per runner kept the CPUs 78-83%
+// and `loopbackLanes` private-network lanes at once, then its `alone`
+// and unreviewed segments. The account runs about 20 jobs at once. Nine short
+// jobs hold fewer machine minutes per run than five long ones did. Four lanes per runner kept the CPUs 78-83%
 // busy on the slowest runners, and timing-sensitive tests failed there; three
 // lanes leave headroom.
-export const HOSTED_RUNNERS = 8;
+export const HOSTED_RUNNERS = 9;
 export const HOSTED_LOOPBACK_LANES = 2;
 
 // `head` holds the seconds that each bin already has before its first ordinal.
