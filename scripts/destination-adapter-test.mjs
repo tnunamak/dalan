@@ -802,7 +802,8 @@ function importGraph(entry) {
     });
     for(const spec of specs) {
       if(spec.startsWith('.')) stack.push(path.resolve(path.dirname(file),spec));
-      else assert.ok(spec.startsWith('node:'),`${path.relative(srcRoot,file)}: unexpected non-builtin import ${spec}`);
+      // The one package here reads a pnpm lock file (src/strict-yaml.mjs); it reaches no network and no T3 code.
+      else assert.ok(spec.startsWith('node:')||spec==='yaml'&&path.relative(srcRoot,file)==='strict-yaml.mjs',`${path.relative(srcRoot,file)}: unexpected non-builtin import ${spec}`);
     }
   }
   return [...seen].map(f=>path.relative(srcRoot,f));
