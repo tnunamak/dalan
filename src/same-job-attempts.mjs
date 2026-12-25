@@ -453,11 +453,13 @@ export const LATE='[bridge] Ended late: ';
 
 // The last of a job's events that say whether Dalan's word to its sender still holds: a later run, or a move to another
 // worker, ends it. In the order of the job's events, not by the clock: two of them can carry the same time.
-const lastWordSql=(job,field='reason')=>`SELECT ${field} FROM lifecycle_events WHERE request_id=${job} AND (type='claimed' OR type='queued' AND reason GLOB 'handed_over to *'
-  OR type='attempt_expired' AND reason GLOB 'owner_told:*') ORDER BY id DESC LIMIT 1`;
+const lastWordSql=(job,field='reason',besides='')=>`SELECT ${field} FROM lifecycle_events WHERE request_id=${job} AND (type='claimed' OR type='queued' AND reason GLOB 'handed_over to *'
+  OR type='attempt_expired' AND reason GLOB 'owner_told:*'${besides}) ORDER BY id DESC LIMIT 1`;
+// Of a job whose command failed: that nobody has taken it since then, or that its worker is no longer allowed, repairs nothing.
+const STILL_FAILED=" AND reason NOT IN ('owner_told:unclaimed','owner_told:ended')";
 // Jobs whose command ended at once with an error and that wait since then: only a person can fix that. One row {n, oldest}.
-export const FAILED_COMMANDS_SQL=`SELECT count(*) n,min((${lastWordSql('a.request_id','at')})) oldest FROM assignments a
-  WHERE a.status='queued' AND (${lastWordSql('a.request_id')}) GLOB 'owner_told:not_started_*'`;
+export const FAILED_COMMANDS_SQL=`SELECT count(*) n,min((${lastWordSql('a.request_id','at',STILL_FAILED)})) oldest FROM assignments a
+  WHERE a.status='queued' AND (${lastWordSql('a.request_id','reason',STILL_FAILED)}) GLOB 'owner_told:not_started_*'`;
 
 // Dalan's last word on a job that waits or that it stopped, while it still holds: a message can fail to arrive.
 export function standingNotice(db,id,{status,cancelled_reason}) {
@@ -471,9 +473,11 @@ export function standingNotice(db,id,{status,cancelled_reason}) {
 
 // For the owner's inbox: the job's command ended at once with an error and nothing has run it since. Null otherwise.
 export function commandFailure(db,id,{status}) {
-  const last=status==='queued'?db.prepare(lastWordSql('?','reason,at')).get(id):null;
+  const last=status==='queued'?db.prepare(lastWordSql('?','reason,at',STILL_FAILED)).get(id):null;
   if(!last?.reason?.startsWith('owner_told:not_started_')) return null;
-  const said=standingNotice(db,id,{status}), end=said?.lastIndexOf(', so the job was not done.')??-1;
+  // The words of that failure, also when Dalan has said something about the job since.
+  const said=db.prepare("SELECT note FROM progress WHERE request_id=? AND created_at>=? AND note LIKE '[bridge] BLOCKED: %, so the job was not done.%' ORDER BY id LIMIT 1").get(id,last.at)?.note.slice('[bridge] BLOCKED: '.length);
+  const end=said?.lastIndexOf(', so the job was not done.')??-1;
   return {text:end>0?`${said.slice(0,end)}.`:'The command of its worker ended at once with an error.',at:last.at};
 }
 

@@ -193,6 +193,8 @@ function prepareRelease(db, stored, priorId, passResult, outcome) {
   if (passResult) {
     const report = db.prepare('SELECT summary,result FROM reports WHERE request_id=?').get(priorId);
     next.assignment = withPriorResult(stored.assignment, priorId, report, outcome);
+    // As in followCarry: a result that would hide the whole job from the worker is left out, and the job still goes.
+    try { admitReadableTask(next.assignment); } catch { next.assignment = stored.assignment; }
   }
   return next;
 }

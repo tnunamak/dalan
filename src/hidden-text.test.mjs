@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createRequesterWorkRoute } from './mcp-stdio.mjs';
-import { followCarry, migrateHeldFollowups, submitAfter } from './held-followups.mjs';
+import { followCarry, migrateHeldFollowups, releaseBody, submitAfter } from './held-followups.mjs';
 import { redactOutput } from './redaction.mjs';
 import { validateSubmission } from './submission-policy.mjs';
 import { adviceFromVerdict } from './requester-advice.mjs';
@@ -101,8 +101,12 @@ test('an earlier result that would hide the follow-up stays out of it', () => {
   store.db.prepare('INSERT INTO reports VALUES(?,?,?,?)').run('prior_job_1', 'Read it.', 'It is about the password', 'completed');
   const next = job({ brief: 'Do the next step in the file.', expected_output: 'findings' }), follows = { prior_id: 'prior_job_1', prior_token: 'prior-token' };
   assert.deepEqual(followCarry(store, next, follows), { assignment: next, carried: false });
+  // The same for a job that waited and asked for the result (--pass-result): it goes out without it and is not cancelled.
+  const held = { request_id: next.request_id, prior_id: 'prior_job_1', pass_result: 1, submit_body: JSON.stringify({ assignment: next }) };
+  assert.deepEqual(releaseBody(store, held, 'completed').assignment, next);
   store.db.prepare('UPDATE reports SET result=?').run('It is about the login page.');
   assert.equal(followCarry(store, next, follows).carried, true);
+  assert.notDeepEqual(releaseBody(store, held, 'completed').assignment, next, 'a readable result is added');
 });
 
 test('the tools for continuing work pass on the refusal and the warning', async () => {
