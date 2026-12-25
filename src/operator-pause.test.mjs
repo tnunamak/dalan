@@ -40,6 +40,14 @@ test('a pause without a length ends after 60 minutes, and jobs go out without a 
   assert.equal(store.settlePause(), null);
 });
 
+test('a pause ends at the time that was asked for, also when the clock moves on before it is stored', t => {
+  const c = clocks(t), store = c.open(), asked = iso(START + 30 * MIN), now = START;
+  const length = pauseLength({ until: asked }, now);
+  c.pass(1);
+  assert.equal(store.setPause('fixture', length, now).until, asked);
+  assert.equal(store.pause().until, Date.parse(asked));
+});
+
 test('pausing again sets a new end, and resume ends the pause at once', t => {
   const c = clocks(t), store = c.open();
   store.setPause('first', 10 * MIN);

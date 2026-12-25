@@ -1317,6 +1317,9 @@ try {
 
       // (a) Work queued 1 s into the wait ends it early, and the reply lists that job.
       const early = timed({ free_slots: 1, wait_ms: 8000 });
+      // waited_ms counts from the arrival of the request. An answer to a later request shows that the bridge is
+      // taking requests, so a slow start does not shorten the second below.
+      await b.ok('list_pending', { free_slots: 1 });
       await sleep(1000);
       // (d) During the wait no claim, lane or slot is held for the waiter.
       const during = await b.ok('list_pending', { free_slots: 1 });

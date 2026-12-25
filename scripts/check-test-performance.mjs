@@ -383,7 +383,7 @@ export function checkPerformance(dir = root) {
   const manifest = read('scripts/test-segments.json');
   const segments = JSON.parse(manifest);
   const policy = json('scripts/test-qualification-policy.json');
-  const reviewed = ['host','local','loopback'].flatMap(lane => policy[lane]);
+  const parallel = ['host','local','loopback'].flatMap(lane => policy[lane]), reviewed = [...parallel, ...policy.alone];
   check(new Set(reviewed).size === reviewed.length &&
     reviewed.every(command => segments.includes(command)) && new Set(segments).size === segments.length,
   'Name each reviewed command in one class of scripts/test-qualification-policy.json, exactly as in scripts/test-segments.json, and list no command twice.');
@@ -395,7 +395,7 @@ export function checkPerformance(dir = root) {
     'timeout --kill-after=5s 110s node scripts/host-budget-reclaim-resource-test.mjs',
   ]) {
     const ordinal = segments.indexOf(command) + 1;
-    check(ordinal > 0 && segments.lastIndexOf(command) === ordinal - 1 && !reviewed.includes(command),
+    check(ordinal > 0 && segments.lastIndexOf(command) === ordinal - 1 && !parallel.includes(command),
       `Keep ${command} in the isolated serial resource lane, never in a concurrent test lane.`);
   }
   check(['scripts/request-log-ratio-test.mjs', 'scripts/db-read-volume-test.mjs']

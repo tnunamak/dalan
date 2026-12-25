@@ -3,18 +3,20 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 // A GitHub-hosted runner has 4 vCPUs. Each runner runs one shared-network lane
-// and `loopbackLanes` private-network lanes at once, then its unreviewed
-// segments alone. Fewer runners per run leave room for other PRs under the
-// account's concurrent-job limit. Four lanes per runner kept the CPUs 78-83%
-// busy on the slowest runners, and timing-sensitive tests failed there; three
-// lanes leave headroom.
-export const HOSTED_RUNNERS = 5;
+// and `loopbackLanes` private-network lanes at once, then its `alone` and
+// unreviewed segments. The account runs about 20 jobs at once; nine short jobs
+// hold fewer machine minutes per run than the five long ones before them. Four
+// lanes per runner kept the CPUs 78-83% busy on the slowest runners, and
+// timing-sensitive tests failed there; three lanes leave headroom.
+export const HOSTED_RUNNERS = 9;
 export const HOSTED_LOOPBACK_LANES = 2;
 
-const balance = (ordinals, seconds, bins) => {
-  const lanes = Array.from({length: bins}, () => ({seconds: 0, ordinals: []}));
+// `head` holds the seconds that each bin already has before its first ordinal.
+const balance = (ordinals, seconds, head) => {
+  const lanes = head.map(() => ({seconds: 0, ordinals: []}));
   for (const ordinal of [...ordinals].sort((a, b) => seconds(b) - seconds(a) || a - b)) {
-    const lane = lanes.reduce((lightest, current) => current.seconds < lightest.seconds ? current : lightest);
+    const lane = lanes.reduce((lightest, current, index) =>
+      current.seconds + head[index] < lightest.seconds + head[lanes.indexOf(lightest)] ? current : lightest);
     lane.seconds += seconds(ordinal);
     lane.ordinals.push(ordinal);
   }
@@ -25,8 +27,9 @@ const balance = (ordinals, seconds, bins) => {
 // Assign every manifest ordinal exactly once. The reviewed isolation policy
 // decides which segments may share a runner with other segments:
 // host and local segments share the runner's network in one lane, loopback
-// segments get private network and PID namespaces, and unreviewed segments
-// run after the lanes, with nothing else running.
+// segments get private network and PID namespaces. Segments in the `alone` class
+// measure time, and unreviewed segments are not known to be safe beside others:
+// both run after the lanes, with nothing else running.
 export function planHostedTestRunners(manifest, historicalSeconds, policy,
   {runners = HOSTED_RUNNERS, loopbackLanes = HOSTED_LOOPBACK_LANES} = {}) {
   const commands = JSON.parse(manifest);
@@ -45,8 +48,8 @@ export function planHostedTestRunners(manifest, historicalSeconds, policy,
     return value;
   };
   const reviewed = new Map();
-  for (const network of ['host', 'local', 'loopback']) {
-    for (const command of policy[network]) {
+  for (const network of ['host', 'local', 'loopback', 'alone']) {
+    for (const command of policy[network] ?? []) {
       const ordinal = positions.get(command);
       assert(ordinal, `isolation policy names a command that is not in the manifest: ${command}`);
       assert(!reviewed.has(ordinal), `isolation policy repeats a command: ${command}`);
@@ -54,8 +57,12 @@ export function planHostedTestRunners(manifest, historicalSeconds, policy,
     }
   }
   const all = commands.map((_, index) => index + 1);
-  const shared = balance(all.filter(o => ['host', 'local'].includes(reviewed.get(o))), seconds, runners);
-  const loopback = balance(all.filter(o => reviewed.get(o) === 'loopback'), seconds, runners * loopbackLanes);
+  // A runner with much `alone` work gets shorter lanes, so all runners finish together.
+  const alone = balance(all.filter(o => reviewed.get(o) === 'alone'), seconds, Array(runners).fill(0));
+  const head = alone.map(lane => lane.seconds);
+  const shared = balance(all.filter(o => ['host', 'local'].includes(reviewed.get(o))), seconds, head);
+  const loopback = balance(all.filter(o => reviewed.get(o) === 'loopback'), seconds,
+    Array.from({length: runners * loopbackLanes}, (_, index) => head[Math.floor(index / loopbackLanes)]));
   const plans = Array.from({length: runners}, (_, index) => ({
     shard: index + 1,
     lanes: [
@@ -63,7 +70,7 @@ export function planHostedTestRunners(manifest, historicalSeconds, policy,
       ...loopback.slice(index * loopbackLanes, (index + 1) * loopbackLanes)
         .map(lane => ({network: 'loopback', ...lane})),
     ].filter(lane => lane.ordinals.length),
-    serial: {seconds: 0, ordinals: []},
+    serial: {seconds: alone[index].seconds, ordinals: [...alone[index].ordinals]},
   }));
   // The unreviewed phase follows the lanes, so give it to the runner that
   // would otherwise finish first.
