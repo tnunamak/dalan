@@ -164,12 +164,12 @@ export async function endCommand(record, { graceMs = 10_000, killMs = 10_000, ev
 
 // Starts `argv` without a shell, as the leader of a new process group, with no input. The record is what a later run
 // needs to find it again. `note` gets it before the start and again as soon as each part is known, so a caller that is
-// killed in between still finds what it started.
-export function startCommand(argv, { cwd, env, marker, note = () => {} }) {
+// killed in between still finds what it started. `files` are open files that the command gets as its descriptors 3 and up.
+export function startCommand(argv, { cwd, env, marker, files = [], note = () => {} }) {
   const linux = process.platform === 'linux';
   const record = { pid: null, start: null, after: linux ? ticksNow() : null, boot: bootId(), marker, cgroup: linux ? cgroupOf('self') : null };
   note(record);
-  const child = spawn(argv[0], argv.slice(1), { cwd, env: { ...env, [RUN_MARKER]: marker }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(argv[0], argv.slice(1), { cwd, env: { ...env, [RUN_MARKER]: marker }, detached: true, stdio: ['ignore', 'pipe', 'pipe', ...files] });
   record.pid = child.pid ?? null;
   note(record);
   const identity = child.pid ? processCommand(child.pid) : null;

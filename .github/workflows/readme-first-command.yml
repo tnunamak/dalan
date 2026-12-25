@@ -2,7 +2,7 @@ name: README first command
 # What a visitor copies first from README.md must work on a machine that has never had Dalan.
 on:
   pull_request:
-    paths: [README.md, .github/readme/step1.py, .github/workflows/readme-first-command.yml]
+    paths: [README.md, .github/readme/step1.py, .github/workflows/readme-first-command.yml, src/agent-confinement.mjs, src/worker-run.mjs]
   schedule:
     - cron: '17 9 * * 1'
   workflow_dispatch:
@@ -31,3 +31,7 @@ jobs:
           grep -q 'Self-check passed' out.txt
       - name: Follow steps 1 and 2, with a stand-in for the agent
         run: python3 .github/readme/step1.py
+      - name: The same with this commit's Dalan, which must keep the worker in its job's folder
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get install -y -q bubblewrap || { sudo apt-get update -q && sudo apt-get install -y -q bubblewrap; }; fi
+          python3 .github/readme/step1.py "$(npm pack --silent)"

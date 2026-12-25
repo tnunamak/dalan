@@ -6,10 +6,12 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { adminRequest } from './admin-http-client.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
+import { agentSignIn, confined, confinementRefusal, makeAgentHome, removeAgentHome } from './agent-confinement.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { connectCommand } from './connect-cli.mjs';
 import { parseTestSummary } from './delegated-candidate-verifier.mjs';
@@ -42,7 +44,7 @@ export function workTime({ now = Date.now, everyMs = 1000, mostMs = 10_000 } = {
   return { read, stop: () => { clearInterval(timer); return read(); } };
 }
 
-export const RUN_USAGE = 'usage: dalan worker run NAME [--max 60m] [--quiet|--show-output] [--allow-agent-settings] -- COMMAND...';
+export const RUN_USAGE = 'usage: dalan worker run NAME [--max 60m] [--quiet|--show-output] [--allow-agent-settings] [--unconfined] -- COMMAND...';
 const ARGUMENT_BYTES = 131_071; // the longest single argument Linux accepts
 const RESULT_BYTES = 262_144; // the longest result finish takes
 const SAID_BYTES = 120 * 1024; // of the start of what the command says, and as much of its end
@@ -55,18 +57,19 @@ export function parseRunArgs(argv) {
   const bad = why => new Error(`${why}\n${RUN_USAGE}`);
   if (!name || name.startsWith('-')) throw bad('Name the worker.');
   if (!command.length) throw bad('Put the command to run after "--".');
-  let max = '60m', quiet = false, showOutput = false, allowAgentSettings = false;
+  let max = '60m', quiet = false, showOutput = false, allowAgentSettings = false, unconfined = false;
   for (let i = 0; i < options.length; i++) {
     if (options[i] === '--quiet') quiet = true;
     else if (options[i] === '--show-output') showOutput = true;
     else if (options[i] === '--allow-agent-settings') allowAgentSettings = true;
+    else if (options[i] === '--unconfined') unconfined = true;
     else if (options[i] === '--max') max = options[++i] ?? '';
     else throw bad(`Unknown option ${JSON.stringify(options[i])}.`);
   }
   const time = /^([1-9]\d{0,5})(s|m|h)$/.exec(max);
   if (!time) throw bad('--max is a time such as 90s, 60m or 2h.');
   if (quiet && showOutput) throw bad('Use --quiet or --show-output, not both.');
-  return { name, command, quiet, showOutput, allowAgentSettings, max, maxMs: Number(time[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[time[2]] };
+  return { name, command, quiet, showOutput, allowAgentSettings, unconfined, max, maxMs: Number(time[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[time[2]] };
 }
 
 const repositoryOf = assignment => assignment.inputs?.find(input => input.github_repo);
@@ -156,6 +159,13 @@ export function commandEnv(env, secrets = [], folder = null, from = STARTED_IN) 
   return folder ? { ...kept, PWD: folder } : kept;
 }
 
+// A question to the person at this terminal: the answer, or '' when there is no terminal or it is left with Ctrl-C.
+const askHere = question => process.stdin.isTTY && process.stdout.isTTY ? new Promise(resolve => {
+  const lines = readline.createInterface({ input: process.stdin, output: process.stdout });
+  lines.once('close', () => resolve(''));
+  lines.question(question, answer => { resolve(answer); lines.close(); });
+}) : Promise.resolve('');
+
 // What a sender reads about a note that came too late for the command.
 const UNREAD_NOTE = 'A note arrived while the command was running; this worker reads no notes during a run.';
 // Dalan also writes notes of its own to a job; those are not from the sender.
@@ -226,7 +236,7 @@ export function middleCut(text, limit = RESULT_BYTES) {
 export async function runWorker(options, deps = {}) {
   // Without it Dalan cannot tell which programs are your project's, and keep them from the command.
   if (STARTED_IN === null) throw new Error('The folder you are in was deleted. Go to another folder and run the command again.');
-  const { name, command, quiet, showOutput, allowAgentSettings, max, maxMs } = options;
+  const { name, command, quiet, showOutput, allowAgentSettings, unconfined, max, maxMs } = options;
   const env = deps.env ?? process.env, out = deps.out ?? process.stdout, stop = deps.stop ?? new AbortController().signal, force = deps.force ?? new AbortController().signal;
   const err = deps.err ?? process.stderr;
   const quick = Number(readFixtureEnv('DALAN_TEST_WORKER_RUN_MS', env)) || 0;
@@ -294,11 +304,33 @@ export async function runWorker(options, deps = {}) {
     throw Object.assign(new Error(`Could not prove that the command has stopped${end.pids.length ? ` (process ${end.pids.join(', ')})` : ''}: ${end.why}. Its job is not handed back and no other job is taken. Stop it, then start the runner again; if you know it has stopped and this message stays, delete ${stateFile} first.`), { fatal: true });
   };
 
+  // In a trial the agent is shut in its job's folder. Where that cannot be done, a person decides before anything runs.
+  const trial = fs.existsSync(path.join(home, '.dalan-trial')), agent = path.basename(command[0]), userHome = yours.HOME || os.homedir();
+  let shutIn = trial && !unconfined;
+  const decideShutIn = async () => {
+    const refusal = shutIn && confinementRefusal(program, { dir: mine, env: commandEnv(yours), userHome });
+    if (refusal) {
+      say(`Dalan cannot keep ${agent} in its job's folder on this computer, so it could read and change all your files.\nWhy: ${refusal}\n`);
+      const answer = await (deps.ask ?? askHere)(`Let ${agent} work without that protection? [y/N] `);
+      if (answer.trim().toLowerCase() !== 'y') throw new Error(`Nothing was started. Repair what is named above and run the same line again, or answer y. Where nobody can answer, "--unconfined" before the two dashes says the same as y.`);
+      shutIn = false;
+    }
+    if (!trial) return;
+    say(shutIn ? `${agent} is kept in its job's folder: it cannot change your other files or read your home folder. It can use the network.`
+      : `${agent} runs with your own rights: it can read and change all your files.`);
+    if (shutIn && agent === 'claude' && !Object.keys(agentSignIn(program, yours, userHome)).length) say('Dalan found no valid sign-in of Claude Code to give to it. Start "claude" once by itself and sign in, then run this again.');
+  };
+  const dropAgentHome = () => {
+    if (!state?.agent_home) return;
+    try { removeAgentHome(state.agent_home); } catch (error) { report(`Could not remove ${state.agent_home}: ${error.code ?? error.message}`); }
+    save({ agent_home: undefined });
+  };
+
   const operator = () => fs.readFileSync(path.join(configDir, 'operator.key'), 'utf8').trim();
   const owner = async (route, method, body, headers) => {
     try { return await adminRequest(adminSocketPath(root), route, { method, payload: body, headers }); }
     catch (error) {
-      if (error.kind === 'transport') throw new Error(fs.existsSync(path.join(home, '.dalan-trial'))
+      if (error.kind === 'transport') throw new Error(trial
         ? `Dalan is not running. Start the trial in another terminal: ${tryCommand(deps.cli ?? 'dalan', home, env.DALAN_CALLER_HOME ?? os.homedir())} --local\nThen run this again.`
         : `Dalan is not running. See why, and how to start it: ${dalan} service status\nThen run this again.`);
       throw error;
@@ -340,13 +372,13 @@ export async function runWorker(options, deps = {}) {
     const request = (await pendingSignIns()).pending.find(item => item.code === pairing.code);
     const facts = request?.plan_facts;
     // A trial says in its own terminal how long the sign-in lasts.
-    const trial = fs.existsSync(path.join(home, '.dalan-trial')), lasts = request?.approval?.sign_in_seconds;
+    const lasts = request?.approval?.sign_in_seconds;
     const covers = [
       `\nYou are letting this program work as "${name}":`,
       `  It takes the jobs sent to "${name}", also those already waiting, and reports on them.`,
       facts?.repos.length ? `  Repositories these jobs may use: ${facts.repos.join(', ')}` : `  No repository is allowed yet. To allow one: ${dalan} worker allow ${name} OWNER/REPO`,
       ...(facts?.replaces_connection ? [`  The sign-in that "${name}" has now ends. Whatever used it can no longer take its jobs.`] : []),
-      `  "${command.join(' ')}" then runs on this computer with your own rights, without a sandbox.`,
+      `  "${command.join(' ')}" then runs on this computer ${shutIn ? 'and is kept in the folder of its job.' : 'with your own rights, without a sandbox.'}`,
       '  The text of a job can come from outside, for example from a GitHub issue that your agent read.',
       ...(lasts && !trial ? signInEnding(name, lasts, dalan).map(line => `  ${line}`) : []),
     ];
@@ -568,12 +600,22 @@ export async function runWorker(options, deps = {}) {
       const stdout = capture(), stderr = capture();
       if (!cause) {
         save({ start });
-        try { running = startCommand([program, ...command.slice(1), text], { cwd: path.join(folder, 'work'), env: commandEnv(yours, secrets(), path.join(folder, 'work')), marker: randomUUID(), note: command_ => save({ command: command_ }) }); }
+        const cwd = path.join(folder, 'work');
+        let box = { argv: [program, ...command.slice(1), text], env: commandEnv(yours, secrets(), cwd), filter: null };
+        try {
+          if (shutIn) {
+            save({ agent_home: makeAgentHome(folder) });
+            box = confined(box.argv, { cwd, home: state.agent_home, env: box.env, userHome, named: command.slice(1), signIn: agentSignIn(program, yours, userHome) });
+          }
+          running = startCommand(box.argv, { cwd, env: box.env, files: box.filter === null ? [] : [box.filter], marker: randomUUID(), note: command_ => save({ command: command_ }) });
+        }
         catch (error) {
           // Nothing was started, so nothing is left to look for.
           save({ command: undefined });
+          dropAgentHome();
           cause = blocked('needs_decision', `the command could not be started (${error.code ?? firstLine(error.message)})`);
         }
+        finally { if (box.filter !== null) fs.closeSync(box.filter); }
       }
       if (running) {
         const { child, record } = running, active = workTime();
@@ -614,6 +656,7 @@ export async function runWorker(options, deps = {}) {
           // Also after an exit: whatever the command left running is stopped before its folder is read.
           await stopped(record, { own: true, graceMs: why === 'stopped' ? timing.stopMs : timing.graceMs, hurry: force });
         }
+        dropAgentHome();
         const exited = Boolean(exit) && why !== 'stopped' && !why?.startsWith('over:');
         await Promise.race([closed, delay(2000, undefined, { ref: false })]);
         child.stdout.destroy(); child.stderr.destroy();
@@ -637,6 +680,7 @@ export async function runWorker(options, deps = {}) {
           const last = repeat ? lastLines(output, errors) : [];
           if (repeat && !wasKilled(exit)) say(indented(last.length ? last : [said]));
           say(`The runner takes this job again when you start it. To drop the job instead: ${dalan} cancel ${job.request_id}`);
+          if (shutIn) say(`${agent} was kept in the job's folder, so it had none of your settings${agent === 'claude' ? '' : ' or sign-ins'}. If it needs them, put "--unconfined" before the two dashes: it can then read and change all your files.`);
           halt = true;
           return;
         }
@@ -743,6 +787,8 @@ export async function runWorker(options, deps = {}) {
     // First what an earlier run left: its command is stopped before anything else happens.
     const left = state;
     if (left?.command) await stopped(left.command);
+    dropAgentHome();
+    await decideShutIn();
     if (!signIn || signIn.resource !== address) await doSignIn();
     // A sign-in that has ended is asked for again here. Any other trouble is met by the calls below.
     else await renew().catch(async error => { if (error.fatal) await doSignIn(); });
