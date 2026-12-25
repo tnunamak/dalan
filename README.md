@@ -2,7 +2,7 @@
 
 **Let Claude Code hand work to Muse or ChatGPT.**
 
-Claude Code is stuck on a bug, or your Claude limit is nearly used up. Tell it to give the job to [Muse](https://muse.ai), Meta's agent, or to ChatGPT in a Business, Enterprise or Edu workspace. They work on their own computers in the cloud and on the plan you have with them. If it finds a fix, that comes back into your terminal.
+Claude Code is stuck on a bug, or your Claude limit is nearly used up. Tell it to give the job to [Muse](https://muse.ai), Meta's agent, or to ChatGPT in a Business, Enterprise or Edu workspace. They work on their own computers in the cloud and on the plan you have with them. You tell that agent to take the job, and if it finds a fix, that comes back into your terminal.
 
 Dalan is the small open-source program on your computer that carries the job over and the result back. There is no API key, and Dalan never sees your password. It works beside a coding agent on a Mac or Linux computer. Without Muse or ChatGPT, [opencode can do the jobs](#other-agents).
 
@@ -31,8 +31,8 @@ npx @tnunamak/dalan try --local
 
 The first time, npx asks whether it may download Dalan. `✔ Self-check passed` means that a job went out to a small built-in demo agent and its report came back. No AI took part, and nothing left your computer. Now choose who does your first job:
 
-- **You have Muse, or ChatGPT in a Business, Enterprise or Edu workspace:** press Ctrl-C and go to the next section.
-- **You have neither:** leave it running and [start with opencode](#other-agents), another agent on this computer. It needs no account, no sign-in and no public address. Plan for about 5 minutes to a fix that passes its tests, and 4 GB of free memory if you also work in opencode.
+- **You work in Claude Code and have Muse, or ChatGPT in a Business, Enterprise or Edu workspace:** press Ctrl-C and go to the next section.
+- **Anyone else:** leave it running and [start with opencode](#other-agents), another agent on this computer. It needs no account, no sign-in and no public address. Plan for about 5 minutes to a fix that passes its tests, and 4 GB of free memory if you also work in opencode.
 
 <a id="connect-your-own-worker"></a>
 <a id="next-steps"></a>
@@ -78,7 +78,7 @@ When Claude Code has sent the job and waits, go back to the chat with Muse or Ch
 
 > Take the next Dalan job.
 
-The fix arrives in Claude Code, which puts it in and runs the tests. To look at it first, add to your request: "Show me the fix before you put it in." In the film, Muse needed 84 seconds. Plan for a few minutes, and send the job again if Muse hands it back.
+The fix arrives in Claude Code, which puts it in and runs the tests. To look at it first, add to your request: "Show me the fix before you put it in." In the film, Muse needed 84 seconds; yours can take longer. If Muse hands the job back, send it again.
 
 The same works in a project of your own. Run the `claude mcp add` line in its folder first, and pick a small problem: your request and the files that Claude Code adds must fit in 16 KB. For a second opinion, ask: "Have Muse review my uncommitted change with Dalan. Send the diff as text."
 
