@@ -14,7 +14,7 @@ import { PassThrough } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { beginPairing, openSession, workJob } from '../src/demo-worker.mjs';
 import { checkPublicIdentity, verifyPublicReady } from '../src/try-exposure.mjs';
-import { connectAgent, finishedNotice, installedAgent, reviewFinishedJob, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry, tryInternals } from '../src/try.mjs';
+import { connectAgent, finishedNotice, installedAgent, reviewFinishedJob, sendingAgent, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry, tryInternals } from '../src/try.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { WORKER_INSTRUCTIONS } from '../src/worker-instructions.mjs';
 import { dalanBin, fakeAgents, liveTry, realHome, runCwd, scrub, sleepMs, tmp, tryUrl } from '../src/test-support/try-world.mjs';
@@ -315,9 +315,13 @@ function bridgePid(port) {
 
 const attempt = extra => ({ code: 'ABCD-1234', client_id: 'cid', client_name: 'app', redirect_uri: 'http://127.0.0.1/cb', scopes: ['a', 'b'], ...extra });
 
-test('the trial names the agent that is on the PATH, Claude Code first, and never starts it', () => {
+test('the trial names the agent that is on the PATH, opencode first as the README does, and never starts it', () => {
   const found = programs => { const dir = fakeAgents(`agents-${randomUUID()}`, programs), agent = installedAgent({ PATH: dir }); assert.equal(fs.existsSync(path.join(dir, 'started')), false); return agent?.run ?? null; };
-  assert.equal(found(['claude', 'opencode']), 'claude -p --permission-mode acceptEdits');
+  assert.equal(found(['claude', 'opencode']), 'opencode run --standalone --auto');
+  assert.equal(found(['claude']), 'claude -p --permission-mode acceptEdits');
+  // The one who sends the jobs is another question: there the README has Claude Code first.
+  const sends = programs => sendingAgent({ PATH: fakeAgents(`agents-${randomUUID()}`, programs) })?.program ?? null;
+  assert.deepEqual([sends(['claude', 'opencode']), sends(['claude']), sends(['opencode']), sends([])], ['claude', 'claude', 'opencode', null]);
   assert.equal(found(['opencode']), 'opencode run --standalone --auto');
   assert.equal(installedAgent({ PATH: fakeAgents('agents-older', ['opencode']) }).older.run, 'opencode run --auto', 'opencode 1 does not know --standalone');
   assert.equal(found([]), null);
@@ -902,7 +906,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     const jobId = (await run.until(/Job (req_[-\w]+) is queued for your worker/))[1];
     await run.until(/Waiting for your worker/);
     // One thing to do comes first. What only a connection by hand needs is not in the way.
-    assert.match(run.stdout, /Job req_[-\w]+ is queued for your worker\. Now let a real agent do it\. Open a second terminal and run:\n {2}DALAN_HOME=\S+ .* worker run local -- claude -p --permission-mode acceptEdits\n/);
+    assert.match(run.stdout, /Job req_[-\w]+ is queued for your worker\. Now let a real agent do it\. Open a second terminal and run:\n {2}DALAN_HOME=\S+ .* worker run local -- opencode run --standalone --auto\n/);
     assert.doesNotMatch(run.stdout, /secret hidden|Callbacks:|send it:/);
     // The demo worker is disconnected before the user's worker arrives, so no approval needs --replace.
     const listed = spawnSync(process.execPath, [dalanBin, 'connect', 'list'], { env: { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(port) }, cwd: runCwd, encoding: 'utf8' });
