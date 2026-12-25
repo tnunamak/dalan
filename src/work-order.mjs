@@ -11,6 +11,7 @@
 // call serves `submit --dry-run` and the real submit, so a preview cannot disagree with the decision. The checks read the pinned
 // repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
 import { acceptabilityOf } from './refusal-acceptability.mjs';
+import { safeHiddenLabel, taskHiddenFix, taskHiddenMessage, taskHiddenPattern } from './hidden-text.mjs';
 import { submissionLimits, instructionBytes, malformedSubmissionBytes, secretDiagnosticField } from './submission-policy.mjs';
 import { HOST_CHECK_SCOPE_FIX, safeAcceptanceCheckDetail, safeExcludedScopePath } from './requester-advice.mjs';
 import { admitInputKinds } from './w4-route.mjs';
@@ -64,6 +65,11 @@ const rules = [
     return { verdict:'reject',code:'secret_content',field,
       message:m[1]?`${field} holds what looks like a secret value (${m[2]})`:'the assignment contains what looks like a secret value (key, token or password URL)',
       fix:'remove the secret and refer to it by name' };
+  }],
+  [taskHiddenPattern, m => {
+    const at={field:secretDiagnosticField(m[1]),label:safeHiddenLabel(m[2])};
+    // The word stands in a list of its own: beside other text it would look like the name of a secret itself.
+    return { verdict:'clarify',code: 'task_hidden',field:at.field,message:taskHiddenMessage(at),fix:taskHiddenFix(at),...(at.label?{hidden_after:[at.label]}:{}) };
   }],
   [/^live-slot or expanded-authority claim in instructions$/, () => ({ verdict: 'reject', code: 'authority_claim', field: 'brief', message: 'the instructions claim live slots or expanded authority', fix: 'remove the claim; the bridge, not the brief, grants capacity and authority' })],
   [/^invalid (scope_paths|read_paths|read_list|brief read-list|mention|sensitive_paths|exception path); explicit repository-relative paths required$/, m => ({ verdict: 'reject', code: 'invalid_path', field: m[1], message: `${m[1]} holds a path that is not repository-relative (absolute, "..", glob or control characters)`, fix: 'name each file or directory by its path from the repository root' })],

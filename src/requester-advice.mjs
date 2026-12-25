@@ -3,6 +3,7 @@ import { ownerActionProblem } from './owner-http-problems.mjs';
 import { secretContentRule } from './redaction.mjs';
 import { STATED_MINUTES_TOO_LONG, otherWorkers } from './stated-minutes.mjs';
 import { acceptabilityOf, withAcceptability } from './refusal-acceptability.mjs';
+import { safeHiddenLabel, taskHiddenFix, taskHiddenMessage } from './hidden-text.mjs';
 
 export const HOST_CHECK_SCOPE_FIX = 'For a tested change with a narrow scope, ask the owner to set check_read_scope "repository" for this repository in checks.json; its checks then read the whole repository. Or set scope_paths to ["."] and name the allowed edits in the brief. Do not switch to --execution worker or none to get past this: neither runs the owner\'s checks.';
 // Safe requester presentation, not a grant or proof that a mutation did not run.
@@ -61,6 +62,7 @@ const facts = new Map(Object.entries({
   sensitive_path:['admission','A path is not permitted in the submission.','Narrow scope_paths and the brief to permitted files. For an authorized read-only review of a whole repository, leave scope_paths out; the bridge withholds secret files automatically. For a build, name only permitted files in scope_paths.'],
   sensitive_path_hard:['admission','The submission includes a hard-excluded sensitive path.','Remove the protected path and its contents from scope_paths and the brief. Use explicit permitted paths.'],
   secret_content:['admission','The submission was refused by the sensitive-content check.','Remove credential material and use an authorized reference.'],
+  task_hidden:['admission','The worker could not read this task: a part of its text looks like a secret, and Dalan hides it from workers.','Reword the task so that nothing in it looks like a password or a key, and do not end a text with such a word. If it is a real secret, take it out and refer to it by name.'],
   authority_claim:['admission','The assignment text does not establish the requested authority.','Remove the authority claim and use the existing owner-approved route.'],
   scope_too_wide:['admission','The repository scope is too broad.','Narrow it to the files needed for the result.'],
   brief_too_large:['admission','The brief exceeds its size limit.','Shorten the brief without dropping its acceptance criteria.'],
@@ -186,7 +188,11 @@ export function safeExcludedScopePath(value) {
 const hasPathDetail=code=>code==='sensitive_path'||code==='sensitive_path_hard';
 // The assignment fields a refused path can be reported in. Anything else is not echoed.
 const pathFields=new Set(['scope_paths','output_paths','read_paths','read_list','brief','expected_output','objective','stop_rule','scope_text','inputs']);
-function scopedAdvice(code, path, field) {
+function scopedAdvice(code, path, field, hiddenAfter) {
+  if(code==='task_hidden'&&pathFields.has(field)) {
+    const label=safeHiddenLabel(Array.isArray(hiddenAfter)?hiddenAfter[0]:null), at={field,label};
+    return {...adviceFor(code),field,...(label?{hidden_after:[label]}:{}),cause:taskHiddenMessage(at),fix:taskHiddenFix(at)};
+  }
   const base=adviceFor(code), excluded_path=hasPathDetail(code)?safeExcludedScopePath(path):null;
   if(base&&hasPathDetail(code)&&!pathFields.has(field)) {
     const fix=excluded_path?'Remove "'+excluded_path+'" from the job.':'Remove the protected path from the job.';
@@ -202,7 +208,7 @@ function scopedAdvice(code, path, field) {
 function reasonsToAdvice(items,max) {
   const picked=new Map();
   for(const raw of items.slice(0,max)) {
-    const advice=scopedAdvice(raw?.code,raw?.excluded_path,raw?.field);
+    const advice=scopedAdvice(raw?.code,raw?.excluded_path,raw?.field,raw?.hidden_after);
     if(advice&&(!picked.has(advice.code)||!picked.get(advice.code).excluded_path))
       picked.set(advice.code,advice);
   }

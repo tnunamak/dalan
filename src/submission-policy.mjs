@@ -1,6 +1,7 @@
 import { defaultPath } from './paths.mjs';
 import { serviceHomeFor } from './default-home.mjs';
-import { secretContent, secretContentRule, hasSecretContent, hasCredentialHints, registerSecret, registeredSecrets } from './redaction.mjs';
+import { secretContent, secretContentRule, hasSecretContent, registerSecret, registeredSecrets } from './redaction.mjs';
+import { hiddenFromWorker, hiddenWarning, taskHiddenMessage } from './hidden-text.mjs';
 import {gitEnv} from './git-env.mjs';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -648,8 +649,21 @@ export function sensitivePathField(assignment,path) {
   if(JSON.stringify(assignment?.inputs??[]).includes(path)) return 'inputs';
   return null;
 }
+// Every way to send a job ends here (a job that waits for another one is checked by held-followups too, before it is kept).
+// Refuses a job whose task the worker could not read. Returns the warnings about other hidden text, which names no value.
+export function admitReadableTask(assignment,job=renderAssignment(assignment)) {
+  const source=unrenderAssignment(assignment);
+  const {gone,hidden}=hiddenFromWorker({objective:source.objective,brief:withoutBridgeSuffix(source.brief,bridgeSuffixContext(source))},job);
+  if(gone) throw new Error(taskHiddenMessage({...gone,field:secretDiagnosticField(gone.field)}));
+  return hidden.length?[hiddenWarning(hidden.map(item=>({...item,field:secretDiagnosticField(item.field)})))]:[];
+}
 export function validateSubmission(assignment,options={}) {
-  try { return validateSubmissionChecked(assignment,options); }
+  try {
+    const job=validateSubmissionChecked(assignment,options);
+    const hidden=admitReadableTask(assignment,job);
+    options.warnings?.push(...hidden);
+    return job;
+  }
   catch(error) {
     if(typeof error?.sensitive_path==='string'&&error.sensitive_field===undefined) error.sensitive_field=sensitivePathField(assignment,error.sensitive_path);
     throw error;
@@ -701,8 +715,6 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   if([authority,grantedAuthority].some(pattern=>pattern.test([rendered.brief,rendered.expected_output,scopeText].join('\n')))) throw new Error('live-slot or expanded-authority claim in instructions');
   // A caller-provided diff header is not proof that its text came from the pinned source.
   if(hasSecretContent(rendered)) throw secretTextRefusal(rendered);
-  // Labelled values are medium precision: every output sink masks them, so intake warns instead of refusing.
-  if(hasCredentialHints(rendered)) warn('the assignment contains a credential-labelled value; output to the worker masks it, so pass credentials through the bridge, not the brief');
   for(const candidate of rendered.inputs??[]) {
     if(!candidate?.github_repo) continue;
     for(const field of ['base_sha','head_sha','source_sha']) {

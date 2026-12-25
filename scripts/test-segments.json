@@ -1015,5 +1015,6 @@
   "node scripts/forecast-history-test.mjs",
   "node scripts/owner-states-give-way-test.mjs",
   "node --test src/ended-sign-in.test.mjs",
-  "node --test src/exposure-mark-bounded.test.mjs"
+  "node --test src/exposure-mark-bounded.test.mjs",
+  "node --test src/hidden-text.test.mjs"
 ]
