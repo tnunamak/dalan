@@ -1050,15 +1050,19 @@ test('a route whose address changes ends the trial as changed and prints a fresh
 });
 
 test('two public identity failures interrupt an unanswered approval and ignore late yes', async () => {
-  let failIdentity = false, failedChecks = 0;
-  const fetchImpl = async (...args) => {
-    if (failIdentity) return new Response('', { status: 404 });
-    return fetch(...args);
-  };
+  // Somebody else answers from the start of a check on. One check makes three requests; if the address changed hands between them, that check
+  // would rightly count as "may return", and the watcher would ask a third time.
+  let failIdentity = false, taken = false, failedChecks = 0;
+  const nobody = () => new Response('', { status: 404 });
   const run = await hostedRun('route-loss', {
-    fetchImpl,
+    fetchImpl: async (...args) => taken ? nobody() : fetch(...args),
     // Only the watcher's own checks count: the log of the route asks the same address every few seconds.
-    watchPublicIdentity: options => watchPublicIdentity({ ...options, fetchImpl: (...args) => { if (failIdentity) failedChecks++; return options.fetchImpl(...args); }, intervalMs: 10, retryMs: 10, timeoutMs: 500 }),
+    watchPublicIdentity: options => watchPublicIdentity({ ...options, intervalMs: 10, retryMs: 10, timeoutMs: 500, fetchImpl: async (...args) => {
+      if (failIdentity && String(args[0]).includes('/.well-known/oauth-protected-resource/')) taken = true;
+      if (!taken) return options.fetchImpl(...args);
+      failedChecks++;
+      return nobody();
+    } }),
   });
   try {
     const { url } = await run.handoff();

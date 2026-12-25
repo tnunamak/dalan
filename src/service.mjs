@@ -1187,6 +1187,7 @@ export async function serviceMain(argv, seams = {}) {
     }
     (seams.out ?? console.log)(parsed['--json'] ? JSON.stringify(result) : JSON.stringify(result, null, 2));
     if (action === 'status' && !parsed['--json']) for (const line of trustLines(result.trust)) (seams.out ?? console.log)(line);
+    if (action === 'update' && !parsed['--json']) for (const line of (await import('./service-update-rehearsal.mjs')).rehearsalLines(result?.migration_rehearsal)) (seams.out ?? console.log)(line);
     return result;
   }
   if (action === 'help' || action === '--help' || !action) {
