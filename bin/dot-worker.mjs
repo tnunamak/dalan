@@ -1090,7 +1090,7 @@ async function main() {
       if(submitOptions.positionals.length) throw new Error(submitOptions.has('--brief') ? 'put the whole text in quotes after --brief; nothing was sent' : 'submit takes job input with --file, --stdin or --brief; nothing was sent');
       validateSubmitCliEarly(submitOptions);
       let activeW2=null;
-      const parsedOptions=[...parsedArgs.values('--attempt-pin').map(v=>['--attempt-pin',v]),...parsedArgs.values('--attempt-opt-out').map(()=>['--attempt-opt-out'])];
+      const parsedOptions=[...parsedArgs.values('--attempt-pin').map(v=>['--attempt-pin',v]),...parsedArgs.values('--also-worker').map(v=>['--also-worker',v]),...parsedArgs.values('--attempt-opt-out').map(()=>['--attempt-opt-out'])];
       const request=async(path,method,payload,headers,...rest)=>{
         const envelope=w2SubmitEnvelope(path,payload,activeW2);
         const reply=await submitBridgeRequest(envelope.path,method,payload===undefined?undefined:envelope.payload,headers,...rest);
@@ -1438,6 +1438,7 @@ async function main() {
       for(const line of shared) process.stderr.write(line);
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w?.message??w}`);
       if(result?.worker_record?.note) console.error(`dalan: ${result.worker_record.note}`);
+      if(result?.hand_over?.note) console.error(`dalan: ${result.hand_over.note}`);
       if(result?.job_length_note) console.error(`dalan: ${result.job_length_note}`);
       if(result?.open_results?.note) console.error(`dalan: ${result.open_results.note}`);
       if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id,{typed:true})}; else console.error(`dalan: ${alreadySentNote(id,{typed:true})}`); }

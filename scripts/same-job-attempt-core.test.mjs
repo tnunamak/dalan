@@ -103,6 +103,11 @@ test('CLI validates and wires only explicit nested attempts',()=>{
   for(const args of [['--attempt-pin','MUSE'],['--attempt-pin','muse','--attempt-pin','dot'],['--attempt-opt-out','--attempt-opt-out']])
     assert.throws(()=>apply(b,args),{code:'invalid_attempt_controls'});
   assert.throws(()=>apply({...b,attempts:{opt_out:false}},['--attempt-pin','muse']),/assignment.*attempts/);
+  const also=names=>controls.applySubmitAttemptFlags(b,names.map(name=>['--also-worker',name]));
+  assert.deepEqual(also(['muse','kite,wren']),{...b,attempts:{allow:['muse','kite','wren']}});
+  for(const names of [['muse','muse'],['MUSE'],['']]) assert.throws(()=>also(names),/assignment\.attempts\.allow must be a list/);
+  for(const attempts of [{allow:['muse'],pin:'dot'},{allow:['muse'],opt_out:true}])
+    assert.throws(()=>controls.validateAssignmentAttempts(attempts),/cannot be combined/);
   assert.deepEqual(b,{brief:'fixture'});
   assert.match(read('src/cli-help.mjs'),/--attempt-pin WORKER/);
   assert.match(read('src/cli-help.mjs'),/--attempt-opt-out/);
@@ -131,7 +136,7 @@ test('OpenAPI submit advertises optional closed controls under assignment',()=>{
   const schema=assignment.properties.attempts;
   assert.equal(schema?.type,'object');
   assert.equal(schema.additionalProperties,false);
-  assert.deepEqual(Object.keys(schema.properties).sort(),['opt_out','pin']);
+  assert.deepEqual(Object.keys(schema.properties).sort(),['allow','opt_out','pin']);
   assert.equal(schema.properties.opt_out.type,'boolean');
   assert.equal(schema.properties.pin.pattern,controls.assignmentAttemptsSchema.properties.pin.pattern);
 });

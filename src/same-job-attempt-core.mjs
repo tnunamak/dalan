@@ -9,6 +9,11 @@ const sameRoute = (a,b) => !!a && !!b &&
   ['worker','relationship','repoGrant','scope','reader','execution','capabilities'].every(k => str(a[k]) && a[k]===b[k]);
 const samePlacementScope = (a,b) => ['relationship','scope','reader','execution','capabilities'].every(k => a[k]===b[k]);
 const current = s => s.attempts.at(-1);
+// Whether this worker may have the job's next attempt (Amendment 13 item 2). The cap counts attempts a worker started, and a
+// worker that started one gets no other. One that left the job unstarted is not offered it again, except the worker the job
+// was first placed on: it may always take the job back, so passing ends and never with a worker that only looks.
+export const mayAttempt = (s,worker) => worker!==current(s).route.worker && s.attempts.filter(a=>a.grant).length<s.cap &&
+  !s.attempts.some(a=>a.route.worker===worker&&(a.grant||worker!==s.attempts[0].route.worker));
 // One end reason per attempt (Amendment 13 item 3). None of them proves a stop.
 export const ATTEMPT_END_REASONS = ['tool_unavailable','worker_dark','handed_back','declined'];
 const endReasonOf = r => {
@@ -44,11 +49,11 @@ export function openAttemptLedger({enabled=false,job,revision,deadline,cap,route
 // Held/granted work takes a separate, already accepted qualified release basis.
 export function planNextAttempt(s,{job,revision,now,consent,route,available,generation,observation,retirement,reason}={}) {
   if(!s||job!==s.job||revision!==s.revision||consent!==true||!nat(now)||now>=s.deadline||
-      s.terminal||s.pinned!==undefined||s.handOver!==true||s.attempts.length>=s.cap||available!==true||
+      s.terminal||s.pinned!==undefined||s.handOver!==true||available!==true||
       !str(generation)||generation!==observation?.generation||observation.ready!==true||
       !nat(observation.checkedAt)||!nat(observation.validThrough)||observation.checkedAt>now||now>observation.validThrough||
       !sameRoute(route,observation.route)||!s.routes.some(r=>sameRoute(route,r))||
-      s.attempts.some(a=>a.route.worker===route.worker)) throw fail('attempt_route_not_approved');
+      !mayAttempt(s,route.worker)) throw fail('attempt_route_not_approved');
   const old=current(s);
   const ended=endReasonOf(reason);
   assertOldAttemptReleased(old,job,retirement);

@@ -96,7 +96,8 @@
             "inputs":{"type":"array","items":{"type":"object"}},"expected_output":{"type":"string"},"execution_scope":{"type":"string"},
             "attempts":{"type":"object","additionalProperties":false,"description":"Optional requester restrictions on same-job hand-over. These do not enable the feature or select the initial worker.",
               "properties":{"pin":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,31}$","description":"Named worker pin; prevents hand-over. Select the initial worker separately."},
-                "opt_out":{"type":"boolean","description":"True prevents hand-over for this assignment."}}}}}}}}}}},
+                "opt_out":{"type":"boolean","description":"True prevents hand-over for this assignment."},
+                "allow":{"type":"array","minItems":1,"maxItems":100,"uniqueItems":true,"items":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,31}$"},"description":"The other workers that may get this job. With a named worker it is what lets the job move at all."}}}}}}}}}}},
     "responses":{
       "OwnerStatus":{"description":"Advisory owner status.","content":{"application/json":{"schema":{"type":"object","properties":{
         "owner_attention":{"type":"object","properties":{"budget":{"type":["object","null"],"properties":{
