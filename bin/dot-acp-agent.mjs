@@ -471,7 +471,7 @@ async function acquire(s, parsed, ctl) {
         throw verdictRefusal(e);
       }
       // Only actual submit failures can make the stored intent uncertain.
-      if(e.request_certainty==='unconfirmed'||(transient(e)&&e.request_certainty!=='not_sent'))
+      if(e.request_certainty==='unconfirmed'||(transient(e)&&e.request_certainty!=='not_sent'&&e.code!=='send_not_stored'))
         priorSubmitUncertain=true;
       if (transient(e) && submitRetries++ < SUBMIT_RETRIES) { attempt--; continue; }
       if(priorSubmitUncertain) throw unconfirmedSubmit();

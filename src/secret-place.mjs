@@ -16,7 +16,8 @@ export function secretDiagnosticField(field) {
 }
 // What a refusal says about a place that looks like a secret. Closed words and numbers only, so every surface may repeat it.
 export const secretRules=Object.freeze({registered_credential:'a password or token that this Dalan uses itself',private_key_armor:'a private key',
-  token_format:'a token in the format of a known service',password_url:'a web address with a password in it'});
+  token_format:'a token in the format of a known service',password_url:'a web address with a password in it',
+  bearer_credential:'a login token',basic_credential:'a login with a password'});
 // Where a job holds what looks like a secret: closed names and numbers, and a file name that is safe to repeat. Never the text itself.
 export function checkedSecretPlace(place,safePath) {
   if(!place||typeof place!=='object'||!Object.hasOwn(secretRules,place.rule)||secretDiagnosticField(place.field)!==place.field) return null;

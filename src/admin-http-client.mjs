@@ -1,3 +1,4 @@
+import { checkedHeld } from './patch-parts.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import {ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
 import http from 'node:http';
@@ -32,6 +33,7 @@ function validAdminVerdict(value) {
 export function admissionRefusalEvidence(route,status,value,method='POST') {
   if(method!=='POST'||route!=='/submit'||value?.request_certainty!=='declined')return {};
   if(status===503&&value.code==='t3_metadata_timeout')return {code:value.code,action:'submit'};
+  if(status===503&&value.stored===false)return {code:'send_not_stored',action:'submit'};
   if(status===409&&value.code==='admission_deferred'&&value.verdict==='defer') {
     const hint=safeDeferHint(value.retry_after_seconds);
     return {code:value.code,action:'submit',...(hint===undefined?{}:{retry_after_seconds:hint})};
@@ -132,7 +134,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
           const admissionRefusal=admissionRefusalEvidence(url.pathname,res.statusCode,value,method);
           // Unknown 5xx outcomes may follow a committed mutation. A diagnostic
           // or a generic certainty string cannot authorize another send.
-          const certainty = res.statusCode >= 500 && !quiescing && !recoveryDeclined && admissionRefusal.code!=='t3_metadata_timeout'
+          const certainty = res.statusCode >= 500 && !quiescing && !recoveryDeclined && !['t3_metadata_timeout','send_not_stored'].includes(admissionRefusal.code)
             ? 'unconfirmed' : value.request_certainty;
           const ownerAction=method==='POST'&&!ownerAccessConcealed(value)?ownerActionProblem(value.code,{path:url.pathname,status:res.statusCode}):null;
           reject(Object.assign(new BridgeError(ownerAction?.detail || value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
@@ -152,6 +154,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             value.code==='recovery_point_unverified'&&url.pathname==='/submit'&&res.statusCode===503
               ?{code:value.code,retry_after_seconds:value.retry_after_seconds}:{},
             admissionRefusal,
+            // The owner's own patch with a held file: which file and why, and the digest of the patch without it.
+            url.pathname==='/artifact'&&res.statusCode===422&&value.code==='artifact_secret_content'&&checkedHeld(value)?{code:value.code,held_patch:checkedHeld(value)}:{},
             // A send held because its repository is not allowed yet: the two names that the command to allow it needs.
             /^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(value.held_repository?.worker)&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(value.held_repository?.repo)
               ?{held_repository:{worker:value.held_repository.worker,repo:value.held_repository.repo}}:{},
