@@ -76,4 +76,10 @@ test('the cancel reply says what stopped and what did not',async()=>{
   assert.match(c.stop_report,/Not stopped: the worker's own compute\. A hosted agent may keep thinking until its next call; that call is refused/);
   const again=ok(await adapter.admin('POST','/cancel',{id:held.id},held.token));
   assert.match(again.stop_report,/Already cancelled/);
+  // A second cancel says the same about the worker as the first one did.
+  assert.match(c.scope.not_controlled,/worker may still run/);
+  assert.equal(again.scope.not_controlled,c.scope.not_controlled);
+  const queuedAgain=ok(await adapter.admin('POST','/cancel',{id:queued.id},queued.token));
+  assert.match(q.scope.not_controlled,/nothing was running/);
+  assert.equal(queuedAgain.scope.not_controlled,q.scope.not_controlled);
 });

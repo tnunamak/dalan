@@ -42,7 +42,14 @@ function acquisitionRegressions() {
     const busy=fn=>assert.throws(fn,error=>{
       const e=JSON.parse(error.message);
       assert.equal(e.error,'claim_busy'); assert.equal(e.request_id,'req_acquisition');
-      assert.match(e.message,/req_acquisition.*another run of this worker.*active.*pick other work or retry after its lease expires/i);
+      const held=a.get('req_acquisition').claim;
+      assert.match(e.message,/another run of this worker holds it/);
+      assert.doesNotMatch(e.message,/is active/,'the bridge cannot know that a closed chat still works');
+      assert.ok(e.message.includes(`last called at ${held.last_claim_activity_at}`),e.message);
+      assert.ok(e.message.includes(`lease ends at ${held.lease_expires_at}`),e.message);
+      assert.match(e.message,/free then if Dalan can prove that the run stopped/);
+      assert.match(e.message,/dalan abandon req_acquisition/);
+      assert.match(e.message,/dalan cancel req_acquisition/);
       return true;
     },'a different run must never receive the active claim');
     check('acquisition: idle different or omitted ID cannot rotate before expiry',()=>{
@@ -69,6 +76,23 @@ function acquisitionRegressions() {
       assert.throws(()=>a.progress('req_acquisition',c2.claim_id,'late','sub',false,'lark'),superseded);
       assert.throws(()=>a.finish('req_acquisition',c2.claim_id,'completed','late','late','sub',null,'lark'),superseded);
       assert.equal(b.progress('req_acquisition',c3.claim_id,'current','sub',false,'lark').recorded,true);
+    });
+    check('acquisition: the busy message is true for abandon and cancel',()=>{
+      const run=(s,id,acquisition)=>s.claim(id,'stable-worker','sub',6,null,'lark',acquisition);
+      submit(a,'req_abandoned'); run(a,'req_abandoned','gone');
+      const ends=a.get('req_abandoned').claim.lease_expires_at;
+      a.abandon('req_abandoned',{actor:'operator',reason:'stuck'});
+      assert.throws(()=>run(b,'req_abandoned','next'),error=>{
+        assert.match(error.message,/claim_busy/,'abandon does not free the job before the lease ends');
+        assert.doesNotMatch(error.message,/dalan abandon|extends it/,'an abandoned run cannot extend its lease, and there is nothing more to abandon');
+        return true;
+      });
+      submit(a,'req_cancelled'); run(a,'req_cancelled','gone');
+      a.cancel('req_cancelled');
+      submit(a,'req_sent_again');
+      assert.equal(run(b,'req_sent_again','next').epoch,1,'after a cancel the job can be sent again and taken at once');
+      now=Date.parse(ends);
+      assert.equal(run(b,'req_abandoned','next').epoch,2,'and after the lease ends the abandoned job can be taken');
     });
     check('acquisition: switch 0 retains keyed fencing',()=>{
       const disabled=new Store(path.join(home,'disabled.db'),{now:()=>now,workers,limits,resumeIdleMs:0});

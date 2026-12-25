@@ -15,6 +15,9 @@ You can try Dalan with the agent that you have, install it with two commands, an
 - **A job that you send just after your computer slept or restarted waits for up to 90 seconds and then goes out.** Before, it was refused.
 - **An agent that prints only its usage-limit message has not answered the job.** At the start of a job, the job goes back to wait for the same worker, and you read what the agent said. Later, the job is reported as blocked.
 - **When a finished change does not fit your files, `dalan apply` says why.** It names your own files that are in the way, also those that git ignores. If you made other commits since, it gives you one command that applies the change in a new folder and one that brings it back as a commit.
+- **When another run holds a job, Dalan says since when and until when,** and how to free the job. Cancelling a job a second time no longer says that nothing was running while an agent may still be at work.
+- **`dalan delete` takes one job at a time.** With two IDs it used to delete the first and say nothing about the second. Now it refuses and deletes nothing.
+- **`dalan apply` can put in a change that turns a file into a folder, or a folder into a file.**
 
 ## 0.9.119
 
