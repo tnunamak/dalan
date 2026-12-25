@@ -22,7 +22,7 @@ function git(args) { const result=spawnSync('git',args,{encoding:'utf8',env});as
 function observe(value) {fs.writeFileSync(observation,JSON.stringify(value));}
 function calls() {try {return fs.readFileSync(path.join(home,'gh-api.log'),'utf8').trim().split('\n').filter(Boolean).length;}catch {return 0;}}
 function admin(route,body,headers={},method='POST') {return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json',...headers}},res=>{let data='';res.on('data',b=>data+=b);res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(data)}));});req.on('error',reject);req.end(body===undefined?undefined:JSON.stringify(withConsumer(route,body)));});}
-function submit(assignment) {return admin('/submit',{delivery:'none',assignment,owner_token:owner});}
+function submit(assignment,token=owner) {return admin('/submit',{delivery:'none',assignment,owner_token:token});}
 function get(id) {return admin(`/get?id=${encodeURIComponent(id)}`,undefined,{'x-owner-capability':owner},'GET');}
 function countRows(table,id) {const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));try {return db.prepare(`SELECT count(*) n FROM ${table} WHERE request_id=?`).get(id).n;}finally {db.close();}}
 async function rejectSubmit(assignment,pattern,status=400) {const result=await submit(assignment);assert.equal(result.code,status,JSON.stringify(result));assert.match(result.body.error,pattern);assert.equal(countRows('assignments',assignment.request_id),0,'rejected PR entered queue');assert.equal(countRows('claims',assignment.request_id),0);}
@@ -68,14 +68,16 @@ process.stdout.write(JSON.stringify(observation));
   const unsent=await submit(assignment());assert.equal(unsent.code,503);assert.equal(unsent.body.request_certainty,'declined');assert.equal(unsent.body.stored,false);
   await rejectSubmit(assignment(),notSent,503);
   observe({});await rejectSubmit(assignment(),notSent,503);
-  // Two sends of one job: the first waits for GitHub, the second fails meanwhile. The second must not say that no job exists,
+  // Two sends with one ID: the first waits for GitHub, another sender's fails meanwhile. That one must not say that no job exists,
   // because the first stores it afterwards. The same holds while the bridge still reads another send, whose ID it cannot know.
   const twice=assignment(),hold=path.join(home,'release-first'),before=calls();
   observe({...open,hold});const first=submit(twice);await until(()=>calls()===before+1,directoryChanges(home),{timeoutMs:20000,label:'the first send to reach GitHub'});
-  observe({error:true});const second=await submit(twice);
+  observe({error:true});const second=await submit(twice,randomUUID());
+  const again=submit(twice); // the same sender asks again: it waits for its first send and gets that job, without asking GitHub
   assert.equal(second.code,503);assert.equal(second.body.request_certainty,'unconfirmed');assert.equal(second.body.stored,undefined);
   await rejectSubmit(assignment(),notSent,503); // another job is not touched by it
-  fs.writeFileSync(hold,'');assert.equal((await first).code,200);assert.equal(countRows('assignments',twice.request_id),1);
+  fs.writeFileSync(hold,'');assert.equal((await first).code,200);
+  const repeated=await again;assert.equal(repeated.code,200,JSON.stringify(repeated));assert.equal(repeated.body.duplicate,true);assert.equal(countRows('assignments',twice.request_id),1);
   const half=http.request({socketPath:path.join(home,'.local/share/dalan/admin.sock'),path:'/submit',method:'POST',headers:{'content-type':'application/json'}});
   half.on('error',()=>{});half.write('{"assignment":');
   const certainty=async()=>{const reply=await submit(assignment());assert.equal(reply.body.stored,reply.body.request_certainty==='declined'?false:undefined);return reply.body.request_certainty;};
