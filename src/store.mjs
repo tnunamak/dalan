@@ -46,7 +46,7 @@ import {associateFinishPatch} from './finish-patch-association.mjs';
 import { assertPreflight, queuedPrReviewWithdrawalReason } from './pr-preflight.mjs';
 import * as sameJobAttempts from './same-job-attempts.mjs';
 import { startsOver } from './runner-claim.mjs';
-import { lifecycleSchema, lifecycleTypes, backfillLifecycle, progressType, addControlColumns, controlTypes, testFailureEventSql } from './lifecycle.mjs';
+import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, controlTypes, testFailureEventSql } from './lifecycle.mjs';
 import { objectiveSources, metaFields, normalizeMeta, toStoredSource, fromStoredSource, canonicalMetaValue, canonicalKindSql, canonicalKindLabel, storedObjectiveKey, storedTaskKind, verifyObjective } from './objectives.mjs';
 import { legacyFixLoopName } from './legacy-names.mjs';
 import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinationDifferences, destinationError, connectionsDigest } from './workers.mjs';
@@ -11356,18 +11356,19 @@ export class Store {
   }
   // Where the reserved-lane count starts: at `windowStart`, or at the worker's first recorded event when that is later
   // (a claim it held, an event, or the first job ever queued for it); null when nothing is recorded. One record before
-  // the window settles it, so the cheapest proof comes first: the first claim has its own index, the other two may read
-  // every job of the worker or every event of a type. The type list lets the lifecycle reads use their (type,at) index.
+  // the window settles it, so the cheapest read comes first: the first claim has its own index, the jobs are read by
+  // worker, and lifecycle_events has no index by worker. That last read is one pass over the table; asking by type
+  // through the (type,at) index takes about ten times as long for a worker without events.
   reserveHistoryStart(worker,windowStart) {
-    const edge=iso(windowStart), types=lifecycleTypes.map(()=>'?').join(',');
-    const read=(sql,...values)=>this.db.prepare(sql).get(...values)?.first??null;
-    const claimed=this.claimHistoryTime(worker);
-    if(claimed!==null&&claimed<=edge) return windowStart;
-    const job=read('SELECT min(created_at) first FROM assignments WHERE target_worker=?',worker);
-    if(job!==null&&job<=edge) return windowStart;
-    if(read(`SELECT 1 first FROM lifecycle_events WHERE type IN (${types}) AND at<=? AND worker=? LIMIT 1`,...lifecycleTypes,edge,worker)) return windowStart;
-    const event=read(`SELECT min(at) first FROM lifecycle_events WHERE type IN (${types}) AND at>? AND worker=?`,...lifecycleTypes,edge,worker);
-    const firsts=[claimed,job,event].map(at=>at===null?NaN:Date.parse(at)).filter(Number.isFinite);
+    const read=sql=>this.db.prepare(sql).get(worker)?.first??null, edge=iso(windowStart), firsts=[];
+    for(const first of [()=>this.claimHistoryTime(worker),
+      ()=>read('SELECT min(created_at) first FROM assignments WHERE target_worker=?'),
+      ()=>read('SELECT min(at) first FROM lifecycle_events WHERE worker=?')]) {
+      const at=first();
+      if(at===null) continue;
+      if(at<=edge) return windowStart;
+      if(Number.isFinite(Date.parse(at))) firsts.push(Date.parse(at));
+    }
     return firsts.length?Math.min(...firsts):null;
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.

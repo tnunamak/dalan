@@ -52,21 +52,23 @@ function reads(store,worker) {
   return plans;
 }
 
-test('no read for the first record goes through the whole history',t=>{
-  for(const age of [48,2,null]) {
-    const {store,event}=fixture(t);
-    event('other','working',now-48*HOUR);
-    if(age!==null) event('mine','working',now-age*HOUR);
-    const slow=reads(store,'mine').filter(({plan})=>/\blifecycle_events\b|\b[se]\b/.test(plan)&&!/USING (?:COVERING )?INDEX/.test(plan));
-    assert.deepEqual(slow,[],`first event ${age} hours ago`);
-  }
-});
-
 test('a worker with a claim from before the window needs neither its jobs nor its events for the start',t=>{
   const {store,claim}=fixture(t);
   claim('mine',now-48*HOUR);
-  const firsts=reads(store,'mine').filter(({sql})=>/min\(created_at\)|min\(at\)|SELECT 1 first/.test(sql));
+  const firsts=reads(store,'mine').filter(({sql})=>/min\(created_at\)|min\(at\)/.test(sql));
   assert.deepEqual(firsts,[]);
+});
+
+test('a worker without a claim or job from before the window costs one pass over the events, as before',t=>{
+  const {store,event,claim}=fixture(t);
+  event('other','working',now-48*HOUR);
+  event('events only','working',now-48*HOUR);
+  claim('first day',now-2*HOUR);
+  for(const worker of ['never used','events only','first day']) {
+    const events=reads(store,worker).filter(({sql})=>/first FROM lifecycle_events/.test(sql)).map(({sql})=>sql);
+    assert.deepEqual(events,['SELECT min(at) first FROM lifecycle_events WHERE worker=?'],worker);
+  }
+  assert.equal(figure(store,'never used'),0);
 });
 
 test('the figure is the one of the plain reads, over many mixed histories',t=>{
@@ -74,7 +76,7 @@ test('the figure is the one of the plain reads, over many mixed histories',t=>{
   let seed=306;
   const pick=list=>{seed=(seed*1103515245+12345)%2147483648;return list[Math.floor(seed/65536)%list.length];};
   const ages=[0,MINUTE,30*MINUTE,2*HOUR,23*HOUR,24*HOUR-MINUTE,24*HOUR-1,24*HOUR,24*HOUR+1,25*HOUR,3*24*HOUR,8*24*HOUR];
-  const workers=['a','b','c','d'], seen={none:0,inside:0,full:0};
+  const workers=['a','b','c','d'], everyone=[...workers,'never used'], seen={none:0,inside:0,full:0};
   for(let round=0;round<80;round++) {
     const {store,event,job,claim}=fixture(t);
     for(const worker of workers) for(let i=pick([0,1,1,2,4]);i>0;i--) {
@@ -87,7 +89,7 @@ test('the figure is the one of the plain reads, over many mixed histories',t=>{
         if(kind==='ended claim') event(worker,pick(['completed','abandoned']),Math.min(now,at+pick([MINUTE,HOUR,5*HOUR])),id,`claim-${id}`);
       }
     }
-    for(const worker of workers) {
+    for(const worker of everyone) {
       const start=plainStart(store,worker,now-24*HOUR);
       assert.equal(store.reserveHistoryStart(worker,now-24*HOUR),start,`round ${round}, worker ${worker}: start`);
       assert.equal(figure(store,worker),figure(store,worker,plainStart),`round ${round}, worker ${worker}: minutes`);
