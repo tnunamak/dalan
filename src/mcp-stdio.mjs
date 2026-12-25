@@ -31,7 +31,7 @@ import { dalanCommand, ownCommands } from './connect-cli.mjs';
 import { adviceFor, definiteAcceptanceCheckError, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES, AnswerJournalError, answerContinuingModel } from './answer-journal.mjs';
 import { REQUESTER_CANCEL_REASON_MAX_BYTES, validateRequesterCancelReason } from './protocol-owner-mutations.mjs';
-import { adminRequest } from './admin-http-client.mjs';
+import { adminRequest } from './admin-http-client.mjs'; import { SEND_WAIT_MS, sendAfterClockStop } from './w4-clock.mjs';
 import { REFUSED_BEFORE_WRITE, publicationReasonHelp, shellWord } from './patch-apply.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
@@ -687,7 +687,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
     if (repeated) filled = filled.filter(line => !line.startsWith('request_id:'));
   }
   const send = async assignment => {
-    const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
+    const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment), timeoutMs: 60_000 + SEND_WAIT_MS });
     const value = run.code === null ? undefined : parseJson(run.stdout);
     return { run, value, error: value === undefined ? cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id) : undefined };
   };
@@ -1328,7 +1328,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         // Outside the offer's fingerprint: the thread says where the result is awaited, not what the work is.
         const thread=returnThread({consumer:payload.consumer,delivery,optedOut:rawArgs.return_to==='none'}), wire=()=>({...payload,...(thread?{requester_thread:thread}:{}),...(args.minutes===undefined?{}:{minutes:args.minutes})});
         let reply, instead={};
-        try { reply=await send('/submit',token,'POST',wire()); }
+        try { reply=await sendAfterClockStop(()=>send('/submit',token,'POST',wire())); }
         catch(e) {
           // The same offer sent again: the bridge already holds it, as the patch it became the first time.
           const repeated=sealed!==undefined&&['branch','draft'].includes(a.publication)&&e?.request_certainty==='declined';
@@ -1336,7 +1336,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           instead=patchInstead(a.publication,e);
           payload.assignment=a={...a,publication:'patch_only'};
           pendingOffer.offer_fingerprint=workOfferFingerprint(payload,token);
-          try { reply=await send('/submit',token,'POST',wire()); }
+          try { reply=await sendAfterClockStop(()=>send('/submit',token,'POST',wire())); }
           catch(second) { throw repeated?e:second; }
         }
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id||

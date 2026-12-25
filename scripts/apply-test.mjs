@@ -640,6 +640,19 @@ try {
   r = await run('apply', RID, '--dir', extra); assert.equal(r.code, 1);
   assert.match(r.stderr, /not committed: new\.txt\./); assert.match(r.stderr, /fix: give your own new files another name, .*: new\.txt\n/); assert.doesNotMatch(r.stderr, /stash/);
   assert.equal(fs.readFileSync(path.join(extra, 'new.txt'), 'utf8'), 'mine\n');
+  // Other commits on top of the job's commit, and then another line of history: the printed line applies it in a new folder.
+  const moved = clone('moved'), as = (...args) => { const done = spawnSync('git', ['-C', moved, '-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { encoding: 'utf8' }); assert.equal(done.status, 0, done.stderr); };
+  write(moved, 'a.txt', 'changed\ntwo\n'); as('commit', '-qam', 'later'); reservation = null;
+  r = await run('apply', RID, '--dir', moved); assert.equal(r.code, 1);
+  assert.match(r.stderr, /They are not the files that the job started from\. No file was changed\./);
+  const line = /^dalan: fix: apply it in a new folder, on the commit that the job started from: (git .* && )\S.* apply \S+ --dir (.*)$/m.exec(r.stderr); assert.ok(line, r.stderr);
+  assert.equal(spawnSync('sh', ['-c', `${line[1]}true`]).status, 0);
+  const folder = spawnSync('sh', ['-c', `printf %s ${line[2]}`], { encoding: 'utf8' }).stdout;
+  r = await run('apply', RID, '--dir', folder); assert.equal(r.code, 0, r.stderr); assert.ok(fs.existsSync(path.join(folder, 'new.txt')));
+  assert.equal(fs.readFileSync(path.join(moved, 'a.txt'), 'utf8'), 'changed\ntwo\n');
+  as('checkout', '-q', '--orphan', 'other'); as('commit', '-qm', 'other history'); reservation = null;
+  r = await run('apply', RID, '--dir', moved); assert.equal(r.code, 1);
+  assert.match(r.stderr, /is not an ancestor of HEAD/); assert.match(r.stderr, /fix: apply it in a new folder, .*worktree add --detach /);
   reservation = 'applied';
   // A prior build can match the working tree even though the owner rejected it.
   // Drive the real next-prompt path with persisted session state and a fake bridge.
