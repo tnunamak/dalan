@@ -86,6 +86,7 @@ import {createW2Effects,migrateW2Effects,migrateLegacyT3Readback,legacyT3Readbac
 import {assertSameConsumer,consumerRequiredError,shownDecision,UNNAMED_LEGACY} from './consumer.mjs';
 import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
 import {correctedSql,decisionCounts} from './open-results.mjs';
+import {OWNER_UNSEEN_SLOW_CACHE_KEY,SLOW_KINDS,unseenCounts} from './owner-unseen.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,settleDecidedHeldNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {migrateQuestionParks,registerParkSettlement,openPark,parkFor,PARK_HOLD_REASON,PARKED_SQL,OPEN_PARK_SQL,jobParkedRefusal,runFencedRefusal,parkedHolderRefusal,answerNotConsumedRefusal,parkQuestionInTransaction,answerParkedInTransaction,consumeParkedInTransaction,assertParkedAnswerReady,parkedAnswerForClaim,endParkedJobInTransaction,retireParksInTransaction} from './w2-question-park.mjs';
@@ -394,6 +395,26 @@ export function countReserveIdleMinutes(start,now,capacity,claimIntervals,waitIn
 }
 export const QUEUE_WINDOW=Object.freeze({minSamples:5,factor:3,minMs:15*60000,maxMs:12*HOUR});
 const queueKindSql=canonicalKindSql("COALESCE(a.task_kind,json_extract(a.payload,'$.task_kind'),CASE WHEN a.review=1 THEN 'review' ELSE json_extract(a.payload,'$.execution_scope') END,'unknown')");
+// What the history thread (src/history-thread.mjs) reads: the counts of /status over every finished job, under the name each
+// has in cachedStatusRead.
+export const HISTORY_READS=Object.freeze({
+  use_states:(db,at)=>useStateCounts(db,at),
+  unconsumed_results:(db,at)=>unreadStatus(db,at),
+  result_decisions:(db,at,{staleDays})=>decisionCounts(db,staleDays,at),
+  [OWNER_UNSEEN_SLOW_CACHE_KEY]:(db,at)=>unseenCounts(db,at,SLOW_KINDS),
+  // The figures of one forecast. Their methods need the database and the time, nothing else of a Store.
+  forecast:(db,at,{worker,kind})=>{
+    const view=Object.assign(Object.create(Store.prototype),{db,nowMs:()=>at});
+    return Object.fromEntries(Object.entries(FORECAST_READS).map(([name,method])=>[name,view[method](worker,kind)]));
+  },
+});
+const STATUS_HISTORY_READS=Object.keys(HISTORY_READS).filter(name=>name!=='forecast');
+// Forecast figure -> the method that reads it. admissionTimes leaves the leases of running jobs to the Store itself.
+const FORECAST_READS=Object.freeze({trackRecord:'trackRecord',admissionEvidence:'admissionTimes',queueWaitEvidence:'queueWaitEvidence'});
+// In a busy week the figures of a forecast are kept: made again after one minute, and never used when older than two.
+const FORECAST_FRESH_MS=60000, FORECAST_KEPT_MS=120000;
+// With fewer results than this a read of the history costs a few milliseconds, and the Store makes it itself.
+const LONG_HISTORY=500;
 export const breakNoticeText=ids=>`the worker is on a usage break; do this yourself with a cheap model if it is urgent, or leave it queued (requests: ${ids.slice(0,20).join(', ')}${ids.length>20?` and ${ids.length-20} more`:''})`;
 // When a queued row most recently entered the queue: its latest lifecycle 'queued' event, or created_at if retention removed it.
 // The table alias is a parameter so the fair-requeue sort (below) reads the same stamp; `entries` narrows which queued events count.
@@ -802,6 +823,8 @@ export class Store {
     this.capacity=options.capacity??6;
     // Status-only counts over every finished job: computed at most once per window, on this Store's clock (see cachedStatusRead).
     this.statusCacheMs=options.statusCacheMs??60000; this.statusReads=new Map(); this.elapsedMs=options.elapsedMs??(()=>performance.now());
+    this.forecastReads=new Map();
+    this.historyThread=null; // the server sets it (src/history-thread.mjs); without it the Store makes every count itself
     this.onRepeatedExpiry=null;
     this.callsInFlight=new Map();
     this.reserveIdleMinutesCache=new Map();
@@ -2263,7 +2286,10 @@ export class Store {
   // Only an explicit work_started event from a live attempt proves a start. Coordination
   // notes and claim activity alone do not. The journal survives reclaim.
   // Order by journal ID within timestamp ties so a late event cannot reopen a closed attempt.
-  admissionEvidence(worker,kind,days=7) {
+  admissionEvidence(worker,kind,days=7) { return this.judgeAdmissionTimes(this.admissionTimes(worker,kind,days)); }
+  // The part that reads the history. `running` holds the leases of jobs that are taken and did not start: judging a lease needs a
+  // whole Store, so judgeAdmissionTimes does that.
+  admissionTimes(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
     const since=iso(this.nowMs()-days*86400000);
     const rows=this.db.prepare(`WITH selected AS MATERIALIZED (
@@ -2295,7 +2321,7 @@ export class Store {
           ) started
       FROM selected a JOIN lifecycle l ON l.request_id=a.request_id
       LEFT JOIN claims c ON c.request_id=a.request_id`).all({since,worker,kind});
-    const claimed=[], started=[], censored={expired_unclaimed:0,cancelled_unclaimed:0,claimed_not_started:0,finished_unobserved_start:0};
+    const claimed=[], started=[], running=[], censored={expired_unclaimed:0,cancelled_unclaimed:0,claimed_not_started:0,finished_unobserved_start:0};
     for (const row of rows) {
       if (!row.claimed) {
         if (row.status==='cancelled') {
@@ -2310,19 +2336,27 @@ export class Store {
       const startMs=Date.parse(row.started)-created;
       if (Number.isFinite(startMs) && startMs>=claimMs) started.push(startMs);
       else if (row.status==='finished') censored.finished_unobserved_start++;
-      else if (row.status==='cancelled' || (row.has_claim && this.leaseExpired(row))) censored.claimed_not_started++;
+      else if (row.status==='cancelled') censored.claimed_not_started++;
+      else if (row.has_claim) running.push(row);
     }
+    return {worker,kind,window_days:days,claimed,started,censored,running};
+  }
+  judgeAdmissionTimes({worker,kind,window_days,claimed,started,censored,running}) {
+    censored.claimed_not_started+=running.filter(row=>this.leaseExpired(row)).length;
     const summary=times=>{
       const n=times.length, insufficient_history=n<QUEUE_WINDOW.minSamples;
       if (insufficient_history) return {n,p50_ms:null,p90_ms:null,insufficient_history};
       times.sort((a,b)=>a-b);
       return {n,p50_ms:times[Math.ceil(n*0.5)-1],p90_ms:times[Math.ceil(n*0.9)-1],insufficient_history};
     };
-    return {worker,kind,window_days:days,min_samples:QUEUE_WINDOW.minSamples,claimed:summary(claimed),started:summary(started),censored};
+    return {worker,kind,window_days,min_samples:QUEUE_WINDOW.minSamples,claimed:summary(claimed),started:summary(started),censored};
+  }
+  queuedForecastSubject(requestId) {
+    return this.db.prepare(`SELECT a.target_worker,a.priority,${queueKindSql} AS kind
+      FROM assignments a WHERE a.request_id=? AND a.status='queued'`).get(requestId);
   }
   admissionForQueuedRequest(requestId) {
-    const row=this.db.prepare(`SELECT a.target_worker,a.priority,${queueKindSql} AS kind
-      FROM assignments a WHERE a.request_id=? AND a.status='queued'`).get(requestId);
+    const row=this.queuedForecastSubject(requestId);
     if(!row) return null;
     const admission=this.admissionAnswer(row.target_worker,row.kind,row.priority,{excludeIds:[requestId]});
     const reservation=this.admissionReservation(row.target_worker);
@@ -2377,10 +2411,10 @@ export class Store {
     const worker_state=this.paused()?'paused':workerBreak?'break':
       this.activeSubscriptions().some(sub=>sub.worker===worker)?'live':
       this.signalPollSubject?.(worker)?'signal_poll':'no_live_subscription';
-    const track_record=this.trackRecord(worker,kind);
+    const track_record=this.forecastFigure('trackRecord',worker,kind);
     // A forecast is always advisory. Only an owned, current reservation can upgrade it.
     return {start:'queued',ahead:{count,oldest_age_ms:oldest===null?null:Math.max(0,now-Date.parse(oldest))},
-      latency:this.admissionEvidence(worker,kind),track_record,claim_to_report:track_record.claim_to_report,session_length:track_record.session_length,worker_state,...(worker_state==='break'?this.breakForecast(workerBreak.id,now):{}),at};
+      latency:this.forecastFigure('admissionEvidence',worker,kind),track_record,claim_to_report:track_record.claim_to_report,session_length:track_record.session_length,worker_state,...(worker_state==='break'?this.breakForecast(workerBreak.id,now):{}),at};
   }
   admissionSubscriptionReady(sub) {
     return this.subscriptionActive(sub)&&sub.auth_failures<3&&!sub.rotation_blocked;
@@ -2622,9 +2656,9 @@ export class Store {
     }
     return {n:rows.length,window_days:days,count,outcomes,passing,evidence,unclassified_worker_runs};
   }
-  queueWaitsMs(worker,kind,days=7) { return this.queueWaitEvidence(worker,kind,days).waits_ms; }
-  defaultValidUntil(worker,kind,days=7) {
-    const evidence=this.queueWaitEvidence(worker,kind,days), waits=evidence.waits_ms;
+  queueWaitsMs(worker,kind) { return this.forecastFigure('queueWaitEvidence',worker,kind).waits_ms; }
+  defaultValidUntil(worker,kind) {
+    const evidence=this.forecastFigure('queueWaitEvidence',worker,kind), days=evidence.window_days, waits=evidence.waits_ms;
     if(waits.length<QUEUE_WINDOW.minSamples) return {valid_until:null,source:'insufficient_history',p90_ms:null,samples:waits.length,
       expired_lower_bounds:evidence.expired_lower_bounds,window_days:days,factor:QUEUE_WINDOW.factor,floor_ms:QUEUE_WINDOW.minMs,cap_ms:QUEUE_WINDOW.maxMs,
       min_samples:QUEUE_WINDOW.minSamples,worker,kind};
@@ -10148,19 +10182,70 @@ export class Store {
   }
   // Every client polls /status, and the owner-facing counts over all finished jobs (use states, unreceipted results) cost about a
   // second per read on a large home. They never feed a grant or a claim, so status computes each at most once per statusCacheMs
-  // (this Store's clock) and says when: computed_at. A clock that steps back reads afresh. Nothing else is answered while a
-  // count runs, so an expensive one is kept longer, in proportion: 500 times what it took, at most 15 minutes. A count of
-  // 1.2 s over 49,000 finished jobs then stops the service every 10 minutes and not every minute; up to 120 ms nothing changes.
+  // (this Store's clock) and says when: computed_at. A clock that steps back reads afresh. An expensive count is kept longer, in
+  // proportion: 500 times what it took, at most 15 minutes. A count of 1.2 s over 49,000 finished jobs then runs every 10
+  // minutes and not every minute; up to 120 ms nothing changes. On a server refreshStatusReads makes the slow ones first, on
+  // another thread, so that nothing waits for a count here.
   // `history:false` is for counts that a person acts on: they are never kept longer than the window.
   cachedStatusRead(key,compute,{history=true}={}) {
+    const kept=this.keptStatusRead(key);
+    if(kept) return kept;
+    const at=this.nowMs(),started=this.elapsedMs(),value=compute(at);
+    return this.keepStatusRead(key,{at,value,cost:this.elapsedMs()-started},history);
+  }
+  keptStatusRead(key) {
     const at=this.nowMs(),kept=this.statusReads.get(key);
-    if(kept&&at>=kept.at&&at-kept.at<kept.keepMs) return kept;
-    const started=this.elapsedMs(),value=compute(at),cost=this.elapsedMs()-started;
+    return kept&&at>=kept.at&&at-kept.at<kept.keepMs?kept:null;
+  }
+  keepStatusRead(key,{at,value,cost},history=true) {
     const keepMs=this.statusCacheMs>0?Math.max(this.statusCacheMs,history?Math.min(cost*500,15*60000):0):0;
     const read={at,keepMs,value,computed_at:new Date(at).toISOString()};
     this.statusReads.set(key,read);
     return read;
   }
+  // Call before status(): the counts that ran out are made on the history thread, and only this caller waits. A count that could
+  // not be made there is made by cachedStatusRead.
+  async refreshStatusReads() {
+    if(!this.historyThread||!(this.statusCacheMs>0)||!this.hasLongHistory()) return;
+    await Promise.all(STATUS_HISTORY_READS.filter(key=>!this.keptStatusRead(key)).map(key=>
+      this.historyThread.read(key,this.nowMs(),key==='result_decisions'?{staleDays:this.decisionStaleDays}:{})
+        .then(read=>this.keepStatusRead(key,read),()=>{})));
+  }
+  // The same for a forecast of each worker that a send may ask about. `workers` is a function: a quiet week needs no list.
+  async refreshForecasts(workers,kind) {
+    if(!this.historyThread||!this.busyWeek()) return;
+    kind=canonicalKindLabel(kind);
+    await Promise.all(workers().filter(worker=>!this.keptForecast('trackRecord',worker,kind,FORECAST_FRESH_MS)).map(worker=>
+      this.historyThread.read('forecast',this.nowMs(),{worker,kind}).then(({at,value})=>{
+        for(const name of Object.keys(FORECAST_READS))
+          this.keepForecast(name,worker,kind,at,name==='admissionEvidence'?this.judgeAdmissionTimes(value[name]):value[name]);
+      },()=>{})));
+  }
+  async refreshQueuedForecast(requestId) {
+    const row=this.queuedForecastSubject(requestId);
+    if(row) await this.refreshForecasts(()=>[row.target_worker],row.kind);
+  }
+  keptForecast(name,worker,kind,maxAgeMs) {
+    const now=this.nowMs(),kept=this.forecastReads.get(JSON.stringify([name,worker,kind]));
+    return kept&&now>=kept.at&&now-kept.at<=maxAgeMs?kept:null;
+  }
+  keepForecast(name,worker,kind,at,value) {
+    // A sender names the kind, so old entries must go.
+    for(const [key,kept] of this.forecastReads) if(at-kept.at>FORECAST_KEPT_MS) this.forecastReads.delete(key);
+    this.forecastReads.set(JSON.stringify([name,worker,kind]),{at,value});
+  }
+  // One figure of a forecast. In a week with few results it is read afresh each time, so it always counts the job that just ended.
+  forecastFigure(name,worker,kind) {
+    kind=canonicalKindLabel(kind);
+    if(!this.busyWeek()) return this[name](worker,kind);
+    const kept=this.keptForecast(name,worker,kind,FORECAST_KEPT_MS);
+    if(kept) return structuredClone(kept.value);
+    const at=this.nowMs(),value=this[name](worker,kind);
+    this.keepForecast(name,worker,kind,at,value);
+    return structuredClone(value);
+  }
+  busyWeek() { return !!this.db.prepare('SELECT 1 FROM reports WHERE created_at>=? LIMIT 1 OFFSET ?').get(iso(this.nowMs()-7*24*HOUR),LONG_HISTORY); }
+  hasLongHistory() { return this.db.prepare('SELECT max(rowid) n FROM reports').get().n>LONG_HISTORY; }
   consumptionFor(id) { return consumptionOf(this.db,id); }
   receiveInTransaction(id,readers,path) {
     if(!readers?.length||this.verificationSettling(id)) return null;

@@ -151,6 +151,7 @@ import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResourc
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { retainLifecycle, controlScopeText, withCheckBusy, withCheckOutcome } from './lifecycle.mjs';
 import { createMetricsThread } from './metrics-thread.mjs';
+import { createHistoryThread } from './history-thread.mjs';
 import { hasLocalAttachment } from './local-attachment-result.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
 import { runCapFields } from './worker-claim-projection.mjs';
@@ -419,6 +420,7 @@ const recoveryPoint=createRecoveryPointGate(recoveryPointHome,{
 const metricsThread=createMetricsThread({file:bridgeDb,clock:{
   offsetMs:store.nowMs()-Number(process.hrtime.bigint())/1e6,bootId:store.leaseBootId,
 }});
+store.historyThread=createHistoryThread({file:bridgeDb,log:entry=>log(entry)});
 const workerIdle=batchClaimProfile?createWorkerIdleReporter(store):null;
 const workerIdleSourceKey=workerIdle?randomBytes(32):null;
 // An offline worker allow can precede the database. Reconcile named profiles at startup;
@@ -3552,6 +3554,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       log({kind:'admin_call',route:url.pathname,method:req.method});
       res.setHeader('Cache-Control','no-store');
+      await store.refreshStatusReads();
       const capturedAt=Date.now(), alert=ownerNotices.status();
       let workersSeen=null;
       try {
@@ -3895,6 +3898,9 @@ const adminServer=http.createServer(async(req,res)=>{
         const why=[...refusals].map(([w,m])=>`${w}: ${m}`).join('; ');
         throw new Error(`no worker is allowed for this job${why?` (${why})`:''}; allow one with dalan worker allow NAME OWNER/REPO, or name a worker with --worker NAME`);
       };
+      // A choice among workers compares their forecasts; the history behind them is read first, without holding up anybody.
+      if(!retry&&(unnamed||routed&&autoAllowed)) await store.refreshForecasts(()=>preferredWorkers(store,
+        unnamed?choosableWorkers(workers,payload.execution_scope):autoCandidates(),{consumer:consumer??null,scope:payload.execution_scope}).filter(name=>candidate(name)),kind);
       const target=unnamed
         ? (retry?storedTarget:pickWorker())
         : continuingSelection&&!legacyContinuing
@@ -3988,6 +3994,9 @@ const adminServer=http.createServer(async(req,res)=>{
       validateSubmitWaiting(body,{exactReplay:commandKey!==null&&exactRetry?.duplicate===true});
       const assignedWorker=storedTarget??target??'dot';
       const assertWorkerAdapter=()=>admitWorkerAdapter(assignedWorker,jobExecution,requiredCapabilities);
+      // Before the checks of the job, which use the queue waits, and again after them: they can take longer than a figure is kept.
+      const refreshForecast=()=>store.refreshForecasts(()=>[assignedWorker],meta.task_kind??(body.review===true?'review':payload.execution_scope??'unknown'));
+      await refreshForecast();
       let order=null;
       const preparedCheckDefinitions=new Map();
       if(isNew) {
@@ -4031,6 +4040,7 @@ const adminServer=http.createServer(async(req,res)=>{
         payload=order.payload;
       }
       const {environmentId,generation}=(dryRun&&order&&order.verdict!=='admissible')?{}:await destination.validate(delivery);
+      await refreshForecast();
       // An awaited repository/destination lookup may outlive a host policy edit.
       assertRepoAllowed(storedTarget??target??'dot',existingRequest?.assignment??payload,scopeApproval);
       // Who the requester allowance applies to (v3 W6.2): a continuing offer for a text job from a caller without the owner key.
@@ -4305,6 +4315,8 @@ const adminServer=http.createServer(async(req,res)=>{
         if(!saved?.fingerprint) return json(res,409,{code:'work_offer_unverified',error:'The bridge cannot verify this offer.'});
         if(saved.fingerprint!==offerFingerprint) return json(res,409,{code:'work_offer_conflict',error:'A different job holds this ID.'});
       }
+      const askedAdmission=req.method==='GET'&&url.searchParams.get('admission')==='1';
+      if(askedAdmission) await store.refreshQueuedForecast(requestId);
       const row=store.get(requestId);
       const checking=pendingRequesterGet(store,row,{operatorPeek,owner:req.headers['x-owner-capability'],offerFingerprint});
       if(checking) return json(res,200,{...checking,...verificationFields(requestId)});
@@ -4346,7 +4358,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(inputBinding) got.input_binding=inputBinding;
       const manifests=store.scopedInputManifests(requestId);
       if(manifests.length) got.scoped_input_manifests=manifests;
-      if(req.method==='GET'&&url.searchParams.get('admission')==='1'&&got.status==='queued') {
+      if(askedAdmission&&got.status==='queued') {
         const snapshot=store.admissionForQueuedRequest(requestId);
         if(snapshot) got.admission={...snapshot,w5:readW5Admission(store.db,requestId)};
       }
@@ -4526,7 +4538,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...store.statusUnreadStatus(),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...store.statusUnreadStatus(),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
