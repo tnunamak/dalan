@@ -82,7 +82,7 @@ const plainPlaceholder = value => typeof value === 'string' && !value.includes('
   (consumerPlaceholder(value) || /^(?:(?:the|my|this|current|own)[ _-]+)+(?:agent[ _-]+)?(?:session|thread|agent|caller)(?:[ _-]?id)?$/i.test(value.trim()));
 export const invalidConsumerError = () => Object.assign(
   new Error(`${INVALID_CONSUMER}: that consumer is a placeholder or is not a valid name, and no agent session was detected to use instead`),
-  { code: INVALID_CONSUMER, fix: ['omit consumer to use the current agent session, or pass a real id: session:claude:<session id>, session:codex:<thread id>, t3:<thread id>, steward, owner-digest or subagent:<handle>'] });
+  { code: INVALID_CONSUMER, fix: ['omit consumer to use the current agent session, or pass a real one: t3:THREAD_ID, subagent:HANDLE, steward or owner-digest; an agent session is written as three words joined by colons: session, then claude or codex, then its ID'] });
 /** The consumer an MCP or CLI caller's explicit choice stands for: undefined when none was given, the explicit name when real,
  *  the detected session when the choice is a placeholder or names another session of the same kind, else a typed refusal. */
 // otherSession: false keeps an explicit session name that differs from this process's own. Recovery uses it: the reader
@@ -122,7 +122,7 @@ export function assertSameConsumer(admitted, sent) {
 // `legacyOpen` says the running release is before the cutover.
 export function admissionConsumer(sent, version, legacyOpen = false) {
   if (sent !== undefined && sent !== null) {
-    if (!isConsumerName(sent)) throw Object.assign(new Error(`invalid consumer ${JSON.stringify(String(sent).slice(0, 80))}; expected session:claude:ID, session:codex:ID, subagent:HANDLE, t3:THREAD, steward or owner-digest`), { code: 'invalid_consumer' });
+    if (!isConsumerName(sent)) throw Object.assign(new Error(`invalid consumer ${JSON.stringify(String(sent).slice(0, 80))}; expected t3:THREAD_ID, subagent:HANDLE, steward or owner-digest; an agent session is written as three words joined by colons: session, then claude or codex, then its ID`), { code: 'invalid_consumer' });
     // M-147: a well-formed placeholder (session:claude:current, t3:<thread>) names nobody. The bridge cannot stand in a session for it, so it refuses.
     if (consumerPlaceholder(sent)) throw Object.assign(new Error(`${INVALID_CONSUMER}: consumer ${JSON.stringify(String(sent).slice(0, 80))} is a placeholder, not a real name; nothing was admitted`), { code: INVALID_CONSUMER, fix: invalidConsumerError().fix });
     return sent;

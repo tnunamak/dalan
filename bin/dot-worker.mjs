@@ -613,7 +613,7 @@ let readerThread=null;
 function explicitConsumer() {
   const value=option('--consumer');
   if(value===null) return null;
-  if(!isConsumerName(value)||value===UNNAMED_LEGACY) throw Object.assign(new Error(`invalid --consumer ${JSON.stringify(String(value).slice(0,80))}`),{fix:['use owner-digest, steward, t3:THREAD_ID, session:claude:ID or session:codex:ID']});
+  if(!isConsumerName(value)||value===UNNAMED_LEGACY) throw Object.assign(new Error(`invalid --consumer ${JSON.stringify(String(value).slice(0,80))}`),{fix:['use owner-digest, steward, t3:THREAD_ID or subagent:HANDLE; an agent session is written as three words joined by colons: session, then claude or codex, then its ID']});
   return value;
 }
 const consumerNames=()=>consumerCandidates({explicit:explicitConsumer(),thread:readerThread});

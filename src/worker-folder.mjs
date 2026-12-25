@@ -467,7 +467,7 @@ export function folderKeeper({ mine, env, report, confinedly = async () => { thr
     // Dalan up to 0.9.127 did not write down the start, and without it no change can be seen.
     if (!before.start) { report(`${before.folder} stays, because Dalan cannot tell whether you changed something in it. Delete the folder if you do not need it.`); return; }
     const left = await inspect(before, before.have);
-    if (left.kept.length) report(`The work is kept in ${before.folder}\n       ${left.unread ? 'The folder stays because of' : 'Not sent:'} ${some(left)}`);
+    if (left.kept.length) report(`The work is kept in ${before.folder}\n       ${left.unread ? 'The folder stays because of' : 'Not sent:'} ${some(left)}${left.unread ? '\n       Delete the folder if you do not need it.' : ''}`);
     else remove(before.folder);
   };
   // The answer is what was found in a folder that stays; nothing when nobody looked.
