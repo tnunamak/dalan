@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
 import { lifecycleMetrics } from '../src/lifecycle.mjs';
+import { ensureRecentOwnerInboxIndexes } from '../src/w2-owner-inbox.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { statusEvidence, EVIDENCE_LOOKBACK } from '../src/status-evidence.mjs';
 
@@ -43,6 +44,7 @@ try {
   pass('read indexes exist, are created idempotently, and leave the schema version alone');
 
   const s = open('plans');
+  ensureRecentOwnerInboxIndexes(s.db); // the server builds these at its start, before it answers anything
   for (const id of ['a', 'b', 'c']) s.submit(payload(id), { mode: 'none' }, null, 'owner');
   const claim = s.claim('a', 'dot', 'subject', 6);
   s.db.prepare('INSERT INTO progress(request_id,note,created_at) VALUES(?,?,?)').run('a', 'note', s.stamp());
@@ -63,6 +65,14 @@ try {
   const windowed = x => /^SELECT [^;]* FROM \w+ ORDER BY (?:id|rowid) DESC LIMIT \?$/.test(x.sql.trim());
   const statusScans = fullScans(status.filter(x => !windowed(x)).flatMap(x => x.plan));
   assert.deepEqual(statusScans, [], `status() scans no whole table: ${JSON.stringify(statusScans)}`);
+  // Whether a worker can run commands: both reads touch the reports of the last hour only, in their order, without a sort.
+  s.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,worker) VALUES('b','c1','blocked','reason: other, No space left on device','','r1',?,'dot')").run(s.stamp());
+  const commands = plansOf(s, () => assert(s.cannotRunCommands('dot')));
+  assert.equal(commands.length, 2);
+  for (const q of commands) {
+    assert(q.plan.some(p => /^SEARCH (reports|r) USING INDEX recent_owner_reports \(created_at>\?\)$/.test(p)), `reads the last hour by index: ${q.plan}`);
+    assert(!q.plan.some(p => /^SCAN|TEMP B-TREE/.test(p)), `no scan and no sort: ${q.plan}`);
+  }
   assert(find(status, 'FROM status_assignment_counts WHERE worker=?').plan.some(p => /^SEARCH status_assignment_counts USING/.test(p)), 'status() reads one worker\u2019s counters by key');
   const indexedWorkerSearch = plan => plan.some(p => /SEARCH claims USING (?:COVERING )?INDEX claims_worker_time \(<expr>[=>]/.test(p));
   assert(indexedWorkerSearch(find(status, 'ORDER BY claimed_at DESC LIMIT 1').plan), 'status() seeks to the worker before looking for the last claim');
