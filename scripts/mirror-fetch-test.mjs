@@ -327,7 +327,8 @@ const timer=setInterval(()=>{
   guardianCrash.stderr.on('data', data => { guardianSaid += data; });
   const guardianExit = new Promise(resolve => guardianCrash.once('close', resolve));
   const priorCount = fs.readFileSync(path.join(home, 'causal.jsonl'), 'utf8').trim().split('\n').length;
-  guardianCrash.stdin.end(JSON.stringify({ mirror, url: 'file://' + src, timeoutMs: 1500 }));
+  // Longer than this test waits for the first write: on a slow machine the fetch gave up before it had started.
+  guardianCrash.stdin.end(JSON.stringify({ mirror, url: 'file://' + src, timeoutMs: 6000 }));
   const guardianDeadline = performance.now() + 5000;
   while (fs.readFileSync(path.join(home, 'causal.jsonl'), 'utf8').trim().split('\n').length === priorCount) {
     assert(performance.now() < guardianDeadline, `the fetch never started writing (exit ${guardianCrash.exitCode}): ${guardianSaid.slice(-2000)}`); await delay(10);
