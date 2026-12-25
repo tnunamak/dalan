@@ -281,5 +281,5 @@ test('only the normalized read-only metrics route is outside admin restart accou
   const track = admin.indexOf('if(!metricsRead){tracked=true;admittedInFlight++;}');
   const run = admin.indexOf('if(metricsRead) {');
   assert.ok(normalize >= 0 && normalize < classify && classify < fence && fence < track && track < run);
-  assert.ok(admin.includes('finally { if(tracked)admittedInFlight--; }'));
+  assert.match(admin, /finally \{ [^}\n]*if\(tracked\)admittedInFlight--; \}/);
 });

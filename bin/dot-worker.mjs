@@ -1471,7 +1471,8 @@ async function main() {
           !error.requester_advice?.some(item=>item.code==='owner_access_unavailable')&&
           (error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
         // No answer came back, so the job may be there, and with it what was to be said about your files.
-        if(error.request_certainty==='unconfirmed') for(const line of shared) process.stderr.write(line.replace('carries your changes','MAY carry your changes'));
+        if(error.arrived===true) for(const line of shared) process.stderr.write(line);
+        else if(error.request_certainty==='unconfirmed') for(const line of shared) process.stderr.write(line.replace('carries your changes','MAY carry your changes'));
         throw error;
       }
       for(const line of shared) process.stderr.write(line);
@@ -2528,6 +2529,6 @@ function humanError(e) {
     const action=e.action&&e.request_id?` (${e.action}, request ${e.request_id})`:'';
     if(e.kind==='transport')return `dalan: ${message} [${e.local_code}, ${e.request_certainty}]${action}${(fix??[]).map(line=>'\ndalan: fix: '+line).join('')}`;
   }
-  return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}\ndalan: nothing was queued or changed`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
+  return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}${e.arrived===true||e.request_certainty==='unconfirmed'?'':'\ndalan: nothing was queued or changed'}`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
 }
 main().catch(e => { if(isDiskFull(e?.message)) e.message=plainDiskFull(e.message); console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.held?{held:e.held}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : ownCommands(humanError(e))); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });

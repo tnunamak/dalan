@@ -254,10 +254,12 @@ test('the working tree is said to be carried only by a job that was taken', asyn
     const declined = await send('decline me');
     assert.equal(declined.ok, false);
     assert.doesNotMatch(declined.text, /carries your changes/);
-    // With no answer the job may be there, so the files are named as possibly sent.
+    // The reply is lost, but the bridge says that it has the job: the files went with it, and nothing says the opposite.
     const lost = await send('lose the reply');
     assert.equal(lost.ok, false);
-    assert.match(lost.text, /the job MAY carry your changes to a\.js/);
+    assert.match(lost.text, /the job carries your changes to a\.js/);
+    assert.match(lost.text, /Dalan has it/);
+    assert.doesNotMatch(lost.text, /nothing was queued/);
   } finally { await b.close(); }
 });
 
