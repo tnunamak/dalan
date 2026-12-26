@@ -120,9 +120,9 @@ export function freezePublication(assignment,{baseAdvance,ownerPrBase}={}) {
 // the worker. For any other worker it stays an ordinary requested draft, with all that such a draft needs.
 // `setting` is the owner's key for this repository and job, `bar` the rule every publication must pass.
 export const OWNER_SETTING='owner_setting';
-// Does this effect act on the owner's setting? The steward always does. For a person, a draft that the requester also asked for is an
-// ordinary requested draft.
-export const actsOnOwnerSetting=(requirements,automatic)=>requirements?.publication_by!==undefined&&(automatic||requirements.publication_asked!==true);
+// Does this effect act on the owner's setting? A draft that the requester also asked for does so only when the steward opens it and the
+// setting still names its branch (`named`). Otherwise it is an ordinary requested draft, with all that such a draft needs.
+export const actsOnOwnerSetting=(requirements,automatic,named=true)=>requirements?.publication_by!==undefined&&(requirements.publication_asked!==true||automatic&&named);
 export const trustsWorker=(setting,worker)=>typeof worker==='string'&&setting?.trusted_workers?.includes(worker)===true;
 export function ownerSettingDraftTarget(assignment,{setting,bar,worker,execution,requirements,continues=false,target:asked}={}) {
   // Without a trusted worker only the owner's check can let the result through, so a job that gets no check is not marked.

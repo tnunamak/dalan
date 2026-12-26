@@ -1,5 +1,6 @@
 // Apply a worker build patch to a checkout, or observe a matching tree. Used by `dalan apply` and by the ACP
 // adapter's read-only check. Nothing here talks to the bridge.
+import { openedByWorker, workerPullRequest } from './worker-self-push.mjs';
 import { OWNER_SETTING, actsOnOwnerSetting, publicationScopeDigest } from './delegated-frozen-requirements.mjs';
 import { spawnSync } from 'node:child_process';
 import { publisherAttestationProblem, publisherGhEnv, publisherCommitIdentity, publisherGitEnv, publisherRemote, publisherExecutable, publisherProcessEnv, readPublisherCredential } from './publisher-credential.mjs';
@@ -18,7 +19,7 @@ import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { hasDraftDispatchEvidence, hasLegacyTerminalDraftHistory, publicationOperationId } from './publication-operations.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteReceipt } from '../qualification/publication-routes.mjs';
-import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, bindingMismatch, buildPublicationBinding, publicationBase, publicationEffectChange, publicationEffectRefusals, sameRevision, plainBranchName as validPrBase } from './publication-binding.mjs';
+import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, bindingMismatch, buildPublicationBinding, changesGithubFiles, publicationBase, publicationEffectChange, publicationEffectRefusals, sameRevision, plainBranchName as validPrBase } from './publication-binding.mjs';
 import { checkReceiptProblem, untestedResultProblem } from './owner-check-receipt.mjs';
 import { addsLocalIdentity, changedFilesTitle, publicTitle, workerRunLines } from './public-text.mjs';
 import { DRAFT_ROUTE, REFUSED_BEFORE_WRITE, draftRouteQualified, grantCovers, grantError, materializeRepo, publicationBar, readMaterializeGrant, refusedBeforeWrite } from './publication-permission.mjs';
@@ -100,7 +101,8 @@ const reasonHelp = {
   result_already_decided: ['the result was already applied, declined or filed as stale, so Dalan does not publish it on its own', id => 'if you still want it, publish it by hand with dalan materialize ' + id + ' --dir DIR, or apply it with dalan apply ' + id + ' --dir DIR'],
   already_on_target: ['the target branch already holds this change, so no draft was opened', id => 'nothing is left to do; record what became of the result with dalan decide ' + id + ' applied'],
   already_in_pull_request: ['an open pull request already holds this change, so no second one was opened', id => 'review that pull request; or apply this patch yourself with dalan apply ' + id + ' --dir DIR'],
-  open_pulls_unread: ['the open pull requests of the repository could not be read, so Dalan does not know whether one already holds this change', () => 'nothing: the steward tries again within an hour'],
+  worker_opened_pull_request: ['the worker already opened a pull request for this change, so no second one was opened', id => 'review the pull request of the worker; dalan get ' + id + ' names it'],
+  open_pulls_unread: ['the open pull requests of the repository could not be read, so Dalan does not know whether one already holds this change', () => 'run the command again in a few minutes; the steward tries again by itself within an hour'],
   github_files_changed: ['its patch changes files under .github or an action.yml, which decide what runs on GitHub, so Dalan never publishes it on its own', id => 'review it; then publish it by hand with dalan materialize ' + id + ' --dir DIR if the job asked for that, or apply it with dalan apply ' + id + ' --dir DIR'],
   draft_not_requested: ['the requester asked for a branch only, not a draft pull request', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
   publisher_credential_missing: ['the owner has no dedicated publisher login installed in single custody, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner installs the publisher login in the publisher-gh folder beside materialize.json with GH_CONFIG_DIR=<that folder> gh auth login --insecure-storage --with-token < TOKEN_FILE (folder 0700, hosts.yml 0600 holding the token) and records it in publisher.json'],
@@ -244,7 +246,7 @@ export function w4DisclosureGate(got,{inputRepo,destinations,verify=null}={}) {
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export const OWNER_BRANCH_ONLY_NOTE='owner chose branch-only; the requester asked for a draft';
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, automatic=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), routeQualified=undefined, routeRecordFile=undefined, ledger=null, recordPrepared=null, fetchBase=undefined, quietFetch=undefined}, {verifyW4=null}={}) {
+  dryRun=false, approve=false, standingOnly=false, automatic=false, byName=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), routeQualified=undefined, routeRecordFile=undefined, ledger=null, recordPrepared=null, fetchBase=undefined, quietFetch=undefined}, {verifyW4=null}={}) {
   // R-006: these two options were removed when the base fetch moved into Dalan's private repository (it always fetches there and never writes the
   // checkout's FETCH_HEAD). A caller that still passes one must hear that it does nothing, not have it silently ignored.
   if(fetchBase!==undefined||quietFetch!==undefined) throw new TypeError('materialize: fetchBase and quietFetch are no longer options; the base is always fetched into the private repository and the checkout is left alone');
@@ -326,7 +328,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   // The one exception is a draft of the owner's auto_draft setting from a worker that this setting trusts. Only the Store says so, in its
   // proof (untested), and it is asked again before each write. A check that failed still stops it.
   const frozen=got.report?.delegated_result?.requirements;
-  const byOwnerSetting=frozen?.publication_by===OWNER_SETTING&&actsOnOwnerSetting(frozen,automatic);
+  // `byName`: the steward found that the setting no longer names the branch of a draft that the requester asked for too.
+  const byOwnerSetting=frozen?.publication_by===OWNER_SETTING&&actsOnOwnerSetting(frozen,automatic,!byName);
+  // The worker's own pull request is this draft already, whoever asks. The refusal carries its link.
+  if(couldWrite && frozen?.publication_by===OWNER_SETTING && openedByWorker(got))
+    return {...refused(result,decision,'worker_opened_pull_request'),worker_pull_request:workerPullRequest(got)};
   const checkState=got.report?.delegated_result?.verification?.state;
   const proved=couldWrite&&automatic&&byOwnerSetting&&checkState==='not_run'?w4DisclosureGate(got,{inputRepo:repo,destinations:[repo],verify:verifyW4}):null;
   const untested=proved?.untested===true;
@@ -424,7 +430,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       // W3.3: the route is read again at the dispatch cut and must still be the one the job started on.
       const startRoute=publicationRouteReceipt(repo,{recordFile:routeRecordFile});
       Object.assign(result,await materializePatch({got,publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
-        repo,branch:decision.branch,ownerNarrowing,declaredEffect:intent,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,onlyNew:byOwnerSetting,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
+        repo,branch:decision.branch,ownerNarrowing,declaredEffect:intent,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,onlyNew:frozen?.publication_by===OWNER_SETTING,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
         qualification:startRoute,newOperation,budget,wait,recordPrepared,verifyW4,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
@@ -1109,7 +1115,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       throw publicationError('identity','materialize found '+legacyBranch+' from an earlier publication of this job; it is not replaced and no second pull request is opened');
     }
     const tip = seen.find(cols=>cols[1]===ref)?.[0];
-    // A draft that nobody asked for by name must bring something new. Not asked again once its branch is there: then it is under way.
+    // A draft that the worker was to open itself must bring something new: an open pull request may be the worker's, unreported. Not asked again once its branch is there: then it is under way.
     if(onlyNew && !tip) {
       const there=changeAlreadyThere(preparedHead);
       if(there) throw grantError(there,'this change needs no draft of its own; nothing pushed');
@@ -1466,10 +1472,6 @@ function patchPaths(dir, body, env, direction, runGit) {
   }
   return files;
 }
-
-// Files under .github decide what runs on GitHub. A name in other letters is the same file on some computers, and a link named .github
-// can stand for the whole folder.
-export const changesGithubFiles = files => files.some(file => /^\.github(\/|$)|(^|\/)action\.ya?ml$/i.test(file));
 
 export function listPatchFiles(dir, body, env, runGit=git) {
   // Some git apply versions report only the destination in forward numstat.

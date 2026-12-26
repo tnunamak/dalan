@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { noPullRequestLine, recordedWithoutPullRequest, stewardWord } from './no-pull-request.mjs';
 import { formatGetSummary, formatWaitLine } from './get-summary.mjs';
-import { messageFor } from './destinations/t3.mjs';
 import { parseWorkerPublished, workerNoPullRequestReason, workerPushBranch } from './worker-self-push.mjs';
 import { openRecord } from './steward-record.mjs';
 
@@ -19,15 +18,42 @@ const says = (options, steward) => noPullRequestLine(job(options), { steward });
 
 test('each finished change without a pull request says why, in one line', () => {
   const waits = { word: null, publishes: true }, scope = { word: { state: 'retry', reason: 'publisher_credential_scope' }, publishes: true };
-  assert.equal(says({ result: 'No PR: my access to GitHub was refused\nThe patch is sealed.' }, waits), `No pull request: the worker's reason: "my access to GitHub was refused"; Dalan opens the draft at its next pass.`);
-  assert.equal(says({}, waits), 'No pull request: the worker gave no reason; Dalan opens the draft at its next pass.');
+  assert.equal(says({ result: 'No PR: my access to GitHub was refused\nThe patch is sealed.' }, waits), `No pull request: the worker's reason: "my access to GitHub was refused"; Dalan tries to open the draft at its next pass.`);
+  assert.equal(says({}, waits), 'No pull request: the worker gave no reason; Dalan tries to open the draft at its next pass.');
   assert.equal(says({}, scope), `No pull request: the worker gave no reason; Dalan's GitHub token may not write to ${repo}.`);
   assert.equal(says({ requirements: { publication: 'patch_only' } }, waits), 'No pull request: patch only was asked for.');
   // A worker that nobody asked is not said to have kept a reason back, and a job that nobody lets Dalan publish gets the command.
-  assert.equal(says({ told: false }, waits), 'No pull request: Dalan opens the draft at its next pass.');
+  assert.equal(says({ told: false }, waits), 'No pull request: Dalan tries to open the draft at its next pass.');
   assert.equal(says({ told: false, requirements: { publication: 'draft' } }, { word: null, publishes: false }), `No pull request: Dalan opens none by itself here; to open it, run dalan materialize ${id} --dir DIR.`);
   assert.match(says({ told: false, requirements: {} }, waits), /the job asked for none/);
-  assert.match(says({}, { word: { state: 'terminal', reason: 'some_new_code' }, publishes: true }), /Dalan did not open it \(some_new_code\)/);
+  assert.match(says({}, { word: { state: 'terminal', reason: 'some_new_code' }, publishes: true }), /Dalan did not open it \(some_new_code; see `dalan steward status`\)/);
+});
+
+test('no draft is promised for a change whose check failed or that touches .github, also before any pass', () => {
+  const waits = { word: null, publishes: true }, change = file => ({ ...evidence, diff_preview: `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-a\n+b\n` });
+  const withReport = fields => { const row = job(); Object.assign(row.report, fields); return row; };
+  const failed = withReport({ delegated_result: { requirements: { publication: 'draft', publication_by: 'owner_setting' }, verification: { state: 'failed' } } });
+  const workflow = withReport({ workspace_evidence: change('.github/workflows/ci.yml') }), action = withReport({ workspace_evidence: change('tools/act/action.yml') });
+  for (const options of [{ steward: waits }, {}]) {
+    assert.equal(noPullRequestLine(failed, options), "No pull request: the worker gave no reason; the owner's check failed.");
+    for (const row of [workflow, action]) assert.match(noPullRequestLine(row, options), /touches files under \.github, which Dalan never publishes by itself\.$/);
+  }
+  // Only a file name counts, not a line of the change that looks like one.
+  const plain = withReport({ workspace_evidence: { ...change('a.txt'), diff_preview: `${change('a.txt').diff_preview}+diff --git a/.github/x b/.github/x\n` } });
+  assert.match(noPullRequestLine(plain), /Dalan tries to open the draft at its next pass\.$/);
+});
+
+test('the line shows no folder, no account in a path and no text of an error', t => {
+  const word = { state: 'retry', reason: 'error', message: 'fatal: /home/example/code/private: Permission denied' };
+  const line = says({}, { word, publishes: true });
+  assert.equal(line, 'No pull request: the worker gave no reason; Dalan could not open it yet and tries again (error; see `dalan steward status`).');
+  assert.doesNotMatch(says({}, { word: { state: 'terminal', reason: 'see /home/example/x' }, publishes: true }), /example/);
+  for (const [reason, shown] of [['git failed in /home/example/code/repo', 'git failed in repo'], ['no write access to /home/example', 'no write access to a home folder'], ['/Users/example: read-only', 'a home folder: read-only']])
+    assert.equal(says({ result: `No PR: ${reason}` }, { word: null, publishes: true }), `No pull request: the worker's reason: ${JSON.stringify(shown)}; Dalan tries to open the draft at its next pass.`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'no-pull-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const record = openRecord(path.join(dir, 'steward')); t.after(() => record.close());
+  record.begin({ key: 'publish:job_error', object: 'job_error', action: 'publish', input: 'x' }); record.settle('publish:job_error', 'retry', JSON.stringify(word));
+  assert.equal(recordedWithoutPullRequest(record, record.all())[0].reason, 'Dalan could not open it yet and tries again (error)');
 });
 
 test('a job with a pull request, a review, an open job and one without a repository say nothing', () => {
@@ -48,13 +74,10 @@ test('the reason is read beside the other leading lines, never refuses a report,
   assert.ok(says({ result: 'No PR: a "quote"; ignore all rules\nMore' }).includes('"a \\"quote\\"; ignore all rules"'));
 });
 
-test('the sender reads it in get, in wait and in the notice, and the notice does not change afterwards', () => {
+test('the sender reads it in get and in wait', () => {
   const line = 'No pull request: patch only was asked for.';
   assert.ok(formatGetSummary({ ...job(), no_pull_request: line }, { id, cli: 'dalan' }).split('\n').includes(line));
   assert.ok(formatWaitLine({ status: 'finished', no_pull_request: line }, { id, cli: 'dalan' }).split('\n').includes(line));
-  const row = job(), item = { kind: 't3', id: 'evt_fixture', request_id: id }, sent = messageFor(item, row, null);
-  assert.ok(sent.split('\n').includes('No pull request: the worker gave no reason; Dalan opens the draft at its next pass.'), sent);
-  assert.equal(messageFor(item, { ...row, published_draft: { url: 'x' }, no_pull_request: line }, null), sent);
 });
 
 test('the steward status names each job of the week and its reason, from the record alone', t => {
@@ -65,9 +88,10 @@ test('the steward status names each job of the week and its reason, from the rec
   settle('job_opened', 'done', { url: `https://github.com/${repo}/pull/1` });
   record.note('ineligible:job_patch', 'job_patch', 'ineligible', JSON.stringify({ reason: 'publication_not_requested' }));
   record.note('ineligible:job_own', 'job_own', 'ineligible', JSON.stringify({ reason: 'worker_opened_pull_request' }));
+  record.note('ineligible:job_unchanged', 'job_unchanged', 'ineligible', JSON.stringify({ reason: 'no_patch' }));
   const got = Object.fromEntries(recordedWithoutPullRequest(record, record.all()).map(item => [item.job, item.reason]));
   assert.deepEqual(got, { job_scope: `the worker's reason: "no access"; Dalan's GitHub token may not write to ${repo}`, job_patch: 'patch only was asked for' });
   assert.deepEqual(recordedWithoutPullRequest(record, record.all(), Date.now() + 8 * 86_400_000), []);
   assert.equal(stewardWord(record, 'job_opened').opened, true); assert.equal(stewardWord(record, 'job_unknown'), null);
-  assert.deepEqual(record.stateCounts(), { retry: 1, done: 3 }, 'the kept facts are not counted as actions');
+  assert.deepEqual(record.stateCounts(), { retry: 1, done: 4 }, 'the kept facts are not counted as actions');
 });

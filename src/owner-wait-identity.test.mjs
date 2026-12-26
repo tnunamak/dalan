@@ -22,7 +22,7 @@ test('the authenticated wait serializer joins original request and sealed receip
   let row={status:'finished',report:{summary:'fixture',result:exact,receipt_id:receipt,outcome:'completed',delegated_result}};
   let checking=false;
   const context={store:{get:id=>{assert.equal(id,request);return row;},verificationSettling:()=>checking,requesterResultStatus:(_id,status)=>checking&&status==='finished'?'checking':status,failureFields:()=>({}),continuingAttribution:()=>({selected_worker:'dot'}),ownerQuestionFields:()=>({})},
-    verificationFields:()=>({}),needsDecision:()=>false,requesterWaitDisposition,buildTestSummary,PROVIDER_REFUSAL:'refused_by_provider',lifecycleAdvice:()=>[],artifactIdsFor:()=>[],artifactHostProjection:{},request,
+    verificationFields:()=>({}),needsDecision:()=>false,missingPullRequest:()=>({}),requesterWaitDisposition,buildTestSummary,PROVIDER_REFUSAL:'refused_by_provider',lifecycleAdvice:()=>[],artifactIdsFor:()=>[],artifactHostProjection:{},request,
     hostCheckSummary:(id,report)=>{assert.equal(id,request);assert.equal(report,row.report);return {checks:[],checks_summary:'fixture checks'};}};
   const project=()=>runInNewContext(source.slice(i,j)+'\nwaitSummary(request)',context);
   checking=true;

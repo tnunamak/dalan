@@ -1,26 +1,27 @@
 // Why a finished change has no pull request, in one line: for `dalan get`, `dalan wait`, `dalan steward status` and the notice to the
 // sender. Nothing is decided here. The facts are the job, the worker's own words and what the steward wrote down about the job.
 import { OWNER_SETTING } from './delegated-frozen-requirements.mjs';
-import { redactOutput } from './redaction.mjs';
+import { changesGithubFiles } from './publication-binding.mjs';
+import { redactOutput, stripAbsolutePaths } from './redaction.mjs';
 import { hasSealedWorkspacePatch } from './implementation-patch-guidance.mjs';
 import { openedByWorker, toldToOpen, workerNoPullRequestReason } from './worker-self-push.mjs';
 
-const NEXT_PASS = 'Dalan opens the draft at its next pass';
+const NEXT_PASS = 'Dalan tries to open the draft at its next pass';
 const parse = text => { try { return JSON.parse(text) ?? {}; } catch { return {}; } };
 
-// The steward's word on one job, read from its record: {state, reason, message, repo, opened}, or null when it has none yet.
+// The steward's word on one job, read from its record: {state, reason, repo, opened}, or null when it has none yet.
 export function stewardWord(record, id) {
   const publish = record.get(`publish:${id}`);
   if (publish) {
-    const { reason, message, url, repo } = parse(publish.detail);
-    return { state: publish.state, reason: reason ?? null, message: message ?? null, repo: repo ?? null, opened: publish.state === 'done' && !!url };
+    const { reason, url, repo } = parse(publish.detail);
+    return { state: publish.state, reason: reason ?? null, repo: repo ?? null, opened: publish.state === 'done' && !!url };
   }
   for (const action of ['ineligible', 'excluded']) {
     const row = record.get(`${action}:${id}`), detail = parse(row?.detail);
-    if (row) return { state: 'terminal', reason: action === 'excluded' ? 'excluded' : detail.reason ?? null, message: null, repo: detail.repo ?? null, opened: false };
+    if (row) return { state: 'terminal', reason: action === 'excluded' ? 'excluded' : detail.reason ?? null, repo: detail.repo ?? null, opened: false };
   }
   const waits = record.get(`owner_draft_wait:${id}`);
-  return waits ? { state: 'retry', reason: 'max_open_drafts_reached', message: null, repo: parse(waits.detail).repo ?? null, opened: false } : null;
+  return waits ? { state: 'retry', reason: 'max_open_drafts_reached', repo: parse(waits.detail).repo ?? null, opened: false } : null;
 }
 
 // The reasons that a sender can meet, in words. Another one keeps its code, which `dalan materialize` explains.
@@ -44,16 +45,25 @@ const WORDS = {
   excluded: () => "the owner's settings leave this job out",
   no_patch: () => 'the job has no patch',
 };
-// Null while the steward has not said no: the next pass tries it.
-function stewardSays(word, repo) {
+// Null while the steward has not said no: the next pass tries it. The text of an error can hold a folder or an account, so it stays in the
+// steward's record, and this line gives the code only.
+function stewardSays(word, repo, where = '') {
   if (!word || word.state === 'intent') return null;
   if (word.state === 'done') return 'Dalan pushed a branch only, because the owner allows no draft';
   const known = Object.hasOwn(WORDS, word.reason ?? '') ? WORDS[word.reason](word.repo ?? repo ?? 'this repository') : null;
   if (known) return known;
-  const why = String(word.message ?? word.reason ?? 'no reason recorded').split('\n')[0].slice(0, 200);
-  return `${word.state === 'retry' ? 'Dalan could not open it yet and tries again' : 'Dalan did not open it'} (${redactOutput(why)})`;
+  const why = /^[a-z][a-z0-9_]{0,63}$/.test(word.reason ?? '') ? word.reason : 'for a reason that is not shown here';
+  return `${word.state === 'retry' ? 'Dalan could not open it yet and tries again' : 'Dalan did not open it'} (${why}${where})`;
 }
-const said = reason => `the worker's reason: ${JSON.stringify(redactOutput(reason)).replace(/[\u0085\u2028\u2029]/g, ' ')}`;
+// A home folder names an account, also when nothing follows it.
+const HOME = /\/(?:home|Users)\/[^/\s"'`,;:)]+(?!\/)(?=$|[\s"'`,;:)])/g;
+const said = reason => `the worker's reason: ${JSON.stringify(stripAbsolutePaths(redactOutput(reason).replace(HOME, 'a home folder'))).replace(/[\u0085\u2028\u2029]/g, ' ')}`;
+
+// The files as the start of the sealed change names them. A long change can name more, so no hit is no promise.
+function touchesGithub(evidence) {
+  const names = [...String(evidence?.diff_preview ?? '').matchAll(/^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/gm)].flatMap(([, before, after]) => [before, after]);
+  return changesGithubFiles(names);
+}
 
 // job: a finished job as Store.get gives it.
 // steward: {word, publishes}, what the steward wrote down and whether it publishes this repository now. Without it, the line rests only
@@ -70,10 +80,11 @@ export function noPullRequestLine(job, { steward = null } = {}) {
   if (!['completed', 'done'].includes(report.outcome)) return line('the worker did not report the job as completed');
   if (asked?.publication === 'branch') return line('the job asked for a branch only');
   if (asked?.publication !== 'draft') return line(WORDS.publication_intent_not_declared());
-  const byOwner = asked.publication_by === OWNER_SETTING, says = stewardSays(steward?.word, repo);
+  const byOwner = asked.publication_by === OWNER_SETTING, says = stewardSays(steward?.word, repo, '; see `dalan steward status`');
   if (says) return line(says);
+  if (report.delegated_result.verification?.state === 'failed') return line(WORDS.check_failed());
   // The owner's setting is frozen with the job, so the steward has it. A draft that was only asked for needs a steward that publishes here.
-  if (byOwner ? steward?.publishes !== false : steward?.publishes === true) return line(NEXT_PASS);
+  if (byOwner ? steward?.publishes !== false : steward?.publishes === true) return line(touchesGithub(report.workspace_evidence) ? WORDS.github_files_changed() : NEXT_PASS);
   const byHand = `run dalan materialize ${job.request_id} --dir DIR`;
   return line(steward ? `Dalan opens none by itself here; to open it, ${byHand}` : `if Dalan opens none by itself, ${byHand}`);
 }
@@ -81,7 +92,7 @@ export function noPullRequestLine(job, { steward = null } = {}) {
 // What the steward keeps of a job that it read, so that its status can say the same without the bridge.
 export const pullRequestFacts = job => ({ repo: job.assignment?.inputs?.[0]?.github_repo ?? null, reason: workerNoPullRequestReason(job.report?.result), told: toldToOpen(job) });
 // These never had a change to publish, or another job took their place.
-const NOT_MISSING = /^(?:worker_opened_pull_request|not_implementation|revised|cancelled|finished_before_publish_since|owner_state_error.*)$/;
+const NOT_MISSING = /^(?:worker_opened_pull_request|not_implementation|no_patch|revised|cancelled|finished_before_publish_since|owner_state_error.*)$/;
 // The same line for `dalan steward status`, from the steward's record alone: it has the worker's reason since the pass that read the job.
 export function recordedNoPullRequestLine(record, id) {
   const word = stewardWord(record, id);

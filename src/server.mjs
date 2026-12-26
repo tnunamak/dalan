@@ -1842,7 +1842,8 @@ function withPullRequestReminder(reply,requestId,claimId,worker) {
   const own=store.ownPullRequest(worker,store.get(requestId)?.assignment,claimId);
   return own?{...reply,pull_request:shortPullRequest(own),next:ownPullRequestReminder(own)}:reply;
 }
-const shortPullRequest=({opened_by,branch,target,base_sha,approved_by})=>({opened_by,branch,target,base_sha,approved_by});
+// A grant stays under 600 bytes, so the base commit and the approval are only in get.
+const shortPullRequest=({opened_by,branch,target})=>({opened_by,branch,target});
 function compactClaimGrant(grant) {
   if(!grant.claim_id||grant.error) return grant;
   const fields=['request_id','claim_id','epoch','lease_ms','lease_expires_at','heartbeat_interval_ms','run_deadline_at','run_cap_deadline_at',

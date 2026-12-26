@@ -21,7 +21,7 @@ import { ghTargetStub, installFixturePublisher } from './publisher-fixture.mjs';
 export const draftBridgeMissing = process.platform !== 'linux' || !['/usr/bin/bwrap', '/usr/bin/bash', '/usr/bin/systemd-run', '/usr/bin/python3', '/sys/fs/cgroup/cgroup.controllers'].every(p => fs.existsSync(p));
 export const REPO = 'example-owner/example-repo';
 
-export async function draftBridge({ env: extraEnv = {} } = {}) {
+export async function draftBridge({ env: extraEnv = {}, limits = null } = {}) {
   const source = path.resolve(import.meta.dirname, '../..'), REMOTE = `https://github.com/${REPO}.git`;
   fs.mkdirSync(path.join(os.homedir(), '.tmp'), { recursive: true, mode: 0o700 });
   const open = untrustedFolders(path.join(os.homedir(), '.tmp'));
@@ -73,6 +73,7 @@ export async function draftBridge({ env: extraEnv = {} } = {}) {
   json('host-check-allowlist.json', { version: 1, checks: [{ repo: REPO, check_id: 'unit' }] });
   const PERMISSION = { policy_revision: 'fixture-1', mode: 'standing', grant: [`repo:${REPO}`], draft: true, audience: 'public' };
   const permission = value => json('materialize.json', value);
+  if (limits) json('limits.json', limits);
   permission(PERMISSION); installFixturePublisher(path.join(config, 'materialize.json'), [REPO]);
 
   const env = { ...process.env, HOME: home, DALAN_HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_ENABLE_WORKSPACE: '1', DALAN_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '1',

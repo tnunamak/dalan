@@ -47,6 +47,7 @@ export const WORKER_PUBLISHED_LABEL='worker_published: the worker pushed this un
 // Whether the finished report names a pull request. Only then does Dalan open none of its own: a worker that was told to push and could
 // not hands in the patch alone, and that patch still has to become the draft.
 export const openedByWorker=job=>job?.worker_published?.some(item=>item.kind==='pull_request')===true;
+export const workerPullRequest=job=>job?.worker_published?.find(item=>item.kind==='pull_request'&&PR_URL.test(item.url??''))?.url??null;
 // Why the worker opened none, in its own words: the line `No PR: <reason>` among the leading lines of its report. A report without the
 // line is as good as one with it.
 const NO_PR=/^No PR: *(\S.*)$/i;
@@ -63,7 +64,7 @@ export function toldToOpen(job) {
   const branch=job?.worker_push?.branch, claim=job?.claim;
   return !!branch&&(!claim?.worker||branch===workerPushBranch(claim.worker,job.request_id,claim.epoch));
 }
-const PR_URL=/^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\/pull\/[1-9]\d{0,9}$/;
+export const PR_URL=/^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\/pull\/[1-9]\d{0,9}$/;
 // repo is the repository of this job. A pull request elsewhere is not recorded for this job. Another branch name than the one that the
 // worker was told is recorded as it is: the change is the worker's either way, and refusing the report over a name would lose the result.
 export function parseWorkerPublished(result,repo=null) {
