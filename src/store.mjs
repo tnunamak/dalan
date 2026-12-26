@@ -8496,6 +8496,21 @@ export class Store {
     const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=? AND claim_id=? AND epoch=?').get(id,claimId,epoch);
     return sameJobAttempts.lateReleaseReply(id,claimId,epoch,claim?this.cancelledPlaceUntil(claim):null);
   }
+  // The run ended before its worker gave the job back, so nothing is released. While the job is open, what the worker said last
+  // (what is done, what is missing) still helps whoever takes it next, so it is kept once, as the note of an earlier run.
+  keepLateReleaseNote(id,claimId,epoch,text,{subject,worker,connectionId}) {
+    if(!text?.trim()||this.isProtocolJob(id)) return;
+    // The job may have moved on, so only the worker itself is checked: still enrolled, and on a live connection.
+    try { this.assertWorkerEnrollment(worker);this.assertLiveConnection(id,worker,connectionId); } catch { return; }
+    const run=this.db.prepare(`SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND epoch=? AND type='claimed' AND actor=? AND COALESCE(worker,?)=?`)
+      .get(id,claimId,epoch,'worker:'+subject,worker,worker);
+    const current=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
+    if(!run||current&&!this.leaseExpired(current)) return;
+    if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status IN ('queued','claimed')").get(id)) return;
+    const kept=Store.clipBytes(`From ${worker}'s earlier run, which had already ended: ${text}`,4096);
+    if(this.db.prepare('SELECT 1 FROM progress WHERE request_id=? AND worker=? AND note=?').get(id,worker,kept)) return;
+    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,kept,this.stamp(),worker);
+  }
   releaseWorkerClaim(id,claimId,epoch,note,{subject='local-principal',worker='dot',connectionId=null,endContext=undefined}={}) {
     const disposition=normalizeReleaseEndContext(endContext);
     if(!Number.isSafeInteger(epoch)||epoch<1) throw new Error('invalid claim epoch');
@@ -8506,7 +8521,7 @@ export class Store {
     if(disposition?.detail!=='refused') sameJobAttempts.copyForMove(this,id);
     if(disposition?.detail==='refused'&&this.lateSafetyRefusal(id,claimId,{subject,worker},'safety',{release:true,words:note}))
       return {...this.lateReleaseReply(id,claimId,epoch),end_context:disposition};
-    const done=this.transaction(()=>{
+    const release=()=>this.transaction(()=>{
       const prior=this.db.prepare(`SELECT subject,worker,connection_key,release_kind,end_context_json FROM voluntary_release_receipts
         WHERE request_id=? AND claim_id=? AND epoch=?`).get(id,claimId,epoch);
       if(prior) {
@@ -8574,6 +8589,9 @@ export class Store {
         .run(this.stamp(),this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,claimId,epoch);
       return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:false,handback,...(disposition?{end_context:disposition}:{})};
     });
+    let done;
+    try { done=release(); }
+    catch(error) { this.keepLateReleaseNote(id,claimId,epoch,continuity,{subject,worker,connectionId}); throw error; }
     // Said only now, because an error inside the transaction would take the freed place back.
     if('cancelledPlace' in done) throw new Error(`This job was cancelled. Nothing more to do; its place is ${done.cancelledPlace?`taken ${done.cancelledPlace}`:'free'}.`);
     return done;

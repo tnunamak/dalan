@@ -2527,6 +2527,23 @@ test('a late ending from a runner that is no refusal is kept for the sender and 
   }
 });
 
+test('the last note of a worker that gives a job back too late is kept once, and frees or changes nothing',t=>{
+  const f=bridge(t), id='job_late_release';
+  f.submit(id); const old=f.claim('lark',id); f.quiet(); const next=f.claim('heron',id);
+  const late=(text='The parser is done; the tests are missing.')=>f.release('lark',old,text);
+  assert.throws(()=>late(),/claim/);
+  assert.throws(()=>late(),/claim/);
+  const notes=()=>f.job(id).progress.filter(p=>p.note.includes('The parser is done'));
+  assert.deepEqual(notes().map(p=>p.note),["From lark's earlier run, which had already ended: The parser is done; the tests are missing."]);
+  assert.deepEqual([f.job(id).status,f.job(id).target_worker],['claimed','heron']);
+  // A claim that was never this worker's says nothing.
+  assert.throws(()=>f.release('lark',{...old,claim_id:next.claim_id,epoch:next.epoch},'not mine'));
+  assert.equal(f.job(id).progress.some(p=>p.note.includes('not mine')),false);
+  f.finish('heron',next,'completed','heron did it');
+  assert.throws(()=>late('A word after the end.'));
+  assert.equal(f.job(id).progress.some(p=>p.note.includes('after the end')),false,'a finished job stays as it is');
+});
+
 test('dalan get shows Dalan\'s word on a stuck job also while its run is still held, and drops it once another run begins',t=>{
   const f=bridge(t,{names:['lark']}), id='job_stuck_held';
   f.store.limits.claimSilenceMs=silence;
