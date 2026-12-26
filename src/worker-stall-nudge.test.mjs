@@ -137,7 +137,7 @@ test('owner status names only long-unread messages when the worker has since ask
   const status={...store.status(),unread_worker_messages:items};
   for(const format of [formatStatusSummary,formatStatusScreen]) {
     const shown=format(status,{home:'/fixture',now:T0+30*MIN});
-    assert.match(shown,/dot.*First line/);
+    assert.ok(shown.split('\n').some(line=>line.includes(worker)&&line.includes('First line')));
     assert.match(shown,/has not read your message of 30 min ago/);
     assert.equal((shown.match(/First line/g)??[]).length,1);
     const many=format({...status,unread_worker_messages:Array(7).fill(items[0])},{home:'/fixture',now:T0+30*MIN});

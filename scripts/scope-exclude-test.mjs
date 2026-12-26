@@ -602,7 +602,7 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
 // the narrowed scope obeys the instruction size limit like a hand-written one
 {
   const dirs = Array.from({ length: 190 }, (_, i) => `big/${'d'.repeat(90)}${String(i).padStart(3, '0')}/x.js`), bigFiles = [...dirs, 'big/.env'];
-  const bigTask = task(['big'], { expected_output: 'e'.repeat(16000) });
+  const bigTask = task(['big'], { expected_output: 'e'.repeat(57000) });
   assert.throws(() => validateSubmission(bigTask, { scanInput: () => ({ files: bigFiles, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true }), /task instructions: \d+ UTF-8 bytes exceeds/);
 }
 // a sibling with a name scope_paths cannot hold fails with the real reason
