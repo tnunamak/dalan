@@ -15,11 +15,14 @@ const CHANGE_RIGHTS='This job asks for a change: you may change files and hand i
 const CHANGE_PLACES='You may edit files and add new ones inside scope_paths, except what scope_excluded lists. output_paths only names more new files, which may lie outside scope_paths; if it is empty or missing, you may still add new files inside scope_paths.';
 const DELIVERY_NONE='If the job shows delivery none, that only means that Dalan sends no notice; your patch is still wanted.';
 const COMMANDS=Object.freeze({
-  none:'execution none is only about tests: you cannot run tests through Dalan for this job. It does not limit your edits. An untested patch is accepted: finish completed and say that no tests ran.',
-  worker:'execution worker means that you may run commands and tests on your own machine; Dalan runs none on the owner\'s computer. If you cannot run them, an untested patch is still accepted: finish completed and say what did not run.',
+  none:'execution none only means that Dalan runs nothing on the owner\'s computer. On a computer of your own you may clone the repository, change files and run tests, unless the brief forbids it. An untested patch is accepted: finish completed and say what did not run.',
+  worker:'execution worker means that you may clone the repository, change files and run commands and tests on your own machine; Dalan runs none on the owner\'s computer. If you cannot run them, an untested patch is still accepted: finish completed and say what did not run.',
 });
+// Some workers pass the job to a helper agent whose place is read-only, or repeat an old refusal without trying to write. A patch
+// made through Dalan's own tools needs no place to write, so only a job that needs one goes back.
+export const PLACE_TO_WORK_GUIDANCE='Do this job in your main agent, not in a helper agent that cannot write. Before you say that your place is read-only, try to write one new file there: an earlier refusal proves nothing. If that fails and the brief needs tests that only you can run, release the job at once, with the exact error in the note.';
 export function changeRights(assignment,execution) {
-  return [CHANGE_RIGHTS,...(assignment?.scope_paths?.length?[CHANGE_PLACES]:[]),DELIVERY_NONE,...(Object.hasOwn(COMMANDS,execution??'')?[COMMANDS[execution]]:[])].join(' ');
+  return [CHANGE_RIGHTS,...(assignment?.scope_paths?.length?[CHANGE_PLACES]:[]),DELIVERY_NONE,...(Object.hasOwn(COMMANDS,execution??'')?[COMMANDS[execution]]:[]),PLACE_TO_WORK_GUIDANCE].join(' ');
 }
 
 // A read-only job on a pinned repository has that revision checked out by the bridge. A worker that clones the
