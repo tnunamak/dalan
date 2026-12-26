@@ -106,3 +106,13 @@ test('a Dalan that keeps crashing cannot hold a claim forever',t=>{
   job(store,'req_new'); clock.now+=5000; store=open(); store.creditAbsence();
   assert.equal(row(store,'req_new').lease_deadline_at,iso(clock.now+LEASE));
 });
+
+test('a claim that a promised heartbeat made 30 minutes long has 30 minutes of allowance',t=>{
+  const MIN=60000,{clock,open,job,row}=fixture(t,{leaseMs:60*MIN,workerClaimSilenceMs:{dot:30*MIN}});
+  let store=open();
+  watchTick(store.db,clock.now); job(store,'req_beat',store.promisedHeartbeatLeaseMs('dot',MIN));
+  assert.equal(row(store,'req_beat').lease_ms,30*MIN);
+  for(let i=0;i<40;i++) { clock.now+=2*MIN; store=open(); store.creditAbsence(); }
+  assert.equal(store.absentSince(START)>=30*MIN,true);
+  assert.equal(row(store,'req_beat').lease_deadline_at,iso(START+60*MIN));
+});
