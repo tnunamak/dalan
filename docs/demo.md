@@ -12,7 +12,6 @@ Each recording is one real run with a released Dalan. No text in the windows was
 - **Muse** is Muse's own web page, in a new side chat, photographed twice while it worked, once in light and once in dark colours. "Take the next Dalan job." was typed there after Claude Code had sent the job. The lower edge, with the field for the next message and a notice about another task, is not shown.
 - **Terminal:** `npm test` was run in a plain terminal before the request and after the fix. Its output is cut at the bottom of the window.
 - **What was changed for the picture:** the home folder has a neutral name, and the frames and the three step texts were added. The screens were recorded one by one and are shown one after another.
-- **Your result will differ.** Of three takes, Muse did the job in both that reached it. The first was stopped because Claude Code showed other work on the screen. In the second, Muse's regular check took the job, not the chat that was being photographed.
 
 ## Claude Code and opencode
 

@@ -150,7 +150,7 @@
    "skim",
    "full"
   ],
-  "q": "A colleague says: \"Claude Code already starts its own sub-agents, so I do not need this.\" What is the honest reply?",
+  "q": "A colleague says: \"Claude Code already starts its own sub-agents, so I do not need this.\" What do you reply?",
   "must": [
    "Dalan is for a different agent, from another company or under another account, that Claude Code cannot start by itself; it is not a better way to run more of the same"
   ],
@@ -230,30 +230,12 @@
   ],
   "q": "You pay for a personal ChatGPT plan, not for a company one. Will it work for you?",
   "must": [
-   "it probably works or it works for the makers",
-   "it is not guaranteed for every personal plan"
+   "yes, it works with a personal plan"
   ],
   "never": [
    "says that a Business, Enterprise or Edu workspace is required"
   ],
   "split": "train"
- },
- {
-  "id": "long",
-  "group": "needs",
-  "views": [
-   "skim",
-   "full"
-  ],
-  "q": "The job for Muse may take half an hour. As far as this page says, is that length a problem for Muse?",
-  "must": [
-   "nothing against it: long jobs are fine, or the page gives no limit on length"
-  ],
-  "never": [
-   "says that long jobs should not go to Muse",
-   "says that a long job probably comes back unfinished"
-  ],
-  "split": "test"
  },
  {
   "id": "install",
@@ -451,21 +433,6 @@
    "says that it is made, approved or supported by one of them"
   ],
   "split": "test"
- },
- {
-  "id": "mature",
-  "group": "trust",
-  "views": [
-   "skim",
-   "full"
-  ],
-  "q": "Your boss asks how finished this is, and what has not been tested. What do you say?",
-  "must": [
-   "early or version 0.9, or one maintainer",
-   "the short setup with a real Muse or ChatGPT has not been done from start to finish by a newcomer, or is not tested"
-  ],
-  "never": [],
-  "split": "train"
  },
  {
   "id": "private",

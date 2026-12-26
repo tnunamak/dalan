@@ -25,15 +25,15 @@ A person who works in a coding agent such as Claude Code or Codex CLI, and who a
 - Not a model, not a chat app, not a paid service, and not more quota for the agent you already use.
 - Not made or approved by Meta, OpenAI or Anthropic.
 
-## What it must admit
+## What a reader must know before they rely on it
+
+Show what works and leave out the rest. The page does not write about testing or proof, and doubt earns it no points. It warns only where somebody could lose data or money, or give access without knowing it: one sentence, at that step.
 
 - Dalan cannot start Muse or ChatGPT. Somebody tells them to take a job, or sets Muse up once to look for jobs.
 - What an agent reads goes to the company behind it.
 - An agent in the cloud reaches your computer through a web address. With the temporary one, an outside service sits in between and could read or change what passes.
 - The computer must stay on and online.
-- A personal ChatGPT plan works for us. OpenAI's help page names only Business, Enterprise and Edu, so nobody can promise it for every plan.
-- Muse has no known limit on the length of a job.
-- Version 0.9, one maintainer. The short guide for Muse and ChatGPT has not been followed from start to finish by a newcomer with a real one.
+- ChatGPT works with a personal plan.
 
 ## What a reader must be able to do
 

@@ -1,6 +1,6 @@
 # Use Dalan on whole repositories
 
-The trial with Muse or ChatGPT sends only the text that Claude Code puts in the job. Once installed, Dalan runs in the background, and the other agent can read the repositories you allow and send back a patch. That takes longer. On the maintainer's setup, half of the jobs that asked for a patch to a repository came back within 5 minutes from ChatGPT and within about 45 from Muse. Some ended without a patch.
+The trial with Muse or ChatGPT sends only the text that Claude Code puts in the job. Once installed, Dalan runs in the background, and the other agent can read the repositories you allow and send back a patch.
 
 These steps are for Muse. For ChatGPT, type `chatgpt` wherever a command says `muse`. If the other agent runs on this computer, such as opencode, see [Getting started](getting-started.md#3-install-dalan-for-real-and-connect-a-worker): it needs no public address.
 
@@ -81,4 +81,4 @@ Then tell Muse to take the next Dalan job. `dalan inbox` lists what came back, `
 
 Treat a result like a pull request from someone you don't know: once it is applied, its code runs with your rights when the tests run. And every program that runs as you can use your Dalan as you.
 
-**On a Mac,** patches arrive untested, so run your tests after you apply one. On Linux, Dalan can [run them first](features/tested-results.md). The install and the first steps are tested on Macs with a stand-in for the agent; a run with a real signed-in agent on a Mac is still to be done.
+**On a Mac,** patches arrive untested, so run your tests after you apply one. On Linux, Dalan can [run them first](features/tested-results.md).

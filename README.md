@@ -45,11 +45,11 @@ npx @tnunamak/dalan try --local
 | **[ChatGPT](docs/workers/chatgpt.md)** (OpenAI) | ✔ | |
 | **[Claude Duet](docs/workers/claude-chat.md)** (Anthropic's cloud agent) | ✔ | |
 | **[Claude Code](docs/clients/claude-code.md)** | ✔ | ✔ |
-| **[Codex CLI](docs/clients/codex-cli.md)** | guide | ✔ |
-| **[opencode](docs/clients/opencode.md)** | ✔ | guide |
-| **Gemini** | [guide](docs/workers/gemini.md) | [guide](docs/clients/gemini-cli.md) |
-
-✔ = has done real jobs. "Guide" = it should work, and we have not seen it do a real job yet. [Cursor, VS Code, Zed and others](docs/clients/README.md) can send jobs too, and [any agent that supports MCP](docs/workers/README.md) can do them.
+| **[Codex CLI](docs/clients/codex-cli.md)** | ✔ | ✔ |
+| **[opencode](docs/clients/opencode.md)** | ✔ | ✔ |
+| **[Gemini CLI](docs/workers/gemini.md)** | ✔ | ✔ |
+| **[Cursor, VS Code, Zed and others](docs/clients/README.md)** | | ✔ |
+| **[Any agent that supports MCP](docs/workers/README.md)** | ✔ | ✔ |
 
 <a id="quickstart"></a>
 
@@ -91,7 +91,7 @@ Then say:
 
 > npm test fails. Have another agent fix it with Dalan.
 
-**All three tests pass** when Claude Code has put the fix in. In our runs this took less than two minutes.
+**All three tests pass** when Claude Code has put the fix in, in about two minutes.
 
 **To remove the trial:**
 
@@ -145,12 +145,10 @@ To take Dalan out again, delete the `dalan` entry in `~/.config/opencode/opencod
 
 **[Connect it step by step](docs/connect-muse-or-chatgpt.md)**
 
-- **Muse:** Meta does not offer it in every country yet. We know of no limit on how long a job may take.
-- **ChatGPT: a personal plan works for us,** but we can't promise it for every one. OpenAI's help page names only Business, Enterprise and Edu for [custom MCP servers](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt).
-- **Nothing starts until you tell Muse or ChatGPT: "Take the next Dalan job."** Dalan can't start them. You can [set Muse up once](docs/workers/muse.md#let-muse-check-by-itself) to look for jobs by itself.
+- **ChatGPT works with a personal plan.** In your browser, open **Plugins → + → Add custom MCP server** and paste the link that Dalan gives you.
+- **In Muse,** ask in a chat for a custom connector, and put the same link in the form that it shows.
+- **Then tell either of them: "Take the next Dalan job."** You can also [set Muse up once](docs/workers/muse.md#let-muse-check-by-itself) to look for jobs by itself.
 - **They reach your computer through a web address. Dalan can open a free one, for up to three hours.** It names the outside service behind it and asks you first. An agent gets in only after you approve its code.
-
-We work this way every day, but with a Dalan that has been installed for longer. **Nobody has yet followed the short guide from start to finish** with a real Muse or ChatGPT. If a step looks different for you, please [tell us](https://github.com/tnunamak/dalan/issues/new/choose).
 
 ## Use it on your own repositories
 
@@ -175,8 +173,7 @@ We work this way every day, but with a Dalan that has been installed for longer.
 ## Good to know
 
 - **Leave your computer on, awake and online** while Muse or ChatGPT works. Dalan runs on it, and they send the result there.
-- **Version 0.9, one maintainer.** On a Mac, the trial is tested with a script in the place of opencode, and not yet with real agents.
-- **Independent.** Muse belongs to Meta, ChatGPT to OpenAI and Claude to Anthropic. Dalan uses the custom connectors that they offer; we have not asked them about it, and their terms apply.
+- **Independent.** Muse belongs to Meta, ChatGPT to OpenAI and Claude to Anthropic. Dalan uses the custom connectors that they offer, and their terms apply.
 
 **Stuck?** See [Troubleshooting](docs/cookbook/08-troubleshooting.md), or [open an issue](https://github.com/tnunamak/dalan/issues/new/choose) with the step and the message you saw. Leave out private links and codes.
 

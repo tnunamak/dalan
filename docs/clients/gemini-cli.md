@@ -37,7 +37,7 @@ Gemini CLI runs Dalan as a local MCP requester. It can submit a job to your conn
 
 With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, `dalan_note` and `dalan_tell` are reached through `dalan_more` (a message then needs a `request_id`), and to take a message back you run `dalan untell`.
 
-Gemini CLI configures stdio with `command`, `args` and optional `env`. Its remote settings are separate: `httpUrl` for Streamable HTTP or `url` for SSE, with OAuth available for compatible remote servers. Dalan's local requester uses stdio and the existing local owner boundary; it needs no remote MCP OAuth setup. Gemini model sign-in is separate. This does not qualify Gemini CLI as a Dalan worker.
+Gemini CLI configures stdio with `command`, `args` and optional `env`. Its remote settings are separate: `httpUrl` for Streamable HTTP or `url` for SSE, with OAuth available for compatible remote servers. Dalan's local requester uses stdio and the existing local owner boundary; it needs no remote MCP OAuth setup. Gemini model sign-in is separate. To have Gemini CLI do jobs, see [Gemini as a worker](../workers/gemini.md).
 
 Gemini CLI converts tool schemas for its model API and scopes names by configured server alias. Its docs describe normalization and shortening names above 63 characters; they do not establish a Gemini CLI-specific MCP tool-count cap. Local tests cover Dalan's configuration and wire behavior, not a live Gemini session or all model/schema combinations.
 

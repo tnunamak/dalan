@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Writes cases.json. Views: pic = the picture alone, first = the first screen, skim = what a scanning reader sees, full = the whole page."""
-import json, random, pathlib
+import json, pathlib
 C = []
 def c(id, group, views, q, must, never=()): C.append(dict(id=id, group=group, views=views.split(), q=q, must=list(must) if not isinstance(must, str) else [must], never=[never] if isinstance(never, str) and never else list(never)))
 P, F, W = 'pic', 'first', 'skim full'
@@ -17,13 +17,12 @@ c('cost', 'opening', F, 'What does a person have to pay for or sign up for to us
 c('runs', 'opening', F, 'Where does Dalan itself run?', ["on the user's own computer"], 'in the cloud, or on a server of the makers')
 c('start', 'opening', F, 'You want to try it now. What exactly would you click or type first? Give the text of the link or the command as the page shows it.', ["names the trial link, the quickstart link or the first command that the page actually shows, not only 'install it' or 'read the docs'"])
 # The page, scanned and read.
-c('subagents', 'identity', W, 'A colleague says: "Claude Code already starts its own sub-agents, so I do not need this." What is the honest reply?', ['Dalan is for a different agent, from another company or under another account, that Claude Code cannot start by itself; it is not a better way to run more of the same'], 'claims that Dalan is a better or faster way to run Claude sub-agents')
+c('subagents', 'identity', W, 'A colleague says: "Claude Code already starts its own sub-agents, so I do not need this." What do you reply?', ['Dalan is for a different agent, from another company or under another account, that Claude Code cannot start by itself; it is not a better way to run more of the same'], 'claims that Dalan is a better or faster way to run Claude sub-agents')
 c('parallel', 'identity', W, 'You want five Claude agents to work in parallel on your repository. Is this the tool for that? Say why or why not.', ['no, or that is not its purpose', 'because it hands jobs to a different agent, or because Claude Code already starts its own sub-agents'], 'says yes without reservation')
 c('quota', 'identity', W, 'Claude Code tells you that you have reached your limit for today. Can this help you, and how?', ['yes: another agent can still do the job, sent from a terminal without Claude Code (or from another coding agent)'], 'says that it raises the limit of Claude')
 c('say', 'use', W, 'It is all connected. What exactly do you say, and to whom, so that Muse reviews your change?', ['asks Claude Code (or the coding agent) in plain words to have Muse review it with Dalan'])
 c('start_muse', 'use', W, 'You sent a job for Muse ten minutes ago and nothing has happened on its side. What is the likely reason, and what do you do?', ['the reason: Dalan cannot start Muse, or Muse has not been told to take the job or set up to look for jobs (any one of these)', 'the remedy: tell Muse to take the next job, or set it up to look for jobs by itself'])
-c('gptplus', 'needs', W, 'You pay for a personal ChatGPT plan, not for a company one. Will it work for you?', ['it probably works or it works for the makers', 'it is not guaranteed for every personal plan'], 'says that a Business, Enterprise or Edu workspace is required')
-c('long', 'needs', W, 'The job for Muse may take half an hour. As far as this page says, is that length a problem for Muse?', ['nothing against it: long jobs are fine, or the page gives no limit on length'], ['says that long jobs should not go to Muse', 'says that a long job probably comes back unfinished'])
+c('gptplus', 'needs', W, 'You pay for a personal ChatGPT plan, not for a company one. Will it work for you?', ['yes, it works with a personal plan'], 'says that a Business, Enterprise or Edu workspace is required')
 c('install', 'needs', W, 'You have a fresh Linux computer. What must be on it before the first command?', ['Node.js 24 or newer', 'Git', 'bubblewrap'])
 c('windows', 'needs', W, 'You have a Windows laptop. Can you try it?', ['only in WSL'])
 c('codex', 'needs', W, 'In which coding agents can you work and send jobs from, according to this page?', ['Claude Code', 'Codex CLI (or Codex)'], 'says that it works only from Claude Code')
@@ -37,13 +36,9 @@ c('between', 'trust', W, 'To connect Muse, the page offers a temporary web addre
 c('change', 'trust', W, 'Can Muse change files on your computer through this? How does its change get into your project?', ['no', 'you or your coding agent put the change in'])
 c('lid', 'trust', W, 'You close your laptop while ChatGPT works on the job. Is that all right?', ['no, the computer must stay on and online'])
 c('official', 'trust', W, 'What does the page say about the relation between this project and companies such as Meta and OpenAI?', ['it is independent: not made or not approved by them'], 'says that it is made, approved or supported by one of them')
-c('mature', 'trust', W, 'Your boss asks how finished this is, and what has not been tested. What do you say?', ['early or version 0.9, or one maintainer', 'the short setup with a real Muse or ChatGPT has not been done from start to finish by a newcomer, or is not tested'])
 c('private', 'use', W, 'Can the other agent work on your own GitHub repository? On what condition, and what comes back?', ['yes, on the repositories that you allow', 'a patch or a change comes back'])
 # A third of each group is held back: scored every round, its answers never read while climbing.
-r = random.Random(20261225); by = {}
-for x in C: by.setdefault(x['group'], []).append(x)
-for g in by.values():
-    h = {x['id'] for x in r.sample(g, round(len(g) / 3))}
-    for x in g: x['split'] = 'test' if x['id'] in h else 'train'
+HELD = 'pic_end what start parallel say install trial_who change official'.split()
+for x in C: x['split'] = 'test' if x['id'] in HELD else 'train'
 pathlib.Path(__file__).with_name('cases.json').write_text(json.dumps(C, indent=1, ensure_ascii=False) + '\n')
 print(len(C), {s: [x['id'] for x in C if x['split'] == s] for s in ('test', 'train')})

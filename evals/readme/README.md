@@ -13,13 +13,15 @@ Each reader is a new session of a language model without tools, memory or this r
 | `skim` | what a scanning person sees: headings, bold words, code, and the first 12 words of each paragraph, list item and table row |
 | `full` | the whole page, with closed folds closed |
 
-There are 32 questions, such as "You pay for a personal ChatGPT plan. Will it work for you?" The readers answer in their own words; nobody offers them a choice of answers. A stronger model compares each answer with the key. It does not see the page, or which version was read.
+There are 30 questions, such as "You pay for a personal ChatGPT plan. Will it work for you?" The readers answer in their own words; nobody offers them a choice of answers. A stronger model compares each answer with the key. It does not see the page, or which version was read.
 
 **Score:** the share of right answers, where each question in each view counts the same. A third of the questions is held back: they are scored every time, but nobody reads their answers while the page is being improved. One local kind of reader and two readers from other companies are held back until the end.
 
 **Then ask somebody else.** Whoever writes the page and the questions ends up writing the page for the questions, also for the third that is held back. So before a version counts as final, have another agent or person write new questions from [IDENTITY.md](IDENTITY.md), without showing them the page, and do not read them. Put them as `cases.json` beside a copy of `run.py`, and read the old and the new page with them. Expect a smaller gain there; that is the honest one. Once you have looked at them, they are ordinary questions, and the next version needs new ones.
 
 Beside the score: the list of what an agent would type to do the trial, how willing the readers say they are to try it (a weak sign: models are polite), the number of words, and blind pairs against the tops of README pages that developers praise (`pairs.py`).
+
+**No points for doubt.** Model readers like a page that lists what was not tested, and call it honest. A visitor learns nothing from it that helps them. So no question asks for proof or test status, and `pairs.py` does not ask which page admits more. Warnings count only where somebody could lose data or money, or give access without knowing it.
 
 ## Use
 

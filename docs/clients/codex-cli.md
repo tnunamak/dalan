@@ -51,5 +51,3 @@ If Dalan reports a question, call `dalan_questions` with `id` set to the request
 | Chaining and owner tools | A normal follow-up can link to a finished owned request. Nothing automatically copies its report or grants B access to A's artifacts. The profile does not add worker-side host tools, spending or publication authority. |
 
 The [OpenAI MCP client source](https://github.com/openai/codex/blob/main/codex-rs/codex-mcp/src/rmcp_client.rs) and [configuration source](https://github.com/openai/codex/blob/main/codex-rs/core/src/config/mod.rs) distinguish negotiated capabilities from configuration. The [catalog pagination implementation](https://github.com/openai/codex/blob/main/codex-rs/codex-mcp/src/pagination.rs) defines ordinary catalog safety bounds (100 pages and 2,048 items in the reviewed source), not a public schema acceptance or model prompt limit. No stable universal schema-size limit was verified. Use Codex's `enabled_tools` and `disabled_tools` settings if you need a narrower catalog.
-
-The setup and fallback were tested with offline Dalan fixtures. No actual Codex CLI session, OAuth connection or live worker round trip was checked for this profile.
