@@ -31,14 +31,14 @@ test('room notice gives actionable namespaced commands once per changed state an
     const lines=[],replies=[room,room,paused,paused,room,room];let reads=0;
     const stop={aborted:false};
     const run=runInNewContext(`(async()=>{${prefix}\n${source.slice(start,end)}\nthrow new Error('unexpected claim'); } } })`,{
-      env:home?{DALAN_HOME:home}:{},home,deps:{cli},shellWord,granted:[],stop,timing:{pollMs:1},
+      env:home?{DALAN_HOME:home}:{},home,trial:Boolean(home),deps:{cli},shellWord,granted:[],stop,timing:{pollMs:1},
       report:line=>lines.push(line),answered:async()=>replies[reads++],pause:async()=>{if(reads===replies.length)stop.aborted=true;},
     });
     await run();return lines;
   }
   for(const [home,cli] of [[null,'dalan'],['/fixture trial','npx @tnunamak/dalan']]) {
     const command=(home?`DALAN_HOME=${shellWord(home)} `:'')+cli;
-    const line=`A job waits. Dalan still counts an earlier job against this worker; use ${command} jobs --json --status claimed and ${command} cancel ID to end it. If the list is empty, a cancelled job still holds the place; ${command} status says more.`;
+    const line=`A job waits. Dalan still counts an earlier job against this worker; use ${command} jobs --json --status claimed and ${command} cancel ID to end it. If the list is empty, a cancelled job still holds the place; ${command} status says more.${home?' To get a worker for this trial now, start a new trial with --home and a new folder.':''}`;
     assert.deepEqual(await poll(home,cli),[line,'A job waits, but Dalan is not handing out jobs now.',line]);
   }
 });
