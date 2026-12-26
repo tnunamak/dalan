@@ -4,6 +4,9 @@
 
 - **On a Mac, a job is not done twice at the same time after a crash.** When `dalan worker run` was cut off, it could start the job again while a program of the first run was still working. It now names that program and waits with the job until you start it again after the program has ended.
 - **A turn of Claude Code never waits more than about a second for Dalan.** The line about waiting results could hold the start of a turn for up to four seconds when Dalan did not answer. Now the line is left out, and comes at the next turn.
+- **A script that fetches a result no longer counts as somebody who read it.** `dalan get` and `dalan wait` in a program without a name now only look: the result stays on the list of what nobody took, and one line on standard error says so. To say who read it, add `--consumer owner-digest` for yourself, or close it with `dalan inbox --mark-read ID`. In a terminal, in an agent's session and through the MCP tools a read counts as before.
+- **`dalan status` gives only advice that fits.** When just questions wait, it no longer tells you to mark them as read, which did nothing.
+- **The first look after a restart stays fast.** It read every report since Dalan was set up, so it took longer each month. It now begins at the oldest result that is still open.
 
 ## 0.9.131
 

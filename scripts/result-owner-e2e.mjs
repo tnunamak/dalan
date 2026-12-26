@@ -66,7 +66,7 @@ function passes(id) {
   const db=new DatabaseSync(join(home,'.local','share','dot-bridge','bridge.db')), older=at=>new Date(Date.parse(at)-HAND_ON_MS-1000).toISOString();
   try { db.exec('PRAGMA busy_timeout=5000');
     db.prepare('UPDATE reports SET created_at=? WHERE request_id=?').run(older(db.prepare('SELECT created_at at FROM reports WHERE request_id=?').get(id).at),id);
-    db.prepare('UPDATE work_owner_since SET at=?').run(older(db.prepare('SELECT at FROM work_owner_since').get().at)); } finally { db.close(); }
+    db.prepare('UPDATE work_owner_since SET at=?').run(older(db.prepare('SELECT at FROM work_owner_since').get().at)); db.exec('DELETE FROM work_owner_scan'); } finally { db.close(); }
 }
 const ask=async(id,purpose)=>{ const {claim_id,epoch}=await rpc('claim',{request_id:id,claimant:'fixture'}); await rpc('call_tool_write',{tool:'ask_question',idempotency_key:id,arguments:{request_id:id,claim_id,question_id:'Q1',text:'Which one?',...(purpose?{purpose}:{})},schema_hash:(await rpc('list_tools',{})).tools.find(tool=>tool.name==='ask_question').schema_hash}); return id; };
 const read=async(as,id)=>{ const got=await cli(as,'get',id,'--json'); assert.equal(got.code,0,got.err); return JSON.parse(got.out); };
