@@ -4,7 +4,7 @@ This page is the standard for the README test. A question in `cases.json` has a 
 
 ## Goal
 
-Your coding agent hands work to other AI agents, on other machines, and gets it back finished. You ask for something normal. Your agent decides by itself what to hand out and goes on working.
+Your coding agent gets more done at once: it hands parts of your request to other AI agents in the cloud, and their finished work comes back to it. You ask for something normal. Your agent decides by itself what to hand out and goes on working.
 
 **The opening works for somebody who has never heard the word "subagent".** The first line uses everyday words. A short example follows: one request, and what comes back. Only then may the page say "subagent", and the example explains it. For a reader who knows subagents, the point is that these are remote and are used in the same way as local ones.
 

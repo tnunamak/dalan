@@ -1,8 +1,8 @@
 # Dalan
 
-**Your coding agent hands work to other AI agents, on other machines, and gets it back finished.**
+**Your coding agent gets more done at once. It hands parts of your request to other AI agents in the cloud, and their finished work comes back to it.**
 
-You ask for two things: "Add CSV export and a dark theme, with tests." Your coding agent builds the dark theme. At the same time, an agent in the cloud builds the export. When the export is done, your agent gets it back and adds it to your project, ready for you to look at.
+You ask for two things: "Add CSV export and a dark theme, with tests." Your coding agent builds the dark theme. At the same time, another agent in the cloud builds the export. When the export is done, your agent gets it back and adds it to your project, ready for you to look at.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/preview/readme-1225/.github/readme/muse-phone-dark.png">
