@@ -88,3 +88,53 @@ test('a merged pull request is asked for once, a closed one once a day, an open 
   states[2]='open'; later(24*3600_000); assert.equal(await asked(),'2,3');
   later(300_000); assert.equal(await asked(),'2,3','opened again: asked for at each pass');
 });
+
+test('authoritative recorded publisher proof gates repair and merge, including a fresh check before each effect',async t=>{
+  const home=mkdtempSync(join(tmpdir(),'dalan-steward-proof-')), record=openRecord(join(home,'steward'),{now:()=>new Date(clock)});
+  let clock=Date.parse('2030-01-01T00:00:00Z');
+  t.after(()=>{record.close();rmSync(home,{recursive:true,force:true});});
+  const repo='fixture/repo',id='fixture-proof-1226',branch='dalan/'+id,head='a'.repeat(40),url='https://github.com/'+repo+'/pull/9';
+  const date='2026-12-26T12:00:00Z';
+  const event={activity_type:'branch_creation',ref:'refs/heads/'+branch,before:'0'.repeat(40),after:head,timestamp:date,actor:{id:12,login:'publisher',type:'User'}};
+  record.begin({key:'publish:'+id,object:id,action:'publish',input:'fixture'});
+  record.settle('publish:'+id,'done',JSON.stringify({pr:9,url,branch,head}));record.addPushed(repo,9,head);
+  const policy={policy_sha256:'fixture',repos:{[repo]:{name:repo,repair:{worker:'dot',execution:'worker',max_fix_attempts:3},decide_merged:true}}};
+  const effects=[];
+  let current={number:9,url,head:branch,headSha:head,state:'open',merged:false,headRepositoryOwner:'fixture',isCrossRepository:false,authorId:12,headRepo:repo,baseRepo:repo,checks:[{name:'test',workflow:'ci',state:'failed'}],mergeable:'mergeable',base:'main'};
+  let publisher=12,activity=[event],look=0,reads=0,failOn=Infinity;
+  const ops={
+    owns:async x=>x===id,scanReceipts:async()=>[],statuses:async()=>[],grantFingerprint:()=>'',listPulls:()=>assert.fail('no list'),
+    getRecordedPull:async()=>{reads++;return current;},recordedPublisherId:async()=>publisher,
+    branchActivity:async()=>{if(++look>=failOn)throw Error('unreadable');return activity;},
+    getJob:async x=>({request_id:x,status:'finished',report:{outcome:'completed'},target_worker:'dot',execution:'worker',assignment:{execution_scope:'implementation',scope_paths:['src'],inputs:[{github_repo:repo}]}}),
+    baseFailures:async()=>new Set(),failureBrief:async()=>({evidence:true,text:'synthetic failure'}),submit:async x=>effects.push(['submit',x]),
+    integrated:async (...args)=>effects.push(['integrated',...args]),decide:async (...args)=>effects.push(['decide',...args])
+  };
+  const pass=async(wait=24*3600_000)=>{clock+=wait;look=0;return runStewardPass({policy,record,ops,now:()=>new Date(clock)});};
+  const original=current;
+  for(const change of [{head:'renamed'},{number:10},{isCrossRepository:true,headRepo:'copy/repo'},{headSha:'b'.repeat(40)},{authorId:99}]){
+    current={...original,...change};await pass();assert.deepEqual(effects,[]);
+  }
+  current=original;
+  for(const wrong of [[],[{...event,actor:{...event.actor,id:99}}],[{...event,after:'b'.repeat(40)},event]]){
+    activity=wrong;await pass();assert.deepEqual(effects,[]);
+  }
+  activity=[event];publisher=99;await pass();assert.deepEqual(effects,[]);
+  look=0;const before=reads;await pass(300_000);assert.equal(reads,before,'a failed proof is looked at once a day');publisher=12;
+  failOn=2;await pass();assert.deepEqual(effects,[]);failOn=Infinity;
+  await pass(300_000);await pass(300_000);assert.equal(effects.filter(x=>x[0]==='submit').length,1,'an unanswered proof is asked for again at the next pass');
+  current={...original,state:'closed'};await pass();const closed=reads;await pass(300_000);assert.equal(reads,closed,'a closed one is looked at once a day');current=original;await pass();
+  // A later head is allowed only when it is a recorded repair and the
+  // newest activity identifies the publisher as the mover.
+  const repair='d'.repeat(40);
+  record.addPushed(repo,9,repair);
+  current={...original,headSha:repair};
+  activity=[{...event,activity_type:'push',before:head,after:repair,timestamp:'2026-12-26T13:00:00Z'},event];
+  await pass();assert.equal(effects.filter(x=>x[0]==='submit').length,1,'adoption-like head evidence alone is not repair');
+  record.begin({key:'apply:fixture',object:repo+'#9',action:'apply_fix',input:'fixture'});
+  record.settle('apply:fixture','terminal',JSON.stringify({reason:'fix_ready',sha:repair}));
+  await pass();await pass();assert.equal(effects.filter(x=>x[0]==='submit').length,2);
+  current={...current,state:'merged',merged:true,mergeCommit:'c'.repeat(40)};
+  activity=[{...event,activity_type:'branch_deletion',before:repair,after:'0'.repeat(40),timestamp:'2026-12-26T14:00:00Z'},...activity];
+  await pass();await pass();assert.equal(effects.filter(x=>x[0]==='integrated').length,1);assert.equal(effects.filter(x=>x[0]==='decide').length,1);
+});

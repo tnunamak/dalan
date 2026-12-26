@@ -15,7 +15,7 @@ import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal, remoteF
 import { ownerStatuses, scanOwnerReceipts } from './steward-receipts.mjs';
 import * as github from './steward-github.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
-import { PUBLISHER_ATTESTATION_FIELDS, publisherAttestationProblem, readPublisherCredential } from './publisher-credential.mjs';
+import { PUBLISHER_ATTESTATION_FIELDS, publisherAttestationProblem, readPublisherIdentity, readPublisherCredential } from './publisher-credential.mjs';
 import { readEnv } from './env.mjs';
 
 const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -41,6 +41,14 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     getPull: (repo, number) => fetchGithub.pullByNumber(repo, number),
     // The pass supplies only a previously recorded exact repository/number.
     getRecordedPull: (repo, number) => fetchGithub.pullByNumber(repo, number),
+    ...(fetchGithub.publisherNumericId && fetchGithub.recordedPullIdentity && fetchGithub.branchActivity ? {
+      async recordedPublisherId(repo) {
+        const identity = readPublisherIdentity(grantFile);
+        return identity?.covers(repo) ? fetchGithub.publisherNumericId(identity.attestation.principal) : null;
+      },
+      async recordedPullIdentity(repo, number) { return fetchGithub.recordedPullIdentity(repo, number); },
+      branchActivity: (repo, branch) => fetchGithub.branchActivity(repo, branch),
+    } : {}),
     openPullsOfBranch: (repo, branch) => fetchGithub.openPullsOfBranch(repo, branch),
     baseTip: (repo, entry, base) => baseTipOrNull({ clone: entry.clone, repo, remote: remoteFor(entry.clone, repo), base }),
     changesOnBase: (repo, entry, pull, baseTip) => changesOnBase({ clone: entry.clone, repo, remote: remoteFor(entry.clone, repo), base: pull.base ?? entry.pr_base, baseTip, ...(pull.number ? { number: pull.number } : { branch: pull.head }), headSha: pull.headSha }),
@@ -181,7 +189,7 @@ async function adopt(target, { policy, ops, dir, json }) {
     record.forget(`pr:${entry.name}#${pr}`);
   } finally { record.close(); unlock(); }
   const result = { adopted: true, repo: entry.name, pull_request: pr, head: pull.headSha };
-  return { result: json ? result : `adopted ${entry.name}#${pr}: its head ${pull.headSha.slice(0, 7)} now counts as Dalan's, so the steward will repair this pull request`, plain: !json, exitCode: 0 };
+  return { result: json ? result : `adopted ${entry.name}#${pr}: its head ${pull.headSha.slice(0, 7)} is recorded locally; automatic repair still requires the original publication and GitHub publisher proof`, plain: !json, exitCode: 0 };
 }
 
 function status(dir, policy, json) {

@@ -1451,7 +1451,9 @@ test('deciding a branch with no pull request only reads the remote', () => {
 
 test('the steward has no way to write to a branch: no push, force, merge, rebase or delete anywhere in its code', () => {
   for (const file of ['steward.mjs', 'steward-git.mjs', 'steward-cli.mjs', 'steward-github.mjs']) {
-    const text = fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8').split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n');
+    const text = fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8').split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n')
+      // Exact read-only GitHub activity enum; not an invocation of git push.
+      .replace("const moving=new Set(['push','force_push','branch_creation','pr_merge']);", "const moving=new Set();");
     assert.doesNotMatch(text, /['"`]push['"`]|force-with-lease|['"`]--force|send-pack|['"`]rebase['"`]|['"`]merge['"`](?!-)|--delete|['"`]branch['"`], ?['"`]-[dD]|pr', 'merge|reopen|edit/, file);
   }
 });
@@ -1926,7 +1928,7 @@ test('adopt makes a pull request published by hand the steward\'s to repair, and
   assert.deepEqual(pushed, [handHead]);
   assert.equal(rows.find(row => row.key === `human_owned:${REPO}#1`), undefined);
   const plain = await stewardCommand(['adopt', `${REPO}#1`], deps, seams);
-  assert.match(plain.result, /adopted acme\/widget#1: its head [a-f0-9]{7} now counts as Dalan's/);
+  assert.match(plain.result, /adopted acme\/widget#1: its head [a-f0-9]{7} is recorded locally; automatic repair still requires the original publication and GitHub publisher proof/);
   // Adoption establishes branch ownership, not a write grant. Unscoped historical work still refuses.
   w.addJob({ ...historical, assignment: { ...historical.assignment, scope_paths: ['.'] } });
   const unproven = await stewardCommand(['tick', '--json'], deps, seams);
@@ -2629,4 +2631,19 @@ test('a job that started again holds its place from that start', async () => {
   w.addJob(silentJob(second)); w.advance(300_000);
   assert.equal(w.said(await w.pass(), second), 'waiting: max_open_drafts_reached');
   w.ops.readPublicationReceipt = receipt; w.advance(300_000); await w.pass(); assert.deepEqual(w.sent.draft, [first]);
+});
+
+test('publisher proof reads only the exact account, recorded PR and encoded branch activity', async () => {
+  const {publisherNumericId,recordedPullIdentity,branchActivity}=await import('../src/steward-github.mjs');
+  const branch='dalan/fixture-branch', ref='refs/heads/'+branch;
+  const activityRoute='repos/'+REPO+'/activity?ref='+encodeURIComponent(ref);
+  const raw={number:9,html_url:'https://github.com/'+REPO+'/pull/9',user:{id:17},head:{ref:branch,sha:sha('head'),repo:{id:4,full_name:REPO}},base:{repo:{id:4,full_name:REPO}}};
+  const gh=fakeGh([{match:['users/publisher'],stdout:{login:'publisher',id:17}},
+    {match:['repos/'+REPO+'/pulls/9'],stdout:raw},{match:[activityRoute],stdout:[{activity_type:'branch_creation',ref,after:raw.head.sha,actor:{id:17},timestamp:'2026-12-26T12:00:00Z'}]}]);
+  await gh.use(async()=>{
+    assert.equal(publisherNumericId('publisher'),17);
+    assert.deepEqual(recordedPullIdentity(REPO,9),{number:9,url:raw.html_url,head:branch,headSha:raw.head.sha,authorId:17,headRepo:REPO,baseRepo:REPO,isCrossRepository:false});
+    assert.equal(branchActivity(REPO,branch)[0].ref,ref);
+  });
+  assert.deepEqual(gh.calls(),[['api','users/publisher'],['api','repos/'+REPO+'/pulls/9'],['api','--method','GET',activityRoute]]);
 });

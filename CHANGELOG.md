@@ -11,6 +11,7 @@
 - **`dalan status` gives only advice that fits.** When just questions wait, it no longer tells you to mark them as read, which did nothing.
 - **The first look after a restart stays fast.** It read every report since Dalan was set up, so it took longer each month. It now begins at the oldest result that is still open.
 - **Backups take less space.** `dalan backup` kept two copies of its own, one more from the last update, and each copy that Dalan's own backup check had made, for good. It now keeps the newest two in all, once the newest is proved. `--keep N` still changes the number, and a copy that you named with `--out` always stays.
+- **The steward repairs its own drafts and records merged ones as used.** `repair` and `decide_merged` in `steward.json` did nothing since the steward could not prove who had published a pull request. It now reads that from GitHub's list of pushes, for the pull requests that it published and recorded, and again right before each step. When somebody else pushed, or a fact is missing, it does nothing there and `dalan steward status` says why.
 
 ## 0.9.131
 

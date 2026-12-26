@@ -12,6 +12,10 @@ import { encodePublicationRef, legacyRequestId } from './publication-ref.mjs';
 
 const HOUR_MS = 3600 * 1000;
 const CLOSED_PULL_REREAD_MS = 24 * HOUR_MS;
+// Why the steward does nothing for a pull request that it recorded. `publisher_proof_unreadable` is not here: it can pass by itself.
+const PROOF_FAILURES = new Set(['publication_receipt_ambiguous', 'publication_receipt_unverified', 'recorded_pull_changed', 'recorded_head_changed',
+  'recorded_repair_unverified', 'recorded_pull_identity_unverified', 'publisher_identity_unverified', 'branch_activity_unverified', 'branch_activity_unordered',
+  'branch_head_activity_changed', 'publisher_push_identity_unverified', 'recorded_pull_state_unverified', 'merge_commit_unverified']);
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
 // The base branch moved and the change no longer fits it, or is already in it: nothing was pushed and the owner decides.
 // A refusal that cannot change; the others can change when the owner edits a grant or the policy.
@@ -552,11 +556,118 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     return ops.requestIdForBranch?.(branch, repo) ?? null;
   }
 
+  // The authority comes from a local completed publication, never from a PR
+  // list or an adoption alone. Verify the exact remote boundary again before
+  // each job/decision effect rather than relying on the first observation.
+  const verifiedReceipts = new Map();
+  function proofReason(object, reason) {
+    write(() => record.note('pr:'+object,object,'pr_state',reason));
+    act(object,'publisher_proof','proof:'+object,reason);
+  }
+  async function prove(receipt, expected = null) {
+    const {id,entry,url,pr,head,branch} = receipt, repo=entry.name, object=repo+'#'+pr;
+    const refuse=reason=>{proofReason(object,reason); return null;};
+    try {
+      const row=record.get('publish:'+id), saved=parse(row?.detail);
+      if(row?.state!=='done'||row.object!==id||saved.url!==url||saved.pr!==pr||saved.head!==head||saved.branch!==branch||
+         !record.isPushed(repo,pr,head)||!(await ops.owns(id))) return refuse('publication_receipt_unverified');
+      const pull=await ops.getRecordedPull(repo,pr);
+      if(!pull || pull.number!==pr || pull.url?.toLowerCase()!==url.toLowerCase() || pull.head!==branch ||
+         pull.isCrossRepository!==false || pull.headRepositoryOwner?.toLowerCase()!==repo.split('/')[0].toLowerCase())
+        return refuse('recorded_pull_changed');
+      if(!fullHead(pull.headSha)||!record.isPushed(repo,pr,pull.headSha)) return refuse('recorded_head_changed');
+      if(pull.headSha!==head) {
+        // An adoption is a local assertion only, not proof of a repair.
+        const repaired=record.byAction('apply_fix',object).some(r=>{
+          const d=parse(r.detail); return d.sha===pull.headSha && (d.reason==='fix_ready'||r.state==='done');
+        });
+        if(!repaired) return refuse('recorded_repair_unverified');
+      }
+      if(expected && (pull.headSha!==expected.headSha||pull.state!==expected.state||
+          pull.merged!==expected.merged||pull.mergeCommit!==expected.mergeCommit)) return refuse('recorded_pull_changed');
+      const identity=ops.recordedPullIdentity ? await ops.recordedPullIdentity(repo,pr) : pull;
+      if(identity?.number!==pr||identity.url?.toLowerCase()!==url.toLowerCase()||identity.head!==branch||
+         identity.headSha!==pull.headSha||identity.isCrossRepository!==false||
+         identity.headRepo?.toLowerCase()!==repo.toLowerCase()||identity.baseRepo?.toLowerCase()!==repo.toLowerCase())
+        return refuse('recorded_pull_identity_unverified');
+      const publisher=await ops.recordedPublisherId(repo);
+      if(!Number.isSafeInteger(publisher)||publisher<=0||identity.authorId!==publisher)
+        return refuse('publisher_identity_unverified');
+      const activity=await ops.branchActivity(repo,branch);
+      if(!Array.isArray(activity)||!activity.length) return refuse('branch_activity_unverified');
+      const moving=new Set(['push','force_push','branch_creation','pr_merge']);
+      // The newest branch move is authoritative. A deletion has no head,
+      // so it does not replace the last known head of a merged/deleted PR.
+      if(activity.some(a=>!a||a.ref!=='refs/heads/'+branch||
+           (!moving.has(a.activity_type)&&a.activity_type!=='branch_deletion')||
+           !Number.isFinite(Date.parse(a.timestamp)))) return refuse('branch_activity_unverified');
+      if(activity.some((a,i)=>i>0&&Date.parse(a.timestamp)>Date.parse(activity[i-1].timestamp)))
+        return refuse('branch_activity_unordered');
+      if(activity[0].activity_type==='branch_deletion'&&(pull.state==='open'||activity[0].before!==pull.headSha))
+        return refuse('branch_head_activity_changed');
+      const moves=activity.filter(a=>moving.has(a?.activity_type));
+      if(!moves.length||moves.some(a=>a.ref!=='refs/heads/'+branch||!fullHead(a.after)||
+          !Number.isFinite(Date.parse(a.timestamp))||!Number.isSafeInteger(a.actor?.id)||a.actor.id<=0))
+        return refuse('branch_activity_unverified');
+      if(moves.find(a=>a.after===head)?.actor.id!==publisher)
+        return refuse('publisher_push_identity_unverified');
+      if(moves[0].after!==pull.headSha||moves[0].actor.id!==publisher)
+        return refuse('branch_head_activity_changed');
+      if(!((pull.merged===true&&pull.state==='merged')||(pull.merged===false&&['open','closed'].includes(pull.state))))
+        return refuse('recorded_pull_state_unverified');
+      return pull;
+    } catch { return refuse('publisher_proof_unreadable'); }
+  }
+  async function reprove(repo,pull) {
+    if(!ops.recordedPublisherId) return true;
+    const receipt=verifiedReceipts.get(repo+'#'+pull.number);
+    return !!receipt && !!(await prove(receipt,pull));
+  }
+  if(ops.getRecordedPull&&ops.recordedPublisherId) {
+    for(const row of record.byAction('publish')) {
+      if(row.state!=='done'||row.key!=='publish:'+row.object) continue;
+      const {url,pr,head,branch}=parse(row.detail);
+      const match=/^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9]\d{0,8})$/.exec(url??'');
+      if(!match||pr!==Number(match[2])||!fullHead(head)||typeof branch!=='string'||!branch) continue;
+      const entry=repoPolicy(policy,match[1]);
+      if(!entry||!(entry.repair||entry.publish&&entry.decide_merged)) continue;
+      const object=entry.name+'#'+pr;
+      verifiedReceipts.set(object,verifiedReceipts.has(object)?null:{id:row.object,entry,url,pr,head,branch});
+    }
+    for(const [object,receipt] of verifiedReceipts) {
+      if(!receipt){proofReason(object,'publication_receipt_ambiguous');continue;}
+      const {id,entry}=receipt;
+      if(record.get('decide:'+id)?.state==='done') continue;
+      const settled=record.get('pr:'+object), seen=settled?.detail;
+      // Nothing is left to do for a merge that is not to be decided. A closed pull request can be opened again, and a proof that failed
+      // rarely holds later: both are looked at once a day. A proof that GitHub did not answer is asked for at each pass.
+      const daily=seen==='closed'||PROOF_FAILURES.has(seen);
+      if(seen==='merged'&&!(entry.decide_merged&&(entry.publish||entry.repair))) continue;
+      if(daily&&now().getTime()-Date.parse(settled.updated_at)<CLOSED_PULL_REREAD_MS) continue;
+      await guard(object,async()=>{
+        const pull=await prove(receipt);
+        if(!pull)return;
+        if(pull.state==='open'&&(daily||seen==='publisher_proof_unreadable')) write(()=>record.forget('pr:'+object));
+        if(pull.state==='merged'&&!entry.decide_merged) write(()=>record.note('pr:'+object,object,'pr_state','merged'));
+        if(pull.state==='open'&&entry.repair) await repairOne(entry.name,entry,pull,id);
+        if(pull.state==='closed') write(()=>record.note('pr:'+object,object,'pr_state','closed'));
+        if(pull.state==='merged'&&entry.decide_merged&&(entry.publish||entry.repair)) {
+          if(!fullHead(pull.mergeCommit)){proofReason(object,'merge_commit_unverified');return;}
+          if(record.get('integrate:'+id)?.state!=='done'&&await reprove(entry.name,pull)) await integrate(id,pull.mergeCommit,pull.url);
+          if((dryRun||record.get('integrate:'+id)?.state==='done')&&await reprove(entry.name,pull)){
+            await decide(id,'merged in '+pull.url);
+            write(()=>record.note('pr:'+object,object,'pr_state','merged'));
+          }
+        }
+      });
+    }
+  }
+
   // When autonomous discovery cannot prove publisher identity, reconcile
   // only durable exact receipts through the ordinary number-scoped reader.
   // Historical publication evidence does not authorize new repair, use or
   // publish effects under this read path.
-  if (ops.getRecordedPull) {
+  if (ops.getRecordedPull && !ops.recordedPublisherId) {
     const wanted = new Map();
     for (const row of record.byAction('publish')) {
       if (row.state !== 'done' || row.key !== 'publish:' + row.object) continue;
@@ -603,8 +714,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     });
   }
 
-  async function repairOne(repo, entry, pull) {
-    const id = idForBranch(pull.head, repo), obj = `${repo}#${pull.number}`;
+  async function repairOne(repo, entry, pull, provenId = null) {
+    const id = provenId ?? idForBranch(pull.head, repo), obj = `${repo}#${pull.number}`;
     if (!id || pull.state !== 'open' || pull.merged) return;
     if (!(await owned(id))) return;
     const state = value => write(() => record.note(`pr:${obj}`, obj, 'pr_state', value));
@@ -666,6 +777,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         continue;
       }
       if (dryRun) { act(obj, 'apply_fix', applyKey, 'would_apply'); running = true; continue; }
+      if (!(await reprove(repo,pull))) return;
       const intent = record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: art.sha256 ?? fixId });
       if (intent.attempts > MAX_APPLY_ERROR_ATTEMPTS) {
         stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied: the pass was interrupted ${intent.attempts - 1} times`);
@@ -777,7 +889,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (row?.state === 'done') { state('fix_running'); return; }
     if (row?.state === 'terminal') { state(parse(row.detail).reason === NO_EVIDENCE ? 'needs_owner' : 'waiting'); return; }
     // Jobs that were never sent (no failure evidence yet) do not use up the budget.
-    const originalId=idForBranch(pull.head,repo);
+    const originalId=verifiedReceipts.get(repo+'#'+pull.number)?.id??idForBranch(pull.head,repo);
     const original=originalId&&await ops.getJob(originalId);
     const assignment=original?.assignment, paths=assignment?.scope_paths;
     const scopeSafe=Array.isArray(paths)&&paths.length>0&&!paths.includes('.')&&
@@ -845,6 +957,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       row = record.begin({ key, object: obj, action: 'fix_job', input: payload, payload });
     } else row = record.begin({ key, object: obj, action: 'fix_job', input: row.payload, payload: row.payload });
     // The stored bytes are the job: a retry never rebuilds a brief for an ID already used.
+    if (!(await reprove(repo,pull))) return;
     try { await ops.submit({ payload: row.payload, worker: original.target_worker, execution: original.execution }); }
     catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
     record.settle(key, 'done', JSON.stringify({ request_id: requestId, expected_head: pull.headSha }));

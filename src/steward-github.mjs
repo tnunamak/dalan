@@ -49,6 +49,23 @@ export function pullByNumber(repo, number) {
   catch (error) { if (/Could not resolve|no pull requests found|not found/i.test(error.message)) return null; throw error; }
 }
 
+// Resolve the attested account without opening its credential. The exact
+// number-scoped PR REST read already exists in publication/preflight code.
+export function publisherNumericId(login) {
+  if (typeof login !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$/.test(login)) return null;
+  const user = json(['api', 'users/'+encodeURIComponent(login)]);
+  return user?.login?.toLowerCase() === login.toLowerCase() && Number.isSafeInteger(user.id) && user.id > 0 ? user.id : null;
+}
+export function recordedPullIdentity(repo, number) {
+  const raw = json(['api', 'repos/'+repo+'/pulls/'+number]);
+  return { number: raw?.number, url: raw?.html_url, head: raw?.head?.ref, headSha: raw?.head?.sha,
+    authorId: raw?.user?.id, headRepo: raw?.head?.repo?.full_name, baseRepo: raw?.base?.repo?.full_name,
+    isCrossRepository: !(Number.isSafeInteger(raw?.head?.repo?.id) && raw.head.repo.id > 0 && raw.head.repo.id === raw?.base?.repo?.id) };
+}
+export function branchActivity(repo, branch) {
+  return json(['api', '--method', 'GET', 'repos/'+repo+'/activity?ref='+encodeURIComponent('refs/heads/'+branch)]);
+}
+
 // The numbers of the open pull requests of one exact branch. Asked when Dalan never learned whether its own draft was opened.
 export const openPullsOfBranch = (repo, branch) => json(['pr', 'list', '--repo', repo, '--head', branch, '--state', 'open', '--limit', '10', '--json', 'number']).map(row => row.number);
 
