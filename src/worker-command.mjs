@@ -63,6 +63,15 @@ function processTable(platform, marker, ps) {
   return null;
 }
 
+// The systemd service that a control group belongs to, or null: "/user.slice/…/app.slice/editor.service" gives all of it.
+const serviceOf = cgroup => /^0::(.*\.service)(?:\/(?!.*\.(?:service|scope)).*)?$/m.exec(cgroup ?? '')?.[1] ?? null;
+// Linux: a marked process in a systemd service other than the runner's was started by systemd, not by the command: a command
+// that copies its whole environment into the login session hands the mark on to every service that starts later. A program that
+// the command itself moves (systemd-run --scope, a container) is in a scope, and still counts.
+const isAService = (record, pid) => {
+  const service = record.cgroup ? serviceOf(cgroupOf(pid)) : null;
+  return service !== null && service !== serviceOf(record.cgroup);
+};
 const cgroupOf = pid => { try { return fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8'); } catch { return null; } };
 // Linux: the present moment as /proc counts the start of a process, in hundredths of a second since the computer started. What
 // is started from now on is not older.
@@ -113,7 +122,7 @@ function lookOnce(record, { own = false, platform = process.platform, inspect = 
   const table = list(platform, record.marker, ps);
   if (!table) return { state: 'unknown', pids: [], why: 'the list of processes cannot be read' };
   const living = mark => table.filter(row => !row.zombie && row.pid !== process.pid && row.mark === mark).map(row => row.pid);
-  const marked = living('ours');
+  const marked = living('ours').filter(pid => !(platform === 'linux' && isAService(record, pid)));
   let inGroup = [], group = false;
   if (!empty) {
     const rows = table.filter(row => row.group === record.pid);
