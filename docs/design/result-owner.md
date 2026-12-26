@@ -4,11 +4,11 @@ A job finishes, or its worker asks something, and the agent that sent it never h
 
 ## What went wrong (12 to 25 December 2026, one busy installation)
 
-Five results were lost, 173 were read late, and 26 of 65 questions ended without an answer. Nothing was lost in storage or on the way. Each time Dalan had the result and nobody answered for it any more.
+Eight results were lost, 173 were read late, and 26 of 65 questions ended without an answer. Nothing was lost in storage or on the way. Each time Dalan had the result and nobody answered for it any more.
 
 | What happened | Cases | Rule |
 | --- | --- | --- |
-| A helper ended its turn before its result came. Nobody told the agent that had started it, which began about 890 more turns. One of the results reported a serious bug. | 3 lost | 2 |
+| A helper ended its turn before its result came. Nobody told the agent that had started it, which worked on, in three cases for about 890 more turns. Two of the results reported serious bugs. | 6 lost | 2 |
 | The session that waited had ended. | 1 lost | 3 |
 | The sender named no way back, and did not ask or asked hours later. | 1 lost, 158 late | 3 |
 | The sender was idle for a day. | 4 late | 3 |
@@ -62,6 +62,20 @@ Each row of the table is a scenario. With the rules of 0.9.130 it fails, with al
 | Email | Stays unread until it is read, on every device; a message that cannot be delivered comes back. | Rule 1 has no mark of its own. |
 | T3 `delegate_task` | A child's end wakes its parent, with a record of claimed and acknowledged results. | The wake, for direct children. A job that outlives the child's turn is outside it: that is the first row of the table. |
 
-## Agents that a program starts by itself
+## Helpers that never touch Dalan
 
-*Being completed from the records.*
+The same two weeks for helpers and messages inside T3 and Claude Code: 98 lost, 246 late, 89 unknown (a helper said that it still waited, and no later result was found). The cause is the same: each time something was handed to a run or an agent that did not go on, and the sender was told "delivered".
+
+| What happened | Cases | Smallest change that ends it |
+| --- | --- | --- |
+| A message started a run that ended at a usage limit or was stopped before a model saw it. T3 holds back waiting messages when it knows of a limit, but the message of the run that finds the limit is used up. | 59 lost | T3: a run that ends before its model answered gives its message back to the queue |
+| A helper ended its turn while it still waited for something. T3 gave that to its parent as the result, and the helper's next run died at a limit. | 17 lost | T3: a helper's later run that fails is reported to the parent, too |
+| The parent was at its limit when its helpers ended. | 10 lost | T3: the same as the first row, and rule 2: then the thread above it |
+| Helpers failed at a limit. The parent went on four days later and never named them again. | 6 lost | Claude Code: a session that goes on lists the helpers that ended |
+| A session without a screen ended seconds after it had started helpers. | 3 lost | Claude Code: it waits for its helpers, or refuses to start them |
+| A `dalan` helper gave back control while its job was open. | 3 lost, counted above | rule 2 |
+| A message waited behind a long turn, or behind a question to the person. | 246 late | T3 shows the sender how long its message has waited |
+
+**What holds without a change to either program.** A direct helper's final report reaches a parent that runs again: 6,197 of 6,356 were read, half of them within a second. Compaction lost none of 25 results that arrived shortly before it. Rules 1 to 7 hold for everything that is sent through Dalan.
+
+**What cannot be promised without a change.** That a message, or a helper's end, is seen when the receiving run dies. Both programs hold the record, so a check from outside can list such cases for a person. It cannot deliver them safely: only the program knows whether a run will still answer.
