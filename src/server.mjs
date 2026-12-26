@@ -1522,14 +1522,14 @@ function sweepExpired() {
   const ids=store.sweepExpired();
   if(ids.length) log({kind:'assignments_expired',count:ids.length,request_ids:ids.slice(0,20)});
   if(ids.requeued?.length) log({kind:'assignments_expired_requeued',count:ids.requeued.length,request_ids:ids.requeued.slice(0,20)});
-  for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } }
+  for(const requestId of ids) { cleanupFinishedWorkspace(requestId); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } }
   return ids;
 }
 // Cancel queued assignments the worker skipped for DALAN_SKIP_EXPIRE_HOURS (Store.sweepSkipped), so the sender sees the reason.
 function sweepSkipped() {
   const ids=store.sweepSkipped();
   if(ids.length) log({kind:'skip_expired',count:ids.length,request_ids:ids.slice(0,20)});
-  for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } }
+  for(const requestId of ids) { cleanupFinishedWorkspace(requestId); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } }
   return ids;
 }
 // A worker removed from workers.json (live, or while the service was stopped) loses its queued jobs, which settle worker_authority_revoked,

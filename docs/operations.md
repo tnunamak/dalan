@@ -6,6 +6,10 @@ The isolated wake runner is split in two. A small, stable shim (`src/w2-wake-run
 
 An update never asks for an administrator command. A new version ends the qualification of waking, so waking stands still after an update until the owner sets it up again. `dalan wake pair` and `dalan wake on` compare the installed shim and allowlist with the release. If they differ, they stage the new allowlist in your home folder and print the exact one-line `sudo install ...` step. The step is needed again only when one of the two files changes.
 
+## Changes that nobody handed in
+
+When a job moves to another worker, or Dalan itself ends it (too many tries, or it expired), Dalan keeps what the last worker had changed before it removes the checkout. `dalan get ID` shows a line that begins "Set aside:" with the command that reads the patch. When a patch cannot carry everything, for example an ignored file or something that looks like a password, the line names the folder with the files, under `set-aside` in the workspace folder. Both are kept for 14 days. A job that you cancel yourself keeps nothing.
+
 ## Wake delivery and job pickup
 
 An accepted wake means the receiver took the event, not that the worker took a job. Dalan starts a pickup clock for each live, eligible job when a wake is accepted, and the worker's capacity shows a free lane. A worker with unknown capacity gets no pickup clock. Polling does not stop that clock; claiming that job does. Later wakes and restarts do not reset it. A queued job waiting for a fresh accepted wake is shown separately as eligible, not woken.

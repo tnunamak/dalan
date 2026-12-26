@@ -183,12 +183,16 @@ async function removeCache(dir) {
   try{await fs.promises.rm(dir,{recursive:true,force:true});}catch(error){console.error(`cache cleanup failed for ${dir}: ${error.message}`);}
 }
 const IDLE_CACHE_MS=7*86400000, MIRROR_IDLE_MS=7*86400000, mirrors=path.join(root,'mirrors');
+// The commit a job's checkout starts at: a review and a read-only job look at the head, any other job starts from the base.
+const checkoutShaOf=(a,input)=>(a.assignment.execution_scope==='read-only'||a.review)&&input.head_sha?input.head_sha:input.base_sha;
 export function savedWorkspaceMirror(workspaceDir,requestId) {
   try {
     const pointer=fs.readFileSync(path.join(workspaceDir,'.git'),'utf8').trim();
     if(!pointer.startsWith('gitdir: ')) return null;
     const gitdir=path.resolve(workspaceDir,pointer.slice(8));
-    if(path.basename(gitdir)!==requestId||path.basename(path.dirname(gitdir))!=='worktrees') return null;
+    // Git adds a number to the name while an earlier checkout of the job is still kept aside.
+    const name=path.basename(gitdir);
+    if(!name.startsWith(requestId)||!/^\d*$/.test(name.slice(requestId.length))||path.basename(path.dirname(gitdir))!=='worktrees') return null;
     const common=path.dirname(path.dirname(gitdir));
     if(!fs.statSync(common).isDirectory()) return null;
     const actual=fs.realpathSync(common),allowed=fs.realpathSync(mirrors);
@@ -613,6 +617,7 @@ function maskedOutputNote(paths,output) {
 
 // Entries a check or install leaves behind that no patch carries: dependency and build caches.
 const GENERATED_DIRS=new Set(['node_modules','.venv','target','__pycache__']);
+const KEPT_FOR=`kept for ${ARTIFACT_RETENTION_MS/86400000} days`;
 // Why a file of an ended attempt is in no patch, in words for the job's sender.
 const LEFT_OUT_WORDS={secret_in_file:'holds what looks like a password or token',too_many_untracked_files:'too many new files',too_large:'too large',
   diff_total_cap:'too much in all',not_regular_file:'not an ordinary file',unreadable:'could not be read',unsafe_path:'a name Dalan does not accept',
@@ -1364,7 +1369,7 @@ export class Workspace {
     const mirror=savedWorkspaceMirror(dir,requestId);
     if(!mirror) return null;
     assertWorkspacePins(mirror,input);
-    const checkoutSha=(a.assignment.execution_scope==='read-only'||a.review)&&input.head_sha?input.head_sha:input.base_sha;
+    const checkoutSha=checkoutShaOf(a,input);
     if(git(['-C',dir,'rev-parse','HEAD']).trim()!==checkoutSha) return null;
     return {a,dir,input};
   }
@@ -1404,7 +1409,7 @@ export class Workspace {
   }
   ensure(requestId,claimId,subject,allowActive=false,worker='dot') {
     if(this.activeChecks.has(requestId)&&!allowActive) throw new Error('check still running');
-    const ctx=this.context(requestId,claimId,subject,false,worker),dir=path.join(worktrees,requestId),checkoutSha=(ctx.a.assignment.execution_scope==='read-only'||ctx.a.review)&&ctx.input.head_sha?ctx.input.head_sha:ctx.input.base_sha;
+    const ctx=this.context(requestId,claimId,subject,false,worker),dir=path.join(worktrees,requestId),checkoutSha=checkoutShaOf(ctx.a,ctx.input);
     let row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
     // A job handed to another worker starts from the pinned commit, and so does a claim that starts the work over. Any other
     // claim moves the row along with it (rebindClaim), so another claim on the row, or a tree with no row, is what was left.
@@ -1467,7 +1472,30 @@ export class Workspace {
     this.discardCheckout(requestId,row,dir,mirror);
   }
   // A worker's own finish hands its changes in, and a person who cancels gives them up. When Dalan ends a job, nobody did either.
-  endedByDalan(requestId) { return !!this.store.db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='completed' AND actor='system' LIMIT 1").get(requestId); }
+  endedByDalan(requestId) {
+    return this.store.db.prepare("SELECT actor FROM lifecycle_events WHERE request_id=? AND type IN ('completed','cancelled') ORDER BY id DESC LIMIT 1").get(requestId)?.actor==='system';
+  }
+  // What the worker was given: the checked-out commit, and on top of it the change that its sender sent along. Only what differs
+  // from that is the worker's own.
+  startTree(request,row,dir) {
+    const input=assignmentInput(request.assignment),sha=checkoutShaOf(request,input),from=sha===row.base_sha?row.input_commit??sha:sha;
+    if(!input.input_patch||!row.initial_patch_applied) return from;
+    fs.mkdirSync(path.join(root,'run'),{recursive:true,mode:0o700});
+    const scratch=fs.mkdtempSync(path.join(root,'run','start-'));
+    try {
+      const run=(args,stdin)=>spawnSync('git',['-C',dir,...args],{input:stdin,encoding:'utf8',timeout:10000,env:{...gitEnv(),GIT_INDEX_FILE:path.join(scratch,'index')}});
+      if(run(['read-tree',from]).status!==0) throw new Error('the start of the checkout could not be read');
+      // Refused when the commit holds the change already: then the commit is the start.
+      if(run(['apply','--cached','-'],input.input_patch).status!==0) return from;
+      const tree=run(['write-tree']);
+      if(tree.status!==0) throw new Error('the start of the checkout could not be read');
+      const start=tree.stdout.trim();
+      // Git compares a file only when its index names it; without that, each file that the sender added would count as the worker's.
+      const added=splitNames(git(['-C',dir,'diff-tree','-r','-z','--no-renames','--name-only','--diff-filter=A',from,start],{encoding:'buffer'})).filter(file=>fs.existsSync(path.join(dir,file)));
+      if(added.length) git(['-C',dir,'add','--intent-to-add','--force','--',...added.map(file=>`:(literal)${file}`)]);
+      return start;
+    } finally { fs.rmSync(scratch,{recursive:true,force:true}); }
+  }
   // The changes become a file the owner can read; a tree whose changes cannot all be written that way is kept as it is.
   setAsideChanges(requestId,row,dir) {
     // Saved already, when a stop came before the tree was removed: a second copy would be of a tree half gone.
@@ -1475,7 +1503,7 @@ export class Workspace {
     let diff=null;
     try {
       const request=this.store.assignmentMetadata(requestId);
-      diff=this.diff(dir,row.base_sha,this.diffFilter(request.assignment),this.diffScope(request,dir));
+      diff=this.diff(dir,this.startTree(request,row,dir),this.diffFilter(request.assignment),this.diffScope(request,dir));
     } catch {}
     // A patch with what looks like a token in it is one that the owner cannot download: then the files are what is kept.
     const withheld=!!diff?.patch&&!!artifactSecretRule(Buffer.from(diff.patch));
@@ -1487,7 +1515,7 @@ export class Workspace {
     const id=`art_${randomUUID()}`, kept=path.join(root,'set-aside',`${requestId}-${row.claim_id}`);
     const why=withheld?'. Dalan does not hand out a patch of them, because it holds something that looks like a password or token.'
       :left?`. Dalan made no patch of them, because it would leave out: ${left}.`:'';
-    const where=whole?`Read it with: dalan artifact ${id} --output ${requestId}-set-aside.patch`:`Its files are in ${kept}${why}`;
+    const where=whole?`Read it with: dalan artifact ${id} --output ${requestId}-set-aside.patch (${KEPT_FOR})`:`Its files are in ${kept}${why||'.'} They are ${KEPT_FOR}.`;
     const when=this.endedByDalan(requestId)?'Dalan ended the job':attemptWork(this.store.db,requestId).has(row.claim_id)?'it started this job again':'the job moved';
     const rollback=[];
     try {
@@ -1517,6 +1545,25 @@ export class Workspace {
         this.dropEndedCheckout(row.request_id,row,dir,pathExistsOrThrow(dir)?savedWorkspaceMirror(dir,row.request_id):null);
       } catch(error) { console.error(JSON.stringify({kind:'set_aside_error',request_id:row.request_id,reason:error.message})); }
     }
+  }
+  // A folder that was kept because no patch could carry it goes after the same time as a patch.
+  async sweepSetAside(failed) {
+    const base=path.join(root,'set-aside');
+    let removed=0,names=[];
+    try { names=await fs.promises.readdir(base,{withFileTypes:true}); } catch(error) { if(error.code!=='ENOENT') failed({scope:'set_aside'},error); }
+    for(const {name} of names.filter(entry=>entry.isDirectory())) {
+      const dir=path.join(base,name);
+      try {
+        // The move into this place set the change time. A removal that did not end goes on at once.
+        const unfinished=name.includes('.evicting-');
+        if(!unfinished&&fs.lstatSync(dir).ctimeMs+ARTIFACT_RETENTION_MS>this.store.nowMs()) continue;
+        const pointer=path.join(dir,'.git'),mirror=fs.existsSync(pointer)?savedWorkspaceMirror(dir,path.basename(fs.readFileSync(pointer,'utf8').trim())):null;
+        if(unfinished) await removeCache(dir); else await evictDir(dir);
+        if(mirror) git(['-C',mirror,'worktree','prune']);
+        removed++;
+      } catch(error) { failed({scope:'set_aside',path:dir},error); }
+    }
+    return removed;
   }
   // What the Store remembers about a job's checkout, once its tree is gone.
   forgetCheckout(requestId) {
@@ -1888,7 +1935,7 @@ export class Workspace {
       AND report_id=(SELECT receipt_id FROM reports WHERE request_id=?)`).get(requestId))) return null;
     if(!cacheOnly) this.cleanupInFlight.add(requestId);
     try {
-      const row=this.store.db.prepare('SELECT path,claim_id,base_sha FROM workspaces WHERE request_id=?').get(requestId);
+      const row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
       // Candidate cleanup has its own identity and does not require the worktree or mirror row.
       const candidate=!cacheOnly?readPrivateMaterializedCandidate(this.store.db,requestId):null;
       if(candidate&&!removeDelegatedCandidate(materializedCandidates,candidate))
@@ -1909,9 +1956,10 @@ export class Workspace {
       if(treeAbsent&&(pathExistsOrThrow(row.path)||fs.lstatSync(worktrees,{throwIfNoEntry:false})?.isDirectory()!==true)) return null;
       // When this throws, the tree stays, and the hourly sweep tries again.
       if(!treeAbsent&&pathExistsOrThrow(row.path)&&this.endedByDalan(requestId)) this.setAsideChanges(requestId,row,row.path);
+      const movedAside=!treeAbsent&&!pathExistsOrThrow(row.path);
       if(!treeAbsent&&pathExistsOrThrow(row.path)) await gitAsync(['-C',mirror,'worktree','remove','--force',row.path]);
       this.forgetCheckout(requestId);
-      return 'removed';
+      return movedAside?'moved_aside':'removed';
     } finally { if(!cacheOnly) this.cleanupInFlight.delete(requestId); }
   }
   async sweepExpired(log) {
@@ -2057,6 +2105,7 @@ export class Workspace {
         if((await this.removeTerminalWorkspace(requestId))==='removed') summary.workspaces_removed++;
       } catch(error) { if(error.cleanup_integrity) throw error;failed({request_id:requestId},error); }
     }
+    summary.workspaces_removed+=await this.sweepSetAside(failed);
     summary.caches_removed+=await this.sweepOrphanCaches();
     if(!pressure) summary.shared_caches_removed+=await this.sweepSharedCaches(false);
     summary.mirrors_removed=await this.sweepMirrors(pressure,minFree);
