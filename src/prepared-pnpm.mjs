@@ -203,7 +203,7 @@ function projectLock({ docs, text }) {
 export function parseLock(lockText) {
   const read = readYaml(String(lockText), { maxBytes: LOCK_BYTES });
   if (read.error) return { error: 'pnpm-lock.yaml has a shape this reader does not understand: ' + read.error };
-  const importers = [], links = [], archives = new Map(), requests = [], overrideArchives = new Map(), references = [], importerLinks = new Map();
+  const importers = [], links = [], archives = new Map(), requests = [], overrideArchives = new Map(), references = [], importerLinks = new Map(), published = new Map();
   // Where one dependency comes from: a workspace link and an in-repo archive are collected and checked, the rest must be a registry version.
   const source = (value, importer, dependency) => {
     if (typeof value !== 'string') throw new Error('the pnpm lock has a dependency version that is not text');
@@ -244,7 +244,10 @@ export function parseLock(lockText) {
     for (const [importer, content] of mapAt(lock.get('importers'), 'importers')) {
       importers.push(importer);
       for (const [group, dependencies] of mapAt(content, 'importer')) {
-        if (importerSettingAllowed(group, dependencies)) continue;
+        if (importerSettingAllowed(group, dependencies)) {
+          if (group === 'publishDirectory') published.set(path.posix.join(importer, dependencies), importer);
+          continue;
+        }
         if (!DEPENDENCY_GROUPS.includes(group)) throw new Error('the pnpm lock has an unsupported ' + group + ' field in an importer');
         for (const [dep, entry] of mapAt(dependencies, group)) {
           const { specifier, version, ...rest } = Object.fromEntries(mapAt(entry, 'dependency'));
@@ -292,7 +295,7 @@ export function parseLock(lockText) {
       } else if (overrideArchives.get(row.dep)?.file !== archive.file) throw new Error('local .tgz version has no matching specifier or override');
       importerArchives.set(JSON.stringify([row.importer, row.group, row.dep]), { ...archive, importer: row.importer, group: row.group, dep: row.dep, localSpec });
     }
-    return { importers, links, archives, importerArchives, importerLinks, overrideArchives, patched: lock.has('patchedDependencies') };
+    return { importers, links, archives, importerArchives, importerLinks, overrideArchives, published, patched: lock.has('patchedDependencies') };
   } catch (error) { return { error: error.message }; }
 }
 
@@ -398,12 +401,14 @@ function verifyArchives(parsed, read) {
 }
 
 // A syntactically safe link still needs admission against workspace globs or an existing importer.
-function workspaceLinkTarget(link) {
+// pnpm links a workspace package that has a publishDirectory to that folder, which may not exist before a build: the package is its importer.
+function workspaceLinkTarget(link, { importers, published }) {
   if(link.kind !== 'link' || path.posix.isAbsolute(link.target) || link.target.includes('\\')) return null;
   const target=path.posix.normalize(path.posix.join(link.importer,link.target));
+  if(published.has(target)&&!importers.includes(target)) return published.get(target);
   return target==='.'||safeImporter(target)?target:null;
 }
-const manifestDirectories = parsed => [...new Set([...parsed.importers,...parsed.links.map(workspaceLinkTarget)])]
+const manifestDirectories = parsed => [...new Set([...parsed.importers,...parsed.links.map(link=>workspaceLinkTarget(link,parsed))])]
   .filter(name=>name!==null&&name!=='.').sort();
 
 // One admission model for the pinned offer and the actual checkout. read returns exact file bytes or null.
@@ -429,7 +434,7 @@ function inspectPnpm(read) {
   const { workspace, globs, error: yamlReason } = parseWorkspaceYaml(workspaceYaml?.toString('utf8') ?? '');
   if (yamlReason) return { unsupported: yamlReason };
   for (const link of parsed.links) {
-    const target = workspaceLinkTarget(link);
+    const target = workspaceLinkTarget(link, parsed);
     if (!target || !(importers.has(target) || (safeImporter(target) && inWorkspaceGlobs(globs, target)))) return { unsupported: 'link or file dependencies that are not workspace packages are unsupported' };
   }
   for (const name of SETTINGS_FILES) if (read(name)) return { unsupported: 'a repository ' + name + ' is unsupported' };
@@ -522,7 +527,7 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
   }
   const reported = hostPnpmVersion(pinned, env, versionTimeoutMs);
   if (reported !== pinned) throw failure('dependencies_unsupported', "the host's pnpm (" + (reported ?? 'missing') + ') is not the pinned packageManager pnpm@' + pinned);
-  const linkable = [...new Set([...importers, ...workspaceDirectories(root, input.globs)])].sort();
+  const linkable = [...new Set([...importers, ...parsed.published.keys(), ...workspaceDirectories(root, input.globs)])].sort();
   const runtime = { node: process.version, pnpm: pinned, platform: process.platform, arch: process.arch };
   const identity = { kind: 'pnpm', lock_sha256: hash(lock), manifest_sha256: hash(manifest), workspace_yaml_sha256: hash(workspaceYaml), workspaces: Object.fromEntries(manifests.map(name => [name, hash(files.get(name))])), runtime };
   if (archives.size) identity.local_files = Object.fromEntries([...archives].map(([name, bytes]) => [name, hash(bytes)]));

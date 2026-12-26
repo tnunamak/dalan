@@ -71,14 +71,14 @@ before(async () => {
 after(() => { registry?.kill(); });
 
 // A workspace: root depends on tiny-a; packages/w1 on tiny-b and on packages/w2 (which has no dependencies, so the lock has no importer block for it).
-function makeRepo(name) {
+function makeRepo(name, linked = {}) {
   const dir = path.join(root, name);
   const manifest = { name: 'root', version: '1.0.0', private: true, packageManager: `pnpm@${pnpmVersion}`, dependencies: { 'tiny-a': '1.0.0' } };
   put(dir, 'package.json', manifest);
   put(dir, 'pnpm-workspace.yaml', 'packages:\n  - "packages/*"\n');
   put(dir, 'packages/w1/package.json', { name: 'w1', version: '1.0.0', dependencies: { 'tiny-b': '1.0.0', w2: 'workspace:*' } });
   put(dir, 'packages/w1/index.js', "module.exports = [require('tiny-a'), require('tiny-b'), require('w2')];\n");
-  put(dir, 'packages/w2/package.json', { name: 'w2', version: '1.0.0', main: 'index.js' });
+  put(dir, 'packages/w2/package.json', { name: 'w2', version: '1.0.0', main: 'index.js', ...linked });
   put(dir, 'packages/w2/index.js', "module.exports = 'w2';\n");
   const lock = spawnSync('pnpm', ['install', '--lockfile-only', '--ignore-scripts', '--registry', registryUrl, '--store-dir', path.join(root, 'lock-store')], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...fixtureEnv, CI: 'true', npm_config_userconfig: emptyRc } });
   if (lock.status !== 0) throw new Error(lock.stderr || lock.stdout);
@@ -562,6 +562,14 @@ function syntheticEntry() {
   return { entry, rootTree, aTree, bTree };
 }
 const place = (dir, withTrees = true) => ({ dir, workspaces: ['packages/a', 'packages/b'], ...(withTrees ? { treeDirs: ['node_modules', 'packages/a/node_modules', 'packages/b/node_modules'] } : {}) });
+test('a link to the publishDirectory of a workspace package belongs to that package', () => {
+  const lock = (target, directory = 'dist') => lockText(['.', 'packages/w1']).replace('version: 1.0.0\n\n  packages/w1:\n', () => `version: link:${target}\n\n  packages/w1:\n    publishDirectory: ${directory}\n`);
+  assert.equal(reasonOf(base({ 'pnpm-lock.yaml': lock('packages/w1/dist') })), null);
+  assert.equal(reasonOf(base({ 'pnpm-lock.yaml': lock('packages/w1/build/npm', 'build/npm') })), null);
+  assert.deepEqual(pnpmInputFiles(Buffer.from(lock('packages/w1/dist'))), ['package.json', 'packages/w1/package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'], 'the package.json of the package counts, not one in the folder');
+  for (const target of ['packages/w1/other', 'packages/w1/dist/deeper', 'packages/dist/x', '../packages/w1/dist'])
+    assert.match(reasonOf(base({ 'pnpm-lock.yaml': lock(target) })), /not workspace packages/, target);
+});
 test('validateTree: relative links into the root tree, importer trees and importer directories are valid; anything else is refused', () => {
   const { rootTree, aTree, bTree } = syntheticEntry();
   fs.symlinkSync('.pnpm/x@1/node_modules/x', path.join(rootTree, 'x'));                  // inside the root tree
@@ -653,6 +661,16 @@ test('prepare publishes the root tree and each importer tree; identity binds eve
   }
   put(dir, 'packages/w2/package.json', { name: 'w2', version: '9.9.9' });
   assert.throws(() => resolvePreparedPnpm(dir, { cacheDir, env }), { code: 'dependencies_unprepared' }, 'a dependency-free importer (`{}` in the lock) is bound by the identity too');
+});
+test('a package that is published from a subfolder is prepared, also before that folder is built', real, () => {
+  const dir = makeRepo('repo-publish-directory', { publishConfig: { directory: 'dist' } }), cacheDir = cacheOf('cache-publish-directory'), env = offlineEnv();
+  assert.match(fs.readFileSync(path.join(dir, 'pnpm-lock.yaml'), 'utf8'), /link:\.\.\/w2\/dist/);
+  const prepared = preparePnpm(dir, { cacheDir, env });
+  assert.deepEqual(resolvePreparedPnpm(dir, { cacheDir, env }), prepared);
+  assert.equal(fs.readlinkSync(path.join(prepared.workspaceTrees.find(tree => tree.path === 'packages/w1').treePath, 'w2')), '../../w2/dist');
+  assert.equal(fs.existsSync(path.join(dir, 'packages/w2/dist')), false, 'the folder was never there');
+  put(dir, 'packages/w2/package.json', { name: 'w2', version: '9.9.9', publishConfig: { directory: 'dist' } });
+  assert.throws(() => resolvePreparedPnpm(dir, { cacheDir, env }), { code: 'dependencies_unprepared' }, 'the linked package is bound by the identity');
 });
 test('a pinned packageManager the host does not have is refused', real, () => {
   const dir = makeRepo('repo-version');
