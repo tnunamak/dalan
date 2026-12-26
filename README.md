@@ -19,7 +19,7 @@ Claude Code is stuck on a bug, or you want a second opinion before you merge. Sa
 
 Dalan is an open-source program on your computer that carries the job there and the answer back. ChatGPT and [Muse](https://muse.ai), Meta's AI agent, work under the accounts that you already have with them. You need no API key, and you copy nothing between windows.
 
-**Try it on your own computer first.** You don't need Muse or ChatGPT for that, only Claude Code, Git and [Node.js](https://nodejs.org) 24 or newer, on macOS, Linux or WSL:
+**Try it on your own computer first, without Muse or ChatGPT.** You need Claude Code, Git and [Node.js](https://nodejs.org) 24 or newer, on macOS, Linux or WSL:
 
 ```sh
 npx @tnunamak/dalan try --local
@@ -33,7 +33,7 @@ npx @tnunamak/dalan try --local
 - **You want other eyes on a change.** "Have ChatGPT review my uncommitted change with Dalan before I merge it."
 - **Claude has reached its limit.** Send the job [from a terminal](docs/whole-repositories.md#from-a-terminal), and Muse or ChatGPT does it. Claude's limit stays as it is.
 
-**Claude Code's own sub-agents are all Claude, and for that you don't need Dalan.** Dalan reaches the agents that Claude Code can't start: those of other companies, in their own apps, under your own accounts.
+**To run more copies of Claude, you don't need Dalan:** Claude Code starts its own sub-agents. Dalan reaches the agents that Claude Code can't start: those of other companies, in their own apps, under your own accounts.
 
 <a id="other-agents"></a>
 
