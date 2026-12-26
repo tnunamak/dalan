@@ -51,7 +51,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
         return publisherIds.get(login);
       },
       async recordedPullIdentity(repo, number) { return fetchGithub.recordedPullIdentity(repo, number); },
-      branchActivity: (repo, branch) => fetchGithub.branchActivity(repo, branch),
+      branchActivity: (repo, branch, head) => fetchGithub.branchActivity(repo, branch, head),
     } : {}),
     openPullsOfBranch: (repo, branch) => fetchGithub.openPullsOfBranch(repo, branch),
     baseTip: (repo, entry, base) => baseTipOrNull({ clone: entry.clone, repo, remote: remoteFor(entry.clone, repo), base }),

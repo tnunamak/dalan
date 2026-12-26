@@ -159,7 +159,7 @@ function drafts(t,pulls,{decide=async()=>{},integrated=async()=>{},fetchGithub}=
   }
   const repos=Object.fromEntries([...new Set(pulls.map(p=>p.repo??'fixture/one'))].map(name=>[name,{name,repair:{worker:'dot',execution:'worker',max_fix_attempts:3},decide_merged:true}]));
   const repoOf=id=>[...w.pulls].find(([,p])=>p.head==='dalan/'+id)?.[0].split('#')[0];
-  const policy={policy_sha256:'fixture',repos};
+  const policy={policy_sha256:'fixture',repos};w.repos=repos;
   const github={pullByNumber:async(repo,pr)=>count('pull',w.pulls.get(repo+'#'+pr)),recordedPullIdentity:async(repo,pr)=>count('identity',w.pulls.get(repo+'#'+pr)),
     publisherNumericId:async()=>count('publisher',12),branchActivity:async(repo,branch)=>count('activity',w.activity.get(branch)),
     baseBranchFailures:async()=>new Set(),failureBrief:async()=>({evidence:true,text:'made-up failure'}),...fetchGithub};
@@ -243,4 +243,15 @@ test('a pass sends at most one new fix job for each repository',async t=>{
   assert.deepEqual(['fixture/one#1','fixture/one#2','fixture/one#3','fixture/two#4'].map(w.state),['fix_running','fix_waiting','fix_waiting','fix_running']);
   await w.pass();assert.deepEqual(w.effects,['fix']);await w.pass();assert.deepEqual(w.effects,['fix']);
   await w.pass();assert.deepEqual(w.effects,[]);assert.equal(w.state('fixture/one#3'),'fix_running');
+});
+
+test('a publication record that cannot be used is named once, and works again when the settings name its repository',async t=>{
+  const w=drafts(t,[{pr:1},{repo:'fixture/gone',pr:2}]), gone=w.repos['fixture/gone'];delete w.repos['fixture/gone'];
+  w.record.begin({key:'publish:fixture-half',object:'fixture-half',action:'publish',input:'made up'});
+  w.record.settle('publish:fixture-half','done',JSON.stringify({pr:3}));
+  const named=pass=>pass.actions.filter(a=>a.action==='publisher_proof').map(a=>[a.object,a.result]);
+  assert.deepEqual(named(await w.pass()),[['fixture/gone#2','repository_not_in_settings'],['fixture-half','publication_receipt_incomplete']]);
+  assert.deepEqual([w.state('fixture/gone#2'),w.state('fixture-half')],['repository_not_in_settings','publication_receipt_incomplete']);
+  assert.deepEqual(named(await w.pass()),[]);
+  w.repos['fixture/gone']=gone;await w.pass();assert.equal(w.state('fixture/gone#2'),'passing');
 });

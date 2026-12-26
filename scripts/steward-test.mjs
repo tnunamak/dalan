@@ -2641,11 +2641,21 @@ test('publisher proof reads only the exact account, recorded PR and encoded bran
   const activityRoute='repos/'+REPO+'/activity?ref='+encodeURIComponent(ref)+'&per_page=100';
   const raw={number:9,html_url:'https://github.com/'+REPO+'/pull/9',user:{id:17},head:{ref:branch,sha:sha('head'),repo:{id:4,full_name:REPO}},base:{repo:{id:4,full_name:REPO}}};
   const gh=fakeGh([{match:['users/publisher'],stdout:{login:'publisher',id:17}},
-    {match:['repos/'+REPO+'/pulls/9'],stdout:raw},{match:[activityRoute],stdout:[{activity_type:'branch_creation',ref,after:raw.head.sha,actor:{id:17},timestamp:'2026-12-26T12:00:00Z'}]}]);
+    {match:['repos/'+REPO+'/pulls/9'],stdout:raw},{match:[activityRoute],stdout:'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'+JSON.stringify([{activity_type:'branch_creation',ref,after:raw.head.sha,actor:{id:17},timestamp:'2026-12-26T12:00:00Z'}])}]);
   await gh.use(async()=>{
     assert.equal(publisherNumericId('publisher'),17);
     assert.deepEqual(recordedPullIdentity(REPO,9),{number:9,url:raw.html_url,head:branch,headSha:raw.head.sha,authorId:17,headRepo:REPO,baseRepo:REPO,isCrossRepository:false});
-    assert.equal(branchActivity(REPO,branch)[0].ref,ref);
+    assert.equal(branchActivity(REPO,branch,raw.head.sha)[0].ref,ref);
   });
-  assert.deepEqual(gh.calls(),[['api','users/publisher'],['api','repos/'+REPO+'/pulls/9'],['api','--method','GET',activityRoute]]);
+  assert.deepEqual(gh.calls(),[['api','users/publisher'],['api','repos/'+REPO+'/pulls/9'],['api','--include','--method','GET',activityRoute]]);
+});
+
+test('the moves of a branch are read page by page until the published push, and never without an end', async () => {
+  const {branchActivity,MAX_ACTIVITY_PAGES}=await import('../src/steward-github.mjs');
+  const branch='dalan/fixture-pages', route='repos/'+REPO+'/activity?ref='+encodeURIComponent('refs/heads/'+branch)+'&per_page=100';
+  const page=(after,next)=>'HTTP/2.0 200 OK\r\n'+(next?`Link: <https://elsewhere.example/x?per_page=100&after=${next}>; rel="next"\r\n`:'')+'\r\n'+JSON.stringify([{after}]);
+  const asked=async(answers,head)=>{const gh=fakeGh(answers);let rows;await gh.use(async()=>{rows=branchActivity(REPO,branch,head);});return {rows:rows.map(row=>row.after),routes:gh.calls().map(call=>call.at(-1))};};
+  assert.deepEqual(await asked([{match:[route+'&after=c1'],stdout:page('first','c2')},{match:[route],stdout:page('later','c1')}],'first'),{rows:['later','first'],routes:[route,route+'&after=c1']});
+  assert.deepEqual(await asked([{match:[route],stdout:page('later')}],'first'),{rows:['later'],routes:[route]});
+  assert.equal((await asked([{match:[route+'&after=c1'],stdout:page('later','c1')},{match:[route],stdout:page('later','c1')}],'first')).routes.length,MAX_ACTIVITY_PAGES);
 });

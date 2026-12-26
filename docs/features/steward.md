@@ -193,6 +193,8 @@ To run it on a schedule, call `dalan steward tick` from a timer or cron entry ev
 | `recorded_base_unknown` | It was recorded by a version that did not write the base branch down. | Look after it by hand. |
 | `recorded_repair_unverified` | Its head is recorded as Dalan's, but not as a fix that the steward built (after `adopt`, for example). | Look after it by hand. |
 | `publication_receipt_unverified`, `publication_receipt_ambiguous` | This computer's own record of the publication is missing, or two jobs claim the same pull request. | Look after it by hand. |
+| `publication_receipt_incomplete` | This computer's own record of the publication has no full address, number, head or branch. The line may name the job instead of a pull request. | Look after it by hand. |
+| `repository_not_in_settings` | Dalan published it, but `steward.json` does not name its repository (any more). | Add the repository again, or look after it by hand. |
 | `publisher_identity_unverified` | `publisher.json` does not cover the repository, or another account opened the pull request. | Check `publisher.json`. |
 | `branch_activity_unverified`, `branch_head_activity_changed`, `merge_commit_unverified` | GitHub's list of pushes, or the merge commit, is missing or does not fit yet. | Wait an hour; after that it is asked once a day. |
 | `branch_activity_unordered`, `recorded_pull_state_unverified` | GitHub's answer contradicts itself. | Nothing; it is asked again once a day. |

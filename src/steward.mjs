@@ -11,6 +11,8 @@ import { sha256 } from './steward-record.mjs';
 import { encodePublicationRef, legacyRequestId } from './publication-ref.mjs';
 
 const HOUR_MS = 3600 * 1000;
+// Records of a publication that the steward cannot use. The status names each one; GitHub is not asked about them.
+const UNUSABLE_RECEIPTS = new Set(['publication_receipt_incomplete', 'repository_not_in_settings']);
 const CLOSED_PULL_REREAD_MS = 24 * HOUR_MS;
 // Why the steward does nothing for a pull request that it recorded. `publisher_proof_unreadable` is not here: it can pass by itself.
 const PROOF_FAILURES = new Set(['publication_receipt_ambiguous', 'publication_receipt_unverified', 'recorded_pull_changed', 'recorded_base_unknown', 'recorded_head_changed',
@@ -613,7 +615,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       const publisher=await ops.recordedPublisherId(repo);
       if(!Number.isSafeInteger(publisher)||publisher<=0||identity.authorId!==publisher)
         return refuse('publisher_identity_unverified');
-      const activity=await ops.branchActivity(repo,branch);
+      const activity=await ops.branchActivity(repo,branch,head);
       if(!Array.isArray(activity)||!activity.length) return refuse('branch_activity_unverified');
       const moving=new Set(['push','force_push','branch_creation','pr_merge']);
       // The newest branch move is authoritative. A deletion has no head,
@@ -651,9 +653,15 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       if(row.state!=='done'||row.key!=='publish:'+row.object) continue;
       const {url,pr,head,branch}=parse(row.detail);
       const match=/^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9]\d{0,8})$/.exec(url??'');
-      if(!match||pr!==Number(match[2])||!fullHead(head)||typeof branch!=='string'||!branch) continue;
-      const entry=repoPolicy(policy,match[1]);
-      if(!entry||!(entry.repair||entry.publish&&entry.decide_merged)) continue;
+      const complete=match&&pr===Number(match[2])&&fullHead(head)&&typeof branch==='string'&&branch;
+      const entry=complete?repoPolicy(policy,match[1]):null;
+      if(!entry) {
+        const object=match?match[1]+'#'+match[2]:row.object, reason=complete?'repository_not_in_settings':'publication_receipt_incomplete';
+        const known=record.get('pr:'+object)?.detail;
+        if(![reason,'merged','closed'].includes(known)&&!ended('decide:'+row.object)) proofReason(object,reason);
+        continue;
+      }
+      if(!(entry.repair||entry.publish&&entry.decide_merged)) continue;
       const object=entry.name+'#'+pr;
       verifiedReceipts.set(object,verifiedReceipts.has(object)?null:{id:row.object,entry,url,pr,head,branch});
     }
@@ -674,7 +682,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       await guard(object,async()=>{
         const pull=await prove(receipt,null,false);
         if(!pull)return;
-        if(pull.state==='open'&&(seen==='closed'||PROOF_FAILURES.has(seen)||seen==='publisher_proof_unreadable')) write(()=>record.forget('pr:'+object));
+        if(pull.state==='open'&&(seen==='closed'||PROOF_FAILURES.has(seen)||UNUSABLE_RECEIPTS.has(seen)||seen==='publisher_proof_unreadable')) write(()=>record.forget('pr:'+object));
         if(pull.state==='merged'&&!entry.decide_merged) write(()=>record.note('pr:'+object,object,'pr_state','merged'));
         if(pull.state==='open'&&entry.repair) await repairOne(entry.name,entry,pull,id);
         if(pull.state==='closed') write(()=>record.note('pr:'+object,object,'pr_state','closed'));
