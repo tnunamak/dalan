@@ -10,7 +10,7 @@ import { issuePublicationProof } from '../src/publication-proof.mjs';
 import { draftBridge, draftBridgeMissing, REPO } from './lib/draft-bridge-fixture.mjs';
 
 if (draftBridgeMissing) { console.log('SKIP publication proof: this computer cannot run host checks'); process.exit(0); }
-const { home, config, data, base, git, json, pull, moment, target, PERMISSION, permission, dalan, agentTool, task, db, write, branches, drafts, reset, deliver, checked, build, offer, publish, stop, close } = await draftBridge();
+const { home, config, data, bare, work, base, git, json, pull, moment, others, target, PERMISSION, permission, dalan, agentTool, task, db, write, branches, drafts, reset, deliver, checked, build, offer, publish, stop, close } = await draftBridge();
 try {
 
   // Each fact on its own: with one false, the finished and tested job stays a patch. The same job is published at the end, so nothing
@@ -92,6 +92,17 @@ try {
   assert.ok((await agentTool('dalan_work_offer', { return_to: 'none', worker: 'dot', assignment: { ...plain, brief: 'Something else.' } })).isError);
   assert.equal(await build(unpermitted), 'passed'); permission(PERMISSION); await stays('asked for when it was not permitted', unpermitted, /publication_not_requested/);
 
+  // The worker was to open this draft itself, and an open pull request already holds the change: a person gets no second one either.
+  reset(); const installFile = path.join(config, 'service-install.json'), installed = fs.existsSync(installFile) ? JSON.parse(fs.readFileSync(installFile, 'utf8')) : {};
+  json('service-install.json', { ...installed, steward: true });
+  json('steward.json', { schema_version: 1, publish_since: '2026-01-01T00:00:00Z', repos: { [REPO]: { clone: work, publish: true, auto_draft: { branches: ['main'], trusted_workers: ['dot'] } } } });
+  const marked = await offer({ publication: 'draft' }); assert.equal(await build(marked.request_id), 'passed');
+  assert.equal(JSON.parse(dalan('get', marked.request_id, '--peek').out).report.delegated_result.requirements.publication_asked, true);
+  git(work, 'checkout', '-q', '-b', 'elsewhere', base); fs.writeFileSync(path.join(work, 'a.txt'), 'after\n'); git(work, 'commit', '-qam', 'the same change');
+  git(work, 'push', '-q', bare, 'HEAD:refs/pull/7/head'); const theirs = git(work, 'rev-parse', 'HEAD'); git(work, 'checkout', '-q', 'main');
+  fs.writeFileSync(others, JSON.stringify([{ number: 7, headRefOid: theirs }])); await stays('an open pull request holds it', marked.request_id, /already_in_pull_request/);
+  fs.rmSync(others); assert.match((await publish(marked.request_id)).pr_url ?? '', /\/pull\/1$/, 'and without that pull request it is published');
+
   // The issuer alone, on the Store's own row of the published job: one record changed at a time turns the yes into a no.
   await stop();
   const store = new Store(path.join(data, 'bridge.db'), { publicationBar: () => null });
@@ -117,6 +128,11 @@ try {
     { const bySetting = structuredClone(got); bySetting.report.delegated_result.requirements.publication_by = 'owner_setting';
       const setting = extra => issuePublicationProof({ db: store.db, got: bySetting, effect: 'draft', bar: () => null, autoDraft: () => ({ branches: ['main'] }), ...extra });
       assert.ok(setting({ automatic: true }).proof); assert.equal(setting({ automatic: true, decision: 'applied' }).code, 'result_already_decided');
+      // The setting is gone: a draft that only the setting asked for stays a patch, and one that the requester asked for too is an ordinary one.
+      assert.equal(setting({ automatic: true, autoDraft: () => null }).code, 'automatic_draft_off');
+      bySetting.report.delegated_result.requirements.publication_asked = true;
+      const ordinary = setting({ automatic: true, autoDraft: () => null }); assert.equal(ordinary.proof?.untested, false, JSON.stringify(ordinary));
+      delete bySetting.report.delegated_result.requirements.publication_asked;
       // Not marked: a person or an agent.
       for (const effect of ['branch', 'draft']) for (const decision of [undefined, 'accepted', 'applied']) assert.equal(setting({ effect, decision }).code, 'publication_intent_not_declared'); }
     for (const code of ['no_standing_grant', 'draft_not_allowed', 'permission_audience_unstated', 'route_unqualified', 'draft_route_unfenced']) assert.equal(ask(undefined, () => ({ code })).code, code);

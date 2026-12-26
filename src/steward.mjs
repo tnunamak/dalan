@@ -4,9 +4,10 @@
 import { excludeMatcher, repoPolicy } from './steward-policy.mjs';
 import { OWNER_DENIAL_CLASSIFICATION } from './owner-http-problems.mjs';
 import { OWNER_STATE_INVALID_RESPONSE } from './steward-receipts.mjs';
-import { OWNER_SETTING } from './delegated-frozen-requirements.mjs';
+import { OWNER_SETTING, actsOnOwnerSetting } from './delegated-frozen-requirements.mjs';
 import { dealtWith } from './publication-proof.mjs';
 import { openedByWorker } from './worker-self-push.mjs';
+import { pullRequestFacts } from './no-pull-request.mjs';
 import { sha256 } from './steward-record.mjs';
 import { encodePublicationRef, legacyRequestId } from './publication-ref.mjs';
 
@@ -26,7 +27,7 @@ const FINAL_DECISION_REFUSAL = /^(stale_revision|integrated_revision_conflict)\b
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
 // The base branch moved and the change no longer fits it, or is already in it: nothing was pushed and the owner decides.
 // A refusal that cannot change; the others can change when the owner edits a grant or the policy.
-const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed', 'check_failed', 'check_receipt_absent', 'publication_intent_not_declared', 'publication_not_requested', 'draft_not_requested', 'github_files_changed', 'result_already_decided', 'already_on_target', 'already_in_pull_request']);
+const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed', 'check_failed', 'check_receipt_absent', 'publication_intent_not_declared', 'publication_not_requested', 'draft_not_requested', 'github_files_changed', 'result_already_decided', 'already_on_target', 'already_in_pull_request', 'worker_opened_pull_request']);
 // Final refusals only the owner can act on: the pass lists each job once, when it ends, and the bridge pages the owner with it.
 const OWNER_ALERT_REASONS = new Set(['check_receipt_absent', 'check_failed', 'github_files_changed']);
 const MAX_PUBLISH_ERROR_ATTEMPTS = 5;
@@ -315,7 +316,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     };
     let said;
     try {
-      const result = await ops.materialize({ id, clone: entry.clone, prBase: entry.pr_base ?? null, recordPrepared });
+      const result = await ops.materialize({ id, clone: entry.clone, prBase: entry.pr_base ?? null, recordPrepared, byName: !prepared.authority?.owner_setting });
       said = result?.published ? null : result?.reason ?? result?.decision?.reason ?? 'not_published';
     } catch (error) { said = TERMINAL_REASONS.has(error?.local_code) ? error.local_code : first(error?.message ?? error); }
     settleRetry(key, 'resumed', { ...(said ? { message: said } : {}) });
@@ -427,10 +428,10 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
 
   // A dry run asks the same gates as a pass, up to the first thing that would be written. What GitHub holds (free places, the target
   // branch, open pull requests) is looked at only by a pass.
-  async function wouldPublish(id, entry, setting) {
-    if (setting && !entry.auto_draft?.branches.includes(setting.pr_base)) return 'would_stay_a_patch: automatic_draft_off';
+  async function wouldPublish(id, entry, off, byName) {
+    if (off) return 'would_stay_a_patch: automatic_draft_off';
     if (!ops.previewPublication) return 'would_publish';
-    const seen = await ops.previewPublication({ id, clone: entry.clone, prBase: entry.pr_base ?? null });
+    const seen = await ops.previewPublication({ id, clone: entry.clone, prBase: entry.pr_base ?? null, byName });
     const reason = seen?.refusal ?? (seen?.decision?.push === false ? seen.reason : null);
     return reason ? `would_not_publish: ${reason}` : 'would_publish';
   }
@@ -448,6 +449,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const input = got?.assignment?.inputs?.[0], art = got?.report?.workspace_evidence?.patch_artifact;
     const entry = input?.github_repo ? repoPolicy(policy, input.github_repo) : null;
     if (got?.status !== 'finished') return;
+    if (art?.artifact_id && !record.get(`no_pull_request:${id}`)) write(() => record.note(`no_pull_request:${id}`, id, 'no_pull_request', JSON.stringify(pullRequestFacts(got))));
     if (!entry?.publish) { ineligible(id, 'repository_not_published', { policyBound: true, evidence: { repo: input?.github_repo } }); return; }
     if (got.revised_by) { ineligible(id, 'revised'); return; }
     if (got.cancellation_requested === true) { ineligible(id, 'cancelled'); return; }
@@ -456,10 +458,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const finishedAt = Date.parse(got.report?.created_at);
     if (!(finishedAt >= Date.parse(policy.publish_since))) { ineligible(id, 'finished_before_publish_since', { policyBound: true, evidence: Number.isFinite(finishedAt) ? { finishedAt } : {} }); return; }
 
-    const asked = got.report?.delegated_result?.requirements, ownerSetting = asked?.publication_by === OWNER_SETTING;
+    const asked = got.report?.delegated_result?.requirements, marked = asked?.publication_by === OWNER_SETTING;
+    // When the setting no longer names its branch, a draft that the requester asked for too is an ordinary requested draft.
+    const named = entry.auto_draft?.branches.includes(asked?.pr_base) === true, ownerSetting = marked && actsOnOwnerSetting(asked, true, named);
     // The requester said so when the job was sent, and that never changes. Ended here, before any gate that is worth trying again.
     if (asked && !['branch', 'draft'].includes(asked.publication)) { ineligible(id, asked.publication === 'patch_only' ? 'publication_not_requested' : 'publication_intent_not_declared'); return; }
-    if (ownerSetting && openedByWorker(got)) { ineligible(id, 'worker_opened_pull_request'); return; }
+    if (marked && openedByWorker(got)) { ineligible(id, 'worker_opened_pull_request'); return; }
     // The proof refuses this too, before every write; here it only saves the attempt.
     if (dealtWith(got.decision?.decision)) { ineligible(id, 'already_decided'); return; }
     // The owner's check still runs. Its result decides; writing the job off now would lose the draft for good.
@@ -471,9 +475,9 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       act(id, 'publish', key, 'excluded');
       return;
     }
-    if (dryRun) { act(id, 'publish', key, await wouldPublish(id, entry, ownerSetting && asked)); return; }
+    if (dryRun) { act(id, 'publish', key, await wouldPublish(id, entry, ownerSetting && !named, !ownerSetting)); return; }
     if (ownerSetting) {
-      if (!entry.auto_draft?.branches.includes(asked.pr_base)) { stayPatch(id, 'automatic_draft_off'); return; }
+      if (!named) { stayPatch(id, 'automatic_draft_off'); return; }
       if (!(await ownerDraftMayStart(id, entry))) return;
     }
     const preparedKey=`publication_prepared:${id}`;
@@ -492,7 +496,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       throw new Error(`publish gave up after ${intent.attempts - 1} interrupted attempts`);
     }
     let result;
-    try { result = await ops.materialize({ id, clone: entry.clone, prBase: entry.pr_base ?? null, recordPrepared }); }
+    try { result = await ops.materialize({ id, clone: entry.clone, prBase: entry.pr_base ?? null, recordPrepared, byName: !ownerSetting }); }
     catch (error) {
       // Decided while this pass was publishing: that is no error, and what was already sent decides how it ends.
       if (dealtWith((await ops.getJob(id).catch(() => null))?.decision?.decision)) {

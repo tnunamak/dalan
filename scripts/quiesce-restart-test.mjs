@@ -38,8 +38,7 @@ let call=0,secret;
 async function rpc(name,args={}) {
   const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name,arguments:args}})});
   const b=await r.json();
-  // A sealed bridge refuses at the front door with a typed 503 problem; a draining one answers with a tool error.
-  if(r.status===503&&b.code==='bridge_quiescing')return {isError:true,structuredContent:{code:b.code}};
+  // Draining or sealed, the answer is a tool result, never an HTTP error that reads like a lost connection.
   assert.equal(r.status,200,JSON.stringify(b));return b.result;
 }
 const parse=r=>{assert.equal(r.isError,false,JSON.stringify(r));return JSON.parse(r.content[0].text);};
@@ -68,12 +67,19 @@ try {
   assert.equal(consumed.answer,'This fixture');
 
   // the real drain through the real CLI: must return while the lease is still live
+  const sealedAt=Date.now();
   await sealServiceRestart(home);
   assert.equal((await admin('/quiesce')).on,true,'the drain leaves the gate closed for the restart');
   assert.equal((await admin('/quiesce')).live_leases,1,'the live lease was not waited on');
   assert.equal((await admin('/quiesce')).phase,'sealed','the drain leaves the snapshot barrier sealed');
   const sealedGet=await rpc('get',{request_id:'req_restart_1',claim_id:claim.claim_id});
   assert.equal(sealedGet.structuredContent?.code,'bridge_quiescing','a lease-touching read is refused until reopen');
+  assert.equal(sealedGet.structuredContent.retry_after_seconds,60,'the worker is told when to repeat the call');
+  assert.equal(sealedGet.structuredContent.carried_out,false);
+  const opened=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({jsonrpc:'2.0',id:'open',method:'initialize',params:{protocolVersion:'2025-11-25'}})});
+  assert.equal(opened.status,200,'a client can open its connection while the bridge is sealed');
+  assert.equal((await opened.json()).result.protocolVersion,'2025-11-25');
 
   await stop();
   start();
@@ -81,7 +87,8 @@ try {
   assert.equal((await admin('/quiesce')).on,false,'a restart reopens the gate');
   const after=(await admin('/claims')).claims.find(c=>c.request_id==='req_restart_1');
   assert.ok(after,'the lease survived the restart');
-  assert.equal(after.lease_expires_at,new Date(renew.leaseUntil).toISOString());
+  const later=Date.parse(after.lease_expires_at)-renew.leaseUntil;
+  assert.ok(later>=0&&later<=Date.now()-sealedAt,`the lease ends later by the time away, never earlier: ${later} ms`);
   assert.deepEqual(parse(await rpc('renew_claim',{...held,lease_ms:60000,command_key:'renew',expected_revision:claim.revision})),renew);
   const progress=parse(await rpc('progress',{...held,note:'still mine after the restart',command_key:'progress',expected_revision:consumed.revision}));
   parse(await rpc('finish',{...held,outcome:'completed',result:JSON.stringify(binding),command_key:'finish',expected_revision:progress.revision}));

@@ -241,10 +241,28 @@ try {
     assert.equal(r.status, 503, `public ${method} ${route} was not refused during the update window (${r.status})`);
     assert.ok(r.headers['retry-after']);
   }
+  // A worker's call is answered as a tool result with a time, never as an HTTP error that reads like a lost connection.
+  const secret = fs.readFileSync(path.join(config, 'env'), 'utf8').match(/^BRIDGE_PATH_SECRET=(.+)$/m)[1];
+  const worker = async (body, headers = { authorization: `Bearer ${'x'.repeat(43)}` }) => {
+    const r = await boundedRequest({ host: '127.0.0.1', port: check.port, path: `/${secret}/mcp`, method: 'POST',
+      headers: { host: 'gate.example.test', 'content-type': 'application/json', ...headers } }, JSON.stringify(body), 4000);
+    return { status: r.status, headers: r.headers, body: r.text ? JSON.parse(r.text) : null };
+  };
+  const call = { jsonrpc: '2.0', id: 'call-1', method: 'tools/call', params: { name: 'progress', arguments: { request_id: 'req_gate_1' } } };
+  const held = await worker(call);
+  assert.equal(held.status, 200, JSON.stringify(held));
+  assert.equal(held.body.id, 'call-1');
+  assert.equal(held.body.result.isError, true);
+  const { error: _text, ...facts } = held.body.result.structuredContent;
+  assert.deepEqual(facts, { code: 'service_updating', retryable: true, carried_out: false, retry_after_seconds: 15 });
+  assert.match(held.body.result.content[0].text, /did not carry out this call\. Wait 15 seconds, then retry the same call/);
+  assert.equal((await worker(call, {})).status, 503, 'a caller without a sign-in gets the plain refusal');
+  assert.equal((await worker({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} })).status, 503, 'an unknown sign-in is not sent to sign in again while the token endpoint is closed');
   // After the commit point the same entries serve again without a restart.
   writeJournal('committed');
   assert.notEqual((await admin('POST', '/submit', {})).status, 503);
   assert.notEqual((await pub(check.port, 'POST', '/token')).status, 503);
+  assert.equal((await worker(call)).status, 401, 'after the window the sign-in counts again');
 } finally {
   if (child && child.exitCode === null && child.signalCode === null) { child.kill('SIGTERM'); await new Promise(resolve => { const t = setTimeout(() => { child.kill('SIGKILL'); resolve(); }, 4000); child.once('exit', () => { clearTimeout(t); resolve(); }); }); }
   fs.rmSync(home, { recursive: true, force: true });

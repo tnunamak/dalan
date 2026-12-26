@@ -12,7 +12,8 @@ import { autoDraftOf, loadStewardPolicy, validateStewardPolicy } from '../src/st
 import { acquirePassLock, openRecord, readLastPass } from '../src/steward-record.mjs';
 import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
 import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal } from '../src/steward-git.mjs';
-import { failureBrief, failureExcerpt, isStandIn, normalizeCheck, stripAbsolutePaths } from '../src/steward-github.mjs';
+import { failureBrief, failureExcerpt, isStandIn, normalizeCheck } from '../src/steward-github.mjs';
+import { stripAbsolutePaths } from '../src/redaction.mjs';
 import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
 import { ownerReceiptFile } from '../src/paths.mjs';
@@ -158,7 +159,7 @@ test('a finished patch is published once and never twice', async () => {
   const w = world({ repos: { [REPO]: repoEntry() } });
   w.addJob(finishedJob('job-alpha-1'));
   const first = await w.pass();
-  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-alpha-1', clone: '/work/widget', prBase: null }]);
+  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-alpha-1', clone: '/work/widget', prBase: null, byName: true }]);
   assert.equal(first.counts.published, 1);
   assert.match(first.actions[0].result, /published https:\/\/github.com\/acme\/widget\/pull\/1/);
   assert.ok(w.record.isPushed(REPO, 1, sha('head-job-alpha-1')));
@@ -190,7 +191,7 @@ test('pr_base reaches publication, and exclude patterns hold a job back without 
   w.addJob(finishedJob('exact-id-1'));
   w.addJob(finishedJob('job-keep-1'));
   const pass = await w.pass();
-  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-keep-1', clone: '/work/widget', prBase: 'ship' }]);
+  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-keep-1', clone: '/work/widget', prBase: 'ship', byName: true }]);
   assert.deepEqual(pass.actions.filter(item => item.result === 'excluded').map(item => item.object).sort(), ['draft-notes-7', 'exact-id-1']);
   assert.equal(w.record.get('publish:draft-notes-7'), null);
   assert.equal(w.record.get('excluded:draft-notes-7').action, 'excluded');
@@ -2545,6 +2546,25 @@ test('the setting taken out, a branch taken off the list, a result already dealt
   w.addJob({ ...silentJob('job-accepted-1'), decision: { decision: 'accepted' } });
   await w.pass(); assert.deepEqual(w.sent.draft, ['job-accepted-1']);
   assert.equal(without.sent.branch.length + other.sent.branch.length, 0);
+});
+
+test('the setting taken out: a draft that the job also asked for by name is an ordinary requested draft', async () => {
+  for (const entry of [repoEntry(), autoEntry(1, { auto_draft: { branches: ['release'], max_open: 1 } })]) {
+    const w = publishingWorld(entry), send = w.materializeImpl, byNames = []; w.materializeImpl = async args => { byNames.push(args.byName); return send(args); };
+    for (const id of ['job-both-1', 'job-both-2']) w.addJob(silentJob(id, { publication_asked: true })); w.addJob(silentJob('job-only-setting'));
+    const pass = await w.pass();
+    assert.deepEqual(w.sent.draft, ['job-both-1', 'job-both-2'], 'no place is needed'); assert.deepEqual(byNames, [true, true]);
+    assert.equal(w.said(pass, 'job-only-setting'), 'stays a patch: automatic_draft_off');
+    assert.equal(JSON.parse(w.record.get('publication_prepared:job-both-1').detail).authority.owner_setting, undefined);
+  }
+  // It fails like one, too: the owner hears of it. While the setting names the branch, it is a draft of the setting.
+  const failed = publishingWorld(repoEntry()); failed.addJob(silentJob('job-both-3', { publication_asked: true })); failed.materializeImpl = async () => ({ published: false, reason: 'check_failed' });
+  assert.equal((await failed.pass()).refused.length, 1);
+  const on = publishingWorld(autoEntry(1)); let byName; const send = on.materializeImpl; on.materializeImpl = async args => { byName = args.byName; return send(args); };
+  on.addJob(silentJob('job-both-4', { publication_asked: true })); await on.pass(); assert.equal(byName, false); assert.deepEqual(on.sent.draft, ['job-both-4']);
+  // The worker's own pull request ends it, whatever the setting says.
+  const opened = publishingWorld(repoEntry()); opened.addJob({ ...silentJob('job-both-5', { publication_asked: true }), worker_published: [{ kind: 'pull_request', url: 'https://github.com/o/r/pull/9' }] });
+  await opened.pass(); assert.deepEqual(opened.sent.branch, []); assert.equal(JSON.parse(opened.record.get('ineligible:job-both-5').detail).reason, 'worker_opened_pull_request');
 });
 
 test('trusted_workers is off unless written, and refuses what is not a list of worker names', () => {

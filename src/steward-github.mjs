@@ -2,7 +2,7 @@
 // which checks already fail on the base branch. Everything is parsed here into plain shapes so the pass never sees gh output.
 import { spawnSync } from 'node:child_process';
 import { ghEnv } from './gh-env.mjs';
-import { redactSinkText } from './redaction.mjs';
+import { redactSinkText, stripAbsolutePaths } from './redaction.mjs';
 import { checkKey } from './steward.mjs';
 import { isDalanBranch } from './publication-ref.mjs';
 
@@ -120,17 +120,6 @@ export function baseBranchFailures(repo, branch) {
     for (const job of view?.jobs ?? []) if (failedConclusions.has(String(job.conclusion).toUpperCase())) keys.add(checkKey(run.workflowName, job.name));
   }
   return keys;
-}
-
-const absolutePath = /(?<![\w./~:@-])((?:\/[\w.@+=-]+){2,})/g;
-// A log names files by where the runner kept them. The worker needs the repository path, not the runner's directory layout: a path
-// inside the checkout becomes repository-relative, and any other absolute path keeps only its file name.
-export function stripAbsolutePaths(text) {
-  return String(text)
-    .replace(/\/(?:home\/runner\/work|__w|github\/workspace)\/[^/\s]+(?:\/[^/\s]+)?\//g, '')
-    .replace(/\b[A-Za-z]:\\a\\[^\\\s]+\\[^\\\s]+\\/g, '')
-    .replace(/\b[A-Za-z]:\\(?:[^\\\s:*?"<>|]+\\)*([^\\\s:*?"<>|]+)/g, '$1')
-    .replace(absolutePath, match => match.split('/').pop());
 }
 
 // NAME=value and NAME: value where the name says it holds a secret.
