@@ -464,7 +464,8 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   // While a check runs, for example after a restart, nothing is known yet: an open episode stays open.
   // A check that a restart ended has its own condition: a check that really fails after it is then still told.
   if(['held','verified','not_required'].includes(recoveryPoint?.state)) {
-    conditions.backup_check_interrupted={active:recoveryPoint.state==='held'&&recoveryPoint.interrupted===true,
+    // Only a proved backup is good news: a check that then really fails must not first read as "recovered".
+    conditions.backup_check_interrupted={active:recoveryPoint.state==='held'&&recoveryPoint.interrupted===true,unsaid:recoveryPoint.state==='held',
       message:()=>'backup_check_interrupted: Dalan has not finished a backup check since it was restarted. It tries again by itself; dalan status says when.'};
     if(!recoveryPoint.interrupted) conditions.backup_unproved={active:recoveryPoint.state==='held',
       message:()=>`backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};
