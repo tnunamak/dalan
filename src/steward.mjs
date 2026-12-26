@@ -678,7 +678,9 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       // Nothing is left to do for a merge that is not to be decided. A closed pull request can be opened again, and a proof that failed
       // rarely holds later: both are looked at once a day. A proof that GitHub did not answer is asked for at each pass, and one that
       // it may have answered too early is asked for at each pass for an hour.
-      if(!LATE_ANSWERS.has(seen)&&record.get('proof_wait:'+object)) write(()=>record.forget('proof_wait:'+object)); // that wait is over
+      const waited=!LATE_ANSWERS.has(seen)&&record.get('proof_wait:'+object);
+      // An hour without a late answer: that wait is over. Another state in between, such as an answer that failed, does not end it.
+      if(waited&&now().getTime()-Date.parse(waited.updated_at)>=HOUR_MS) write(()=>record.forget('proof_wait:'+object));
       const late=LATE_ANSWERS.has(seen)&&now().getTime()-Date.parse(record.get('proof_wait:'+object)?.created_at)<HOUR_MS;
       const daily=!late&&(seen==='closed'||PROOF_FAILURES.has(seen));
       if(seen==='merged'&&!(entry.decide_merged&&(entry.publish||entry.repair))) continue;
@@ -984,6 +986,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       act(obj, 'needs_owner', stopKey, `${used} of ${entry.repair.max_fix_attempts} fix jobs used`, 'needs_owner');
       return;
     }
+    // A job that could not be sent waits an hour, so that one the bridge always refuses does not keep the next pull request from its turn.
+    if (row?.payload && !retryDue(row)) { state('fix_waiting'); act(obj, 'wait', key, 'waiting_to_retry', 'waiting'); return; }
     if (fixSentIn.has(repo)) { state('fix_waiting'); act(obj, 'wait', key, 'another pull request of this repository got a fix job in this pass; this one is next on a later pass', 'waiting'); return; }
     if (!(await reprove(repo,pull))) return;
     if (dryRun) { fixSentIn.add(repo); act(obj, 'submit_fix', key, 'would_submit'); return; }
@@ -1002,7 +1006,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (!(await reprove(repo,pull))) return;
     fixSentIn.add(repo); // also when the answer is lost: the bridge may have the job
     try { await ops.submit({ payload: row.payload, worker: original.target_worker, execution: original.execution }); }
-    catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
+    catch (error) { settleRetry(key, 'error', { message: first(error.message) }); throw error; }
     record.settle(key, 'done', JSON.stringify({ request_id: requestId, expected_head: pull.headSha }));
     state('fix_running');
     act(obj, 'submit_fix', key, `submitted ${requestId}`, 'fix_submitted');

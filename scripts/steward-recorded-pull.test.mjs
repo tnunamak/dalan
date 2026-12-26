@@ -287,3 +287,22 @@ test('a fix job whose answer is lost still counts as the one of this pass',async
   w.submit=async()=>{throw new Error('no answer');};
   assert.equal((await w.pass()).errors.length,1);assert.deepEqual(w.effects,['fix']);assert.equal(w.state('fixture/one#2'),'fix_waiting');
 });
+
+test('a fix job that is always refused gives the next pull request its turn, and is tried again after an hour',async t=>{
+  const w=drafts(t,[{pr:1,...failing},{pr:2,...failing}]);let sent=0;
+  w.submit=async()=>{if(++sent!==2) throw new Error('refused');};
+  assert.equal((await w.pass()).errors.length,1);assert.equal(w.state('fixture/one#2'),'fix_waiting');
+  assert.deepEqual((await w.pass()).errors,[]);
+  assert.deepEqual([w.effects,w.state('fixture/one#1'),w.state('fixture/one#2')],[['fix'],'fix_waiting','fix_running']);
+  assert.equal((await w.pass(61)).errors.length,1);assert.equal(sent,3);
+});
+
+test('a question that GitHub did not answer does not start the hour of an early answer again',async t=>{
+  let down=false;
+  const w=drafts(t,[{pr:1,...failing}],{fetchGithub:{branchActivity:async()=>{if(down) throw new Error('no answer');return [];}}});
+  const wait=()=>w.record.get('proof_wait:fixture/one#1');
+  await w.pass();const began=wait().created_at;
+  down=true;await w.pass(30);assert.equal(w.state('fixture/one#1'),'publisher_proof_unreadable');
+  down=false;await w.pass();
+  assert.deepEqual([w.state('fixture/one#1'),wait().created_at],['branch_activity_unverified',began]);
+});

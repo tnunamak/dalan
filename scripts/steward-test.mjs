@@ -553,6 +553,9 @@ test('a failing pull request gets one fix job per head, and a retry resends the 
   const failed = await w.pass();
   assert.equal(failed.errors.length, 1);
   assert.equal(w.record.get(fixKey(head)).state, 'retry');
+  await w.pass();
+  assert.equal(w.calls.submit.length, 1, 'a job that could not be sent waits an hour');
+  w.advance(3600_000);
   const ok = await w.pass();
   assert.deepEqual(ok.errors, []);
   assert.equal(w.calls.submit.length, 2);
