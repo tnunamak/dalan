@@ -10,7 +10,7 @@ const files = [
   'workspace-e2e.mjs', 'workspace-http-e2e.mjs', 'check-evidence-test.mjs', 'receipt-repair-test.mjs',
   'check-cancel-await-test.mjs', 'check-skip-e2e.mjs', 'check-skip-reporting-test.mjs', 'host-stop-production-path-test.mjs',
   'npm-question-test.mjs', 'prepared-node-modules-test.mjs', 'regrant-effects-e2e.mjs', 'sandbox-init-identity-test.mjs',
-  'sandbox-source-exemption-test.mjs',
+  'sandbox-source-exemption-test.mjs', 'install-gate-test.mjs', 'workspace-disk-test.mjs', 'check-test-paths-test.mjs',
 ];
 const env = { ...testRunnerEnv(root), DALAN_HOST_CHECKS: '1', DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL: '1' };
 const failed = [];

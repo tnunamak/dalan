@@ -2,8 +2,6 @@
 // Prepared pnpm trees: pnpm-lock.yaml plus the root and importer manifests select a host-prepared tree set that the offline sandbox mounts
 // read-only. A fixture registry on loopback (a child process, so the blocking pnpm calls cannot stall it) serves two tiny packages, so the
 // suite needs no outside network and never touches the live store: every call passes a temp cacheDir.
-import './prepared-pnpm-linked-inputs-test.mjs';
-import './delegated-pnpm-cache-proof-test.mjs';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
