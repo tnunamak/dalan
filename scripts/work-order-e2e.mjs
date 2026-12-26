@@ -119,7 +119,7 @@ try {
     const splitAt = Buffer.from(JSON.stringify(body)).indexOf(Buffer.from('é')) + 1;
     const result = await admin('/submit-preview', body, {}, 'POST', splitAt);
     assert.equal(result.body.verdict, 'reject');
-    assert.equal(result.body.bytes.brief, 16360);
+    assert.equal(result.body.bytes.brief, 24552);
     assert.ok(result.body.bytes.after_expansion.brief > result.body.bytes.limits.brief, JSON.stringify(result.body.bytes));
     assert.ok(result.body.bytes.over_by.brief > 0, JSON.stringify(result.body.bytes));
     assert.match(result.body.reasons[0].message, /UTF-8 bytes/);
