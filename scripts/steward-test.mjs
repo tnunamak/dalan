@@ -826,7 +826,7 @@ test('the commands: no policy, check, tick, status and a refused second tick', a
   assert.equal(last.ok, true);
   assert.equal(last.period_seconds, 300);
   assert.equal(last.counts.published, 1);
-  assert.deepEqual(Object.keys(last.counts).sort(), ['decided', 'fix_applied', 'fix_submitted', 'needs_owner', 'published', 'waiting']);
+  assert.deepEqual(Object.keys(last.counts).sort(), ['decided', 'fix_applied', 'fix_submitted', 'integrated', 'needs_owner', 'published', 'waiting']);
   assert.match(last.policy_sha256, /^[a-f0-9]{64}$/);
   assert.ok(last.started_at && last.finished_at && last.version);
   assert.equal(fs.statSync(path.join(dataDir, 'steward.sqlite')).mode & 0o777, 0o600);
