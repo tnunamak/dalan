@@ -16,7 +16,12 @@ const fold = name => String(name).normalize('NFKC').toLowerCase().replace(/[\s_-
 const originOf = uri => { try { const { origin, protocol } = new URL(uri); return origin === 'null' ? protocol : origin; } catch { return 'an unreadable address'; } };
 
 // The apps with a known sign-in address, each with its names as bare letters and digits.
-const bare = name => String(name).normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+// The emoji letters that make flags, and letters in a square or a circle, read as the letters they show.
+const plainLetters = name => String(name).replace(/[\u{1F130}-\u{1F149}\u{1F150}-\u{1F169}\u{1F170}-\u{1F189}\u{1F1E6}-\u{1F1FF}]/gu, sign => {
+  const at = sign.codePointAt(0);
+  return String.fromCharCode(97 + (at >= 0x1F1E6 ? at - 0x1F1E6 : (at - 0x1F130) % 32));
+});
+const bare = name => plainLetters(name).normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 // Letters and digits that a reader takes for one another, written as one: "Mu5e", "rnuse" and "C1aude" read like the names they copy.
 const LOOKS = { 0: 'o', 1: 'l', i: 'l', 3: 'e', 4: 'a', 5: 's', 7: 't' };
 const looks = letters => letters.replace(/[01i3457]/g, sign => LOOKS[sign]).replace(/rn/g, 'm').replace(/vv/g, 'w');
