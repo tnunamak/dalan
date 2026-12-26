@@ -3,6 +3,7 @@
 ## 0.9.133 (not released)
 
 - **The steward repairs its own drafts and records merged ones as used.** `repair` and `decide_merged` in `steward.json` did nothing since the steward could not prove who had published a pull request. It now reads that from GitHub's list of pushes, for the pull requests that it published and recorded, and again right before each step. When somebody else pushed, when the base branch was changed, or when a fact is missing, it does nothing there and `dalan steward status` says why.
+- **In a trial on Linux, the coding agent reaches less of your system.** With bubblewrap 0.8 or newer it can no longer open a small Linux of its own inside the folder it is kept in. Nothing changes with an older one.
 
 ## 0.9.132
 
