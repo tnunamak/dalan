@@ -28,7 +28,7 @@ export function changedFilesTitle(files) {
 // options without a value and files. A word right after an option may be its value, so there only a file is shown. The rest is counted.
 const RUNNER=/^(?:npm|npx|pnpm|yarn|bun|node|deno|python3?|pytest|uv|ruff|mypy|tsc|eslint|prettier|vitest|jest|cargo|go|make|bash|sh|git)$/;
 const OPTION=/^--?[A-Za-z][A-Za-z-]{0,30}$|^--$/, PLAIN_WORD=/^[a-z][a-z:-]{0,23}$/;
-// A server's name looks like a file: so a folder has no dot inside its name, and a file has the ending of a program or its settings.
+// A server's name looks like a file: so the name of a folder holds no full stop, and a file has the ending of a program or its settings.
 const FOLDERS=/^(?:\.{1,3}\/)*(?:\.?[\w-]+\/)*$/, FILE=/^[\w-]+(?:\.[\w-]+)*\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|swift|php|cs?|cpp|h|sh|json|toml|ya?ml)$/;
 const plainFile=word=>{
   const at=word.lastIndexOf('/')+1, folders=word.slice(0,at), file=word.slice(at);
