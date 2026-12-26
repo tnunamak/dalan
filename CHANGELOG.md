@@ -6,6 +6,7 @@
 - **In a trial on Linux, the coding agent reaches less of your system.** With bubblewrap 0.8 or newer it can no longer open a small Linux of its own inside the folder it is kept in. Nothing changes with an older one.
 - **A job is no longer refused because its text mentions an odd path.** A name such as `../README.md` in the brief now gives a warning and no access. The fields that decide what a worker may read, such as `scope_paths`, are as strict as before.
 - **A brief may be half as long again:** 24 KiB instead of 16, and 32 KiB with everything else the job says. That is as much as a worker has been seen to receive whole. A longer one is still refused, and the answer now says what to do with the long part.
+- **You see when a remote agent does not read your message.** `dalan status` names a message that is unread after 30 minutes although the agent asked for jobs or took one since. `dalan tell` says how many messages to that agent are still unread.
 - **Many files named in a brief give one warning** with their names. Before, each file had its own.
 - **A remote agent that works quietly keeps its job.** When an agent had said that it would report every minute, Dalan took the job away after three quiet minutes, and the work began again. Now it waits at least as long as your own silence limit for that agent (`worker_claim_silence_ms`), or 20 minutes when you set none.
 

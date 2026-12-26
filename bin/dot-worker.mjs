@@ -1762,6 +1762,7 @@ async function main() {
       if(!text) throw new Error('tell requires text');
       const headers=work?{'x-owner-capability':receipt(work).token}:{};
       result=await request('/tell','POST',{text,...(worker?{worker}:{}),...(work?{request_id:work}:{})},headers);
+      if(!parsedArgs.has('--json')&&result?.unread?.count>1) process.stderr.write(`This worker has ${result.unread.count} unread messages, this one included. The oldest waits since ${result.unread.oldest_at}.\n`);
       break;
     }
     case 'untell': { const worker=option('--worker'),rest=parsedArgs.positionals;if(parsedArgs.has('--worker')&&!worker)throw new Error('--worker requires a name');if(parsedArgs.unknown.length||rest.length!==1||rest[0].startsWith('-')) throw new Error('untell requires message ID (optional --worker NAME, --json)');result=await request('/untell','POST',{message_id:rest[0],...(worker?{worker}:{})});break; }

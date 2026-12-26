@@ -6556,6 +6556,28 @@ export class Store {
       ORDER BY m.created_at,m.message_id LIMIT ?`).all(worker,limit);
     return {total:rows[0]?.total??0,messages:rows.map(({bound_request_id,bound_target_worker,total,told_count,last_told_at,...r})=>{const m={...r,...Store.repeatFields(told_count,last_told_at)};return bound_request_id&&bound_target_worker===worker?{...m,bound_request_id,stale:false}:m;})};
   }
+  // Owner socket only: pending inbox items older than thirty minutes whose worker
+  // has since made a completed poll or actually obtained a claim. No acknowledgment,
+  // wake or other database write is inferred from this observation.
+  ownerUnreadMessageWarnings() {
+    const cutoff=new Date(this.nowMs()-30*60_000).toISOString();
+    const rows=this.db.prepare(`SELECT m.message_id,m.target_worker AS worker,m.created_at,m.text AS preview FROM messages m
+      LEFT JOIN work_messages w ON w.message_id=m.message_id
+      LEFT JOIN assignments a ON a.request_id=w.request_id
+      WHERE m.status='pending' AND m.acknowledged_at IS NULL AND m.created_at<=?
+        AND (a.request_id IS NULL OR a.status IN ('queued','claimed'))
+        AND (EXISTS (SELECT 1 FROM worker_activity p WHERE p.worker=m.target_worker AND p.last_list_pending_at>m.created_at)
+          OR EXISTS (SELECT 1 FROM claims c WHERE CAST(c.worker AS TEXT)=m.target_worker AND c.claimed_at>m.created_at))
+      ORDER BY m.created_at,m.message_id`).all(cutoff);
+    return rows.map(row=>({...row,preview:Array.from(String(redactOutput(row.preview??''))
+      .replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu,' ').replace(/\s+/g,' ').trim()).slice(0,80).join('')}));
+  }
+  // Add this to the private owner tell receipt, not to the worker's messages.
+  ownerTellReceipt(result) {
+    const worker=this.db.prepare('SELECT target_worker FROM messages WHERE message_id=?').get(result.message_id)?.target_worker;
+    const inbox=worker?this.unreadInbox(worker,1):{total:0,messages:[]};
+    return {...result,unread:{count:inbox.total,oldest_at:inbox.messages[0]?.created_at??null}};
+  }
   // Unread counts by message kind for the inbox (list_pending) reply: every unread message, not just
   // the first page the list shows. Inbox messages are the one kind today.
   unreadByKind(worker='dot') { return {message:this.unreadInbox(worker,1).total}; }

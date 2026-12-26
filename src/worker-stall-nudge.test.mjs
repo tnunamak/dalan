@@ -9,7 +9,7 @@ import { test } from 'node:test';
 process.env.DALAN_CONSUMER??='owner-digest';
 await import('./test-support/fixture-consumer-preload.mjs');
 const { Store } = await import('./store.mjs');
-const { formatStatusSummary } = await import('./status-summary.mjs');
+const { formatStatusSummary, formatStatusScreen } = await import('./status-summary.mjs');
 
 const subject='local-principal',worker='dot',MIN=60_000,HOUR=60*MIN;
 const T0=Date.parse('2026-12-15T15:00:00Z');
@@ -117,4 +117,53 @@ test('the stall threshold is configurable',t=>{
   limited.submit('later');
   limited.advance(40*MIN);
   assert.equal(limited.stall().state,'ok');
+});
+
+test('owner status names only long-unread messages when the worker has since asked for work', t => {
+  const {store,advance}=fixture(t);
+  const first=store.tell('First\nline\x07 '+ 'x'.repeat(120),worker);
+  const acked=store.tell('acknowledged',worker);
+  store.tell('different worker was away','away');
+  advance(MIN);
+  store.recordWorkerCall(subject,'list_pending',worker);
+  store.ackMessage(acked.message_id,worker);
+  advance(28*MIN);
+  assert.deepEqual(store.ownerUnreadMessageWarnings(),[]);
+  advance(MIN);
+  const before=store.db.prepare('SELECT * FROM messages ORDER BY message_id').all();
+  const items=store.ownerUnreadMessageWarnings();
+  assert.deepEqual(items,[{message_id:first.message_id,worker,created_at:first.created_at,preview:('First line '+ 'x'.repeat(120)).slice(0,80)}]);
+  assert.deepEqual(store.db.prepare('SELECT * FROM messages ORDER BY message_id').all(),before);
+  const status={...store.status(),unread_worker_messages:items};
+  for(const format of [formatStatusSummary,formatStatusScreen]) {
+    const shown=format(status,{home:'/fixture',now:T0+30*MIN});
+    assert.match(shown,/dot.*First line/);
+    assert.match(shown,/has not read your message of 30 min ago/);
+    assert.equal((shown.match(/First line/g)??[]).length,1);
+    const many=format({...status,unread_worker_messages:Array(7).fill(items[0])},{home:'/fixture',now:T0+30*MIN});
+    assert.equal((many.match(/First line/g)??[]).length,5);
+    assert.match(many,/And 2 more unread/);
+  }
+});
+
+test('owner tell receipt warns about still-unread messages including the new one', t => {
+  const {store,advance}=fixture(t);
+  const first=store.tell('older',worker);
+  advance(MIN);
+  const next=store.tell('newer',worker);
+  assert.deepEqual(store.ownerTellReceipt(next).unread,{count:2,oldest_at:first.created_at});
+  store.ackMessage(first.message_id,worker);
+  assert.deepEqual(store.ownerTellReceipt(next).unread,{count:1,oldest_at:next.created_at});
+  assert.equal(Object.hasOwn(store.getMessage(next.message_id,worker),'unread'),false,'worker receipt shape stays unchanged');
+});
+
+test('having claimed a job after a message also qualifies, without a completed poll', t => {
+  const {store,submit,advance}=fixture(t);
+  const first=store.tell('still waiting',worker);
+  advance(MIN);
+  submit('message-work');
+  const grant=store.claim('message-work','fixture-claimant',subject,8,null,worker,'fixture-acq',60000);
+  assert.ok(grant.claim_id);
+  advance(29*MIN);
+  assert.equal(store.ownerUnreadMessageWarnings()[0]?.message_id,first.message_id);
 });
