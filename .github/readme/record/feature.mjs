@@ -33,6 +33,8 @@ for (const [seconds, step, from, to, last] of scenes) {
     const now = from + (to - from) * i / count, bytes = [];
     while (next < events.length && events[next].at <= now) bytes.push(events[next++].bytes);
     if (bytes.length) await page.evaluate(data => put(data), Buffer.concat(bytes).toString('base64'));
+    // Cut out the moments in which Claude Code shows that one of its own tool calls failed: go on to the next screen without it.
+    while (!last && next < events.length && await page.evaluate(() => failed())) await page.evaluate(data => put(data), events[next++].bytes.toString('base64'));
     await page.evaluate(args => state(...args), [step, Boolean(last)]);
     await page.screenshot({ path: path.join(out, `${String(frame++).padStart(4, '0')}.png`), clip });
   }
