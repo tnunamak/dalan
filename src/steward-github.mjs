@@ -49,6 +49,38 @@ export function pullByNumber(repo, number) {
   catch (error) { if (/Could not resolve|no pull requests found|not found/i.test(error.message)) return null; throw error; }
 }
 
+// Resolve the attested account without opening its credential. The exact
+// number-scoped PR REST read already exists in publication/preflight code.
+export function publisherNumericId(login) {
+  if (typeof login !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$/.test(login)) return null;
+  const user = json(['api', 'users/'+encodeURIComponent(login)]);
+  return user?.login?.toLowerCase() === login.toLowerCase() && Number.isSafeInteger(user.id) && user.id > 0 ? user.id : null;
+}
+export function recordedPullIdentity(repo, number) {
+  const raw = json(['api', 'repos/'+repo+'/pulls/'+number]);
+  return { number: raw?.number, url: raw?.html_url, head: raw?.head?.ref, headSha: raw?.head?.sha,
+    authorId: raw?.user?.id, headRepo: raw?.head?.repo?.full_name, baseRepo: raw?.base?.repo?.full_name,
+    isCrossRepository: !(Number.isSafeInteger(raw?.head?.repo?.id) && raw.head.repo.id > 0 && raw.head.repo.id === raw?.base?.repo?.id) };
+}
+// Every move of a branch, the newest first, back to the push of `head`: the caller must see who made each later one. GitHub gives a
+// hundred at a time. A branch with more than MAX_ACTIVITY_PAGES pages of later moves stays without that push, and so unproven.
+export const MAX_ACTIVITY_PAGES = 10;
+export function branchActivity(repo, branch, head) {
+  const route = 'repos/'+repo+'/activity?ref='+encodeURIComponent('refs/heads/'+branch)+'&per_page=100', moves = [];
+  for (let page = 0, after = ''; page < MAX_ACTIVITY_PAGES; page++) {
+    const [headers, body] = gh(['api', '--include', '--method', 'GET', route + after]).split(/\r?\n\r?\n([\s\S]*)/);
+    const rows = JSON.parse(body || 'null');
+    if (!Array.isArray(rows)) return rows;
+    moves.push(...rows);
+    if (rows.some(row => row?.after === head)) break;
+    // Only the cursor is taken from the answer, never its address.
+    const next = /<[^<>]*[?&]after=([^&<>]+)[^<>]*>;\s*rel="next"/.exec(/^link:.*$/im.exec(headers)?.[0] ?? '')?.[1];
+    if (!next) break;
+    after = '&after=' + encodeURIComponent(decodeURIComponent(next));
+  }
+  return moves;
+}
+
 // The numbers of the open pull requests of one exact branch. Asked when Dalan never learned whether its own draft was opened.
 export const openPullsOfBranch = (repo, branch) => json(['pr', 'list', '--repo', repo, '--head', branch, '--state', 'open', '--limit', '10', '--json', 'number']).map(row => row.number);
 

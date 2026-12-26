@@ -12,7 +12,18 @@ import { sha256 } from './steward-record.mjs';
 import { encodePublicationRef, legacyRequestId } from './publication-ref.mjs';
 
 const HOUR_MS = 3600 * 1000;
+// Records of a publication that the steward cannot use. The status names each one; GitHub is not asked about them.
+const UNUSABLE_RECEIPTS = new Set(['publication_receipt_incomplete', 'repository_not_in_settings']);
 const CLOSED_PULL_REREAD_MS = 24 * HOUR_MS;
+// Why the steward does nothing for a pull request that it recorded. `publisher_proof_unreadable` is not here: it can pass by itself.
+const PROOF_FAILURES = new Set(['publication_receipt_ambiguous', 'publication_receipt_unverified', 'recorded_pull_changed', 'recorded_base_unknown', 'recorded_head_changed',
+  'recorded_repair_unverified', 'recorded_pull_identity_unverified', 'publisher_identity_unverified', 'branch_activity_unverified', 'branch_activity_unordered',
+  'branch_head_activity_changed', 'publisher_push_identity_unverified', 'recorded_pull_state_unverified', 'merge_commit_unverified']);
+// The ones that GitHub can answer differently a moment later, because its lists follow a push or a merge with a delay. They are asked
+// again on each pass for an hour, then once a day like the others.
+const LATE_ANSWERS = new Set(['branch_activity_unverified', 'branch_head_activity_changed', 'merge_commit_unverified']);
+// The bridge refuses these for good: the job has a newer revision, or its use is already recorded with another commit.
+const FINAL_DECISION_REFUSAL = /^(stale_revision|integrated_revision_conflict)\b/;
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
 // The base branch moved and the change no longer fits it, or is already in it: nothing was pushed and the owner decides.
 // A refusal that cannot change; the others can change when the owner edits a grant or the policy.
@@ -73,7 +84,7 @@ export function fixBrief({ repo, pull, failures }) {
 }
 export async function runStewardPass({ policy, record, ops, now = () => new Date(), dryRun = false }) {
   const actions = [], errors = [], refused = [];
-  const counts = { published: 0, fix_submitted: 0, fix_applied: 0, decided: 0, needs_owner: 0, waiting: 0 };
+  const counts = { published: 0, fix_submitted: 0, fix_applied: 0, decided: 0, integrated: 0, needs_owner: 0, waiting: 0 };
   const act = (object, action, key, result, count) => { actions.push({ object, action, key, result }); if (count) counts[count]++; };
   const guard = async (object, work) => { try { await work(); } catch (error) { errors.push({object,message:first(error?.message??error),
     ...(error?.code === OWNER_STATE_INVALID_RESPONSE ? {code:error.code} : {}),
@@ -87,6 +98,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   const settleRetry = (key, reason, extra = {}, options) => record.settle(key, 'retry', JSON.stringify({ reason, fingerprint, ...extra }), options);
   // Reset the row's attempt counter in the same write; the independent retry budgets live in detail.
   const waitRetry = (key, reason, extra = {}) => settleRetry(key, reason, extra, { resetAttempts:true });
+  const ended = key => ['done', 'terminal'].includes(record.get(key)?.state);
+  const fixSentIn = new Set(); // Repositories that got a fix job in this pass: one each, so that old failing drafts do not all send one at once.
   const pullOpen = new Map(); // One answer of GitHub per recorded draft and pass.
   const pullsByRepo = new Map(), baseFailuresByRepo = new Map(), baseTips = new Map();
   const pullsOf = async repo => { if (!pullsByRepo.has(repo)) pullsByRepo.set(repo, await ops.listPulls(repo)); return pullsByRepo.get(repo); };
@@ -524,7 +537,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (result?.pr_url) {
       const pr = pullNumber(result.pr_url);
       if (pr && result.verified_head_sha) record.addPushed(entry.name, pr, result.verified_head_sha);
-      record.settle(key, 'done', JSON.stringify({ url: result.pr_url, pr, branch: result.branch, head: result.verified_head_sha }));
+      record.settle(key, 'done', JSON.stringify({ url: result.pr_url, pr, branch: result.branch, head: result.verified_head_sha, base: result.target_base ?? entry.pr_base ?? null }));
       // A leftover the publication step could not clean up is said out loud, not dropped.
       act(id, 'publish', key, `published ${result.pr_url}${result.warnings?.length ? ` (warning: ${result.warnings.join('; ')})` : ''}`, 'published');
       return;
@@ -556,11 +569,150 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     return ops.requestIdForBranch?.(branch, repo) ?? null;
   }
 
+  // The authority comes from a local completed publication, never from a PR
+  // list or an adoption alone. A pass first reads the recorded pull request and
+  // compares it with that publication: one call. Only when a job, a fix or a
+  // decision is due does it ask GitHub for the full proof, right before the effect.
+  const verifiedReceipts = new Map();
+  function proofReason(object, reason) {
+    const wait='proof_wait:'+object;
+    write(() => {
+      record.note('pr:'+object,object,'pr_state',reason);
+      // `created_at` of this note is when the late answers began.
+      if(LATE_ANSWERS.has(reason)) record.note(wait,object,'proof_wait',reason);
+      else if(PROOF_FAILURES.has(reason)) record.forget(wait);
+    });
+    act(object,'publisher_proof','proof:'+object,reason);
+  }
+  async function prove(receipt, expected = null, full = true) {
+    const {id,entry,url,pr,head,branch} = receipt, repo=entry.name, object=repo+'#'+pr;
+    const refuse=reason=>{proofReason(object,reason); return null;};
+    try {
+      const row=record.get('publish:'+id), saved=parse(row?.detail);
+      if(row?.state!=='done'||row.object!==id||saved.url!==url||saved.pr!==pr||saved.head!==head||saved.branch!==branch||
+         !record.isPushed(repo,pr,head)||!(await ops.owns(id))) return refuse('publication_receipt_unverified');
+      const pull=await ops.getRecordedPull(repo,pr);
+      if(!pull || pull.number!==pr || pull.url?.toLowerCase()!==url.toLowerCase() || pull.head!==branch ||
+         pull.isCrossRepository!==false || pull.headRepositoryOwner?.toLowerCase()!==repo.split('/')[0].toLowerCase())
+        return refuse('recorded_pull_changed');
+      // A person can point the pull request at another base branch. A merge there is not a use on the branch it was made for.
+      if(!saved.base) return refuse('recorded_base_unknown');
+      if(pull.base!==saved.base) return refuse('recorded_pull_changed');
+      if(!fullHead(pull.headSha)||!record.isPushed(repo,pr,pull.headSha)) return refuse('recorded_head_changed');
+      if(pull.headSha!==head) {
+        // An adoption is a local assertion only, not proof of a repair.
+        const repaired=record.byAction('apply_fix',object).some(r=>{
+          const d=parse(r.detail); return d.sha===pull.headSha && (d.reason==='fix_ready'||r.state==='done');
+        });
+        if(!repaired) return refuse('recorded_repair_unverified');
+      }
+      if(expected && pull.headSha!==expected.headSha) return refuse('recorded_pull_changed');
+      // Somebody merged, closed or opened it again since the first read of this pass. The next pass starts from there.
+      if(expected && (pull.state!==expected.state||pull.merged!==expected.merged||pull.mergeCommit!==expected.mergeCommit)) return null;
+      if(!((pull.merged===true&&pull.state==='merged')||(pull.merged===false&&['open','closed'].includes(pull.state))))
+        return refuse('recorded_pull_state_unverified');
+      if(!full) return pull;
+      const identity=ops.recordedPullIdentity ? await ops.recordedPullIdentity(repo,pr) : pull;
+      if(identity?.number!==pr||identity.url?.toLowerCase()!==url.toLowerCase()||identity.head!==branch||
+         identity.headSha!==pull.headSha||identity.isCrossRepository!==false||
+         identity.headRepo?.toLowerCase()!==repo.toLowerCase()||identity.baseRepo?.toLowerCase()!==repo.toLowerCase())
+        return refuse('recorded_pull_identity_unverified');
+      const publisher=await ops.recordedPublisherId(repo);
+      if(!Number.isSafeInteger(publisher)||publisher<=0||identity.authorId!==publisher)
+        return refuse('publisher_identity_unverified');
+      const activity=await ops.branchActivity(repo,branch,head);
+      if(!Array.isArray(activity)||!activity.length) return refuse('branch_activity_unverified');
+      const moving=new Set(['push','force_push','branch_creation','pr_merge']);
+      // The newest branch move is authoritative. A deletion has no head,
+      // so it does not replace the last known head of a merged/deleted PR.
+      if(activity.some(a=>!a||a.ref!=='refs/heads/'+branch||
+           (!moving.has(a.activity_type)&&a.activity_type!=='branch_deletion')||
+           !Number.isFinite(Date.parse(a.timestamp)))) return refuse('branch_activity_unverified');
+      if(activity.some((a,i)=>i>0&&Date.parse(a.timestamp)>Date.parse(activity[i-1].timestamp)))
+        return refuse('branch_activity_unordered');
+      if(activity[0].activity_type==='branch_deletion'&&(pull.state==='open'||activity[0].before!==pull.headSha))
+        return refuse('branch_head_activity_changed');
+      const moves=activity.filter(a=>moving.has(a?.activity_type));
+      if(!moves.length||moves.some(a=>a.ref!=='refs/heads/'+branch||!fullHead(a.after)||
+          !Number.isFinite(Date.parse(a.timestamp))||!Number.isSafeInteger(a.actor?.id)||a.actor.id<=0))
+        return refuse('branch_activity_unverified');
+      // Every push counts, not only the first and the newest: a foreign push that was undone is still a person's hand on it.
+      if(moves.some(a=>a.actor.id!==publisher)||!moves.some(a=>a.after===head))
+        return refuse('publisher_push_identity_unverified');
+      if(moves[0].after!==pull.headSha)
+        return refuse('branch_head_activity_changed');
+      write(()=>record.forget('proof_wait:'+object));
+      return pull;
+    } catch(error) {
+      errors.push({object,message:'its publisher could not be verified: '+first(error?.message??error)});
+      return refuse('publisher_proof_unreadable');
+    }
+  }
+  async function reprove(repo,pull) {
+    if(!ops.recordedPublisherId) return true;
+    const receipt=verifiedReceipts.get(repo+'#'+pull.number);
+    return !!receipt && !!(await prove(receipt,pull));
+  }
+  if(ops.getRecordedPull&&ops.recordedPublisherId) {
+    for(const row of record.byAction('publish')) {
+      if(row.state!=='done'||row.key!=='publish:'+row.object) continue;
+      const {url,pr,head,branch}=parse(row.detail);
+      const match=/^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9]\d{0,8})$/.exec(url??'');
+      const complete=match&&pr===Number(match[2])&&fullHead(head)&&typeof branch==='string'&&branch;
+      const entry=complete?repoPolicy(policy,match[1]):null;
+      // A branch that was published without a pull request has no address on purpose.
+      if(url===null&&branch) continue;
+      if(!entry) {
+        const object=match?match[1]+'#'+match[2]:row.object, reason=complete?'repository_not_in_settings':'publication_receipt_incomplete';
+        const known=record.get('pr:'+object)?.detail;
+        if(![reason,'merged','closed'].includes(known)&&!ended('decide:'+row.object)) proofReason(object,reason);
+        continue;
+      }
+      if(!(entry.repair||entry.publish&&entry.decide_merged)) continue;
+      const object=entry.name+'#'+pr;
+      verifiedReceipts.set(object,verifiedReceipts.has(object)?null:{id:row.object,entry,url,pr,head,branch});
+    }
+    for(const [object,receipt] of verifiedReceipts) {
+      if(!receipt){proofReason(object,'publication_receipt_ambiguous');continue;}
+      const {id,entry}=receipt;
+      if(ended('decide:'+id)) continue;
+      // The bridge refused this decision less than an hour ago.
+      if(!retryDue(record.get('integrate:'+id))||!retryDue(record.get('decide:'+id))) continue;
+      const settled=record.get('pr:'+object), seen=settled?.detail;
+      // Nothing is left to do for a merge that is not to be decided. A closed pull request can be opened again, and a proof that failed
+      // rarely holds later: both are looked at once a day. A proof that GitHub did not answer is asked for at each pass, and one that
+      // it may have answered too early is asked for at each pass for an hour.
+      const waited=!LATE_ANSWERS.has(seen)&&record.get('proof_wait:'+object);
+      // An hour without a late answer: that wait is over. Another state in between, such as an answer that failed, does not end it.
+      if(waited&&now().getTime()-Date.parse(waited.updated_at)>=HOUR_MS) write(()=>record.forget('proof_wait:'+object));
+      const late=LATE_ANSWERS.has(seen)&&now().getTime()-Date.parse(record.get('proof_wait:'+object)?.created_at)<HOUR_MS;
+      const daily=!late&&(seen==='closed'||PROOF_FAILURES.has(seen));
+      if(seen==='merged'&&!(entry.decide_merged&&(entry.publish||entry.repair))) continue;
+      if(daily&&now().getTime()-Date.parse(settled.updated_at)<CLOSED_PULL_REREAD_MS) continue;
+      await guard(object,async()=>{
+        const pull=await prove(receipt,null,false);
+        if(!pull)return;
+        if(pull.state==='open'&&(seen==='closed'||PROOF_FAILURES.has(seen)||UNUSABLE_RECEIPTS.has(seen)||seen==='publisher_proof_unreadable')) write(()=>record.forget('pr:'+object));
+        if(pull.state==='merged'&&!entry.decide_merged) write(()=>record.note('pr:'+object,object,'pr_state','merged'));
+        if(pull.state==='open'&&entry.repair) await repairOne(entry.name,entry,pull,id);
+        if(pull.state==='closed') write(()=>record.note('pr:'+object,object,'pr_state','closed'));
+        if(pull.state==='merged'&&entry.decide_merged&&(entry.publish||entry.repair)) {
+          if(!fullHead(pull.mergeCommit)){proofReason(object,'merge_commit_unverified');return;}
+          if(!ended('integrate:'+id)&&await reprove(entry.name,pull)) await integrate(id,pull.mergeCommit,pull.url);
+          if((dryRun||ended('integrate:'+id))&&await reprove(entry.name,pull)){
+            await decide(id,'merged in '+pull.url);
+            if(ended('decide:'+id)) write(()=>record.note('pr:'+object,object,'pr_state','merged'));
+          }
+        }
+      });
+    }
+  }
+
   // When autonomous discovery cannot prove publisher identity, reconcile
   // only durable exact receipts through the ordinary number-scoped reader.
   // Historical publication evidence does not authorize new repair, use or
   // publish effects under this read path.
-  if (ops.getRecordedPull) {
+  if (ops.getRecordedPull && !ops.recordedPublisherId) {
     const wanted = new Map();
     for (const row of record.byAction('publish')) {
       if (row.state !== 'done' || row.key !== 'publish:' + row.object) continue;
@@ -607,8 +759,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     });
   }
 
-  async function repairOne(repo, entry, pull) {
-    const id = idForBranch(pull.head, repo), obj = `${repo}#${pull.number}`;
+  async function repairOne(repo, entry, pull, provenId = null) {
+    const id = provenId ?? idForBranch(pull.head, repo), obj = `${repo}#${pull.number}`;
     if (!id || pull.state !== 'open' || pull.merged) return;
     if (!(await owned(id))) return;
     const state = value => write(() => record.note(`pr:${obj}`, obj, 'pr_state', value));
@@ -669,6 +821,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         else { write(() => { if (!record.get(applyKey)) record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', 'fix_stale'); }); act(obj, 'fix_stale', applyKey, `fix was made for ${head7(madeAgainst)}, the branch is at ${currentHead}`); }
         continue;
       }
+      if (!(await reprove(repo,pull))) return;
       if (dryRun) { act(obj, 'apply_fix', applyKey, 'would_apply'); running = true; continue; }
       const intent = record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: art.sha256 ?? fixId });
       if (intent.attempts > MAX_APPLY_ERROR_ATTEMPTS) {
@@ -781,7 +934,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (row?.state === 'done') { state('fix_running'); return; }
     if (row?.state === 'terminal') { state(parse(row.detail).reason === NO_EVIDENCE ? 'needs_owner' : 'waiting'); return; }
     // Jobs that were never sent (no failure evidence yet) do not use up the budget.
-    const originalId=idForBranch(pull.head,repo);
+    const originalId=verifiedReceipts.get(repo+'#'+pull.number)?.id??idForBranch(pull.head,repo);
     const original=originalId&&await ops.getJob(originalId);
     const assignment=original?.assignment, paths=assignment?.scope_paths;
     const scopeSafe=Array.isArray(paths)&&paths.length>0&&!paths.includes('.')&&
@@ -819,6 +972,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         JSON.stringify(old.scope_paths)===JSON.stringify(paths)&&JSON.stringify(known.scope_paths)===JSON.stringify(paths)&&
         JSON.stringify(old.inputs)===JSON.stringify([{github_repo:repo,base_sha:pull.headSha}])&&JSON.stringify(known.inputs)===JSON.stringify(old.inputs);
       if(admitted) {
+        if(!(await reprove(repo,pull))) return;
         write(() => { record.note(scopeKey,obj,'repair_scope',snapshot);record.settle(key,'done',JSON.stringify({request_id:requestId,expected_head:pull.headSha})); });
         state('fix_running');
         act(obj,'repair_readback',key,dryRun?'would_recover_exact_existing_repair':'recovered exact existing repair; nothing sent');
@@ -836,7 +990,11 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       act(obj, 'needs_owner', stopKey, `${used} of ${entry.repair.max_fix_attempts} fix jobs used`, 'needs_owner');
       return;
     }
-    if (dryRun) { act(obj, 'submit_fix', key, 'would_submit'); return; }
+    // A job that could not be sent waits an hour, so that one the bridge always refuses does not keep the next pull request from its turn.
+    if (row?.payload && !retryDue(row)) { state('fix_waiting'); act(obj, 'wait', key, 'waiting_to_retry', 'waiting'); return; }
+    if (fixSentIn.has(repo)) { state('fix_waiting'); act(obj, 'wait', key, 'another pull request of this repository got a fix job in this pass; this one is next on a later pass', 'waiting'); return; }
+    if (!(await reprove(repo,pull))) return;
+    if (dryRun) { fixSentIn.add(repo); act(obj, 'submit_fix', key, 'would_submit'); return; }
     if (!row?.payload) {
       // A fix brief with no failure in it only gets a blocked job back. Wait for the logs; they often appear a minute later.
       const failures = await ops.failureBrief(repo, failed);
@@ -849,8 +1007,10 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       row = record.begin({ key, object: obj, action: 'fix_job', input: payload, payload });
     } else row = record.begin({ key, object: obj, action: 'fix_job', input: row.payload, payload: row.payload });
     // The stored bytes are the job: a retry never rebuilds a brief for an ID already used.
+    if (!(await reprove(repo,pull))) return;
+    fixSentIn.add(repo); // also when the answer is lost: the bridge may have the job
     try { await ops.submit({ payload: row.payload, worker: original.target_worker, execution: original.execution }); }
-    catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
+    catch (error) { settleRetry(key, 'error', { message: first(error.message) }); throw error; }
     record.settle(key, 'done', JSON.stringify({ request_id: requestId, expected_head: pull.headSha }));
     state('fix_running');
     act(obj, 'submit_fix', key, `submitted ${requestId}`, 'fix_submitted');
@@ -885,7 +1045,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
           }
           write(() => record.note(`pr:${obj}`, obj, 'pr_state', pull.merged ? 'merged' : 'closed'));
           const jobs = [id];
-          if (!jobs.length || jobs.every(jobId => record.get(`decide:${jobId}`)?.state === 'done')) return;
+          if (!jobs.length || jobs.every(jobId => ended(`decide:${jobId}`))) return;
           let note = `merged in ${pull.url}`;
           if (!pull.merged) {
             // Closed without a merge. The changes may still have landed (folded into another pull request, or squashed by hand), so
@@ -922,7 +1082,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   for (const row of record.byAction('publish').filter(item => item.state === 'done')) {
     const detail = parse(row.detail), id = row.key.slice('publish:'.length), entry = detail.repo ? repoPolicy(policy, detail.repo) : null;
     if (detail.url !== null || !detail.branch || !detail.head || !detail.base || !entry?.decide_merged || !(entry.publish || entry.repair)) continue;
-    if (record.get(`decide:${id}`)?.state === 'done') continue;
+    if (ended(`decide:${id}`) || !retryDue(record.get(`decide:${id}`))) continue;
     await guard(`${detail.repo}@${detail.branch}`, async () => {
       const obj = `${detail.repo}@${detail.branch}`, tipKey = `${detail.repo}\0${detail.base}`;
       if (!baseTips.has(tipKey)) baseTips.set(tipKey, await ops.baseTip(detail.repo, entry, detail.base));
@@ -937,14 +1097,26 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     });
   }
 
+  // A refusal that cannot change ends the step: whether the result was used is then the owner's to say. Any other one is reported and
+  // tried again after an hour, or when the policy or a grant changes. A bridge that did not answer is asked again on the next pass.
+  function decisionRefused(jobId, action, key, error) {
+    const message = first(error?.message ?? error), final = FINAL_DECISION_REFUSAL.exec(message)?.[1];
+    if (!final) {
+      if (Number.isInteger(error?.http_status)) settleRetry(key, 'refused', { message }); else record.settle(key, 'retry', message);
+      throw error;
+    }
+    record.settle(key, 'terminal', JSON.stringify({ reason: final, message }));
+    act(jobId, action, key, `not recorded: ${message}`);
+  }
+
   // `integrated`, once per job: the merge commit that holds the result and the pull request that shows it.
   async function integrate(jobId, revision, receipt) {
     const key = `integrate:${jobId}`;
-    if (record.get(key)?.state === 'done') return;
+    if (ended(key) || !retryDue(record.get(key))) return;
     if (dryRun) { act(jobId, 'integrate', key, `would_record_integrated ${revision}`); return; }
     record.begin({ key, object: jobId, action: 'integrate', input: `${revision} ${receipt}` });
     try { await ops.integrated(jobId, revision, receipt); }
-    catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
+    catch (error) { decisionRefused(jobId, 'integrate', key, error); return; }
     record.settle(key, 'done', `${revision} ${receipt}`);
     act(jobId, 'integrate', key, `integrated (${revision.slice(0, 12)} in ${receipt})`, 'integrated');
   }
@@ -952,11 +1124,11 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   // `applied`, once per job: the pull request merged, or it closed and the base already holds its changes. Decisions are append-only.
   async function decide(jobId, note) {
     const key = `decide:${jobId}`;
-    if (record.get(key)?.state === 'done') return;
+    if (ended(key) || !retryDue(record.get(key))) return;
     if (dryRun) { act(jobId, 'decide', key, 'would_record_applied'); return; }
     record.begin({ key, object: jobId, action: 'decide', input: `applied ${note}` });
     try { await ops.decide(jobId, 'applied', note); }
-    catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
+    catch (error) { decisionRefused(jobId, 'decide', key, error); return; }
     record.settle(key, 'done', note);
     act(jobId, 'decide', key, `applied (${note})`, 'decided');
   }
