@@ -3327,7 +3327,7 @@ export class Store {
     if(repo===undefined) return undefined;
     try { return this.readPrBase(repo); } catch { return undefined; }
   }
-  // The branch a silent job's draft will target because the owner's setting asks for it, or null. Any doubt is null: the job is admitted
+  // The branch a job's draft will target because the owner's setting asks for it, or null. Any doubt is null: the job is admitted
   // as the patch it would have been without the setting.
   ownerSettingDraft(payload,{relationship,...job}) {
     try {
@@ -3341,7 +3341,7 @@ export class Store {
       return workGrantProblem(authority,repo)?null:target;
     } catch { return null; }
   }
-  // The target branch of the draft that only the owner's setting asks for, frozen at admission, or null.
+  // The target branch of the draft that the owner's setting asks for, frozen at admission, or null.
   ownerSettingTarget(requestId) {
     const frozen=readFrozenPublication(this.db,requestId);
     return frozen?.publication_by===OWNER_SETTING?frozen.base_ref:null;
@@ -3503,7 +3503,7 @@ export class Store {
     // the branch the work was made on, and the owner's base_advance choice as it stands now (W3-09, W3-11, W3-37).
     const originalSource=payload.inputs?.length===1?payload.inputs[0]:null;
     const publication=freezePublication(payload,{baseAdvance:this.baseAdvanceAtAdmission(payload),ownerPrBase:this.ownerPrBaseAtAdmission(payload)});
-    const ownerDraft=this.ownerSettingDraft(payload,{continues,worker:targetWorker??'dot',execution:execution??defaultExecution,requirements,relationship});
+    const ownerDraft=this.ownerSettingDraft(payload,{continues,target:publication.base_ref,worker:targetWorker??'dot',execution:execution??defaultExecution,requirements,relationship});
     recordFrozenPublication(this.db,id,{...publication,...(ownerDraft?{owner_setting_draft:{base_ref:ownerDraft}}:{}),source:{version:1,work_id:id,owner_hash:ownerHash,
       relationship_id:relationship?.relationship_id??null,request_digest:payloadHash,revision:m.revision,
       repository:originalSource?{name:originalSource.github_repo,oid:originalSource.base_sha}:null,
@@ -6724,7 +6724,7 @@ export class Store {
     const gap=this.workerClaimGapMs(worker)?`${base} Work this claim and report it before you claim another.`:base;
     const heartbeat=this.workerHeartbeatMs(worker);
     return implementationGuidance(heartbeat===null?gap:`${gap} Call progress with a short note at least every ${heartbeat/1000} seconds while you work, even when nothing changed.`,assignment,
-      {workspaceReads:this.workspaceReadsAvailable(worker,assignment?.request_id),...this.storedMode(assignment?.request_id),...this.publicationGuidanceOptions(worker,assignment,claimId)});
+      {workspaceReads:this.workspaceReadsAvailable(worker,assignment?.request_id),...this.storedMode(assignment?.request_id),...this.publicationGuidanceOptions(worker,assignment,claimId),claimed:!!claimId});
   }
   // The execution and review flag that the job was stored with, for the text that tells the worker what it may do.
   storedMode(id) {
@@ -6739,12 +6739,17 @@ export class Store {
   workerPushGuided(id) {
     return this.db.prepare('SELECT 1 FROM worker_push_jobs WHERE request_id=? AND guided_at IS NOT NULL').get(id)!==undefined;
   }
+  // The draft that this run opens itself, or null: the one answer that every reply about the job to its holder uses.
+  ownPullRequest(worker,assignment,claimId) {
+    const push=this.publicationGuidanceOptions(worker,assignment,claimId).workerPush;
+    return push?{opened_by:'you',...push,base_sha:assignment.inputs[0].base_sha,approved_by:'owner'}:null;
+  }
   publicationGuidanceOptions(worker,assignment,claimId=null) {
     const id=assignment?.request_id;
     if(assignment?.execution_scope!=='implementation'||!id||!claimId||!this.ownerIssuer) return {};
     try {
       const target=this.ownerSettingTarget(id);
-      if(!target) return {};
+      if(!target||this.storedMode(id).review) return {}; // a review changes nothing, so it has nothing to open
       // The owner's file is read now, so a worker taken off the list gets no push guidance for its next run. A file that cannot be
       // read is caught below and means patch only.
       const repo=assignment.inputs[0].github_repo, setting=this.readAutoDraft(repo,id);

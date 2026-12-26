@@ -55,6 +55,7 @@
     "node scripts/publication-proof-test.mjs",
     "node scripts/automatic-draft-test.mjs",
     "node scripts/trusted-draft-test.mjs",
+    "node scripts/own-draft-instruction-test.mjs",
     "node --test src/agent-confinement.test.mjs"
   ],
   "local": [
@@ -624,6 +625,7 @@
     "node --test scripts/ack-ledger-concurrent-test.mjs",
     "node scripts/design-docs-test.mjs",
     "node --test src/get-summary-revisions.test.mjs",
+    "node --test src/no-pull-request.test.mjs",
     "node --test src/h0383-defect.test.mjs",
     "node scripts/host-neutrality-test.mjs",
     "node scripts/catalog-switch-inventory-test.mjs",

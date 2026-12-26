@@ -46,6 +46,7 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   if (report?.refusal_notice) lines.push(report.refusal_notice);
   if (report?.summary || report?.result) lines.push(REPORT_NOTICE_LINE);
   if (job.published_draft?.url) lines.push(`Draft pull request: ${job.published_draft.url}`);
+  if (job.no_pull_request) lines.push(job.no_pull_request);
   if (report?.summary) lines.push('Summary:', workerLines(report.summary));
   if (report?.result) lines.push('', workerLines(report.result));
   if (typeof job.test_summary === 'string') lines.push('', job.test_summary);
@@ -190,5 +191,5 @@ export function formatWaitLine(result, { id, cli, seconds }) {
   const label=state==='finished'&&settled&&Object.hasOwn(EVIDENCE_WORDS,verified.evidence)
     ? ` (owner check ${verified.state}; ${verified.evidence})` : '';
   const evidence=verificationSummary(result?.verification_evidence);
-  return `Job ${id}: ${state}${label}${evidence?` (${evidence})`:''}${tail}${moved}`;
+  return `Job ${id}: ${state}${label}${evidence?` (${evidence})`:''}${tail}${result?.no_pull_request ? `\n${result.no_pull_request}` : ''}${moved}`;
 }

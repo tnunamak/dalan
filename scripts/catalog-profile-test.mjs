@@ -192,7 +192,7 @@ try {
   assert.ok(held?.claim_id,JSON.stringify(held));
   // A compact pickup reply points to the claimed job. The question tools remain
   // discoverable through the registry and must still obey the exact grant.
-  assert.match(held.guidance,/Read the assignment, its scope and notes with get using the request ID and claim ID/);
+  assert.match(held.guidance,/Read the assignment, its scope and notes with get using both IDs/);
   assert.deepEqual(held.assignment,{request_id:registryId});
   const opened=(await batch.mcp('W1','get',{request_id:registryId,claim_id:held.claim_id})).value;
   assert.equal(opened?.assignment?.brief,'Registry question fixture');

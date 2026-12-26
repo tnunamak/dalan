@@ -2775,6 +2775,15 @@ export class Workspace {
     };
     return checkResponse(work,{check_run_id:checkRunId,status:'running'},responseOptions);
   }
+  // True when one of these sealed uploads is a unified diff: the same rule by which a finish finds the patch.
+  holdsUploadedPatch(requestId,artifactIds) {
+    const find=this.store.db.prepare("SELECT size,sha256,path FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND kind='upload' AND sealed=1");
+    return (artifactIds??[]).some(id=>{
+      const row=find.get(id,requestId);
+      if(!row||row.size<=0||row.size>UPLOADED_PATCH_MAX_BYTES) return false;
+      try { const bytes=fs.readFileSync(row.path); return bytes.length===row.size&&sha(bytes)===row.sha256&&!!decodeUploadedPatch(bytes).patch; } catch { return false; }
+    });
+  }
   // A patch must not reach finish unchecked. When the worker finishes an implementation job on a host repository with a diff and
   // no check has run on that exact diff, the bridge runs the owner's `default` check itself and waits for it, so a check_passed or
   // check_failed event exists whether or not the worker remembered run_check. A check that cannot start or that fails leaves the
