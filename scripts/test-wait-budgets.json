@@ -122,6 +122,7 @@
   "scripts/receipt-repair-test.mjs": [2,1200],
   "scripts/redaction-matrix-test.mjs": [1,50],
   "scripts/registry-e2e.mjs": [1,50],
+  "scripts/restart-seven-jobs-test.mjs": [7,2170],
   "scripts/regrant-effects-e2e.mjs": [1,50],
   "scripts/regrant-waiter-fencing-test.mjs": [1,10],
   "scripts/requester-route-share-test.mjs": [2,400],
