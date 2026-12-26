@@ -33,7 +33,7 @@ export function workerPushDecision({worker,assignment,epoch,target,setting,autho
 // stored assignment, its digest and what the sender wrote do not change, and `added_by` says that these fields are not the sender's.
 export const WORKFLOWS_READABLE='If the repository is public, you may read .github/workflows in it on your own machine, to see which workflows a push starts. scope_paths limits what you change, not this.';
 // A hosted worker can lack a sign-in for `git push` and still write through a GitHub connector of its own.
-export const PUSH_WITHOUT_SIGN_IN='If git push has no sign-in on your machine, use your own GitHub connector: the same new branch and exactly the same files, compared with your patch before you report. If that is refused too, hand in the patch and start the report with No PR: <reason>.';
+export const PUSH_WITHOUT_SIGN_IN='If git push has no sign-in on your machine, use your own GitHub connector: tree, commit, the same new branch, then the draft pull request. Compare the files on the branch with your patch before you report. If GitHub refuses the connector too, hand in the patch and start the report with No PR: <reason>.';
 export function withOwnPullRequest(assignment,pullRequest) {
   const {schema_version,request_id,...rest}=assignment;
   return {...(schema_version===undefined?{}:{schema_version}),request_id,publication:'draft',

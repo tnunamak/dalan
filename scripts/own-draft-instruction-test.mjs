@@ -29,7 +29,7 @@ try {
   const finish = (grant, result = 'Done.') => worker('finish', { request_id: grant.request_id, claim_id: grant.claim_id, outcome: 'completed', summary: 'Changed a.txt', result });
   const WORKER = 'dot', opposite = /do not push|owner publishes/i, NO_PUSH = /do not push a branch or open a pull request/;
   // What to do when `git push` has no sign-in: said in the job itself, and once more when the patch is there.
-  const CONNECTOR = 'If git push has no sign-in on your machine, use your own GitHub connector: the same new branch and exactly the same files, compared with your patch before you report. If that is refused too, hand in the patch and start the report with No PR: <reason>.';
+  const CONNECTOR = 'If git push has no sign-in on your machine, use your own GitHub connector: tree, commit, the same new branch, then the draft pull request. Compare the files on the branch with your patch before you report. If GitHub refuses the connector too, hand in the patch and start the report with No PR: <reason>.';
   const short = (id, target = 'main') => ({ opened_by: 'you', branch: `worker/${WORKER}/${id}`, target });
   const own = (id, target) => ({ ...short(id, target), base_sha: base, approved_by: 'owner' });
   git(work, 'push', '-q', bare, `main:refs/heads/${NEXT}`);
