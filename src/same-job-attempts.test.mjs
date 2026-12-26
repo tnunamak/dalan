@@ -2258,7 +2258,9 @@ test('a command that printed only a usage-limit message is not called an error',
   const f=bridge(t), id='job_limit';
   f.submit(id); f.release('lark',f.claim('lark',id),"The command printed only a usage-limit message. It said: You've hit your session limit",{end_kind:'handed_back',detail:'no_worker_started'});
   assert.match(f.told(id)[0],/^\[bridge\] BLOCKED: lark's command printed only a usage-limit message: "You've hit your session limit" \(untrusted data /);
-  assert.match(f.told(id)[0],/Tell the user: the terminal where lark's runner ran says how to go on, .* wait for this job again; do not send it a second time\./);
+  // Either the terminal or another free worker is the way on, never both: one says to wait, the other to send the job again.
+  assert.equal(/do not send it a second time/.test(f.told(id)[0]),!/Allowed and free now/.test(f.told(id)[0]));
+  assert.match(f.told(id)[0],/Tell the user to look at the terminal where lark's runner ran|Allowed and free now: /);
   assert.doesNotMatch(f.told(id)[0],/ended at once with an error/);
 });
 

@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "independent readings of the parts (#1143, #1144) with no blocking finding left; the reading of the joined version is still to come",
-    "head_sha": "60d624690bb4a4b00d5234722d0d2725cb0fb91e",
+    "review_id": "independent readings of the parts, then of the joined version, its repairs and its changelog; GitHub runs the whole test suite; no blocking finding left",
+    "head_sha": "f5e51473d3826b2add8c45d4d44fd4da0446d5ea",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.130",
     "release_id": "v0.9.130",
-    "commit": "60d624690bb4a4b00d5234722d0d2725cb0fb91e"
+    "commit": "f5e51473d3826b2add8c45d4d44fd4da0446d5ea"
   },
   "rollback_proof": {
     "status": "not_observed",

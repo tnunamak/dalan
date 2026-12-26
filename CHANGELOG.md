@@ -13,6 +13,9 @@ Finished changes of the workers you trust can become draft pull requests by them
 - **A job sent as a patch only no longer waits for good.** When the worker also had no permission for the repository, each look at the finished jobs named it as waiting. It now ends at once.
 - **`dalan steward tick --dry-run` says why.** It names the rule that keeps a job a patch, instead of "would publish" for each job.
 - **A change to an `action.yml` is never published on its own,** like a change under `.github`.
+- **An agent that gets a code job is told where to do it.** With `--execution none` many agents ran no tests even on their own computers, and some gave a job back as "read-only" without trying to write a file. The job now says that the agent may clone the repository, change files and run tests on a computer of its own, that it should do the job itself and not pass it to a helper that cannot write, and that it should give the job back at once when it really cannot write and the job needs its tests.
+- **`dalan submit --execution none` says in one line what `none` means for a change:** Dalan runs nothing on your computer. To forbid commands altogether, say so in the brief. The guide for a first change no longer uses the option.
+- **A job that waits for your answer no longer looks like one that nobody took.** While its worker waits, a job is `queued` again, and people cancelled such jobs as never started. `dalan jobs --json` and `dalan recent-jobs` now say that the job waits for an answer. When you cancel one, `dalan cancel` says that its worker had asked something and how to read the question.
 
 ## 0.9.130
 
@@ -27,12 +30,12 @@ Dalan is quieter and quicker when it runs for weeks, and your last note reaches 
 - **The sign that Dalan is watching its workers is saved every third minute instead of every minute.**
 - **The hourly and per-minute looks no longer slow down as fast as your history grows.** The looks for results without a decision, for results that expire soon and for repeated wake-ups take a fraction of the time, and the comparison of a worker's results no longer makes anybody wait.
 - **No false backup warning after a restart.** When a restart stopped a backup check, Dalan said for six hours that it had no backup it can restore. It now says that the check was interrupted and when the next one comes, which is within 15 minutes.
-- **In a trial, an agent cannot pass as Muse or Claude with a name that only looks alike.**
+- **In a trial, an agent can no longer pass so easily as Muse or Claude with a name that only looks alike.** Digits and signs in the place of letters are now recognised.
 - **Someone who comes back to an old trial whose only place is still taken reads how to get a worker again.**
 - **`dalan status` says when the disk is almost full,** how much is free, and that you have to free space. Until now only `dalan doctor` said it.
 - **A job that an agent handed back is offered again,** also when Dalan's first call about it did not get through.
 - **A review that had to leave out a file says so first when your brief named that file.**
-- **The trial says how to go on.** When an agent meets its usage limit, the agent that sent the job now tells you to look at the other terminal, which has the command to go on. The first terminal says when its command would use your own Claude plan. The page names Git and bubblewrap, and says to close Claude Code before you remove the trial.
+- **The trial says how to go on.** When an agent meets its usage limit right at the start, the agent that sent the job now tells you to look at the other terminal, which has the command to go on. The first terminal says when its command would use your own Claude plan. The page names Git and bubblewrap, and says to close Claude Code before you remove the trial.
 - **Automatic updates that are off stay off.** Switching them off no longer writes two unused files, and it also stops a timer whose files were deleted by hand.
 
 ## 0.9.129

@@ -93,6 +93,17 @@ function cancelledComputeEvidence(db) {
   };
 }
 
+// A question that waits for its answer hands the job back to the queue, so its status alone reads as "nobody took it yet".
+function openQuestion(db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='question_parks'").get()) return () => null;
+  const oldest = db.prepare(`SELECT p.question_id,p.parked_at AS since,q.purpose FROM question_parks p JOIN job_questions q USING(request_id,question_id)
+    WHERE p.request_id=? AND p.state='parked' AND p.expires_ms>? AND q.answered_at IS NULL ORDER BY q.rowid LIMIT 1`);
+  return row => {
+    const question = ['queued', 'claimed'].includes(row.status) ? oldest.get(row.request_id, Date.now()) : null;
+    return question ? { question_id: question.question_id, since: question.since, ...(question.purpose !== 'clarification' ? { human_only: true } : {}) } : null;
+  };
+}
+
 export function readPage(file, command, options) {
   if(command === 'admission-accuracy') {
     const db = new DatabaseSync(file, { readOnly: true });
@@ -171,11 +182,13 @@ export function readPage(file, command, options) {
     const next = more ? Buffer.from(JSON.stringify({ schema_version: READ_API_SCHEMA_VERSION, command,
       ...(command === 'jobs' ? { at: last.created_at, id: last.request_id } : { id: last.id }) })).toString('base64url') : null;
     const compute = command === 'jobs' && page.some(row => row.status === 'cancelled') ? cancelledComputeEvidence(db) : null;
+    const asks = command === 'jobs' ? openQuestion(db) : null;
     // A result notice that could not be confirmed is listed as an unknown with its reason, never left out or read as "not delivered".
     const items = command === 'jobs' ? page.map(({ legacy_decision, notice_state, notice_uncertain_reason, work_started_at, ...row }) => ({ ...row,
       start_receipt: startReceipt(work_started_at),
       ...(deliveryUnknown(notice_state, notice_uncertain_reason) ? { result_delivery: deliveryUnknown(notice_state, notice_uncertain_reason) } : {}),
       ...(row.status === 'cancelled' ? { compute_stop_evidence: compute(row) } : {}),
+      ...(waiting => waiting ? { waiting_on_answer: waiting } : {})(asks(row)),
       task_kind: canonicalMetaValue('task_kind', row.task_kind), source: canonicalMetaValue('source', row.source),
       objective_key: canonicalMetaValue('objective_key', row.objective_key), payload: JSON.parse(row.payload),
       decision: row.decision ?? (legacy_decision === 'accepted' ? 'accepted' : legacy_decision === 'consumed' ? 'not_useful' : null),

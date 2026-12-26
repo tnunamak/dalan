@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createHash} from 'node:crypto';
 import {Store} from './store.mjs';
-import {IMPLEMENTATION_PATCH_GUIDANCE,changeRights,SEALED_PATCH_TURN_BACK,hasSealedWorkspacePatch} from './implementation-patch-guidance.mjs';
+import {IMPLEMENTATION_PATCH_GUIDANCE,PLACE_TO_WORK_GUIDANCE,changeRights,SEALED_PATCH_TURN_BACK,hasSealedWorkspacePatch} from './implementation-patch-guidance.mjs';
 
 const patch=Buffer.from('diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+after\n');
 const sha=createHash('sha256').update(patch).digest('hex');
@@ -89,9 +89,14 @@ test('the claim of a change job says plainly what its worker may do, for the mod
     assert.match(text,/output_paths .*if it is empty or missing, you may still add new files inside scope_paths/);
     assert.match(text,/delivery none, that only means that Dalan sends no notice/);
   }
-  assert.match(none,/you cannot run tests through Dalan for this job\. It does not limit your edits\. An untested patch is accepted/);
-  assert.match(worker,/you may run commands and tests on your own machine; Dalan runs none on the owner's computer/);
+  assert.ok(none.includes("execution none only means that Dalan runs nothing on the owner's computer. On a computer of your own you may clone the repository, change files and run tests, unless the brief forbids it. An untested patch is accepted: finish completed and say what did not run."));
+  assert.ok(worker.includes("execution worker means that you may clone the repository, change files and run commands and tests on your own machine; Dalan runs none on the owner's computer. If you cannot run them, an untested patch is still accepted: finish completed and say what did not run."));
   assert.doesNotMatch(host,/execution (?:none|worker)/);
+  // Every change job says where to do it and what to do when that place is read-only, once.
+  assert.equal(PLACE_TO_WORK_GUIDANCE,'Do this job in your main agent, not in a helper agent that cannot write. Before you say that your place is read-only, try to write one new file there: an earlier refusal proves nothing. If that fails and the brief needs tests that only you can run, release the job at once, with the exact error in the note.');
+  for(const text of [none,worker,host]) assert.equal(text.split(PLACE_TO_WORK_GUIDANCE).length,2);
+  for(const text of [claimed('rights-place-01','none',{scope:'read-only'}),claimed('rights-place-02','worker',{scope:'read-only'}),claimed('rights-place-03','none',{review:true})])
+    assert.doesNotMatch(text,/main agent|execution (?:none|worker)/);
   // Neither a reading job nor a review is told that it may change files.
   assert.doesNotMatch(claimed('rights-reading-01','none',{scope:'read-only'}),/you may change files/);
   assert.doesNotMatch(claimed('rights-review-01','none',{review:true}),/you may change files/);

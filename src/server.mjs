@@ -5039,7 +5039,12 @@ const adminServer=http.createServer(async(req,res)=>{
       // cancelled, so it reads the claim that the first cancel recorded.
       const wasClaimed=store.db.prepare(`SELECT 1 FROM assignments a WHERE a.request_id=? AND (a.status='claimed' OR (a.status='cancelled'
         AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='withdraw_work' AND e.claim_id IS NOT NULL)))`).get(requestId)!==undefined;
-      const result=await withdrawOwnerAssignment(requestId,requesterCancelReason(body.reason),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability'],()=>cancelOwner(req,requestId)); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed}),...store.continuingAttribution(requestId)});
+      // The same goes for an open question: it ends with the job, and its job looked like one that nobody had taken.
+      const asked=store.waitingOnOwnerAnswer(requestId);
+      const result=await withdrawOwnerAssignment(requestId,requesterCancelReason(body.reason),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability'],()=>cancelOwner(req,requestId)); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed}),
+        ...(asked?{unanswered_question:{question_id:asked.question_id,since:asked.since,...(asked.human_only?{human_only:true}:{}),
+          note:`This job had started: its worker was ${asked.message}. Read the question with dalan questions ${requestId} and put the answer in the brief if you send the work again.`}}:{}),
+        ...store.continuingAttribution(requestId)});
     }
     if(url.pathname==='/delete'&&req.method==='POST') {
       const requestId=id(body.id);
