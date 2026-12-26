@@ -1310,7 +1310,8 @@ export class Workspace {
         continue;
       }
       this.resumeSince.delete(row.id);this.resuming.add(row.id);
-      const notStarted=error=>{ if(!this.restarting) this.store.db.prepare("UPDATE check_jobs SET status='failed',error=?,finished_at=? WHERE id=? AND status='queued'").run(error,new Date().toISOString(),row.id); };
+      // Refused before it started: it was not run, which is neither a pass nor a failure.
+      const notStarted=error=>{ if(!this.restarting) this.store.db.prepare("UPDATE check_jobs SET status='skipped',error=?,finished_at=? WHERE id=? AND status='queued'").run(error,new Date().toISOString(),row.id); };
       void this.check(row.request_id,row.claim_id,subject,row.check_id,worker,testFiles,connectionId,undefined,false,null,row.id)
         .then(result=>notStarted(result?.error??result?.reason??'queued_check_not_started'),error=>notStarted(error.message))
         .catch(()=>{}).finally(()=>this.resuming.delete(row.id));
@@ -1322,8 +1323,9 @@ export class Workspace {
       const candidate=readPrivateMaterializedCandidate(this.store.db,requestId);
       const settle=reason=>this.finishVerificationNotRun(requestId,reportId,reason);
       if(candidate?.report_id!==reportId) { settle('verification_materialization_interrupted');settled(requestId);continue; }
-      // The mark goes before the start: a crash from here on is an unknown stop, as for every first run.
-      this.store.db.prepare("UPDATE delegated_result_obligations SET receipt=NULL WHERE report_id=? AND kind='verification' AND state='open'").run(reportId);
+      // The mark goes before the start: a crash from here on is an unknown stop, as for every first run. The receipts of the checks
+      // that had ended stay, and the run takes them over.
+      this.store.db.prepare("UPDATE delegated_result_obligations SET receipt=json_remove(receipt,'$.reason') WHERE report_id=? AND kind='verification' AND state='open'").run(reportId);
       const verifying=this.verificationInFlight??=new Set();
       verifying.add(requestId);
       void Promise.resolve().then(()=>this.verifyCommittedMaterialization(requestId,reportId,candidate))
@@ -2498,13 +2500,19 @@ export class Workspace {
   }
   // The row of a check that a restart stopped, and the one that takes its place. Host receipts are bound to a run's id, so the new run
   // has its own, and the worker can already ask for it. A hand-in's own check gets none: the hand-in was not taken and starts it again.
-  recordRestartInterruption({requestId,claimId,subject,worker,connectionId,checkId,checkRunId,testFiles,initiatedByFinish,finishFacts}) {
+  // Nor does a check whose preparation was not proved to have stopped: Dalan starts nothing beside it by itself.
+  recordRestartInterruption({requestId,claimId,subject,worker,connectionId,checkId,checkRunId,testFiles,initiatedByFinish,finishFacts,setupStopUnproved}) {
     const waiting=this.pendingChecks.get([requestId,claimId,checkId].join('\0'));
     const sameWaiting=waiting&&JSON.stringify(waiting.testFiles??null)===JSON.stringify(testFiles??null);
-    const nextId=initiatedByFinish?null:sameWaiting?waiting.id:`check_${randomUUID()}`;
+    const nextId=initiatedByFinish||setupStopUnproved?null:sameWaiting?waiting.id:`check_${randomUUID()}`;
     const error=`${RESTART_INTERRUPTED}: Dalan stopped this check for a restart. It did not fail. `+
-      (nextId?`Dalan starts it again by itself as ${nextId}; poll workspace_result for that id.`:'It runs again when the job is handed in again.');
+      (nextId?`Dalan starts it again by itself as ${nextId}; poll workspace_result for that id.`:initiatedByFinish?'It runs again when the job is handed in again.':
+        'Dalan could not prove that its preparation stopped, so it does not start it again by itself. Run the check again.');
     this.store.transaction(()=>{
+      // While it ran, the check held the claim, also past the end of the lease. As at every end of a check, the lease starts anew
+      // before the row closes, or the next sweep would take the job.
+      if(finishFacts?.host_invoked) this.store.recordSuccessfulClaimWork(requestId,claimId,subject,worker,
+        connectionId??this.store.db.prepare('SELECT connection_id FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId)?.connection_id);
       const at=new Date().toISOString();
       this.store.db.prepare("UPDATE check_jobs SET status='interrupted',error=?,finished_at=?,delegated_finish_facts=? WHERE id=?")
         .run(error,at,finishFacts?JSON.stringify(finishFacts):null,checkRunId);
@@ -2512,6 +2520,8 @@ export class Workspace {
       if(nextId&&!sameWaiting) this.store.db.prepare(`INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified,stop_evidence)
         SELECT ?,request_id,claim_id,check_id,diff_sha256,'queued',?,1,? FROM check_jobs WHERE id=?`)
         .run(nextId,at,JSON.stringify({resume:resumeOf({subject,worker,connectionId,testFiles})}),checkRunId);
+      // The checks that waited for this one do not start by themselves either.
+      if(setupStopUnproved) this.store.db.prepare("UPDATE check_jobs SET status='interrupted',error=?,finished_at=? WHERE request_id=? AND status='queued'").run(error,at,requestId);
     });
     this.resumeDue=true;
     this.reconcileHostStops(requestId);
@@ -2749,7 +2759,7 @@ export class Workspace {
       if(halted) {
         let current=true;
         try { assertHostCheckAuthority(this.store,authority); } catch { current=false; }
-        if(current) return this.recordRestartInterruption({requestId,claimId,subject,worker,connectionId,checkId,checkRunId,testFiles,initiatedByFinish,finishFacts});
+        if(current) return this.recordRestartInterruption({requestId,claimId,subject,worker,connectionId,checkId,checkRunId,testFiles,initiatedByFinish,finishFacts,setupStopUnproved:error.setupStopUnproved===true});
       }
       this.store.transaction(()=>{
         this.store.db.prepare("UPDATE check_jobs SET status='failed',error=?,finished_at=?,delegated_finish_facts=? WHERE id=?")
@@ -3346,6 +3356,8 @@ export class Workspace {
             if(!stillOpen()) return notRun('verification_no_longer_open');
             environment=await this.prepareEnvironment(materialized_path,candidate.base_sha,spec,spec,{repo:frozen.repo,budgets,cancelled,planDigest:frozen.checkDigests[check_id]});
           } catch(error) {
+            // An unproved stop of the setup counts like one of the check itself: no verdict, and no run beside it.
+            if(halted&&error?.setupStopUnproved) { facts.host_stop='unverified';return notRun('host_stop_unverified'); }
             if(halted) return notRun(RESTART_INTERRUPTED);
             // Nothing launched: the sandbox could not be shown to hide the publisher credential and the owner home.
             if(String(error?.message).startsWith(CREDENTIAL_ISOLATION_UNAVAILABLE+':')) return notRun(CREDENTIAL_ISOLATION_UNAVAILABLE);

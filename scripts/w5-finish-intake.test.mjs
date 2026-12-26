@@ -219,6 +219,26 @@ test('a check that an update stopped keeps the result waiting, and Dalan runs it
   assert.equal(JSON.parse(f.obligation().receipt).state,'passed');
 });
 
+test('a check that failed before an update stopped the next one stays failed, and only the stopped one runs again',async t=>{
+  const f=verificationFixture(t,'update-failed'),frozen={plan:{id:'fixture-plan',version:1,checks:['unit','slow','last']},acceptance:[]};
+  const options={...f.options,readRequirements:()=>frozen}, runs=[];
+  const attempt=answers=>scheduleCommittedVerification(f.store,{...options,runCheck:async ({check_id})=>{runs.push(check_id);return answers[check_id]??f.exited;}});
+  const stopped={state:'not_run',reason:'interrupted_by_update',host_stop:'verified'};
+  const workspace={store:f.store,restarting:false,resumeDue:true,resuming:new Set(),finishVerificationNotRun:Workspace.prototype.finishVerificationNotRun};
+  const resume=answers=>{workspace.resumeDue=true;workspace.verifyCommittedMaterialization=()=>attempt(answers);
+    return new Promise(resolve=>Workspace.prototype.resumeInterruptedChecks.call(workspace,resolve));};
+  // Stopped twice: what had ended is kept over both.
+  assert.deepEqual(await attempt({unit:{...f.exited,exit_code:1},slow:stopped,last:stopped}),{interrupted:true});
+  await resume({last:stopped});
+  assert.equal(f.obligation().state,'open');
+  await resume({});
+  assert.deepEqual(runs,['unit','slow','last','slow','last','last']);
+  const {state,verification,receipts}=JSON.parse(f.obligation().receipt);
+  assert.equal(state,'failed');
+  assert.deepEqual(verification.checks.map(check=>[check.check_id,check.state]),[['unit','failed'],['slow','passed'],['last','passed']]);
+  assert.equal(receipts.length,3);
+});
+
 test('a check whose stop is not proved is not run again after an update',async t=>{
   const f=verificationFixture(t,'update-unproved');
   await scheduleCommittedVerification(f.store,{...f.options,runCheck:async ()=>({state:'not_run',reason:'interrupted_by_update',host_stop:'unverified'})});

@@ -194,6 +194,7 @@
   "src/lent-run.test.mjs": [4,120650],
   "src/lent-tools.test.mjs": [1,100],
   "src/mcp-sdk-binding.test.mjs": [5,480],
+  "src/restart-checks.test.mjs": [3,30],
   "src/route-publication.test.mjs": [4,940],
   "src/test-support/try-hosted-world.mjs": [1,50],
   "src/test-support/try-world.mjs": [1,50],

@@ -2486,8 +2486,12 @@ async function submitPolicy(body,req,dryRun,statedMinutes) {
 let admittedInFlight=0;
 const restartQuiesceText='bridge_quiescing: bridge paused for a restart; retry after it reopens.';
 const drainingHeldTools=new Set(['progress','release','finish','ask_question','consume_answer','checkpoint','renew_claim','apply_patch','artifact_chunk']);
-// Most workers reach the question tools through call_tool_write, so the tool it names decides.
-const openWhileDraining=(name,a)=>drainingHeldTools.has(name==='call_tool_write'?a?.tool:name);
+// Most workers reach the question tools through call_tool_write. Only those two pass there, and only when they are Dalan's own: the owner
+// can add a tool of any name, and that one must not start during the stop.
+const drainingWrappedTools=new Set(['ask_question','consume_answer']);
+const openWhileDraining=(name,a)=>name==='call_tool_write'
+  ?drainingWrappedTools.has(a?.tool)&&toolRegistry.getTool(a.tool)?.handler.kind==='worker_question'
+  :drainingHeldTools.has(name);
 const quiesceProblem=()=>({code:'bridge_quiescing',error:restartQuiesceText,retryable:true});
 const quiesceRpcRefusal=()=>restartHoldReply('bridge_quiescing');
 function assertNewWorkOpen() {

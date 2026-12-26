@@ -32,7 +32,7 @@ import {workerPushStatus} from './worker-push-status.mjs';
 import {workerPushDecision,parseWorkerPublished,WORKER_PUBLISHED_LABEL} from './worker-self-push.mjs';
 import {ensureWorkerModeTable,readOnlyWorkerMode,refreshWorkerMode} from './worker-mode.mjs';
 import {workerResultRows} from './worker-results.mjs';
-import {ensureWorkerPausesTable,lastSeenMs,markBack,pruneWorkerPauses,recordPause} from './worker-rhythm.mjs';
+import {ensureWorkerPausesTable,lastSeenMs,markBack,pruneWorkerPauses,recordPause,savedAbsences} from './worker-rhythm.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,recordWorkCheckpointProjection,projectWorkRecovery,workContinuity} from './work-recovery.mjs';
@@ -2108,6 +2108,7 @@ export class Store {
       ensureWorkerModeTable(this.db);
       // The pauses between a worker's calls, from which its usual silence is learned. Additive: older readers ignore it.
       ensureWorkerPausesTable(this.db);
+      this.absences=savedAbsences(this.db);
       // Ordinary owner answer receipts carry digests only and have no delivery obligation.
       // Older readers ignore this additive table; no schema-version bump is needed.
       this.db.exec(`CREATE TABLE IF NOT EXISTS ordinary_question_answer_receipts(
@@ -2204,6 +2205,8 @@ export class Store {
   // lease, the worker's own run limit, its run cap and its start window all end later by the time away. Only the server calls this
   // (at its start, when an update is confirmed, when a sealed restart is called off); other programs open the store too and were
   // never away. A second call for the same time finds nothing to add, because the first one moves the mark.
+  // After a crash the time since the last saved look counts as away, also the part in which Dalan ran. So that a Dalan that keeps
+  // crashing cannot hold a claim forever, a claim gets one absence whole, and after that only up to one full lease in all.
   creditAbsence() {
     const now=this.nowMs(), seen=lastSeenMs(this.db), away=seen===null?0:now-seen;
     // Without a confirmed time the start already gave each open lease its full length (initializeLeaseClock).
@@ -2222,11 +2225,12 @@ export class Store {
         AND request_id IN (SELECT request_id FROM assignments WHERE status='claimed')`).all()) {
         if(this.stopUnprovedHold(c.request_id,c.claim_id)) continue;
         const full=this.handoffAwaitingStart(c)?Date.parse(c.lease_deadline_at)-Date.parse(c.claimed_at):this.claimLeaseMs(c);
-        const shift=shiftOf(c.lease_deadline_at,c.lease_boot_id,c.lease_deadline_monotonic_ms,full);
+        const before=this.absentSince(Date.parse(c.claimed_at)), credit=before?Math.min(away,Math.max(0,full-before)):away;
+        const shift=Math.min(credit,shiftOf(c.lease_deadline_at,c.lease_boot_id,c.lease_deadline_monotonic_ms,full));
         if(!shift) continue;
         moved++;
         this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_deadline_monotonic_ms=lease_deadline_monotonic_ms+?,
-          run_timeout_ms=run_timeout_ms+? WHERE request_id=? AND claim_id=?`).run(later(c.lease_deadline_at,shift),shift,away,c.request_id,c.claim_id);
+          run_timeout_ms=run_timeout_ms+? WHERE request_id=? AND claim_id=?`).run(later(c.lease_deadline_at,shift),shift,credit,c.request_id,c.claim_id);
       }
       // A claim's run cap is a copy of its acquisition's, and the two are compared (exactExchangeRun), so both move alike.
       for(const [table,key] of [['claims','request_id'],['hosted_run_caps','acquisition_key']])
@@ -2235,13 +2239,15 @@ export class Store {
           const shift=shiftOf(cap.at,cap.boot,cap.ms,capMs);
           if(shift) this.db.prepare(`UPDATE ${table} SET run_cap_deadline_at=?,run_cap_monotonic_ms=run_cap_monotonic_ms+? WHERE ${key}=?`).run(later(cap.at,shift),shift,cap.id);
         }
-      markBack(this.db,now);
+      const oldest=this.db.prepare("SELECT min(claimed_at) at FROM claims WHERE state='active'").get().at;
+      const absences=[...this.absences,{from:seen,to:now}].filter(({to})=>to>Date.parse(oldest));
+      markBack(this.db,now,absences);
+      this.absences=absences;
       return moved;
     });
-    this.absences.push({from:seen,to:now});
     return {away_ms:away,claims};
   }
-  // How much of the time since this claim was made Dalan was away, as far as this process knows.
+  // How much of the time since this claim was made Dalan was away, over all restarts.
   absentSince(claimedMs) { return this.absences.reduce((sum,{from,to})=>sum+Math.max(0,to-Math.max(from,claimedMs)),0); }
   initializeSubscriptionStorage() {
     const marker = this.validateSubscriptionStorage();

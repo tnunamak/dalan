@@ -426,17 +426,22 @@ export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, b
       const source = path.join(stage, 'source'), env = path.join(stage, 'env');
       fs.mkdirSync(source, { mode: 0o700 }); fs.mkdirSync(env, { mode: 0o700 });
       exportBase(source);
-      const result = await run({ dir: source, budgets, phases: [{ name: 'setup', argv: setup.argv }], setupCache: env, setupMaxBytes: maxBytes, toolchain, maskPaths: maskPaths(source), companionMount, cancelled });
+      // The error of a setup run says when its stop is not proved: then something of it may still be at work.
+      let result;
+      try { result = await run({ dir: source, budgets, phases: [{ name: 'setup', argv: setup.argv }], setupCache: env, setupMaxBytes: maxBytes, toolchain, maskPaths: maskPaths(source), companionMount, cancelled }); }
+      catch (error) { if (error?.hostInvoked) error.setupStopUnproved = true; throw error; }
+      const ended = result.notStarted === true || result.stop?.verified === true;
+      const refused = (code, message) => Object.assign(failure(code, message), ended ? {} : { setupStopUnproved: true });
       const phase = result.phases?.find(p => p.name === 'setup');
       if (result.cancelled || result.error === 'cancelled')
-        throw failure('setup_cancelled', `setup ${JSON.stringify(setup.argv.join(' '))} was cancelled before it finished; no environment published${tail(result.bytes)}`);
+        throw refused('setup_cancelled', `setup ${JSON.stringify(setup.argv.join(' '))} was cancelled before it finished; no environment published${tail(result.bytes)}`);
       if (result.check_busy || result.error === 'check_busy')
-        throw failure('host_busy', `setup ${JSON.stringify(setup.argv.join(' '))} could not run because the host is busy; no environment published${tail(result.bytes)}`);
+        throw refused('host_busy', `setup ${JSON.stringify(setup.argv.join(' '))} could not run because the host is busy; no environment published${tail(result.bytes)}`);
       if (result.error || phase?.exit?.code !== 0) {
         if (result.error === 'budget exceeded: setup disk')
-          throw failure('dependencies_install_failed', `setup wrote more than the ${Math.floor(maxBytes / 1024 ** 3)} GiB limit for a prepared environment to /cache and was stopped; no environment published${tail(result.bytes)}`);
+          throw refused('dependencies_install_failed', `setup wrote more than the ${Math.floor(maxBytes / 1024 ** 3)} GiB limit for a prepared environment to /cache and was stopped; no environment published${tail(result.bytes)}`);
         const reason = result.error ?? `setup exited with status ${phase?.exit?.code ?? 'unknown'}`;
-        throw failure('dependencies_install_failed', `setup ${JSON.stringify(setup.argv.join(' '))} failed (${reason}); no environment published${tail(result.bytes)}`);
+        throw refused('dependencies_install_failed', `setup ${JSON.stringify(setup.argv.join(' '))} failed (${reason}); no environment published${tail(result.bytes)}`);
       }
       const bytes = treeBytes(env);
       if (bytes > maxBytes) throw failure('dependencies_install_failed', `setup wrote ${Math.ceil(bytes / 1024 ** 2)} MiB to /cache, over the ${Math.floor(maxBytes / 1024 ** 3)} GiB limit for a prepared environment; no environment published`);

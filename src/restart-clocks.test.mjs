@@ -78,3 +78,31 @@ test('a run limit moves with the lease, and the start window waits too',t=>{
   clock.now+=30000;
   assert.equal(store.claimUnworked(row(store,'req_window')),true);
 });
+
+test('the start window counts every absence, also the ones before an earlier restart',t=>{
+  const {clock,open,job,row}=fixture(t,{workerStartWindowMs:{dot:60000}});
+  let store=open();
+  watchTick(store.db,clock.now); job(store,'req_twice');
+  clock.now+=10000; markSeen(store.db,clock.now);
+  clock.now+=300000; store=open(); store.creditAbsence();
+  clock.now+=10000; markSeen(store.db,clock.now);
+  clock.now+=5000; store=open(); store.creditAbsence();
+  assert.equal(store.absentSince(START),305000);
+  clock.now+=39000;
+  assert.equal(store.claimUnworked(row(store,'req_twice')),false,'59 s of a 60 s window were used');
+  clock.now+=1000;
+  assert.equal(store.claimUnworked(row(store,'req_twice')),true);
+});
+
+test('a Dalan that keeps crashing cannot hold a claim forever',t=>{
+  const {clock,open,job,row}=fixture(t);
+  let store=open();
+  watchTick(store.db,clock.now); job(store,'req_loop');
+  // No mark at the stop, and each run ends before the next look is saved: all of the time looks like an absence.
+  for(let i=0;i<20;i++) { clock.now+=120000; store=open(); store.creditAbsence(); }
+  assert.equal(row(store,'req_loop').lease_deadline_at,iso(START+2*LEASE),'its lease, and one more in all');
+  assert.equal(store.leaseExpired(row(store,'req_loop')),true);
+  // A claim made later has its own allowance.
+  job(store,'req_new'); clock.now+=5000; store=open(); store.creditAbsence();
+  assert.equal(row(store,'req_new').lease_deadline_at,iso(clock.now+LEASE));
+});

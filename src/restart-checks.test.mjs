@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {test} from 'node:test';
+
+// What a restart does to a check that runs for a claimed job. The store and the workspace are the real ones; the host sandbox is not.
+const REPO='example-owner/fixture',LEASE=600000;
+fs.mkdirSync(path.join(os.homedir(),'.tmp'),{recursive:true,mode:0o700});
+const home=fs.mkdtempSync(path.join(os.homedir(),'.tmp','restart-checks-'));
+process.on('exit',()=>fs.rmSync(home,{recursive:true,force:true}));
+Object.assign(process.env,{HOME:home,XDG_CONFIG_HOME:path.join(home,'.config'),DOT_BRIDGE_WORKSPACE_ROOT:path.join(home,'work'),DALAN_HOST_CHECKS:'1'});
+const repo=path.join(home,'repo');fs.mkdirSync(repo);process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE=repo;
+const git=(...args)=>{const r=spawnSync('git',['-C',repo,...args],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
+git('init','-q');git('config','user.name','Fixture');git('config','user.email','fixture@example.test');
+fs.writeFileSync(path.join(repo,'deps.lock'),'base\n');git('add','.');git('commit','-qm','base');
+const {Store}=await import('./store.mjs');
+const {Workspace}=await import('./workspace.mjs');
+const {preparePreparedEnv,setupNetworkMissing}=await import('./prepared-env.mjs');
+const {withCheckOutcome}=await import('./lifecycle.mjs');
+const {writeOwnerHostChecks}=await import('../scripts/lib/owner-host-checks.mjs');
+const until=async(done,label)=>{for(const limit=Date.now()+4000;!done();) {assert.ok(Date.now()<limit,label);await new Promise(r=>setTimeout(r,10));}};
+const STOPPED={verified:true,reason:'systemd_control_group_stopped',remaining_pids:[]};
+
+function fixture(t,{setup}={}) {
+  writeOwnerHostChecks(home,REPO,{default:{argv:['/runtime/node','-e','0'],timeout_ms:1800000,output_bytes:8192,...(setup?{setup:{argv:['/usr/bin/true'],inputs:['deps.lock']}}:{})}});
+  const clock={now:Date.parse('2026-12-01T12:00:00Z')}, id='req_'+path.basename(fs.mkdtempSync(path.join(home,'job-'))).slice(4);
+  const store=new Store(path.join(home,id+'.db'),{now:()=>clock.now,limits:{leaseMs:LEASE}}), workspace=new Workspace(store);
+  t.after(()=>store.db.close());
+  store.submit({schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:REPO,base_sha:git('rev-parse','HEAD')}],expected_output:'patch',execution_scope:'implementation'},{mode:'none'},null,'owner');
+  const claim=store.claim(id,'worker','subject').claim_id;
+  workspace.ensure(id,claim,'subject');
+  const host={runs:0,done:false};
+  workspace.runConfined=async(requestId,dir,argv,spec,{cancelled,onStarted,checkRunId})=>{
+    host.runs++;onStarted('check');
+    // What the running host service records, and what makes the check hold the claim.
+    store.recordSandboxStop(checkRunId,'host',{verified:false,reason:'running',receipt_protocol:1});
+    let ended=false;
+    while(!host.done&&!(ended=cancelled())) await new Promise(r=>setTimeout(r,10));
+    const phase={name:'check',exit:{code:ended?125:0},bytes:Buffer.from('fixture\n'),timedOut:false,cancelled:ended,stop:STOPPED};
+    return {...phase,phases:[phase],budgets:spec.host_budget,usage:null,usage_complete:true,dependencies:null,duration_ms:1};
+  };
+  const rows=()=>store.db.prepare('SELECT * FROM check_jobs WHERE request_id=? ORDER BY rowid').all(id);
+  return {store,workspace,clock,host,rows,claim:()=>store.liveHeldClaim(id,claim,'subject','dot'),
+    check:byFinish=>workspace.check(id,claim,'subject','default','dot',undefined,undefined,undefined,byFinish)};
+}
+
+for(const byFinish of [false,true]) test(`a check that outlasts the lease keeps its job through the stop${byFinish?', also in a hand-in':''}`,async t=>{
+  const f=fixture(t),running=f.check(byFinish);
+  await until(()=>f.host.runs===1,'the check runs');
+  f.clock.now+=LEASE+60000;
+  assert.ok(f.claim(),'the running check holds the claim');
+  f.workspace.stopChecksForRestart();
+  const stopped=await running;
+  assert.equal(stopped.status,'interrupted',JSON.stringify(stopped));
+  assert.equal(f.claim()?.lease_deadline_at,new Date(f.clock.now+LEASE).toISOString(),'the lease starts anew when the check ends');
+  f.host.done=true;f.workspace.restartCalledOff();f.workspace.resumeInterruptedChecks();
+  if(byFinish) { assert.equal(stopped.resumed_as,undefined);assert.equal((await f.check(true)).status,'completed');return; }
+  await until(()=>f.rows().at(-1).status==='completed','the same claim gets its check: '+JSON.stringify(f.rows()));
+  assert.equal(f.rows().at(-1).id,stopped.resumed_as);
+});
+
+test('a check that is refused when it should start again counts as not run, with the reason',async t=>{
+  const f=fixture(t),running=f.check();
+  await until(()=>f.host.runs===1,'the check runs');
+  f.workspace.stopChecksForRestart();await running;
+  fs.writeFileSync(path.join(home,'.config/dot-bridge/host-check-allowlist.json'),JSON.stringify({version:1,checks:[]}),{mode:0o600});
+  f.workspace.restartCalledOff();f.workspace.resumeInterruptedChecks();
+  await until(()=>f.rows().at(-1).status!=='queued','the check is settled');
+  const last=f.rows().at(-1);
+  assert.equal(last.status,'skipped');
+  assert.match(last.error,/host_check_not_allowlisted/);
+  assert.equal(withCheckOutcome(last).outcome,'not_run');
+  assert.equal(f.host.runs,1);
+});
+
+for(const proved of [true,false]) test(`a check stopped in the owner's setup ${proved?'starts again when that setup is proved to have stopped':'does not start again beside a setup that may still run'}`,
+  {skip:setupNetworkMissing().length?'pasta/ip not installed':false},async t=>{
+  const f=fixture(t,{setup:true});
+  let setups=0;
+  f.workspace.prepareOwnerSetup=args=>preparePreparedEnv({...args,cacheDir:path.join(home,'prepared-'+proved),run:async({cancelled})=>{
+    if(++setups===1) { while(!cancelled()) await new Promise(r=>setTimeout(r,10));
+      return {phases:[],cancelled:true,error:'cancelled',bytes:Buffer.alloc(0),stop:proved?STOPPED:{verified:false,reason:'cgroup_not_empty',remaining_pids:[1]}}; }
+    return {phases:[{name:'setup',exit:{code:0}}],bytes:Buffer.alloc(0),stop:STOPPED};
+  }});
+  const running=f.check();
+  await until(()=>setups===1,'the setup runs');
+  f.workspace.stopChecksForRestart();
+  const stopped=await running;
+  assert.equal(stopped.status,'interrupted',JSON.stringify(stopped));
+  f.host.done=true;f.workspace.restartCalledOff();f.workspace.resumeInterruptedChecks();
+  if(proved) { await until(()=>f.rows().at(-1).status==='completed','it starts again');return; }
+  assert.equal(stopped.resumed_as,undefined);
+  assert.match(stopped.error,/could not prove that its preparation stopped/);
+  assert.deepEqual(f.rows().map(row=>row.status),['interrupted'],'nothing waits to start');
+  assert.equal(setups,1);
+  assert.equal((await f.check()).status,'completed','the worker can still ask for it');
+});

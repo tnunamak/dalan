@@ -39,6 +39,7 @@
     "node --test src/could-not-check.test.mjs",
     "node --test src/run-check-dedupe.test.mjs",
     "node --test src/restart-clocks.test.mjs",
+    "node --test src/restart-checks.test.mjs",
     "DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL=1 node scripts/check-scope-confinement-test.mjs",
     "node scripts/sandbox-source-exemption-test.mjs",
     "node scripts/capability-table-test.mjs",
