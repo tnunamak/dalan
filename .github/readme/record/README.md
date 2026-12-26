@@ -31,9 +31,20 @@ Muse's own window is photographed by hand:
 
 Then draw: `muse-draw.sh ~/.tmp/muse-film`. It writes `muse.gif`, `muse-phone.gif`, their dark versions, and a still picture of each for readers who asked for less motion. The facts in `docs/demo.md` are written by hand. Look at every screen before you publish: Claude Code may show how much of your plan you have used.
 
+## The recording with local and remote subagents
+
+`feature.sh` records one normal request that Claude Code splits between local and remote subagents. It needs a Dalan with a remote worker that takes jobs by itself and may use the public repository you name:
+
+```sh
+DALAN_HOME="$HOME/.local/share/dalan-service" REPO=OWNER/NAME SHOW=WORKER .github/readme/record/feature.sh "Add a dark theme and CSV export, with tests."
+```
+
+The request must not name Dalan or an agent. A take is refused if nothing changed, if the tests fail, or if a private name or another worker was on a screen.
+
 | File | What it does |
 |---|---|
 | `demo.sh` | everything for the recording with opencode, in order |
+| `feature.sh` | the recording with local and remote subagents |
 | `muse.sh`, `muse-draw.sh` | the recording with Muse: the run, its pictures |
 | `muse.html`, `muse.mjs` | draw the pictures with Muse |
 | `stamp.py` | writes what a terminal prints, with the time |
