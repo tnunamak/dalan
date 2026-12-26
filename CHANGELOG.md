@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.131
+
+Finished changes of the workers you trust can become draft pull requests by themselves.
+
+- **You can name workers you trust.** In `steward.json`, `trusted_workers` in `auto_draft` names them for one repository. Their finished changes become draft pull requests without a test by Dalan and without an agent asking. The draft says that Dalan did not test it, and lists what the worker says it ran, as the worker's own word. A failed test still means no draft. It is off until you write it. Take it out before you go back to an older Dalan.
+- **No second pull request for the same change.** Dalan opens no draft of this kind when the target branch or an open pull request already holds the change.
+- **A job sent as a patch only no longer waits for good.** When the worker also had no permission for the repository, each look at the finished jobs named it as waiting. It now ends at once.
+- **`dalan steward tick --dry-run` says why.** It names the rule that keeps a job a patch, instead of "would publish" for each job.
+- **A change to an `action.yml` is never published on its own,** like a change under `.github`.
+
 ## 0.9.130
 
 Dalan is quieter and quicker when it runs for weeks, and your last note reaches the agent before its result counts.

@@ -206,7 +206,7 @@ async function stewardRefusedAlerts(store,steward,send) {
     if(told(job))continue;
     const why=reason==='check_failed'?'its owner host checks failed':'no passed owner host check is recorded for it';
     const text=reason==='github_files_changed'
-      ?`its patch changes files under .github, which decide what runs on GitHub. Run dalan get ${job} and review it; then publish it yourself with dalan materialize ${job} --dir DIR, or apply it with dalan apply ${job} --dir DIR.`
+      ?`its patch changes files under .github or an action.yml, which decide what runs on GitHub. Run dalan get ${job} and review it; then publish it yourself with dalan materialize ${job} --dir DIR, or apply it with dalan apply ${job} --dir DIR.`
       :`${why}. Run dalan get ${job}; ${process.platform==='darwin'?'owner host checks need Linux, so':'turn on owner checks with dalan checks enable OWNER/REPO and submit the work again, or'} apply it yourself with dalan apply ${job} --dir DIR.`;
     const published=await send('Dalan attention',`steward_publication_refused: the steward will not publish job ${job}: ${text}`,`alert:steward-refused:${job}`);
     if(published)remember(job);

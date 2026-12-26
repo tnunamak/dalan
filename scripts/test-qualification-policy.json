@@ -52,6 +52,7 @@
     "node --test scripts/artifact-durability-test.mjs",
     "node scripts/publication-proof-test.mjs",
     "node scripts/automatic-draft-test.mjs",
+    "node scripts/trusted-draft-test.mjs",
     "node --test src/agent-confinement.test.mjs"
   ],
   "local": [

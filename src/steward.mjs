@@ -14,7 +14,7 @@ const CLOSED_PULL_REREAD_MS = 24 * HOUR_MS;
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
 // The base branch moved and the change no longer fits it, or is already in it: nothing was pushed and the owner decides.
 // A refusal that cannot change; the others can change when the owner edits a grant or the policy.
-const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed', 'check_failed', 'check_receipt_absent', 'publication_intent_not_declared', 'publication_not_requested', 'draft_not_requested', 'github_files_changed', 'result_already_decided']);
+const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed', 'check_failed', 'check_receipt_absent', 'publication_intent_not_declared', 'publication_not_requested', 'draft_not_requested', 'github_files_changed', 'result_already_decided', 'already_on_target', 'already_in_pull_request']);
 // Final refusals only the owner can act on: the pass lists each job once, when it ends, and the bridge pages the owner with it.
 const OWNER_ALERT_REASONS = new Set(['check_receipt_absent', 'check_failed', 'github_files_changed']);
 const MAX_PUBLISH_ERROR_ATTEMPTS = 5;
@@ -30,7 +30,7 @@ const OMISSION_REPORT_INTERVAL = 5;
 const MAX_SCOPE_RETRIES = 24;
 const MAX_APPLY_ERROR_ATTEMPTS = 5;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
-const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable', 'automatic_draft_off']);
+const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable', 'automatic_draft_off', 'open_pulls_unread']);
 // An apply that cannot work however often it is tried: the patch itself.
 const APPLY_REFUSALS = new Set(['patch_does_not_apply', 'patch_empty']);
 // A publisher setting only the owner can change. The owner is told with the repair; the apply is tried again when the retry is due
@@ -303,7 +303,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     try {
       const result = await ops.materialize({ id, clone: entry.clone, prBase: entry.pr_base ?? null, recordPrepared });
       said = result?.published ? null : result?.reason ?? result?.decision?.reason ?? 'not_published';
-    } catch (error) { said = first(error?.message ?? error); }
+    } catch (error) { said = TERMINAL_REASONS.has(error?.local_code) ? error.local_code : first(error?.message ?? error); }
     settleRetry(key, 'resumed', { ...(said ? { message: said } : {}) });
     return { said };
   }
@@ -411,6 +411,16 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     act(id,'publish',key,`publication_readback_pending: no new publication attempted${resumed?.said?` (${resumed.said})`:''}`,'waiting');
   }
 
+  // A dry run asks the same gates as a pass, up to the first thing that would be written. What GitHub holds (free places, the target
+  // branch, open pull requests) is looked at only by a pass.
+  async function wouldPublish(id, entry, setting) {
+    if (setting && !entry.auto_draft?.branches.includes(setting.pr_base)) return 'would_stay_a_patch: automatic_draft_off';
+    if (!ops.previewPublication) return 'would_publish';
+    const seen = await ops.previewPublication({ id, clone: entry.clone, prBase: entry.pr_base ?? null });
+    const reason = seen?.refusal ?? (seen?.decision?.push === false ? seen.reason : null);
+    return reason ? `would_not_publish: ${reason}` : 'would_publish';
+  }
+
   async function publishOne(id) {
     const key = `publish:${id}`, row = record.get(key);
     if (row && (row.state === 'done' || row.state === 'terminal')) return;
@@ -433,6 +443,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (!(finishedAt >= Date.parse(policy.publish_since))) { ineligible(id, 'finished_before_publish_since', { policyBound: true, evidence: Number.isFinite(finishedAt) ? { finishedAt } : {} }); return; }
 
     const asked = got.report?.delegated_result?.requirements, ownerSetting = asked?.publication_by === OWNER_SETTING;
+    // The requester said so when the job was sent, and that never changes. Ended here, before any gate that is worth trying again.
+    if (asked && !['branch', 'draft'].includes(asked.publication)) { ineligible(id, asked.publication === 'patch_only' ? 'publication_not_requested' : 'publication_intent_not_declared'); return; }
     if (ownerSetting && got.worker_push) { ineligible(id, 'worker_pushes'); return; }
     // The proof refuses this too, before every write; here it only saves the attempt.
     if (dealtWith(got.decision?.decision)) { ineligible(id, 'already_decided'); return; }
@@ -445,7 +457,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       act(id, 'publish', key, 'excluded');
       return;
     }
-    if (dryRun) { act(id, 'publish', key, 'would_publish'); return; }
+    if (dryRun) { act(id, 'publish', key, await wouldPublish(id, entry, ownerSetting && asked)); return; }
     if (ownerSetting) {
       if (!entry.auto_draft?.branches.includes(asked.pr_base)) { stayPatch(id, 'automatic_draft_off'); return; }
       if (!(await ownerDraftMayStart(id, entry))) return;
@@ -473,6 +485,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         if (record.get(preparedKey)) return recoverPrepared(id);
         if (!branchExists(error)) return stayPatch(id, 'result_already_decided');
       }
+      // Nothing was sent, and nothing will change that: the change is there already.
+      if (['already_on_target', 'already_in_pull_request'].includes(error?.local_code)) return stayPatch(id, error.local_code);
       // The base commit is not on the pull request base yet, or could not be fetched: the branch or the network can change that.
       if (WAITING_CODES.has(error?.local_code)) { waitRetry(key, error.local_code, { message: first(error.message) }); act(id, 'publish', key, `waiting: ${first(error.message)}`, 'waiting'); return; }
       if (branchExists(error) && !record.get(preparedKey)) { record.settle(key, 'terminal', JSON.stringify({ reason: 'branch_pushed_draft_unconfirmed', message: first(error.message) })); act(id, 'publish', key, 'branch_pushed_draft_unconfirmed', 'needs_owner'); return; }

@@ -29,14 +29,30 @@ The steward lists up to 1,000 open pull requests of a repository (newest first),
 
 A job that says nothing about publication comes back as a patch, and someone has to apply it. With `auto_draft`, the steward opens a draft pull request for it instead. It is off until you write it, for each repository, in `steward.json` on this computer. No worker, job text or agent can turn it on.
 
-- **Which jobs.** A code change that asks for no publication, is tested on your computer by your [owner check](check-setup.md), starts from one public GitHub repository, and does not continue an earlier job. Its target branch must be one of `branches`; a job that names no branch gets the first one. The permission in `materialize.json`, the publisher login and the worker's publication grant must already cover the repository. `auto_draft` adds no permission.
+- **Which jobs.** A code change that asks for no publication, is tested on your computer by your [owner check](check-setup.md) or comes from a [worker you trust](#workers-you-trust), starts from one public GitHub repository, and does not continue an earlier job. Its target branch must be one of `branches`; a job that names no branch gets the first one. The permission in `materialize.json`, the publisher login and the worker's publication grant must already cover the repository. `auto_draft` adds no permission.
 - **The requester knows.** The answer to the hand-over says that a draft will be opened and against which branch (`automatic_draft`). To refuse it, send the job with `--publication patch_only`. A job handed over while the setting or the steward's timer was off stays a patch, also when you turn them on later.
-- **What the public sees.** The changed files, the base and head commits, and the result of your check. The title is made from the file names. The job's title, brief, ID, report and notes are not shown, because nobody wrote them for the public. A patch with a secret, or with a path or the name of this computer, is not published.
-- **What stays a patch.** A patch that changes anything under `.github` (also when the job asked for a draft by name), one whose check failed, and one whose worker was asked to push by itself.
+- **What the public sees.** The changed files, the base and head commits, and the result of your check (for an untested change of a trusted worker, what that worker says it ran). The title is made from the file names. The job's title, brief, ID, report and notes are not shown, because nobody wrote them for the public. A patch with a secret, or with a path or the name of this computer, is not published.
+- **What stays a patch.** A patch that changes anything under `.github` or an `action.yml` (also when the job asked for a draft by name), one whose check failed, and one whose worker was asked to push by itself. Also a change that the target branch or an open pull request already holds; Dalan looks at the 100 newest open pull requests. When GitHub does not say which are open, the job waits.
 - **What runs on GitHub.** The branch is in your repository, not in a fork. As soon as it is pushed, before anyone reads the change, the workflows that run on `push` or `pull_request` run the code that the worker wrote, and they can get your repository's secrets. Refusing changes under `.github` does not prevent this: a test, a build script or `package.json` that a workflow runs is enough. [Check your workflows](#before-you-turn-it-on-check-your-workflows) before you turn the setting on. The same holds for a draft that a job asked for by name.
 - **Not too many.** At most `max_open` of these drafts are open at one time (default 5). The next job waits until you merge or close one, and after 3 days it stays a patch. When GitHub does not say how many are open, none is opened.
 - **To stop.** Take `auto_draft` out of `steward.json`. Dalan reads it again right before each write, so no further draft is opened. A job that waited stays a patch.
 - **By hand.** `dalan materialize` and `dalan_publish` do not publish a job that asked for nothing (`publication_intent_not_declared`); only the steward does, because it counts these drafts.
+
+### Workers you trust
+
+Without more, only a result that passed your check on this computer becomes a draft. With `trusted_workers` you name the workers whose finished changes become a draft without that pass:
+
+```json
+"auto_draft": { "branches": ["main"], "max_open": 3, "trusted_workers": ["builder"] }
+```
+
+- **It replaces a check that did not run, not one that failed.** The job may be sent with any `--execution`. When your check did run, its result decides: a failed check means no draft, and while it runs the job waits.
+- **The draft says so.** Its text and its commit say that Dalan did not test the change. The text also lists the commands that the worker says it ran, with their exit codes, as the worker's own word. A command with quotes, a private folder or address, the job's ID or something that looks like a secret is only counted.
+- **The worker that finished the job counts,** not the one it was first sent to.
+- **Nothing else changes.** Each other rule above still holds: drafts only, `max_open`, no change under `.github`, the scan for secrets, the worker's publication grant (`dalan relationships publish`), and `patch_only` as the requester's refusal. A job sent before you named the worker keeps what it was sent with, unless it already waited for a draft.
+- **To see it first,** run `dalan steward tick --dry-run`. For each job it says `would_publish`, or which rule keeps it a patch. It does not look at GitHub, so `max_open` and changes that are there already show only in a real pass.
+
+Dalan 0.9.130 and earlier do not know `trusted_workers`. Take it out before you go back to one of them: they stop the steward until you do.
 
 ### Before you turn it on: check your workflows
 
@@ -104,7 +120,7 @@ Put it at `~/.config/dot-bridge/steward.json` (next to `materialize.json`). It f
 | `decide_merged` | Record `applied` after a merge. Default `true`. |
 | `pr_base` | Optional. For a job that names no target branch at submit, open its pull request against this branch and compare its checks against it. A job that names a target uses that target for both, whatever `pr_base` says. Without it, such a job is not published (`publication_binding_unavailable`): Dalan never uses the repository's default branch on its own. Publication refuses a job whose base commit is not on that branch. |
 | `exclude` | Optional. Request-ID patterns the publish duty skips. Only `*` is a wildcard. A skipped job shows as `excluded` in the pass output and is not marked finished, so removing the pattern later publishes it. |
-| `auto_draft` | Optional. `branches` (1 to 16 branch names) and `max_open` (1 to 50, default 5). Opens a draft for a job that asked for no publication; see [above](#drafts-for-jobs-that-ask-for-nothing). Needs `"publish": true`. |
+| `auto_draft` | Optional. `branches` (1 to 16 branch names) and `max_open` (1 to 50, default 5). Opens a draft for a job that asked for no publication; see [above](#drafts-for-jobs-that-ask-for-nothing). `trusted_workers` (1 to 16 worker names, default none) lets a result of these workers through without a passed check; see [Workers you trust](#workers-you-trust). Needs `"publish": true`. |
 | `repair` | Optional. `worker` and `execution` (`host`, `worker` or `none`) for fix jobs, and `max_fix_attempts` from 1 to 10. Without it, the steward does not repair that repository. |
 
 The steward refuses unknown keys, relative paths, a malformed repository name and out-of-range numbers. Each error names the field and the fix.
@@ -167,6 +183,6 @@ To run it on a schedule, call `dalan steward tick` from a timer or cron entry ev
 ## Limits to know
 
 - A job submitted more than 48 hours before `publish_since` is never looked at, even if it finishes later. Publish it by hand.
-- A job that can never publish (not an implementation job, no patch, a repository the policy does not publish, revised, cancelled, or finished before `publish_since`) is recorded once as `ineligible` and not fetched again. The record of a repository the policy did not publish is forgotten when you change the policy file.
+- A job that can never publish (not an implementation job, no patch, sent with `patch_only` or without a word about publication, a repository the policy does not publish, revised, cancelled, or finished before `publish_since`) is recorded once as `ineligible` and not fetched again. The record of a repository the policy did not publish is forgotten when you change the policy file.
 - A pull request you published by hand before the steward existed has a head commit the steward did not push, so it is treated as `human_owned`. See `adopt` below.
 - The steward needs `gh` signed in as the user who runs Dalan, as `dalan materialize` does.

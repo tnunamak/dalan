@@ -92,9 +92,9 @@ test('materialize rejects invalid or oversized sealed lengths before fixture I/O
   const from = source.indexOf('export async function materialize('), end = source.indexOf('  const temp=fs.realpathSync', from);
   assert.ok(from >= 0 && end > from);
   const preflight = new Function('readMaterializeGrant', 'materializeDecision', 'publicationBudget',
-    'MAX_MATERIALIZE_PATCH_BYTES', 'draftRouteQualified', 'publicationBar','publicationBase',
+    'MAX_MATERIALIZE_PATCH_BYTES', 'draftRouteQualified', 'publicationBar','publicationBase','OWNER_SETTING',
     source.slice(from, end).replaceAll(/^export /gm, '') + 'return budget; } return materialize;')(
-    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024, () => true, () => null,publicationBase,
+    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024, () => true, () => null,publicationBase,OWNER_SETTING,
   );
   const row = size => ({request_id: 'fixture', status: 'finished',
     report: {workspace_evidence: {patch_artifact: {artifact_id: 'fixture', size, sha256: 'a'.repeat(64)}}},

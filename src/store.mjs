@@ -115,7 +115,7 @@ import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResul
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
-import { OWNER_SETTING, evaluateFrozenAdmission, freezePublication, ownerSettingDraftTarget, publicationScopeDigest, publicationSourceWitness, requirePublicationRoute, requirePublicationTarget, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPlanUnavailable, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
+import { OWNER_SETTING, evaluateFrozenAdmission, freezePublication, ownerSettingDraftTarget, trustsWorker, publicationScopeDigest, publicationSourceWitness, requirePublicationRoute, requirePublicationTarget, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPlanUnavailable, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
 
 function deliveryColumns(value) {
@@ -3295,7 +3295,11 @@ export class Store {
   automaticDraft(requestId) {
     const frozen=readFrozenPublication(this.db,requestId);
     if(frozen?.publication_by!==OWNER_SETTING||this.workerPushAsk(requestId)) return null;
-    return {target_branch:frozen.base_ref,note:`By the owner's setting, Dalan opens a public draft pull request against ${frozen.base_ref} when this job finishes and passes the owner's check. It shows the changed files and nothing from this request. To keep a job a patch, send it with publication patch_only (CLI: --publication patch_only).`};
+    const row=this.db.prepare('SELECT target_worker,payload FROM assignments WHERE request_id=?').get(requestId);
+    let trusted=false;
+    try { trusted=trustsWorker(this.readAutoDraft(JSON.parse(row.payload).inputs[0].github_repo,requestId),row.target_worker); } catch { /* an unreadable setting trusts nobody */ }
+    const when=trusted?'when this job finishes, unless the owner\'s check fails':'when this job finishes and passes the owner\'s check';
+    return {target_branch:frozen.base_ref,note:`By the owner's setting, Dalan opens a public draft pull request against ${frozen.base_ref} ${when}. It shows the changed files${trusted?', the commands the worker says it ran':''} and nothing from this request. To keep a job a patch, send it with publication patch_only (CLI: --publication patch_only).`};
   }
   // The target branch the requester selected for this job, frozen at admission (pr_base), or null when it named none.
   publicationTarget(requestId) {
@@ -3443,7 +3447,7 @@ export class Store {
     // the branch the work was made on, and the owner's base_advance choice as it stands now (W3-09, W3-11, W3-37).
     const originalSource=payload.inputs?.length===1?payload.inputs[0]:null;
     const publication=freezePublication(payload,{baseAdvance:this.baseAdvanceAtAdmission(payload),ownerPrBase:this.ownerPrBaseAtAdmission(payload)});
-    const ownerDraft=this.ownerSettingDraft(payload,{continues,execution:execution??defaultExecution,requirements,relationship});
+    const ownerDraft=this.ownerSettingDraft(payload,{continues,worker:targetWorker??'dot',execution:execution??defaultExecution,requirements,relationship});
     recordFrozenPublication(this.db,id,{...publication,...(ownerDraft?{owner_setting_draft:{base_ref:ownerDraft}}:{}),source:{version:1,work_id:id,owner_hash:ownerHash,
       relationship_id:relationship?.relationship_id??null,request_digest:payloadHash,revision:m.revision,
       repository:originalSource?{name:originalSource.github_repo,oid:originalSource.base_sha}:null,
