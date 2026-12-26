@@ -203,7 +203,7 @@ const digestWithTables=(db,tables)=>{
   for(const name of ['worker_pauses','worker_watch']) {
     const columns=db.prepare(`PRAGMA table_info(${name})`).all().map(c=>c.name);
     const rows=db.prepare(`SELECT * FROM ${name} ORDER BY ${columns.map((_,i)=>i+1).join(',')}`).all();
-    all[name]=sha(`${name}\x1e${columns.join('\x1f')}\x1e`+rows.map(row=>columns.map(c=>typeof row[c]==='string'?`s${row[c].length}:${row[c]}`:`n${row[c]};`).join('')+'\n').join(''));
+    all[name]=sha(`${name}\x1e${columns.join('\x1f')}\x1e`+rows.map(row=>columns.map(c=>row[c]===null?'N;':typeof row[c]==='string'?`s${row[c].length}:${row[c]}`:`n${row[c]};`).join('')+'\n').join(''));
   }
   return sha(Object.keys(all).sort().map(name=>`${name}:${all[name]}\n`).join(''));
 };

@@ -1,6 +1,6 @@
 {
   "name": "@tnunamak/dalan",
-  "version": "0.9.132",
+  "version": "0.9.133",
   "description": "Your coding agent hands parts of your request to other AI agents in the cloud, and their finished work comes back to it.",
   "repository": {
     "type": "git",

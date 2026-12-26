@@ -89,7 +89,8 @@ export function saveWorkCheckpoint(store,context,note) {
     if(previous.intent!==intent)fail('work_checkpoint_key_conflict');
     return {recorded:true,checkpoint:{sequence:previous.seq,accepted_at:previous.accepted_at,epoch:claim.epoch},duplicate:true};
   }
-  const sealed=db.prepare("SELECT id,sha256,size FROM artifacts WHERE request_id=? AND id=? AND kind='upload' AND sealed=1 AND origin_claim_id=? AND origin_epoch=?");
+  // The worker knows its upload by the name it gave; the row's own id is Dalan's.
+  const sealed=db.prepare("SELECT id,sha256,size FROM artifacts WHERE request_id=? AND COALESCE(client_artifact_id,id)=? AND kind='upload' AND sealed=1 AND origin_claim_id=? AND origin_epoch=?");
   const artifacts=value.artifact_ids.map(ref=>{
     const found=sealed.get(work,ref,claimId,claim.epoch);
     if(!found||!/^[a-f0-9]{64}$/.test(found.sha256??'')||!Number.isSafeInteger(found.size)||found.size<0)

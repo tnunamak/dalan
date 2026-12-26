@@ -126,6 +126,15 @@ await row('M-105: another T3 environment answering keeps the delivery pending in
   }
 });
 
+// A later reader proves the delivery by building the same text again, so the line rests only on facts that are fixed when the job ends.
+await row('a finished change without a pull request says why, and that text does not change afterwards',()=>{
+  const sha256='a'.repeat(64), report={outcome:'completed',summary:'fixture',result:'No PR: the base moved\nDone.',workspace_evidence:{diff_bytes:9,diff_sha256:sha256,patch_artifact:{kind:'patch',size:9,sha256,artifact_id:'art_1'}},
+    delegated_result:{requirements:{publication:'draft',publication_by:'owner_setting'}}};
+  const job={...baseRow(report),assignment:{execution_scope:'implementation',inputs:[{github_repo:'example-owner/example-repo'}]},worker_published:[]}, sent=messageFor(resultItem,job);
+  assert.ok(sent.split('\n').includes(`No pull request: the worker's reason: "the base moved"; Dalan tries to open the draft at its next pass.`),sent);
+  assert.equal(messageFor(resultItem,{...job,published_draft:{url:'x'},no_pull_request:'later'}),sent);
+});
+
 await row('M-308: preparing and waiting runs are active, as the transport treats them',()=>{
   for(const status of ['preparing','waiting'])
     assert.deepEqual(t3.classifyThread({id:threadId,status:'active',latestRun:{runId:'run_1',ordinal:1,status}}),{state:'active'},status);

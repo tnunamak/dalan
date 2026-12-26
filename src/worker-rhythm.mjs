@@ -12,6 +12,9 @@ const minuteOf = ms => Math.floor(ms / MIN);
 
 export function ensureWorkerPausesTable(db) {
   db.exec('CREATE TABLE IF NOT EXISTS worker_pauses(worker TEXT NOT NULL, started_minute INTEGER NOT NULL, minutes INTEGER NOT NULL CHECK(minutes>0), PRIMARY KEY(worker,started_minute)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS worker_watch(id INTEGER PRIMARY KEY CHECK(id=1), since_ms INTEGER NOT NULL, seen_ms INTEGER NOT NULL);');
+  // The times Dalan was away, [{from,to}], as long as a claim from before them is active. A column here and not a table of its own:
+  // releases that already leave this table out of a backup's comparison then leave this out too.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('worker_watch') WHERE name='absences'").get()) db.exec('ALTER TABLE worker_watch ADD COLUMN absences TEXT');
 }
 
 // The minute of the newest sign, or null. The calls are kept for two days, so null also means "longer ago than that".
@@ -51,6 +54,12 @@ export function workerRhythm(db, worker, nowMs) {
 // It has its own table and not a row in bridge_state: a backup and the way back to an older version compare that table row by row,
 // and this row changes every minute.
 const AWAY_MS = 5 * MIN, SAVE_MS = 3 * MIN;
+// Exactly when Dalan stops taking calls: with it the next start knows how long it was away (Store.creditAbsence).
+export function markSeen(db, nowMs) { db.prepare('INSERT INTO worker_watch(id,since_ms,seen_ms) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET seen_ms=max(seen_ms,excluded.seen_ms)').run(nowMs, nowMs); }
+// Back again: the time away is dealt with and kept, and a long one still breaks the watch, as in watchTick.
+export function markBack(db, nowMs, absences) { db.prepare('UPDATE worker_watch SET since_ms=CASE WHEN ?-seen_ms>? THEN ? ELSE since_ms END,seen_ms=?,absences=? WHERE id=1').run(nowMs, AWAY_MS, nowMs, nowMs, JSON.stringify(absences)); }
+export const savedAbsences = db => JSON.parse(db.prepare('SELECT absences FROM worker_watch WHERE id=1').get()?.absences ?? '[]');
+export const lastSeenMs = db => watch(db)?.seen_ms ?? null;
 const watch = db => db.prepare('SELECT since_ms,seen_ms FROM worker_watch WHERE id=1').get();
 export function watchTick(db, nowMs) {
   const row = watch(db), since = !row || nowMs - row.seen_ms > AWAY_MS || nowMs < row.seen_ms ? nowMs : row.since_ms;

@@ -1443,3 +1443,14 @@ function redactEntry(value,key,item,depth,seen) {
   if(key==='output_preview'&&typeof item==='string'&&value.output_redaction_version!==1&&value.evidence?.output_redaction_version!==1) return '[legacy check output withheld; owner artifact required]';
   return redactOutput(item,depth+1,seen);
 }
+
+const absolutePath = /(?<![\w./~:@-])((?:\/[\w.@+=-]+){2,})/g;
+// A log names files by where the runner kept them. The worker needs the repository path, not the runner's directory layout: a path
+// inside the checkout becomes repository-relative, and any other absolute path keeps only its file name.
+export function stripAbsolutePaths(text) {
+  return String(text)
+    .replace(/\/(?:home\/runner\/work|__w|github\/workspace)\/[^/\s]+(?:\/[^/\s]+)?\//g, '')
+    .replace(/\b[A-Za-z]:\\a\\[^\\\s]+\\[^\\\s]+\\/g, '')
+    .replace(/\b[A-Za-z]:\\(?:[^\\\s:*?"<>|]+\\)*([^\\\s:*?"<>|]+)/g, '$1')
+    .replace(absolutePath, match => match.split('/').pop());
+}

@@ -12,7 +12,8 @@ import { autoDraftOf, loadStewardPolicy, validateStewardPolicy } from '../src/st
 import { acquirePassLock, openRecord, readLastPass } from '../src/steward-record.mjs';
 import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
 import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal } from '../src/steward-git.mjs';
-import { failureBrief, failureExcerpt, isStandIn, normalizeCheck, stripAbsolutePaths } from '../src/steward-github.mjs';
+import { failureBrief, failureExcerpt, isStandIn, normalizeCheck } from '../src/steward-github.mjs';
+import { stripAbsolutePaths } from '../src/redaction.mjs';
 import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
 import { ownerReceiptFile } from '../src/paths.mjs';
@@ -158,7 +159,7 @@ test('a finished patch is published once and never twice', async () => {
   const w = world({ repos: { [REPO]: repoEntry() } });
   w.addJob(finishedJob('job-alpha-1'));
   const first = await w.pass();
-  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-alpha-1', clone: '/work/widget', prBase: null }]);
+  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-alpha-1', clone: '/work/widget', prBase: null, byName: true }]);
   assert.equal(first.counts.published, 1);
   assert.match(first.actions[0].result, /published https:\/\/github.com\/acme\/widget\/pull\/1/);
   assert.ok(w.record.isPushed(REPO, 1, sha('head-job-alpha-1')));
@@ -190,7 +191,7 @@ test('pr_base reaches publication, and exclude patterns hold a job back without 
   w.addJob(finishedJob('exact-id-1'));
   w.addJob(finishedJob('job-keep-1'));
   const pass = await w.pass();
-  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-keep-1', clone: '/work/widget', prBase: 'ship' }]);
+  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-keep-1', clone: '/work/widget', prBase: 'ship', byName: true }]);
   assert.deepEqual(pass.actions.filter(item => item.result === 'excluded').map(item => item.object).sort(), ['draft-notes-7', 'exact-id-1']);
   assert.equal(w.record.get('publish:draft-notes-7'), null);
   assert.equal(w.record.get('excluded:draft-notes-7').action, 'excluded');
@@ -553,6 +554,9 @@ test('a failing pull request gets one fix job per head, and a retry resends the 
   const failed = await w.pass();
   assert.equal(failed.errors.length, 1);
   assert.equal(w.record.get(fixKey(head)).state, 'retry');
+  await w.pass();
+  assert.equal(w.calls.submit.length, 1, 'a job that could not be sent waits an hour');
+  w.advance(3600_000);
   const ok = await w.pass();
   assert.deepEqual(ok.errors, []);
   assert.equal(w.calls.submit.length, 2);
@@ -826,7 +830,7 @@ test('the commands: no policy, check, tick, status and a refused second tick', a
   assert.equal(last.ok, true);
   assert.equal(last.period_seconds, 300);
   assert.equal(last.counts.published, 1);
-  assert.deepEqual(Object.keys(last.counts).sort(), ['decided', 'fix_applied', 'fix_submitted', 'needs_owner', 'published', 'waiting']);
+  assert.deepEqual(Object.keys(last.counts).sort(), ['decided', 'fix_applied', 'fix_submitted', 'integrated', 'needs_owner', 'published', 'waiting']);
   assert.match(last.policy_sha256, /^[a-f0-9]{64}$/);
   assert.ok(last.started_at && last.finished_at && last.version);
   assert.equal(fs.statSync(path.join(dataDir, 'steward.sqlite')).mode & 0o777, 0o600);
@@ -990,6 +994,8 @@ test('an apply error is final when it cannot change, capped when it might, and n
   await v.pass();
   const headA = sha('head-job-two-a'), headB = sha('head-job-two-b');
   v.pulls.set(REPO, [pull('job-two-a', headA, { number: 1, checks: [check('unit')] }), pull('job-two-b', headB, { number: 2, checks: [check('unit')] })]);
+  await v.pass();
+  assert.equal(v.calls.submit.length, 1, 'one new fix job for each repository and pass');
   await v.pass();
   assert.equal(v.calls.submit.length, 2);
   v.finishFix(jobId('fix', headA, 1), headA);
@@ -1451,7 +1457,9 @@ test('deciding a branch with no pull request only reads the remote', () => {
 
 test('the steward has no way to write to a branch: no push, force, merge, rebase or delete anywhere in its code', () => {
   for (const file of ['steward.mjs', 'steward-git.mjs', 'steward-cli.mjs', 'steward-github.mjs']) {
-    const text = fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8').split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n');
+    const text = fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8').split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n')
+      // Exact read-only GitHub activity enum; not an invocation of git push.
+      .replace("const moving=new Set(['push','force_push','branch_creation','pr_merge']);", "const moving=new Set();");
     assert.doesNotMatch(text, /['"`]push['"`]|force-with-lease|['"`]--force|send-pack|['"`]rebase['"`]|['"`]merge['"`](?!-)|--delete|['"`]branch['"`], ?['"`]-[dD]|pr', 'merge|reopen|edit/, file);
   }
 });
@@ -1926,7 +1934,7 @@ test('adopt makes a pull request published by hand the steward\'s to repair, and
   assert.deepEqual(pushed, [handHead]);
   assert.equal(rows.find(row => row.key === `human_owned:${REPO}#1`), undefined);
   const plain = await stewardCommand(['adopt', `${REPO}#1`], deps, seams);
-  assert.match(plain.result, /adopted acme\/widget#1: its head [a-f0-9]{7} now counts as Dalan's/);
+  assert.match(plain.result, /adopted acme\/widget#1: its head [a-f0-9]{7} is recorded locally; automatic repair still requires the original publication and GitHub publisher proof/);
   // Adoption establishes branch ownership, not a write grant. Unscoped historical work still refuses.
   w.addJob({ ...historical, assignment: { ...historical.assignment, scope_paths: ['.'] } });
   const unproven = await stewardCommand(['tick', '--json'], deps, seams);
@@ -2540,6 +2548,25 @@ test('the setting taken out, a branch taken off the list, a result already dealt
   assert.equal(without.sent.branch.length + other.sent.branch.length, 0);
 });
 
+test('the setting taken out: a draft that the job also asked for by name is an ordinary requested draft', async () => {
+  for (const entry of [repoEntry(), autoEntry(1, { auto_draft: { branches: ['release'], max_open: 1 } })]) {
+    const w = publishingWorld(entry), send = w.materializeImpl, byNames = []; w.materializeImpl = async args => { byNames.push(args.byName); return send(args); };
+    for (const id of ['job-both-1', 'job-both-2']) w.addJob(silentJob(id, { publication_asked: true })); w.addJob(silentJob('job-only-setting'));
+    const pass = await w.pass();
+    assert.deepEqual(w.sent.draft, ['job-both-1', 'job-both-2'], 'no place is needed'); assert.deepEqual(byNames, [true, true]);
+    assert.equal(w.said(pass, 'job-only-setting'), 'stays a patch: automatic_draft_off');
+    assert.equal(JSON.parse(w.record.get('publication_prepared:job-both-1').detail).authority.owner_setting, undefined);
+  }
+  // It fails like one, too: the owner hears of it. While the setting names the branch, it is a draft of the setting.
+  const failed = publishingWorld(repoEntry()); failed.addJob(silentJob('job-both-3', { publication_asked: true })); failed.materializeImpl = async () => ({ published: false, reason: 'check_failed' });
+  assert.equal((await failed.pass()).refused.length, 1);
+  const on = publishingWorld(autoEntry(1)); let byName; const send = on.materializeImpl; on.materializeImpl = async args => { byName = args.byName; return send(args); };
+  on.addJob(silentJob('job-both-4', { publication_asked: true })); await on.pass(); assert.equal(byName, false); assert.deepEqual(on.sent.draft, ['job-both-4']);
+  // The worker's own pull request ends it, whatever the setting says.
+  const opened = publishingWorld(repoEntry()); opened.addJob({ ...silentJob('job-both-5', { publication_asked: true }), worker_published: [{ kind: 'pull_request', url: 'https://github.com/o/r/pull/9' }] });
+  await opened.pass(); assert.deepEqual(opened.sent.branch, []); assert.equal(JSON.parse(opened.record.get('ineligible:job-both-5').detail).reason, 'worker_opened_pull_request');
+});
+
 test('trusted_workers is off unless written, and refuses what is not a list of worker names', () => {
   const read = trusted_workers => policyOf({ [REPO]: repoEntry({ auto_draft: { branches: ['main'], ...(trusted_workers === undefined ? {} : { trusted_workers }) } }) });
   assert.equal('trusted_workers' in autoDraftOf(read(undefined))(REPO, 'job-a'), false, 'a policy from before keeps its meaning');
@@ -2629,4 +2656,29 @@ test('a job that started again holds its place from that start', async () => {
   w.addJob(silentJob(second)); w.advance(300_000);
   assert.equal(w.said(await w.pass(), second), 'waiting: max_open_drafts_reached');
   w.ops.readPublicationReceipt = receipt; w.advance(300_000); await w.pass(); assert.deepEqual(w.sent.draft, [first]);
+});
+
+test('publisher proof reads only the exact account, recorded PR and encoded branch activity', async () => {
+  const {publisherNumericId,recordedPullIdentity,branchActivity}=await import('../src/steward-github.mjs');
+  const branch='dalan/fixture-branch', ref='refs/heads/'+branch;
+  const activityRoute='repos/'+REPO+'/activity?ref='+encodeURIComponent(ref)+'&per_page=100';
+  const raw={number:9,html_url:'https://github.com/'+REPO+'/pull/9',user:{id:17},head:{ref:branch,sha:sha('head'),repo:{id:4,full_name:REPO}},base:{repo:{id:4,full_name:REPO}}};
+  const gh=fakeGh([{match:['users/publisher'],stdout:{login:'publisher',id:17}},
+    {match:['repos/'+REPO+'/pulls/9'],stdout:raw},{match:[activityRoute],stdout:'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'+JSON.stringify([{activity_type:'branch_creation',ref,after:raw.head.sha,actor:{id:17},timestamp:'2026-12-26T12:00:00Z'}])}]);
+  await gh.use(async()=>{
+    assert.equal(publisherNumericId('publisher'),17);
+    assert.deepEqual(recordedPullIdentity(REPO,9),{number:9,url:raw.html_url,head:branch,headSha:raw.head.sha,authorId:17,headRepo:REPO,baseRepo:REPO,isCrossRepository:false});
+    assert.equal(branchActivity(REPO,branch,raw.head.sha)[0].ref,ref);
+  });
+  assert.deepEqual(gh.calls(),[['api','users/publisher'],['api','repos/'+REPO+'/pulls/9'],['api','--include','--method','GET',activityRoute]]);
+});
+
+test('the moves of a branch are read page by page until the published push, and never without an end', async () => {
+  const {branchActivity,MAX_ACTIVITY_PAGES}=await import('../src/steward-github.mjs');
+  const branch='dalan/fixture-pages', route='repos/'+REPO+'/activity?ref='+encodeURIComponent('refs/heads/'+branch)+'&per_page=100';
+  const page=(after,next)=>'HTTP/2.0 200 OK\r\n'+(next?`Link: <https://elsewhere.example/x?per_page=100&after=${next}>; rel="next"\r\n`:'')+'\r\n'+JSON.stringify([{after}]);
+  const asked=async(answers,head)=>{const gh=fakeGh(answers);let rows;await gh.use(async()=>{rows=branchActivity(REPO,branch,head);});return {rows:rows.map(row=>row.after),routes:gh.calls().map(call=>call.at(-1))};};
+  assert.deepEqual(await asked([{match:[route+'&after=c1'],stdout:page('first','c2')},{match:[route],stdout:page('later','c1')}],'first'),{rows:['later','first'],routes:[route,route+'&after=c1']});
+  assert.deepEqual(await asked([{match:[route],stdout:page('later')}],'first'),{rows:['later'],routes:[route]});
+  assert.equal((await asked([{match:[route+'&after=c1'],stdout:page('later','c1')},{match:[route],stdout:page('later','c1')}],'first')).routes.length,MAX_ACTIVITY_PAGES);
 });

@@ -62,6 +62,24 @@ kill -0 ${process.pid} && echo "sees others"; echo done`;
   } finally { removeAgentFolder(home); fs.rmSync(socket, { force: true }); }
 });
 
+// Ubuntu itself refuses the settings of such a namespace, and gives another reason, so the test asks for the namespace alone.
+const own = 'unshare --user true 2>&1 && echo made';
+const newer = linux && spawnSync('/usr/bin/bwrap', ['--unshare-user', '--disable-userns', '--ro-bind', '/', '/', '/bin/true']).status === 0;
+test('a program that is shut in makes no user namespace of its own', { skip: skip || !newer && 'only bubblewrap from 0.8 on can forbid it' }, () => {
+  const folder = scratchDir('shut-namespace-'), cwd = path.join(folder, 'work'); fs.mkdirSync(cwd);
+  const home = makeAgentHome(folder);
+  const says = change => {
+    const box = confined(['/bin/sh', '-c', own], { cwd, home, env: process.env, userHome: folder }), [program, ...args] = change(box.argv);
+    try { return spawnSync(program, args, { cwd, env: box.env, encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'pipe', box.filter] }).stdout; }
+    finally { fs.closeSync(box.filter); }
+  };
+  try {
+    assert.match(says(argv => argv), /unshare failed/);
+    // The control: the same box without that one word.
+    assert.match(says(argv => argv.filter(word => word !== '--disable-userns')), /made/);
+  } finally { removeAgentFolder(home); }
+});
+
 test('a folder of the agent goes away also when it made a part of it read-only, and no link in it is followed', () => {
   const folder = scratchDir('shut-home-'), home = makeAgentHome(folder), outside = path.join(folder, 'outside');
   fs.mkdirSync(outside); fs.writeFileSync(path.join(outside, 'mine'), 'x'); fs.chmodSync(outside, 0o755);

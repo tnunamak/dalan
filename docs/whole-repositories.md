@@ -43,7 +43,7 @@ dalan worker allow muse OWNER/REPO
 claude plugin install dalan --marketplace tnunamak/dalan
 ```
 
-Now open Claude Code in the repository and ask for a feature, as you always do. You don't have to mention Dalan or Muse. For another coding agent, see [its guide](clients/README.md).
+The command needs Claude Code 2.1.292 or newer. Now start a new Claude Code session in the repository and ask for a feature, as you always do. You don't have to mention Dalan or Muse. For another coding agent, see [its guide](clients/README.md).
 
 <a id="remove-dalan"></a>
 

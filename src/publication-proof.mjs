@@ -2,7 +2,7 @@
 // records and the owner's two files, read at the moment it is asked. A caller names a job and an effect; nothing it sends can turn a no
 // into a yes. The answer is never stored and never reused for another write.
 import { checkReceiptProblem, untestedResultProblem } from './owner-check-receipt.mjs';
-import { OWNER_SETTING, bringsOneGithubInput, trustsWorker } from './delegated-frozen-requirements.mjs';
+import { OWNER_SETTING, actsOnOwnerSetting, bringsOneGithubInput, trustsWorker } from './delegated-frozen-requirements.mjs';
 import { openedByWorker } from './worker-self-push.mjs';
 import { workGrantProblem } from './publication-authority.mjs';
 import { readPublicationSealedPatch } from './publication-operations.mjs';
@@ -43,19 +43,22 @@ export function issuePublicationProof({ db, got, effect, bar, write = null, auto
   if (!source || source.operation !== declared || !EFFECTS.includes(declared) || !EFFECTS.includes(effect) ||
       effect === 'draft' && declared !== 'draft') return no('publication_not_requested');
   if (!source.base_ref) return no('publication_binding_unavailable');
+  // A second pull request would only repeat the one the worker opened, whoever asks for it. That the worker was asked to open one is no
+  // reason: it may have opened none.
+  if (result.requirements.publication_by !== undefined && openedByWorker(got)) return no('worker_opened_pull_request');
   // Only the steward acts on the owner's setting and counts its drafts; for anyone else the job asked for nothing. The rule
   // is kept here, as every rule that must hold for each caller.
-  if (result.requirements.publication_by !== undefined && !automatic) return no('publication_intent_not_declared');
-  // A second pull request would only repeat the one the worker opened. That it was asked to open one is no reason: it may have opened none.
-  const setting = result.requirements.publication_by === OWNER_SETTING ? autoDraft?.(input?.github_repo, id) : null;
-  if (result.requirements.publication_by !== undefined && (openedByWorker(got) || !setting?.branches.includes(source.base_ref))) return no('automatic_draft_off');
+  const owner = automatic && result.requirements.publication_by === OWNER_SETTING ? autoDraft?.(input?.github_repo, id) : null;
+  const named = owner?.branches.includes(source.base_ref) === true, bySetting = actsOnOwnerSetting(result.requirements, automatic, named);
+  if (bySetting && !automatic) return no('publication_intent_not_declared');
+  if (bySetting && !named) return no('automatic_draft_off');
   if (dealtWith(decision) && automatic) return no('result_already_decided');
   if (foreignContent(db, id, assignment)) return no('content_origin_not_public');
   const sealed = readPublicationSealedPatch(db, id);
   if (!sealed || !/^[a-f0-9]{40}$/.test(input.base_sha)) return no('check_receipt_absent');
   const pin = { id, sha256: sealed.patch_sha256, baseSha: input.base_sha }, untested = checkReceiptProblem(got, pin) !== null;
   // The worker that filed this report, not the one the job was first sent to.
-  if (untested && (!trustsWorker(setting, got.report.worker) || untestedResultProblem(got, pin))) return no('check_receipt_absent');
+  if (untested && (!trustsWorker(bySetting ? owner : null, got.report.worker) || untestedResultProblem(got, pin))) return no('check_receipt_absent');
   const repo = input.github_repo.toLowerCase();
   if (write) {
     const [, , owner, name, , , ref, base] = write.fields ?? [], outgoing = write.binding?.outgoing;

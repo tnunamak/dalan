@@ -10,7 +10,8 @@ import { installService, serviceMain } from '../src/service.mjs';
 import { checkAlerts } from '../src/alerts.mjs';
 import { Store } from '../src/store.mjs';
 import { writeLastPass } from '../src/steward-record.mjs';
-import { changesGithubFiles, listPatchFiles } from '../src/patch-apply.mjs';
+import { listPatchFiles } from '../src/patch-apply.mjs';
+import { changesGithubFiles } from '../src/publication-binding.mjs';
 import { defaultPath } from '../src/paths.mjs';
 
 const scratch = path.join(os.homedir(), '.tmp');
