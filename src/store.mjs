@@ -2190,7 +2190,7 @@ export class Store {
         const written=Date.parse(this.normalLeaseExpiresAt(claim)), pending=this.handoffAwaitingStart(claim);
         // A malformed deadline carries no authority; an open hold already keeps the job from a second worker.
         const kept=!Number.isFinite(written)||!!this.stopUnprovedHold(claim.request_id,claim.claim_id);
-        const full=pending?written-Date.parse(claim.claimed_at):Math.min(this.claimLeaseMs(claim),claim.run_timeout_ms??Infinity);
+        const full=pending?HANDOFF_START_MS:Math.min(this.claimLeaseMs(claim),claim.run_timeout_ms??Infinity);
         const deadline=kept?written:redate(written,full,Math.min(full,holds[claim.worker]??Infinity));
         if(this.leaseBootId) this.db.prepare('UPDATE claims SET lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=?')
           .run(this.leaseBootId,monotonic(deadline||0),claim.request_id);
@@ -2226,7 +2226,7 @@ export class Store {
       for(const c of this.db.prepare(`SELECT * FROM claims WHERE state='active' AND lease_deadline_at IS NOT NULL
         AND request_id IN (SELECT request_id FROM assignments WHERE status='claimed')`).all()) {
         if(this.stopUnprovedHold(c.request_id,c.claim_id)) continue;
-        const full=this.handoffAwaitingStart(c)?Date.parse(c.lease_deadline_at)-Date.parse(c.claimed_at):this.claimLeaseMs(c);
+        const full=this.handoffAwaitingStart(c)?HANDOFF_START_MS:this.claimLeaseMs(c);
         const before=this.absentSince(Date.parse(c.claimed_at)), credit=before?Math.min(away,Math.max(0,full-before)):away;
         const shift=Math.min(credit,shiftOf(c.lease_deadline_at,c.lease_boot_id,c.lease_deadline_monotonic_ms,full));
         if(!shift) continue;

@@ -97,3 +97,13 @@ for(const proved of [true,false]) test(`a check stopped in the owner's setup ${p
   assert.equal(setups,1);
   assert.equal((await f.check()).status,'completed','the worker can still ask for it');
 });
+
+test('a hand-in with unproved stopped preparation gives truthful restart advice',t=>{
+  const f=fixture(t), c=f.claim(), checkRunId='check_fixture_unproved';
+  f.store.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at) VALUES(?,?,?,?,?,'running',?)")
+    .run(checkRunId,c.request_id,c.claim_id,'default','fixture',new Date().toISOString());
+  const stopped=f.workspace.recordRestartInterruption({requestId:c.request_id,claimId:c.claim_id,subject:'subject',worker:'dot',checkId:'default',checkRunId,initiatedByFinish:true,setupStopUnproved:true});
+  assert.equal(stopped.resumed_as,undefined);
+  assert.match(stopped.error,/could not prove that its preparation stopped/);
+  assert.doesNotMatch(stopped.error,/It runs again when the job is handed in again/);
+});

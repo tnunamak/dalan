@@ -2506,8 +2506,8 @@ export class Workspace {
     const sameWaiting=waiting&&JSON.stringify(waiting.testFiles??null)===JSON.stringify(testFiles??null);
     const nextId=initiatedByFinish||setupStopUnproved?null:sameWaiting?waiting.id:`check_${randomUUID()}`;
     const error=`${RESTART_INTERRUPTED}: Dalan stopped this check for a restart. It did not fail. `+
-      (nextId?`Dalan starts it again by itself as ${nextId}; poll workspace_result for that id.`:initiatedByFinish?'It runs again when the job is handed in again.':
-        'Dalan could not prove that its preparation stopped, so it does not start it again by itself. Run the check again.');
+      (setupStopUnproved?'Dalan could not prove that its preparation stopped, so it does not start it again by itself. Verify that the preparation has stopped before retrying the check or hand-in.':
+        nextId?`Dalan starts it again by itself as ${nextId}; poll workspace_result for that id.`:'It runs again when the job is handed in again.');
     this.store.transaction(()=>{
       // While it ran, the check held the claim, also past the end of the lease. As at every end of a check, the lease starts anew
       // before the row closes, or the next sweep would take the job.
