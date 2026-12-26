@@ -218,3 +218,20 @@ test('artifact scan distinguishes an OAuth challenge parameter name from a beare
   registerSecret(opaque);
   assert.equal(artifactSecretRule(Buffer.from('WWW-Authenticate: '+publicChallenge.replace('metadata"',opaque+'"'))),'registered_credential');
 });
+
+test('a value that was only a part of another one before is looked at again when it is registered itself',async()=>{
+  const {artifactSecretRuleEpoch,registerSecret}=await import('../src/redaction.mjs');
+  const whole='fixture value for the epoch 55219',parts=[0,1,2].map(offset=>{
+    const text=Buffer.concat([Buffer.alloc(offset),Buffer.from(whole)]).toString('base64').replace(/=+$/,'');
+    return text.slice(Math.ceil(offset*8/6),Math.floor((offset+whole.length)*8/6));
+  });
+  // Every form of `whole` is known already, but as a plain text and not as an encoded one: itself as a line of a longer value.
+  for(const form of [`${whole}\nand another line`,...parts,...parts.map(text=>text.replaceAll('+','-').replaceAll('/','_')),whole,encodeURIComponent(whole),whole.replace(/[^\w@%+=:,./-]/g,'\\$&'),
+    ...[text=>text,text=>text.toUpperCase()].map(hex=>[...Buffer.from(whole)].map(byte=>'%'+hex(byte.toString(16).padStart(2,'0'))).join(''))]) if(form!==whole) registerSecret(form);
+  const before=artifactSecretRuleEpoch();
+  registerSecret(whole);
+  assert(artifactSecretRuleEpoch()>before,'text kept from before the registration is not used again');
+  const now=artifactSecretRuleEpoch();
+  registerSecret(whole);
+  assert.equal(artifactSecretRuleEpoch(),now,'the same value again changes nothing');
+});

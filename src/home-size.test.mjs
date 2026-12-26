@@ -62,7 +62,9 @@ test('the status names a nearly full disk, and only then', () => {
   assert.equal(line(room(30e9)), undefined, 'the sweep does not start at the limit itself either');
   assert.equal(line(diskRoom('/fixture', { statfs: () => { throw new Error('no answer'); } })), undefined);
   assert.equal(line(undefined), undefined, 'an older service sends none');
-  assert.ok(diskRoom(scratchDir('dalan-disk-room-')).free_bytes > 0);
+  const there = scratchDir('dalan-disk-room-');
+  assert.ok(diskRoom(there).free_bytes > 0);
+  assert.ok(diskRoom(path.join(there, 'not/made/yet')).free_bytes > 0, 'before the first job the folder is not there');
 });
 
 test('a walk that fails keeps the last answer and lets the next one start', async t => {

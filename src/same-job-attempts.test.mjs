@@ -1771,7 +1771,7 @@ const EVERY_ATTEMPT={
     ['workspace','SELECT claim_id,path FROM workspaces'],['workspace','SELECT * FROM workspaces WHERE request_id=?',2],['workspace','SELECT * FROM workspaces WHERE path=?'],
     ['workspace','SELECT path,base_sha FROM workspaces'],['workspace','SELECT r.claim_id,r.workspace_evidence,rr.body']],
   'reads only the named worker\'s or epoch\'s own rows; no worker has two attempts of a job':[
-    ['store','SELECT 1 FROM work_checkpoints'],['store','SELECT accepted_at FROM work_checkpoints'],['w2-question-park','SELECT seq,intent FROM work_checkpoints'],
+    ['store','SELECT 1 FROM progress WHERE request_id=? AND worker=?'],['store','SELECT 1 FROM work_checkpoints'],['store','SELECT accepted_at FROM work_checkpoints'],['w2-question-park','SELECT seq,intent FROM work_checkpoints'],
     ['w2-question-park','SELECT intent,summary,artifact_refs'],['work-recovery','SELECT seq,intent,accepted_at'],['work-recovery','SELECT * FROM work_checkpoints']],
   'history, and the notes of every attempt as the sender reads them':[
     ['same-job-attempts',"SELECT note FROM progress WHERE request_id=? AND note LIKE '[bridge] BLOCKED"],['server',"SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='set-aside-patch'"],
@@ -2525,6 +2525,23 @@ test('a late ending from a runner that is no refusal is kept for the sender and 
     f.finish('heron',next,'completed','heron did it');
     assert.deepEqual([f.job(id).report.worker,f.job(id).report.outcome],['heron','completed'],code);
   }
+});
+
+test('the last note of a worker that gives a job back too late is kept once, and frees or changes nothing',t=>{
+  const f=bridge(t), id='job_late_release';
+  f.submit(id); const old=f.claim('lark',id); f.quiet(); const next=f.claim('heron',id);
+  const late=(text='The parser is done; the tests are missing.')=>f.release('lark',old,text);
+  assert.throws(()=>late(),/claim/);
+  assert.throws(()=>late(),/claim/);
+  const notes=()=>f.job(id).progress.filter(p=>p.note.includes('The parser is done'));
+  assert.deepEqual(notes().map(p=>p.note),["From lark's earlier run, which had already ended: The parser is done; the tests are missing."]);
+  assert.deepEqual([f.job(id).status,f.job(id).target_worker],['claimed','heron']);
+  // A claim that was never this worker's says nothing.
+  assert.throws(()=>f.release('lark',{...old,claim_id:next.claim_id,epoch:next.epoch},'not mine'));
+  assert.equal(f.job(id).progress.some(p=>p.note.includes('not mine')),false);
+  f.finish('heron',next,'completed','heron did it');
+  assert.throws(()=>late('A word after the end.'));
+  assert.equal(f.job(id).progress.some(p=>p.note.includes('after the end')),false,'a finished job stays as it is');
 });
 
 test('dalan get shows Dalan\'s word on a stuck job also while its run is still held, and drops it once another run begins',t=>{
