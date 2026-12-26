@@ -118,7 +118,7 @@ function world({ repos, start = '2026-12-14T00:00:00Z' }) {
   w.ops = {
     scanReceipts: async ({ sinceMs, settled }) => { w.calls.scan.push({ sinceMs, settled }); return [...w.jobs.keys()].filter(id => !settled.has(id)).map(id => ({ id, capability: 'c'.repeat(64) })); },
     statuses: async items => items.map(item => ({ id: item.id, status: w.jobs.get(item.id).status })),
-    getJob: async id => { w.calls.getJob.push(id); if (!w.jobs.has(id)) throw new Error(`no job ${id}`); return structuredClone(w.jobs.get(id)); },
+    getJob: async id => { w.calls.getJob.push(id); if (!w.jobs.has(id)) throw Object.assign(new Error(`no job ${id}`), { local_code: 'unknown_request' }); return structuredClone(w.jobs.get(id)); },
     getPull: async (repo, number) => (w.pulls.get(repo) ?? []).find(item => item.number === number) ?? null,
     owns: id => w.owned.has(id),
     listPulls: async repo => structuredClone(w.pulls.get(repo) ?? []),
@@ -1048,7 +1048,7 @@ test('request IDs are unique per repository and always fit the limit, and a job 
   const x = requestIdFor('fix', 'a-b/c', 1, head), y = requestIdFor('fix', 'a/b-c', 1, head);
   assert.ok(x.includes('-a-b-c-') && y.includes('-a-b-c-'));
   assert.notEqual(x, y);
-  assert.notEqual(requestIdFor('merge', 'Acme/Widget', 1, head), requestIdFor('merge', 'acme/widget', 1, head), 'the hash covers the exact name');
+  assert.equal(requestIdFor('merge', 'Acme/Widget', 1, head), requestIdFor('merge', 'acme/widget', 1, head), 'case is not a different GitHub repository');
   const long = requestIdFor('merge', `${'o'.repeat(39)}/${'r'.repeat(100)}`, 123456789, head);
   assert.match(long, /^[-\w]{8,128}$/);
   assert.equal(long.length, 128);

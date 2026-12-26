@@ -7,6 +7,7 @@
 - **A brief may be four times as long:** 64 KiB instead of 16, and 72 KiB with everything else the job says. The longest text a worker has confirmed whole so far is 33 KB, so above 32 KiB Dalan warns you: ask the worker to quote its last sentence. Each worker is told how many bytes the brief has, so it can see when something is missing. A brief over the limit is still refused, and the answer now says what to do with the long part.
 - **You see when a remote agent does not read your message.** `dalan status` names a message that is unread after 30 minutes although the agent asked for jobs or took one since. `dalan tell` says how many messages to that agent are still unread.
 - **Many files named in a brief give one warning** with their names. Before, each file had its own.
+- **`dalan steward status` says when a repair could not be sent, and why.** It only said "waiting", as if another pull request had its turn. After three equal refusals it asks you to look. Refused pull requests that were later merged or closed leave the list.
 
 ## 0.9.133
 

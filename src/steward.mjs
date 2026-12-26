@@ -52,6 +52,10 @@ const OWNER_SETTING_REFUSALS = new Set(['publisher_credential_missing', 'publish
 // Request IDs stay within the bridge's limit (`/^[-\w]{8,128}$/`).
 const MAX_REQUEST_ID = 128;
 
+const sameRepo = (a,b) => typeof a==='string' && typeof b==='string' && a.toLowerCase()===b.toLowerCase();
+// Dalan answered and said no. A lost connection, a restart (503), a timeout or a full hour (429) says nothing about the job.
+const definiteAnswer = error => Number.isInteger(error?.http_status) && error.http_status>=400 && error.http_status<500 && ![408,429].includes(error.http_status);
+const normalizedInputs = inputs => Array.isArray(inputs) ? inputs.map(v=>({...v,github_repo:typeof v.github_repo==='string'?v.github_repo.toLowerCase():v.github_repo})) : inputs;
 const parse = text => { try { return JSON.parse(text) ?? {}; } catch { return {}; } };
 const first = text => String(text ?? '').split('\n')[0].slice(0, 300);
 const pullNumber = url => Number(/\/pull\/(\d+)$/.exec(String(url))?.[1]) || null;
@@ -67,7 +71,7 @@ export const checkKey = (workflow, name) => `${workflow ?? ''}\t${name ?? ''}`;
 // repository part is clipped, never the tail, so the whole ID fits the limit.
 export function requestIdFor(kind, repo, pr, head) {
   // `a-b/c` and `a/b-c` share a slug, so the first 8 hex of the exact repository name follows it: no two repositories share an ID.
-  const prefix = `steward-${kind}-`, tail = `-${sha256(String(repo)).slice(0, 8)}-${pr}-${head12(head)}`;
+  const prefix = `steward-${kind}-`, tail = `-${sha256(String(repo).toLowerCase()).slice(0, 8)}-${pr}-${head12(head)}`;
   const slug = String(repo).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, MAX_REQUEST_ID - prefix.length - tail.length).replace(/-+$/, '');
   return `${prefix}${slug}${tail}`;
 }
@@ -595,6 +599,13 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       if(!pull || pull.number!==pr || pull.url?.toLowerCase()!==url.toLowerCase() || pull.head!==branch ||
          pull.isCrossRepository!==false || pull.headRepositoryOwner?.toLowerCase()!==repo.split('/')[0].toLowerCase())
         return refuse('recorded_pull_changed');
+      // State is an observation, not proof of a publication, repair or merge.
+      // Preserve the reason when proof fails; the status can separately hide
+      // a definitively ended pull without treating it as an authorized effect.
+      if ((pull.state === 'merged' && pull.merged === true) ||
+          (['open','closed'].includes(pull.state) && pull.merged === false))
+        write(() => record.note('pr_observed:'+object, object, 'pr_observed', pull.state));
+      else write(() => record.forget('pr_observed:'+object));
       // A person can point the pull request at another base branch. A merge there is not a use on the branch it was made for.
       if(!saved.base) return refuse('recorded_base_unknown');
       if(pull.base!==saved.base) return refuse('recorded_pull_changed');
@@ -679,6 +690,11 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       // The bridge refused this decision less than an hour ago.
       if(!retryDue(record.get('integrate:'+id))||!retryDue(record.get('decide:'+id))) continue;
       const settled=record.get('pr:'+object), seen=settled?.detail;
+      const observed=record.get('pr_observed:'+object)?.detail;
+      // A definitively merged but refused pull cannot reopen. The observation
+      // does not grant integrate/decide authority or overwrite the refusal.
+      if (observed === 'merged' && seen === 'recorded_base_unknown') continue;
+      if (seen === 'merged' && !parse(record.get('publish:'+id)?.detail).base) continue;
       // Nothing is left to do for a merge that is not to be decided. A closed pull request can be opened again, and a proof that failed
       // rarely holds later: both are looked at once a day. A proof that GitHub did not answer is asked for at each pass, and one that
       // it may have answered too early is asked for at each pass for an hour.
@@ -929,10 +945,11 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   }
 
   async function submit(kind, { repo, entry, pull, obj, state, failed }) {
-    const key = `${kind}:${obj}:${head12(pull.headSha)}`, requestId = requestIdFor(kind, repo, pull.number, pull.headSha);
+    const key = `${kind}:${obj}:${head12(pull.headSha)}`;
     let row = record.get(key);
+    const requestId = parse(row?.payload).request_id ?? requestIdFor(kind, repo, pull.number, pull.headSha);
     if (row?.state === 'done') { state('fix_running'); return; }
-    if (row?.state === 'terminal') { state(parse(row.detail).reason === NO_EVIDENCE ? 'needs_owner' : 'waiting'); return; }
+    if (row?.state === 'terminal') { state([NO_EVIDENCE,'fix_not_sent','repair_readback_unverified'].includes(parse(row.detail).reason) ? 'needs_owner' : 'waiting'); return; }
     // Jobs that were never sent (no failure evidence yet) do not use up the budget.
     const originalId=verifiedReceipts.get(repo+'#'+pull.number)?.id??idForBranch(pull.head,repo);
     const original=originalId&&await ops.getJob(originalId);
@@ -943,9 +960,9 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const sameAuthority=original?.request_id===originalId&&original.status==='finished'&&original.report?.outcome==='completed'&&!original.revised_by&&
       !original.cancellation_requested&&!original.authority_revoked&&original.publication_authority?.ended!==true&&
       (original.required_capabilities==null||Array.isArray(original.required_capabilities)&&original.required_capabilities.length===0)&&
-      assignment?.execution_scope==='implementation'&&assignment.inputs?.length===1&&assignment.inputs[0].github_repo===repo&&
+      assignment?.execution_scope==='implementation'&&assignment.inputs?.length===1&&sameRepo(assignment.inputs[0].github_repo,repo)&&
       original.target_worker===entry.repair.worker&&original.execution===entry.repair.execution&&scopeSafe;
-    const projection = value => ({originalId:value.originalId,repo:value.repo,head:value.head,paths:value.paths,
+    const projection = value => ({originalId:value.originalId,repo:String(value.repo).toLowerCase(),head:value.head,paths:value.paths,
       worker:value.worker,execution:value.execution});
     const snapshot=sameAuthority?JSON.stringify(projection({originalId,repo,head:pull.headSha,paths,worker:original.target_worker,
       execution:original.execution})):null;
@@ -955,22 +972,28 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       act(obj,'needs_owner',key,'repair_authority_changed: verify the original worker, execution and repository write scope','needs_owner');
       return;
     }
-    if(row?.payload&&!priorScope) {
-      // An earlier version may have died after sending. Only recover an
-      // already admitted, exact narrowly scoped job; don't re-send an old
-      // proposal lacking a frozen authority snapshot.
+    // What Dalan holds under this ID: 'same' (the job that was sent), 'absent' (it never arrived), 'different', or 'unknown' (no answer).
+    async function repairReadback() {
       const old=parse(row.payload);
       let existing;
-      try { existing=await ops.getJob(requestId); } catch {}
-      const known=existing?.assignment;
-      const admitted=existing?.request_id===requestId && ['queued','claimed','finished'].includes(existing.status) &&
+      try { existing=await ops.getJob(requestId); } catch (error) { return error?.local_code==='unknown_request'||definiteAnswer(error)?'absent':'unknown'; }
+      if (!existing) return 'absent';
+      const known=existing.assignment;
+      return existing.request_id===requestId && ['queued','claimed','finished'].includes(existing.status) &&
         !existing.authority_revoked && !existing.cancellation_requested && !existing.revised_by && existing.publication_authority?.ended!==true &&
         existing.target_worker===original.target_worker && existing.execution===original.execution &&
         (existing.required_capabilities==null||Array.isArray(existing.required_capabilities)&&existing.required_capabilities.length===0) &&
         known?.request_id===requestId && old.request_id===requestId && old.execution_scope==='implementation' && known.execution_scope==='implementation' &&
         old.brief===known.brief && old.expected_output===known.expected_output &&
         JSON.stringify(old.scope_paths)===JSON.stringify(paths)&&JSON.stringify(known.scope_paths)===JSON.stringify(paths)&&
-        JSON.stringify(old.inputs)===JSON.stringify([{github_repo:repo,base_sha:pull.headSha}])&&JSON.stringify(known.inputs)===JSON.stringify(old.inputs);
+        JSON.stringify(normalizedInputs(old.inputs))===JSON.stringify([{github_repo:repo.toLowerCase(),base_sha:pull.headSha}])&&JSON.stringify(normalizedInputs(known.inputs))===JSON.stringify(normalizedInputs(old.inputs))&&
+        !known.deny_path_terms?.length&&!known.output_paths?.length&&!known.scope_excluded?.length&&!known.read_paths?.length&&known.paged_read_scope!==true?'same':'different';
+    }
+    if(row?.payload&&!priorScope) {
+      // An earlier version may have died after sending. Only recover an
+      // already admitted, exact narrowly scoped job; don't re-send an old
+      // proposal lacking a frozen authority snapshot.
+      const admitted=await repairReadback()==='same';
       if(admitted) {
         if(!(await reprove(repo,pull))) return;
         write(() => { record.note(scopeKey,obj,'repair_scope',snapshot);record.settle(key,'done',JSON.stringify({request_id:requestId,expected_head:pull.headSha})); });
@@ -982,6 +1005,20 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       }
       return;
     }
+    const preparedHere=record.get('fix_prepared:'+key);
+    const sendStarted=record.get('fix_send_started:'+key);
+    if (row?.payload && priorScope && (row.state === 'intent' && (!preparedHere || sendStarted) || ['error','repair_readback_unverified'].includes(parse(row.detail).reason))) {
+      const found=await repairReadback();
+      if (found==='same') {
+        if (!(await reprove(repo,pull))) return;
+        write(()=>record.settle(key,'done',JSON.stringify({request_id:requestId,expected_head:pull.headSha})));
+        state('fix_running'); act(obj,'repair_readback',key,'recovered exact existing repair; nothing sent');
+        return;
+      }
+      if (found==='different') { state('needs_owner'); act(obj,'needs_owner',key,'repair_readback_unverified: another job has this ID; nothing sent','needs_owner'); return; }
+      if (found==='unknown') { state('fix_waiting'); act(obj,'wait',key,'repair_readback_unverified: no answer about the job yet; nothing sent','waiting'); return; }
+      // It never arrived, for example because Dalan was restarting: the same bytes go out again below, an hour after the first try.
+    }
     const used = record.byAction('fix_job', obj).filter(item => item.payload).length;
     if (!row?.payload && used >= entry.repair.max_fix_attempts) {
       const stopKey = `needs_owner:${obj}`;
@@ -991,10 +1028,10 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       return;
     }
     // A job that could not be sent waits an hour, so that one the bridge always refuses does not keep the next pull request from its turn.
-    if (row?.payload && !retryDue(row)) { state('fix_waiting'); act(obj, 'wait', key, 'waiting_to_retry', 'waiting'); return; }
-    if (fixSentIn.has(repo)) { state('fix_waiting'); act(obj, 'wait', key, 'another pull request of this repository got a fix job in this pass; this one is next on a later pass', 'waiting'); return; }
+    if (row?.payload && !retryDue(row)) { state(parse(row.detail).reason==='fix_not_sent'?'fix_not_sent':'fix_waiting'); act(obj, 'wait', key, 'waiting_to_retry', 'waiting'); return; }
+    if (fixSentIn.has(repo.toLowerCase())) { state('fix_waiting'); act(obj, 'wait', key, 'another pull request of this repository got a fix job in this pass; this one is next on a later pass', 'waiting'); return; }
     if (!(await reprove(repo,pull))) return;
-    if (dryRun) { fixSentIn.add(repo); act(obj, 'submit_fix', key, 'would_submit'); return; }
+    if (dryRun) { fixSentIn.add(repo.toLowerCase()); act(obj, 'submit_fix', key, 'would_submit'); return; }
     if (!row?.payload) {
       // A fix brief with no failure in it only gets a blocked job back. Wait for the logs; they often appear a minute later.
       const failures = await ops.failureBrief(repo, failed);
@@ -1004,13 +1041,40 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         expected_output: 'A patch against the pinned base commit that fixes the problem described in the brief.',
         execution_scope: 'implementation', scope_paths: paths });
       if(!priorScope) record.note(scopeKey,obj,'repair_scope',snapshot);
+      // A prepared intent is distinct from a submit whose response may be lost.
+      record.note('fix_prepared:'+key,obj,'fix_prepared','not_sent');
       row = record.begin({ key, object: obj, action: 'fix_job', input: payload, payload });
     } else row = record.begin({ key, object: obj, action: 'fix_job', input: row.payload, payload: row.payload });
     // The stored bytes are the job: a retry never rebuilds a brief for an ID already used.
     if (!(await reprove(repo,pull))) return;
-    fixSentIn.add(repo); // also when the answer is lost: the bridge may have the job
+    fixSentIn.add(repo.toLowerCase()); // also when the answer is lost: the bridge may have the job
+    record.note('fix_send_started:'+key,obj,'fix_send_started',requestId);
     try { await ops.submit({ payload: row.payload, worker: original.target_worker, execution: original.execution }); }
-    catch (error) { settleRetry(key, 'error', { message: first(error.message) }); throw error; }
+    catch (error) {
+      const message=first(error.message);
+      // A transport break, timeout, or upstream error is not a refusal.
+      if (definiteAnswer(error)) {
+        const previous=parse(row.detail), refusals=previous.reason==='fix_not_sent'&&previous.message===message?(previous.refusals??0)+1:1;
+        if (refusals>=3) {
+          record.settle(key,'terminal',JSON.stringify({reason:'fix_not_sent',message,refusals}));
+          state('needs_owner'); act(obj,'needs_owner',key,message,'needs_owner');
+        } else {
+          settleRetry(key,'fix_not_sent',{message,refusals}); state('fix_not_sent');
+          act(obj,'fix_not_sent',key,message);
+        }
+        throw error;
+      }
+      settleRetry(key,'repair_readback_unverified',{message});
+      const found=await repairReadback();
+      if (found==='same') {
+        if (!(await reprove(repo,pull))) return;
+        record.settle(key,'done',JSON.stringify({request_id:requestId,expected_head:pull.headSha}));
+        state('fix_running'); act(obj,'repair_readback',key,'recovered exact existing repair; nothing sent');
+        return;
+      }
+      state(found==='different'?'needs_owner':'fix_waiting');
+      throw error;
+    }
     record.settle(key, 'done', JSON.stringify({ request_id: requestId, expected_head: pull.headSha }));
     state('fix_running');
     act(obj, 'submit_fix', key, `submitted ${requestId}`, 'fix_submitted');

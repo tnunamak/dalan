@@ -2040,7 +2040,7 @@ async function main() {
       break;
     }
     case 'steward': {
-      const {stewardCommand}=await import('../src/steward-cli.mjs');
+      const {stewardCommand,submitFailure}=await import('../src/steward-cli.mjs');
       const outcome=await stewardCommand(args,{home,root,receipts,request,receiptFor:receipt,operatorHeaders:()=>({'x-operator-key':operator()}),
         downloadBytes:async(artifactId,ownerHeaders)=>{
           const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
@@ -2055,9 +2055,9 @@ async function main() {
             const {spawn}=await import('node:child_process');
             await new Promise((resolve,reject)=>{
               const child=spawn(process.execPath,[process.argv[1],'submit','--file',file,'--worker',worker,'--execution',execution,'--deliver','none','--json'],{stdio:['ignore','ignore','pipe']});
-              let stderr=''; child.stderr.on('data',chunk=>{ if(stderr.length<4000) stderr+=chunk; });
+              let stderr=''; child.stderr.on('data',chunk=>{ if(stderr.length<64_000) stderr+=chunk; });
               child.on('error',reject);
-              child.on('close',code=>code===0?resolve():reject(new Error(`submit failed (exit ${code}): ${stderr.trim().split('\n').filter(Boolean).slice(-2).join(' ')}`)));
+              child.on('close',code=>code===0?resolve():reject(submitFailure(code,stderr)));
             });
           } finally { fs.rmSync(temp,{recursive:true,force:true}); }
         }});
