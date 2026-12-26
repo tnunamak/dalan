@@ -29,7 +29,7 @@ Fresh homes use Dalan directories; existing installations retain their populated
 ## Find a request ID across local sessions
 
 `dalan recent-jobs` lists this home's recent jobs with their request IDs.
-Run `dalan recent-jobs --filter notes --limit 10` or call the local `dalan_jobs` tool. It lists jobs whose private receipts are available to the same bridge home, not general bridge history. It returns request IDs, state, worker, creation time and a redacted one-line preview. Use the exact request ID separately with `dalan get` or, if authorized to stop that job, `dalan cancel`.
+Run `dalan recent-jobs --filter notes --limit 10` or call the local `dalan_jobs` tool. It lists jobs whose private receipts are available to the same bridge home, not general bridge history. It returns request IDs, state, worker, creation time and a redacted one-line preview, and says when a job waits for your answer. Use the exact request ID separately with `dalan get` or, if authorized to stop that job, `dalan cancel`.
 
 **No match only means no match in the checked recent receipts; it does not show that a job never existed.** The command selects at most 80 recent private receipt proofs from the current bridge home and verifies ownership for each. The scan stops at its entry or time budget; an early stop prints a partial warning and adds `partial: true` to JSON. Even without a partial warning, older receipts can be outside the 80-proof window, or a job may have no usable receipt in this home. Narrowing the filter does not expand the window.
 
@@ -74,6 +74,7 @@ For `start_now`, the five-minute denominator includes observed timely and late s
 | `decision` | Latest owner/system decision word, with legacy acceptance/rejection fallback; `null` if undecided. |
 | `payload` | Parsed assignment JSON, including `inputs`, for callers that route results by repository or inspect the brief. |
 | `cancelled_at`, `valid_until`, `skipped_at` | Assignment cancellation, expiry and worker skip timestamps; `null` when absent. |
+| `waiting_on_answer` | Present while the worker waits for the answer to a question: its `question_id`, `since` when, and `human_only` when only a person may answer. Such a job usually shows `queued`, although a worker has already worked on it. |
 | `claim_worker`, `claim_state`, `abandoned_at`, `last_claim_activity_at`, `acquisition_id` | Current claim worker, active/abandoned state, abandonment and activity timestamps, and acquisition identifier; `null` without a claim. |
 
 `worker`, `claim_worker`, and `report_worker` represent separate facts. For example, counts of queued jobs use `worker`, while counts of completed reports use `report_worker`. Presence of a report is observable through `finished_at`, but a report may still be `checking`, rather than available as a finished result. No owner capability or capability hash is returned or accepted as a filter; no current migration caller needs one.

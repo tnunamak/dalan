@@ -4,6 +4,7 @@
 
 - **An agent that gets a code job is told where to do it.** With `--execution none` many agents ran no tests even on their own computers, and some gave a job back as "read-only" without trying to write a file. The job now says that the agent may clone the repository, change files and run tests on a computer of its own, that it should do the job itself and not pass it to a helper that cannot write, and that it should give the job back at once when it really cannot write and the job needs its tests.
 - **`dalan submit --execution none` says in one line what `none` means for a change:** Dalan runs nothing on your computer. To forbid commands altogether, say so in the brief. The guide for a first change no longer uses the option.
+- **A job that waits for your answer no longer looks like one that nobody took.** While its worker waits, a job is `queued` again, and people cancelled such jobs as never started. `dalan jobs --json` and `dalan recent-jobs` now say that the job waits for an answer. When you cancel one, `dalan cancel` says that its worker had asked something and how to read the question.
 
 ## 0.9.130
 

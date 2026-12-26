@@ -1603,7 +1603,7 @@ async function main() {
     }
     case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
     case 'delete': { const id=refuseUnknownOptions('delete',{flags:['--json'],requestId:true,multipleIds:true}); if(!id) throw new Error('delete requires request id'); if(args.filter(positionalRequestId).length>1) throw new Error(`delete takes one request ID, so nothing was deleted. Run it once for each job, for example: dalan delete ${id}`); result=await request('/delete','POST',{id},{'x-owner-capability':receipt(id).token}); if(!json&&result?.deleted) console.error('Deleted the stored result and notices; result files may remain if cleanup is pending. The original job text remains in the database and may remain in backups or requester receipts. To remove the service data, run dalan service uninstall and inspect and remove the folder it names. The worker’s provider may keep its own copy.'); break; }
-    case 'cancel': { const {id,reason}=localCancelArguments(args); result=await request('/cancel','POST',{id,reason},{'x-owner-capability':receipt(id).token}); break; }
+    case 'cancel': { const {id,reason}=localCancelArguments(args); result=await request('/cancel','POST',{id,reason},{'x-owner-capability':receipt(id).token}); if(result?.unanswered_question?.note) console.error(`dalan: ${result.unanswered_question.note}`); break; }
     case 'status': {
       if(supportMode) {
         if(!json||args.length!==2) throw new Error('usage: dalan status --support --json');
@@ -1696,7 +1696,7 @@ async function main() {
       result=items.length?await request('/owner-recent-jobs','POST',{...options,items}):{jobs:[]};
       if(partial) result={...result,partial:true,warning};
       if(!json&&process.stdout.isTTY) {
-        result=(result.jobs.map(job=>[job.request_id,job.status,job.worker??'-',job.created_at,`target: ${recentJobTargetText(job)}`,job.summary??''].join('  ')).join('\n')||'No matching jobs with a recent receipt in this home.')+(partial?`\nWarning: ${warning}`:'');
+        result=(result.jobs.map(job=>[job.request_id,job.waiting_on_answer?`${job.status}, ${job.waiting_on_answer.message}`:job.status,job.worker??'-',job.created_at,`target: ${recentJobTargetText(job)}`,job.summary??''].join('  ')).join('\n')||'No matching jobs with a recent receipt in this home.')+(partial?`\nWarning: ${warning}`:'');
         plainOutput=true;
       }
       break;
