@@ -147,7 +147,7 @@ To take Dalan out again, delete the `dalan` entry in `~/.config/opencode/opencod
 
 - **ChatGPT works with a personal plan.** In your browser, open **Plugins → + → Add custom MCP server** and paste the link that Dalan gives you.
 - **In Muse,** ask in a chat for a custom connector, and put the same link in the form that it shows.
-- **Then tell either of them: "Take the next Dalan job."** You can also [set Muse up once](docs/workers/muse.md#let-muse-check-by-itself) to look for jobs by itself.
+- **A job starts when you tell Muse or ChatGPT: "Take the next Dalan job."** You can also [set Muse up once](docs/workers/muse.md#let-muse-check-by-itself) to look for jobs by itself.
 - **They reach your computer through a web address. Dalan can open a free one, for up to three hours.** It names the outside service behind it and asks you first. An agent gets in only after you approve its code.
 
 ## Use it on your own repositories
