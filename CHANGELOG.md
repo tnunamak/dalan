@@ -3,6 +3,7 @@
 ## 0.9.130
 
 - **A note reaches the agent on a longer job too.** When you send a note to an agent on a job with several rounds, and the agent finishes without having read it, Dalan gives the agent the note first and stores nothing. This happens once for each new note. If the agent finishes again without reading it, that result counts and you see that the note was not read.
+- **One pull request that GitHub cannot read no longer holds back the other reviews.** The worker takes the next jobs first and tries that one again later.
 
 ## 0.9.129
 
