@@ -2,7 +2,7 @@
 # Draw the pictures of a finished take of feature.sh: feature-draw.sh WORK_DIR
 # It writes feature.gif, feature-dark.gif, feature-phone.gif and feature-phone-dark.gif, and of each the last picture as a still (.png).
 set -eu
-WORK=$1; W=${W:-56}; H=${H:-24}
+WORK=$1; W=${W:-56}; H=${H:-22}
 HERE=$(cd "$(dirname "$0")" && pwd); ASSETS=$(dirname "$HERE"); OUT=${OUT:-$ASSETS}
 mkdir -p "$WORK/tool"
 [ -d "$WORK/tool/node_modules/@xterm/xterm" ] || npm install --silent --prefix "$WORK/tool" playwright @xterm/xterm

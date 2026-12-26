@@ -6,7 +6,7 @@ umask 022
 : "${DALAN_HOME:?the home of the Dalan that the remote worker is connected to}" "${REPO:?a public repository the worker may use}"; export DALAN_HOME
 SENTENCE=${1:?the request}
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../../.." && pwd)
-WORK=${WORK:-$HOME/.tmp/feature-film}; W=${W:-56}; H=${H:-24}; S=dalan-film-$$
+WORK=${WORK:-$HOME/.tmp/feature-film}; W=${W:-56}; H=${H:-22}; S=dalan-film-$$
 if grep -qiE 'dalan|muse|chatgpt|duet|remote' <<< "$SENTENCE"; then echo 'the request must not name Dalan or an agent'; exit 1; fi
 t() { tmux -L "$S" "$@"; }
 screen() { t capture-pane -p -t asker; }
@@ -51,6 +51,13 @@ screen | tee "$WORK/take/left.txt"
 if python3 "$HERE/stamp.py" --text "$WORK/take" | sed 's#@tnunamak/dalan##g' | grep -E "$(id -un)|$(hostname)|$(basename "${CLAUDE_CONFIG_DIR:-no-such-name}")|/home/|/Users/"; then
   echo 'void take: a private name or path was on a screen'; exit 1
 fi
+# The last picture: a plain terminal in the same folder, with the changed files and the end of the tests.
+t new-session -d -s after -x "$W" -y "$H" "${AS_YOU[@]}" -e PS1="~/$(basename "$SHOP") \$ " -c "$SHOP" "bash --norc"; sleep 1
+t send-keys -t after clear Enter; sleep .5; t send-keys -t after "git add . && git status --short" Enter; sleep 1
+t send-keys -t after "npm test --silent | tail -n 6" Enter
+for _ in $(seq 60); do sleep 1; t capture-pane -p -t after | grep -q 'passing' && break; done; sleep 1
+t capture-pane -pe -t after > "$WORK/take/after.ansi"; t kill-session -t after; cat "$WORK/take/after.ansi"
+if grep -E "$(id -un)|$(hostname)|/home/|/Users/" "$WORK/take/after.ansi"; then echo 'void take: a private name or path was in the last picture'; exit 1; fi
 # The other workers of this Dalan are nobody's business either. SHOW names the one that may be seen.
 others=$(dalan worker list --json | python3 -c 'import json,re,sys; print("|".join(re.escape(w["worker"]) for w in json.load(sys.stdin)["workers"] if w["worker"] != sys.argv[1]))' "${SHOW:-}")
 if [ -n "$others" ] && python3 "$HERE/stamp.py" --text "$WORK/take" | grep -iwE "$others"; then echo 'void take: another worker was on a screen'; exit 1; fi
