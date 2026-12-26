@@ -991,6 +991,8 @@ test('an apply error is final when it cannot change, capped when it might, and n
   const headA = sha('head-job-two-a'), headB = sha('head-job-two-b');
   v.pulls.set(REPO, [pull('job-two-a', headA, { number: 1, checks: [check('unit')] }), pull('job-two-b', headB, { number: 2, checks: [check('unit')] })]);
   await v.pass();
+  assert.equal(v.calls.submit.length, 1, 'one new fix job for each repository and pass');
+  await v.pass();
   assert.equal(v.calls.submit.length, 2);
   v.finishFix(jobId('fix', headA, 1), headA);
   v.finishFix(jobId('fix', headB, 2), headB);

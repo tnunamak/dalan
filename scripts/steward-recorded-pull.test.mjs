@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { ROUTE_NAMESPACE } from '../qualification/publication-routes.mjs';
+import { PUBLISHER_ATTESTATION_SCHEMA } from '../src/publisher-credential.mjs';
 import { createStewardOps } from '../src/steward-cli.mjs';
 import { openRecord } from '../src/steward-record.mjs';
 import { runStewardPass } from '../src/steward.mjs';
@@ -139,4 +141,106 @@ test('authoritative recorded publisher proof gates repair and merge, including a
   current={...current,state:'merged',merged:true,mergeCommit:'c'.repeat(40)};
   activity=[{...event,activity_type:'branch_deletion',before:repair,after:'0'.repeat(40),timestamp:'2026-12-26T14:00:00Z'},...activity];
   await pass();await pass();assert.equal(effects.filter(x=>x[0]==='integrated').length,1);assert.equal(effects.filter(x=>x[0]==='decide').length,1);
+});
+
+// One repository or more, with drafts that this steward published. `answers` is what GitHub and the bridge say; `asked` counts it.
+function drafts(t,pulls,{decide=async()=>{},integrated=async()=>{},fetchGithub}={}) {
+  const home=mkdtempSync(join(tmpdir(),'dalan-steward-drafts-')), w={clock:Date.parse('2030-01-01T00:00:00Z'),asked:[],effects:[],pulls:new Map(),activity:new Map(),decide,integrated};
+  const record=w.record=openRecord(join(home,'steward'),{now:()=>new Date(w.clock)});
+  t.after(()=>{record.close();rmSync(home,{recursive:true,force:true});});
+  const count=(name,value)=>{w.asked.push(name);return value;};
+  for(const {repo='fixture/one',pr,...more} of pulls) {
+    const id=`fixture-draft-${repo.split('/')[1]}-${pr}`, head=String(pr).repeat(40), branch='dalan/'+id, url=`https://github.com/${repo}/pull/${pr}`;
+    record.begin({key:'publish:'+id,object:id,action:'publish',input:'made up'});
+    record.settle('publish:'+id,'done',JSON.stringify({pr,url,branch,head,base:'main'}));record.addPushed(repo,pr,head);
+    w.pulls.set(repo+'#'+pr,{number:pr,url,head:branch,headSha:head,state:'open',merged:false,headRepositoryOwner:'fixture',isCrossRepository:false,
+      authorId:12,headRepo:repo,baseRepo:repo,checks:[{name:'test',workflow:'ci',state:'passed'}],mergeable:'mergeable',base:'main',...more});
+    w.activity.set(branch,[{activity_type:'branch_creation',ref:'refs/heads/'+branch,before:'0'.repeat(40),after:head,timestamp:'2026-12-26T12:00:00Z',actor:{id:12}}]);
+  }
+  const repos=Object.fromEntries([...new Set(pulls.map(p=>p.repo??'fixture/one'))].map(name=>[name,{name,repair:{worker:'dot',execution:'worker',max_fix_attempts:3},decide_merged:true}]));
+  const repoOf=id=>[...w.pulls].find(([,p])=>p.head==='dalan/'+id)?.[0].split('#')[0];
+  const policy={policy_sha256:'fixture',repos};
+  const github={pullByNumber:async(repo,pr)=>count('pull',w.pulls.get(repo+'#'+pr)),recordedPullIdentity:async(repo,pr)=>count('identity',w.pulls.get(repo+'#'+pr)),
+    publisherNumericId:async()=>count('publisher',12),branchActivity:async(repo,branch)=>count('activity',w.activity.get(branch)),
+    baseBranchFailures:async()=>new Set(),failureBrief:async()=>({evidence:true,text:'made-up failure'}),...fetchGithub};
+  const grantFile=join(home,'materialize.json');
+  writeFileSync(join(home,'publisher.json'),JSON.stringify({schema:PUBLISHER_ATTESTATION_SCHEMA,service:'fixture',custody:'fixture',principal:'fixture-publisher',credential_kind:'fixture',
+    credential_id:'sha256:'+'0'.repeat(16),generation:1,repositories:Object.keys(repos),permissions:['fixture'],reserved_namespace:ROUTE_NAMESPACE}),{mode:0o600});
+  w.pass=async(minutes=5)=>{
+    w.clock+=minutes*60_000;w.asked.length=0;w.effects.length=0;
+    // One set of calls for each pass, as `dalan steward tick` makes it.
+    const ops={...createStewardOps({home,receipts:join(home,'receipts')},{policy,grantFile,fetchGithub:github}),
+      owns:async()=>true,scanReceipts:async()=>[],statuses:async()=>[],grantFingerprint:()=>'',
+      getJob:async id=>({request_id:id,status:id.startsWith('steward-')?'queued':'finished',report:{outcome:'completed'},target_worker:'dot',execution:'worker',
+        assignment:{execution_scope:'implementation',scope_paths:['src'],inputs:[{github_repo:repoOf(id)}]}}),
+      submit:async()=>{w.effects.push('fix');},
+      integrated:async(...args)=>{w.effects.push('integrated');await w.integrated(...args);},decide:async(...args)=>{w.effects.push('decide');await w.decide(...args);}};
+    return runStewardPass({policy,record,ops,now:()=>new Date(w.clock)});
+  };
+  w.state=name=>record.get('pr:'+name)?.detail;
+  return w;
+}
+const merged={state:'merged',merged:true,mergeCommit:'c'.repeat(40)}, failing={checks:[{name:'test',workflow:'ci',state:'failed'}]};
+
+test('a decision that the bridge refuses for good ends, and leaves later passes without an error',async t=>{
+  const newer=drafts(t,[{pr:1,...merged}],{decide:async()=>{throw new Error('stale_revision: fixture was revised by fixture-2; its result is kept as evidence');}});
+  const first=await newer.pass();
+  assert.deepEqual(first.errors,[]);assert.deepEqual(newer.effects,['integrated','decide']);
+  assert.match(first.actions.at(-1).result,/^not recorded: stale_revision/);
+  assert.deepEqual([newer.record.get('decide:fixture-draft-one-1').state,JSON.parse(newer.record.get('decide:fixture-draft-one-1').detail).reason],['terminal','stale_revision']);
+  assert.equal(newer.state('fixture/one#1'),'merged');
+  assert.deepEqual((await newer.pass(24*60)).errors,[]);assert.deepEqual([newer.effects,newer.asked],[[],[]]);
+  // The use is recorded with another commit already. That the result was used is still true.
+  const other=drafts(t,[{pr:1,...merged}],{integrated:async()=>{throw new Error('integrated_revision_conflict: fixture was already integrated at '+'d'.repeat(40));}});
+  assert.deepEqual((await other.pass()).errors,[]);assert.deepEqual(other.effects,['integrated','decide']);
+  assert.equal(other.record.get('integrate:fixture-draft-one-1').state,'terminal');assert.equal(other.record.get('decide:fixture-draft-one-1').state,'done');
+  await other.pass(24*60);assert.deepEqual([other.effects,other.asked],[[],[]]);
+});
+
+test('a decision that the bridge refuses for another reason is reported and tried again after an hour',async t=>{
+  let answer='not now';
+  const w=drafts(t,[{pr:1,...merged}],{decide:async()=>{if(answer)throw Object.assign(new Error(answer),{http_status:409});}});
+  assert.deepEqual((await w.pass()).errors.map(e=>e.message),['not now']);
+  assert.deepEqual((await w.pass()).errors,[]);assert.deepEqual([w.effects,w.asked],[[],[]]);
+  answer=null;await w.pass(55);assert.deepEqual(w.effects,['decide']);assert.equal(w.state('fixture/one#1'),'merged');
+});
+
+test('a proof that could not be read is an error of the pass',async t=>{
+  const w=drafts(t,[{pr:1}],{fetchGithub:{pullByNumber:async()=>{throw new Error('gh: authentication failed\nmore');}}});
+  assert.deepEqual((await w.pass()).errors,[{object:'fixture/one#1',message:'its publisher could not be verified: gh: authentication failed'}]);
+  assert.equal(w.state('fixture/one#1'),'publisher_proof_unreadable');
+});
+
+test('an answer that GitHub gives too early is asked for again on each pass for an hour, then once a day',async t=>{
+  const w=drafts(t,[{pr:1,...failing}]), [branch,moves]=[...w.activity][0];
+  w.activity.set(branch,[]);
+  await w.pass();assert.deepEqual(w.effects,[]);assert.equal(w.state('fixture/one#1'),'branch_activity_unverified');
+  w.activity.set(branch,moves);await w.pass();assert.deepEqual(w.effects,['fix'],'the next pass sends the fix job');
+
+  const late=drafts(t,[{pr:1,...merged,mergeCommit:null}]);
+  await late.pass();assert.equal(late.state('fixture/one#1'),'merge_commit_unverified');
+  late.pulls.get('fixture/one#1').mergeCommit='c'.repeat(40);await late.pass();assert.deepEqual(late.effects,['integrated','decide']);
+
+  const never=drafts(t,[{pr:1,...failing}]);never.activity.set([...never.activity][0][0],[]);
+  for(let i=0;i<12;i++){await never.pass();assert(never.asked.length>0);}
+  await never.pass();assert.deepEqual(never.asked,[]);
+  await never.pass(23*60);assert.deepEqual(never.asked,[]);
+  await never.pass(55);assert(never.asked.length>0,'a day later');
+  await never.pass();assert.deepEqual(never.asked,[],'and not each pass again');
+});
+
+test('a pass reads each open pull request once, and asks for the proof only when something is due',async t=>{
+  const quiet=drafts(t,[1,2,3,4].map(pr=>({pr})));
+  await quiet.pass();assert.deepEqual(quiet.asked,['pull','pull','pull','pull']);assert.equal(quiet.state('fixture/one#4'),'passing');
+  const due=drafts(t,[{pr:1,...failing},{pr:2,...merged},{repo:'fixture/two',pr:3,...failing}]);
+  await due.pass();assert.deepEqual(due.effects,['fix','integrated','decide','fix']);
+  assert.equal(due.asked.filter(x=>x==='publisher').length,1,'the number of the account is read once in a pass');
+});
+
+test('a pass sends at most one new fix job for each repository',async t=>{
+  const w=drafts(t,[{pr:1,...failing},{pr:2,...failing},{pr:3,...failing},{repo:'fixture/two',pr:4,...failing}]);
+  await w.pass();assert.deepEqual(w.effects,['fix','fix']);
+  assert.deepEqual(['fixture/one#1','fixture/one#2','fixture/one#3','fixture/two#4'].map(w.state),['fix_running','fix_waiting','fix_waiting','fix_running']);
+  await w.pass();assert.deepEqual(w.effects,['fix']);await w.pass();assert.deepEqual(w.effects,['fix']);
+  await w.pass();assert.deepEqual(w.effects,[]);assert.equal(w.state('fixture/one#3'),'fix_running');
 });

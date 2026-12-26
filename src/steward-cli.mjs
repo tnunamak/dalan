@@ -28,6 +28,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
   const headers = id => ({ 'x-owner-capability': deps.receiptFor(id).token });
   const getJob = id => deps.request('/get?id=' + encodeURIComponent(id) + '&peek=1', 'GET', null, headers(id));
   const remoteFor = (clone, repo) => remoteForRepo(clone, repo);
+  const publisherIds = new Map(); // These ops live for one pass, so GitHub is asked for the account's number once in it.
   return {
     scanReceipts: options => scanOwnerReceipts(deps.receipts, options),
     statuses: (items, options) => ownerStatuses((route, method, payload) => deps.request(route, method, payload), items, options),
@@ -44,7 +45,10 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     ...(fetchGithub.publisherNumericId && fetchGithub.recordedPullIdentity && fetchGithub.branchActivity ? {
       async recordedPublisherId(repo) {
         const identity = readPublisherIdentity(grantFile);
-        return identity?.covers(repo) ? fetchGithub.publisherNumericId(identity.attestation.principal) : null;
+        if (!identity?.covers(repo)) return null;
+        const login = identity.attestation.principal;
+        if (!publisherIds.has(login)) publisherIds.set(login, fetchGithub.publisherNumericId(login));
+        return publisherIds.get(login);
       },
       async recordedPullIdentity(repo, number) { return fetchGithub.recordedPullIdentity(repo, number); },
       branchActivity: (repo, branch) => fetchGithub.branchActivity(repo, branch),
