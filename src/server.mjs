@@ -614,7 +614,7 @@ const takerOfJob=(requestId,agent)=>{
 const workerOfTrial=(asked,agent)=>trialWorkerFor(asked,{worker:trialWorker,agent,configured:name=>workers.workers.has(name)});
 const endTrialSignIn=done=>{ if(!as.store.activeConnection(trialWorker)) return; as.ops.revoke({worker:trialWorker}); console.log(done); };
 logShutdownSignals(log,{signals:trialWorker?['SIGTERM','SIGINT','SIGHUP']:undefined,beforeExit:()=>{
-  stopRecoveryChecks();
+  stopRecoveryChecks({ownStop:true});
   if(trialWorker&&as) try { endTrialSignIn('Trial sign-in ended.'); } catch(error) { console.log(`Trial sign-in not ended: ${String(error?.message).slice(0,200)}`); }
 }});
 if(trialWorker) endWithParent();

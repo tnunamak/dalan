@@ -806,6 +806,58 @@ for(const mode of ['SIGTERM','SIGINT','normal','direct-kill']) test('shutdown st
   await Promise.all([exited,closed]);
 });
 
+// A check that has written its start time and is then ended: `end` says how. Gives the wait that the next start is told.
+function endedCheck(t,end) {
+  const h=setup(t),root=path.join(h.data,'.service-recovery-work'),receipt=path.join(root,'report-check-at'),note=path.join(root,'report-check-interrupted');
+  let done;
+  const child={kill:()=>{done(Object.assign(new Error('killed'),{signal:'SIGKILL'}),'','');return true;}};
+  const pending=runIsolatedRecoveryCheck({...h,reportOnly:true},(_node,_args,_options,callback)=>{done=callback;return child;});
+  pending.catch(()=>{});
+  fs.mkdirSync(root,{mode:0o700,recursive:true});
+  const at=Date.now();
+  fs.writeFileSync(receipt,`${at}\n`,{mode:0o600});
+  end({child,signal:signal=>done(Object.assign(new Error('ended'),{signal}),'',''),receipt,note});
+  const look=(ms,backup)=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>at+ms,...(backup?{backup}:{})});
+  const told=ms=>{try{look(ms);return null;}catch(error){return [error.reportRetryKind,error.reportRetryMs];}};
+  return {h,look,told,note};
+}
+const MINUTE=60_000,SIX_HOURS=360*MINUTE;
+
+test('a backup check that a stop of the service ended runs again after a quarter of an hour, not after six hours',t=>{
+  for(const end of [()=>stopRecoveryChecks({ownStop:true}),({signal})=>{signal('SIGTERM');stopRecoveryChecks({ownStop:true});}]) {
+    const {look,told}=endedCheck(t,end);
+    assert.deepEqual(told(MINUTE),['interrupted',14*MINUTE]);
+    assert.ok(look(15*MINUTE).file);
+  }
+});
+
+test('a crash, a kill from outside and a note that does not fit keep the six hours',t=>{
+  const stop=()=>stopRecoveryChecks({ownStop:true});
+  for(const [name,end] of Object.entries({
+    crash:()=>stopRecoveryChecks(),
+    killed:({signal})=>{signal('SIGKILL');stop();},
+    'an earlier check left the time':({receipt})=>{fs.writeFileSync(receipt,`${Date.now()-MINUTE}\n`);stop();},
+    'another start':({note})=>{stop();fs.writeFileSync(note,'1\n');},
+    'not a time':({note})=>{stop();fs.writeFileSync(note,'soon\n');},
+    'open to others':({note})=>{stop();fs.chmodSync(note,0o644);},
+  })) {
+    const [kind,ms]=endedCheck(t,end).told(0)??[];
+    assert.equal(kind,'cooldown',name);
+    assert.ok(ms>SIX_HOURS-2*MINUTE&&ms<=SIX_HOURS,`${name}: ${ms}`);
+  }
+});
+
+test('the status after such a restart gives the time of the next check and does not ask for a new backup',async t=>{
+  const {h}=endedCheck(t,()=>stopRecoveryChecks({ownStop:true})),timers=[];
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,check:runIsolatedRecoveryCheck,schedule:(fn,ms)=>timers.push(ms)});
+  await gate.attempt();
+  const status=gate.status();
+  assert.deepEqual([status.state,status.interrupted],['held',true]);
+  assert.ok(timers[0]>0&&timers[0]<=15*MINUTE,`waits ${timers[0]}`);
+  assert.equal(status.message,`The backup check was interrupted by a restart and has not run again yet. Next check at ${status.next_check_at}.`);
+  assert.equal(status.reason,status.message);
+});
+
 test('a running backup check child is killed when the service stops', async ()=>{
   const signals=[]; let done;
   const fakeChild={kill:signal=>{signals.push(signal);done(Object.assign(new Error('killed'),{signal}),'','');return true;}};

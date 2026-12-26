@@ -17,15 +17,20 @@ const originOf = uri => { try { const { origin, protocol } = new URL(uri); retur
 
 // The apps with a known sign-in address, each with its names as bare letters and digits.
 const bare = name => String(name).normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-const APPS = bundledCatalog.clients.filter(app => app.verifiedRedirectOrigins.length).map(app => ({ name: app.name, spellings: [bare(app.name), bare(app.id)] }));
+// Letters and digits that a reader takes for one another, written as one: "Mu5e", "rnuse" and "C1aude" read like the names they copy.
+const LOOKS = { 0: 'o', 1: 'l', i: 'l', 3: 'e', 4: 'a', 5: 's', 7: 't' };
+const looks = letters => letters.replace(/[01i3457]/g, sign => LOOKS[sign]).replace(/rn/g, 'm').replace(/vv/g, 'w');
+const APPS = bundledCatalog.clients.filter(app => app.verifiedRedirectOrigins.length).map(app => ({ name: app.name, spellings: [bare(app.name), bare(app.id)].map(looks) }));
+// A sign that is no letter, digit, punctuation or emoji can stand for a letter, as in "Mus\u212e". `bare` would drop it unseen.
+const ODD_SIGN = /[^\p{ASCII}\p{L}\p{N}\p{M}\p{P}\p{Z}\p{Extended_Pictographic}\u{FE0F}]/u;
 // Why a name from an unknown address does not count, or null when it does. "Muse Agent" and "M.u.s.e" are refused like "Muse".
 // Letters outside a-z are refused because some look like others: a sender could copy such a name from the status.
 // A program on this computer may carry more than the bare name: "Claude Code" always signs in from here.
 function notItsName(claimed, uri) {
-  const letters = bare(claimed), here = isLoopback(uri);
-  const app = APPS.find(({ spellings }) => spellings.some(own => here ? letters === own : letters.includes(own)));
+  const letters = bare(claimed), seen = looks(letters), here = isLoopback(uri);
+  const app = APPS.find(({ spellings }) => spellings.some(own => here ? seen === own : seen.includes(own)));
   if (app) return `which is not the known address of ${app.name}`;
-  return /^[a-z0-9]*$/u.test(letters) ? null : 'with a name that Dalan cannot tell from a look-alike';
+  return /^[a-z0-9]*$/u.test(letters) && !ODD_SIGN.test(claimed) ? null : 'with a name that Dalan cannot tell from a look-alike';
 }
 const isLoopback = uri => { try { return isLoopbackCallback(new URL(uri)); } catch { return false; } };
 

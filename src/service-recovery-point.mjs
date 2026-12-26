@@ -19,6 +19,8 @@ const REPORT_SETTINGS_RETRY_MS = 10*60*1000;
 // whole database, so one run of the service does that at most this often; after that the six hours apply again.
 const REPORT_CHANGED_RETRY_MS = 15*60*1000;
 const REPORT_CHANGED_TRIES = 3;
+// A check that the service's own stop ended says nothing about the backup either.
+const REPORT_INTERRUPTED_RETRY_MS = 15*60*1000;
 const SHORT_RETRIES=Object.freeze({
   owner_configuration_changed:{ms:REPORT_SETTINGS_RETRY_MS,detail:'Owner settings changed during the backup check; retrying.'},
   backup_changed:{ms:REPORT_CHANGED_RETRY_MS,detail:'The backup or its record changed during the check, for example because another backup was made; retrying.'},
@@ -122,10 +124,20 @@ const syncDirectory=directory=>{
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 };
 
+const receiptFile=root=>path.join(root,'report-check-at'), interruptedFile=root=>path.join(root,'report-check-interrupted');
+// The time in one of these two files, or null when it is missing or not a private file of this user with one time in it.
+function readCheckTime(file) {
+  try {
+    const st=fs.lstatSync(file);
+    if(!st.isFile()||st.uid!==process.getuid()||(st.mode&0o777)!==0o600||st.nlink!==1||st.size>32)return null;
+    const text=fs.readFileSync(file,'utf8').trim();
+    return /^\d+$/.test(text)&&Number.isSafeInteger(Number(text))?Number(text):null;
+  } catch { return null; }
+}
 // The same lock as the check serializes its reservation. Recording a start
 // first also prevents a restart or killed check from immediately repeating I/O.
 function reserveReportCheck(root,now) {
-  const file=path.join(root,'report-check-at');
+  const file=receiptFile(root);
   const dir=fs.lstatSync(root);
   if(dir.uid!==process.getuid())throw operatorError('The report-only backup check folder is not owned by the service user.');
   const st=fs.lstatSync(file,{throwIfNoEntry:false});
@@ -137,10 +149,12 @@ function reserveReportCheck(root,now) {
     const previous=fs.readFileSync(file,'utf8').trim();
     if(!/^\d+$/.test(previous)||!Number.isSafeInteger(Number(previous)))
       throw operatorError('The report-only backup check cooldown receipt is unreadable.');
-    const remaining=REPORT_ONLY_RETRY_MS-(at-Number(previous));
+    // The note names the start that a stop of the service ended. It counts for that start only, so nothing has to delete it.
+    const interrupted=readCheckTime(interruptedFile(root))===Number(previous);
+    const remaining=(interrupted?REPORT_INTERRUPTED_RETRY_MS:REPORT_ONLY_RETRY_MS)-(at-Number(previous));
     if(remaining>0)
       throw Object.assign(operatorError('The report-only backup check is in its cooldown after the previous attempt.'),
-        reportRetryMs(remaining)?{reportRetryMs:remaining,reportRetryKind:'cooldown'}:{});
+        reportRetryMs(remaining)?{reportRetryMs:remaining,reportRetryKind:interrupted?'interrupted':'cooldown'}:{});
   }
   writeAtomic(file,`${at}\n`);
   return file;
@@ -419,27 +433,44 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
 
 // The check child writes backup files under the service home. It must never
 // outlive the service: a stopped bridge leaves no writer behind.
-const activeChecks=new Set();
-export function stopRecoveryChecks() {
-  for(const child of activeChecks) { try { child.kill('SIGKILL'); } catch { /* already gone */ } }
+const activeChecks=new Map();
+// The service manager signals the check too, which can end before this process handles the same stop.
+const SAME_STOP_MS=5000;
+let endedBySignal=null;
+// `ownStop`: the service was told to stop. Then the next start looks again soon. A crash keeps the long wait, so that a crash
+// loop does not copy the whole database again and again.
+export function stopRecoveryChecks({ownStop=false}={}) {
+  const ended=[...activeChecks.values()];
+  for(const child of activeChecks.keys()) { try { child.kill('SIGKILL'); } catch { /* already gone */ } }
   activeChecks.clear();
+  if(!ownStop)return;
+  if(endedBySignal&&Date.now()-endedBySignal.at<=SAME_STOP_MS)ended.push(endedBySignal);
+  for(const {root,startedAt} of ended) {
+    if(!root)continue;
+    // An older time belongs to an earlier check: this one had not begun its work.
+    try { const at=readCheckTime(receiptFile(root)); if(at!==null&&at>=startedAt)writeAtomic(interruptedFile(root),`${at}\n`); }
+    catch { /* the long wait stays; a stop never waits for this */ }
+  }
 }
 // Registered only when a check starts, so importing this module stays inert.
 let exitHooked=false;
 
 export function runIsolatedRecoveryCheck(options,launch=execFile) {
+  const check={root:options.reportOnly?path.join(path.dirname(options.dbFile),'.service-recovery-work'):null,startedAt:Date.now()};
   return new Promise((resolve,reject)=>{let settled=false,child=null;child=launch(process.execPath,[fileURLToPath(import.meta.url),JSON.stringify(options)],
     {timeout:20*60_000,killSignal:'SIGKILL',maxBuffer:16_384},(error,stdout,stderr)=>{
       settled=true; activeChecks.delete(child);
       if(error){
+        if(['SIGTERM','SIGINT'].includes(error.signal))endedBySignal={...check,at:Date.now()};
         const detail=typeof stderr==='string'?stderr.trim().slice(0,1024):'';
         if(!error.killed&&!error.signal&&error.code===1) {
           try {
             const cause=JSON.parse(detail);
             if(shortRetryMs(cause?.kind,cause?.retryAfterMs))
               return reject(Object.assign(operatorError(SHORT_RETRIES[cause.kind].detail),{reportRetryMs:cause.retryAfterMs,reportRetryKind:cause.kind}));
-            if(cause?.kind==='report_only_cooldown'&&reportRetryMs(cause.retryAfterMs))
-              return reject(Object.assign(operatorError('The report-only backup check is in its cooldown after the previous attempt.'),{reportRetryMs:cause.retryAfterMs}));
+            if(['report_only_cooldown','report_only_interrupted'].includes(cause?.kind)&&reportRetryMs(cause.retryAfterMs))
+              return reject(Object.assign(operatorError('The report-only backup check is in its cooldown after the previous attempt.'),{reportRetryMs:cause.retryAfterMs,
+                ...(cause.kind==='report_only_interrupted'?{reportRetryKind:'interrupted'}:{})}));
           } catch { /* ordinary stderr remains the existing operator diagnostic */ }
         }
         return reject(detail?operatorError(detail):new Error(RECOVERY_POINT_REQUIRED));
@@ -447,8 +478,8 @@ export function runIsolatedRecoveryCheck(options,launch=execFile) {
       try { resolve(JSON.parse(stdout)); } catch(err) { reject(err); }
     });
     if(!settled&&child&&typeof child.kill==='function'){
-      activeChecks.add(child);
-      if(!exitHooked){exitHooked=true;process.once('exit',stopRecoveryChecks);}
+      activeChecks.set(child,check);
+      if(!exitHooked){exitHooked=true;process.once('exit',()=>stopRecoveryChecks());}
     }
   });
 }
@@ -495,6 +526,7 @@ export function createRecoveryPointGate(options,{required,enforced=true,canCheck
   const waitingDetail=()=>waitingSince?`The backup check has been waiting for Dalan to be ready since ${waitingSince}.`:null;
   const diagnostic=()=>waitingDetail()??operatorDetail??(enforced?remedy:reportRemedy);
   const holdDetails=()=>{
+    if(state.interrupted&&!waitingSince)return {message:operatorDetail};
     const bytes=recoveryDiskEstimate(options.dbFile);
     const advice=enforced?remedy:reportRemedy;
     const detail=waitingDetail()??operatorDetail;
@@ -528,8 +560,11 @@ export function createRecoveryPointGate(options,{required,enforced=true,canCheck
     }).catch(error=>{
       operatorDetail=typeof error?.operatorDetail==='string'?error.operatorDetail:null;
       if(error?.reportRetryKind==='backup_changed')changedTries++;
+      const interrupted=!enforced&&error?.reportRetryKind==='interrupted';
       const delay=enforced?Math.min(900_000,15_000*2**Math.min(failures++,6)):reportRetryMs(error?.reportRetryMs)?error.reportRetryMs:REPORT_ONLY_RETRY_MS;
-      set({state:'held',retry_after_seconds:delay/1000});
+      const nextCheckAt=interrupted?new Date(Date.now()+delay).toISOString():null;
+      if(interrupted)operatorDetail=`The backup check was interrupted by a restart and has not run again yet. Next check at ${nextCheckAt}.`;
+      set({state:'held',retry_after_seconds:delay/1000,...(interrupted?{interrupted:true,next_check_at:nextCheckAt}:{})});
       retry(delay);
     }).finally(()=>{flight=null;});
     return flight;
@@ -544,7 +579,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
   try { process.stdout.write(JSON.stringify(verifyServiceRecoveryPoint(JSON.parse(process.argv[2])))); }
   catch(error) {
     // A refusal about the login-token database reaches the owner's status by its name, not as a generic hold.
-    if(error?.reportRetryKind==='cooldown'&&reportRetryMs(error.reportRetryMs))process.stderr.write(JSON.stringify({kind:'report_only_cooldown',retryAfterMs:error.reportRetryMs}));
+    if(['cooldown','interrupted'].includes(error?.reportRetryKind)&&reportRetryMs(error.reportRetryMs))process.stderr.write(JSON.stringify({kind:`report_only_${error.reportRetryKind}`,retryAfterMs:error.reportRetryMs}));
     else if(shortRetryMs(error?.reportRetryKind,error?.reportRetryMs))process.stderr.write(JSON.stringify({kind:error.reportRetryKind,retryAfterMs:error.reportRetryMs}));
     else if(typeof error?.operatorDetail==='string')process.stderr.write(error.operatorDetail);
     else if(error?.code?.startsWith('token_store_'))process.stderr.write(`${error.code}: ${error.message}`);
