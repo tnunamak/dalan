@@ -230,7 +230,7 @@ if(f[a]===undefined) setTimeout(()=>{},60_000); else if(f[a]===null) process.exi
     const from=url=>{ spawnSync('git',['-C',dir,'remote','set-url','origin',url]); return names(start({near:called(60_000)}).said); };
     for(const url of ['https://github.com/fixture/shop.git','https://token@github.com/fixture/shop/','ssh://git@github.com/fixture/shop','ssh://git@ssh.github.com:443/fixture/shop.git','github.com:fixture/shop.git'])
       assert.equal(from(url),'near',url);
-    for(const url of ['https://notgithub.com/fixture/shop.git','https://mirror.example/github.com/fixture/shop.git','/srv/git/github.com/fixture/shop','git@notgithub.com:fixture/shop.git','https://github.com@mirror.example/fixture/shop.git','https://mirror.example/a@github.com/fixture/shop.git'])
+    for(const url of ['https://notgithub.com/fixture/shop.git','https://mirror.example/github.com/fixture/shop.git','/srv/git/github.com/fixture/shop','git@notgithub.com:fixture/shop.git','https://github.com@mirror.example/fixture/shop.git','https://mirror.example/a@github.com/fixture/shop.git','https://mirror.example?@github.com/fixture/shop.git','https://mirror.example#@github.com/fixture/shop.git'])
       assert.equal(from(url),undefined,url);
     from('git@github.com:Fixture/Shop.git');
     const unread=start({near:called(60_000)},{answers:{inbox:{notice:'Dalan: 1 finished job.',items:[]}}}).said;

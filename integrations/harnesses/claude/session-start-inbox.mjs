@@ -21,7 +21,7 @@ const ask=(file,args,options)=>new Promise(resolve=>execFile(file,args,{maxBuffe
 const parsed=text=>{ try { return JSON.parse(text); } catch { return null; } };
 const HOUR=3_600_000;
 // Only github.com itself, as an address of the web, of ssh (also through port 443) or the short ssh form. Another host or a folder may have it in its name.
-const GITHUB_REMOTE=/^(?:(?:https?|git):\/\/(?:[^/@\s]*@)?(?:www\.)?github\.com\/|ssh:\/\/(?:[^/@\s]*@)?(?:ssh\.)?github\.com(?::\d+)?\/|(?:[\w.-]+@)?github\.com:\/?)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?\s*$/i;
+const GITHUB_REMOTE=/^(?:(?:https?|git):\/\/(?:[^/@\s?#]*@)?(?:www\.)?github\.com(?::\d+)?\/|ssh:\/\/(?:[^/@\s?#]*@)?(?:ssh\.)?github\.com(?::\d+)?\/|(?:[\w.-]+@)?github\.com:\/?)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?\s*$/i;
 // Would a job sent now be taken? A runner that stopped is away at once. Others count with a live connection that wakes them, or when
 // they called within the last hour. A worker that is configured and allowed may have been away for days.
 const present=(worker,now)=>{
