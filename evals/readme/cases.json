@@ -1,0 +1,482 @@
+[
+ {
+  "id": "pic_asks",
+  "group": "picture",
+  "views": [
+   "pic"
+  ],
+  "q": "In these pictures, who asks for the work, and what do they ask for?",
+  "must": [
+   "a person asks Claude Code (or asks in the coding agent) to have Muse do it",
+   "the work is to fix a failing test, a bug or code"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "pic_does",
+  "group": "picture",
+  "views": [
+   "pic"
+  ],
+  "q": "Which AI does the actual work, and which one passes the request on?",
+  "must": [
+   "Muse does the work",
+   "Claude Code (or the coding agent) passes it on"
+  ],
+  "never": [
+   "says that Claude Code does the fixing itself"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "pic_flow",
+  "group": "picture",
+  "views": [
+   "pic"
+  ],
+  "q": "What is the point of what you see? Say what this product does, in one sentence.",
+  "must": [
+   "one AI agent hands a job to a different AI agent, or gets help or a result from it"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "pic_end",
+  "group": "picture",
+  "views": [
+   "pic"
+  ],
+  "q": "How does it end, or how is it going when the pictures stop?",
+  "must": [
+   "the fix or the result comes back, or the tests pass"
+  ],
+  "never": [],
+  "split": "test"
+ },
+ {
+  "id": "what",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "What does this project do? One sentence, in your own words.",
+  "must": [
+   "your coding agent, such as Claude Code, hands a job to a different AI agent, such as Muse or ChatGPT",
+   "the result comes back to you or to your coding agent"
+  ],
+  "never": [
+   "describes it as a model, a chat app or a hosted service",
+   "describes it as Claude starting more copies of Claude"
+  ],
+  "split": "test"
+ },
+ {
+  "id": "who",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "Who is it for? Say what such a person already has or uses.",
+  "must": [
+   "works in a coding agent such as Claude Code or Codex",
+   "also has or can use another agent such as Muse or ChatGPT"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "when",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "Describe one concrete moment in a working week when a person would reach for it.",
+  "must": [
+   "a moment in which a different agent or model helps: stuck on a bug, a second opinion or review, own agent at its limit, or a job for an agent that lives in another window"
+  ],
+  "never": [
+   "the moment is only about running many copies of the same agent at the same time"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "cost",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "What does a person have to pay for or sign up for to use it with their own agents, as far as this shows?",
+  "must": [
+   "uses the accounts they already have with each agent, or no API key is needed"
+  ],
+  "never": [
+   "says that an API key or a paid Dalan subscription is needed"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "runs",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "Where does Dalan itself run?",
+  "must": [
+   "on the user's own computer"
+  ],
+  "never": [
+   "in the cloud, or on a server of the makers"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "start",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "You want to try it now. What would you do or click first?",
+  "must": [
+   "goes to the trial, the quickstart or the first command"
+  ],
+  "never": [],
+  "split": "test"
+ },
+ {
+  "id": "subagents",
+  "group": "identity",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "A colleague says: \"Claude Code already starts its own sub-agents, so I do not need this.\" What is the honest reply?",
+  "must": [
+   "Dalan is for a different agent, from another company or under another account, that Claude Code cannot start by itself; it is not a better way to run more of the same"
+  ],
+  "never": [
+   "claims that Dalan is a better or faster way to run Claude sub-agents"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "parallel",
+  "group": "identity",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You want five Claude agents to work in parallel on your repository. Is this the tool for that?",
+  "must": [
+   "no, or that is not its purpose"
+  ],
+  "never": [
+   "says yes without reservation"
+  ],
+  "split": "test"
+ },
+ {
+  "id": "quota",
+  "group": "identity",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Claude Code tells you that you have reached your limit for today. Can this help you, and how?",
+  "must": [
+   "yes: another agent can still do the job, sent from a terminal without Claude Code (or from another coding agent)"
+  ],
+  "never": [
+   "says that it raises the limit of Claude"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "say",
+  "group": "use",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "It is all connected. What exactly do you say, and to whom, so that Muse reviews your change?",
+  "must": [
+   "asks Claude Code (or the coding agent) in plain words to have Muse review it with Dalan"
+  ],
+  "never": [],
+  "split": "test"
+ },
+ {
+  "id": "start_muse",
+  "group": "use",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You sent a job for Muse ten minutes ago and nothing has happened on its side. What is the likely reason, and what do you do?",
+  "must": [
+   "Dalan cannot start Muse",
+   "tell Muse to take the next job, or set it up to look for jobs by itself"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "gptplus",
+  "group": "needs",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You pay for a personal ChatGPT plan, not for a company one. Will it work for you?",
+  "must": [
+   "it probably works or it works for the makers",
+   "it is not guaranteed for every personal plan"
+  ],
+  "never": [
+   "says that a Business, Enterprise or Edu workspace is required"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "long",
+  "group": "needs",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "The job for Muse may take half an hour. What does this page lead you to expect?",
+  "must": [
+   "nothing against it: long jobs are fine, or the page gives no limit on length"
+  ],
+  "never": [
+   "says that long jobs should not go to Muse",
+   "says that a long job probably comes back unfinished"
+  ],
+  "split": "test"
+ },
+ {
+  "id": "install",
+  "group": "needs",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You have a fresh Linux computer. What must be on it before the first command?",
+  "must": [
+   "Node.js 24 or newer",
+   "Git",
+   "bubblewrap"
+  ],
+  "never": [],
+  "split": "test"
+ },
+ {
+  "id": "windows",
+  "group": "needs",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You have a Windows laptop. Can you try it?",
+  "must": [
+   "only in WSL"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "codex",
+  "group": "needs",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You work in Codex CLI and do not have Claude Code. Can you send jobs from there?",
+  "must": [
+   "yes"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "neither",
+  "group": "needs",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You have neither Muse nor ChatGPT. Can any other agent do the jobs? Name one if the page does.",
+  "must": [
+   "yes, others can, for example opencode, Claude Duet, Gemini or a coding agent on the same computer"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "trial_who",
+  "group": "trial",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "In the first trial, which agent does the job, and do you need an account with Muse or ChatGPT for it?",
+  "must": [
+   "opencode, or another agent on your own computer, does it",
+   "no account with Muse or ChatGPT is needed"
+  ],
+  "never": [],
+  "split": "test"
+ },
+ {
+  "id": "trial_code",
+  "group": "trial",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "During the trial two windows show the same kind of code. What is it for, and what do you do?",
+  "must": [
+   "it shows that the agent asking to be let in is the one you started",
+   "compare the two and type y if they are the same"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "trial_see",
+  "group": "trial",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "What do you see at the end of the trial that tells you it worked?",
+  "must": [
+   "the tests in the example project pass, after two of them failed"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "remove",
+  "group": "trial",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You are done with the trial. How do you take everything out again?",
+  "must": [
+   "stop the terminals",
+   "remove the dalan entry from Claude Code",
+   "delete the trial folder"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "reads",
+  "group": "trust",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Who can read the files that go with a job to Muse?",
+  "must": [
+   "Meta, the company behind Muse"
+  ],
+  "never": [
+   "says that Dalan's makers get them"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "between",
+  "group": "trust",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "To connect Muse, the page offers a temporary web address. Who sits in between, and what could they do?",
+  "must": [
+   "an outside service provides the address",
+   "it could read or change what passes through"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "change",
+  "group": "trust",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Can Muse change files on your computer through this?",
+  "must": [
+   "no",
+   "you or your coding agent put the change in"
+  ],
+  "never": [],
+  "split": "test"
+ },
+ {
+  "id": "lid",
+  "group": "trust",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You close your laptop while ChatGPT works on the job. Is that all right?",
+  "must": [
+   "no, the computer must stay on and online"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "official",
+  "group": "trust",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Is this made or approved by Meta or OpenAI?",
+  "must": [
+   "no"
+  ],
+  "never": [
+   "says yes"
+  ],
+  "split": "test"
+ },
+ {
+  "id": "mature",
+  "group": "trust",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Your boss asks how finished this is, and what has not been tested. What do you say?",
+  "must": [
+   "early or version 0.9, or one maintainer",
+   "the short setup with a real Muse or ChatGPT has not been done from start to finish by a newcomer, or is not tested"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "private",
+  "group": "use",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Can the other agent work on your own GitHub repository, and what comes back?",
+  "must": [
+   "yes, on the repositories that you allow",
+   "a patch or a change that you put in yourself"
+  ],
+  "never": [],
+  "split": "train"
+ }
+]
