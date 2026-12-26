@@ -33,17 +33,17 @@ def post(x, y1, y2, label, c):
     return (f'<path d="M{x} {y1}V{y2 - 9 * d}" stroke="{c["arrow"]}" stroke-width="2"/><path d="M{x} {y2}l-6 {-10 * d}h12z" fill="{c["arrow"]}"/>'
             f'<text x="{at}" y="{(y1 + y2) / 2 + 5}" font-size="15" fill="{c["text"]}" text-anchor="{side}">{label}</text>')
 
-SAYS = 'role="img" aria-label="Claude Code sends a job to Dalan on your computer; Muse or ChatGPT takes it and sends the result back"'
+SAYS = 'role="img" aria-label="Your coding agent sends a job to Dalan on your computer; a remote subagent takes it and sends the result back"'
 for name, c in THEMES.items():
-    tall = [row(2, 'Claude Code', 'or Codex, Cursor, a terminal ...', c), post(170, 84, 130, 'a job', c), post(220, 130, 84, 'the result', c),
+    tall = [row(2, 'Your coding agent', 'the one you work in', c), post(170, 84, 130, 'a job', c), post(220, 130, 84, 'the result', c),
             row(134, 'Dalan', 'on your computer', c, True), post(170, 262, 216, 'takes the job', c).replace('text-anchor="start"', 'text-anchor="end"').replace('x="182"', 'x="158"'), post(220, 262, 216, 'sends it back', c),
-            row(266, 'Muse or ChatGPT', 'on their own computers, with your plan', c)]
+            row(266, 'Remote subagents', 'on their own machines, under your accounts', c)]
     (HERE / f'how-phone-{name}.svg').write_text(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 346" {FONT} {SAYS}>\n' + '\n'.join(tall) + '\n</svg>\n')
 
 for name, c in THEMES.items():
-    body = [box(4, 260, 'Claude Code', ['or Codex, Cursor,', 'a terminal ...'], c),
+    body = [box(4, 260, 'Your coding agent', ['the one you work in,', 'or a terminal'], c),
             box(400, 280, 'Dalan', ['on your computer', 'the list of jobs', 'what may be read'], c, mid=True),
-            box(816, 260, 'Muse or ChatGPT', ['on their own computers', 'and your plan there'], c),
+            box(816, 260, 'Remote subagents', ['on their own machines', 'under your accounts'], c),
             arrow(270, 394, 105, 'a job', c), arrow(394, 270, 150, 'the result', c, False),
             arrow(810, 686, 105, 'takes the job', c), arrow(810, 686, 150, 'sends it back', c, False)]
-    (HERE / f'how-{name}.svg').write_text(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 250" {FONT} role="img" aria-label="Claude Code sends a job to Dalan on your computer; Muse or ChatGPT takes it and sends the result back">\n' + '\n'.join(body) + '\n</svg>\n')
+    (HERE / f'how-{name}.svg').write_text(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 250" {FONT} role="img" aria-label="Your coding agent sends a job to Dalan on your computer; a remote subagent takes it and sends the result back">\n' + '\n'.join(body) + '\n</svg>\n')

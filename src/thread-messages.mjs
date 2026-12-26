@@ -10,6 +10,7 @@
 // message to a helper starts more than one agent. With helpers on, `mayStart` asks for each of them, and when a helper is gone, the
 // nearest thread above it that still exists is told in its place.
 import {createHash,randomUUID} from 'node:crypto';
+import {decidedSql} from './consumption.mjs';
 import {continuationPolicyGate} from './w2-owner-policy.mjs';
 import {W2_OWNER} from './w2-effects.mjs';
 import {isThreadId} from './requester-thread.mjs';
@@ -59,7 +60,7 @@ export function migrateThreadMessages(db) {
     CREATE TABLE IF NOT EXISTS thread_message_settings(key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;`);
 }
 
-const SETTLED_RESULT=`(EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id) OR EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id)
+const SETTLED_RESULT=`(EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id) OR ${decidedSql('a.request_id')}
   OR EXISTS(SELECT 1 FROM job_deletions x WHERE x.request_id=a.request_id))`;
 
 // Reasons that seldom change: asked again after an hour at most. Every other one after ten minutes at most.
@@ -112,7 +113,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
       WHERE t.closed IS NULL${mine} AND a.status='finished' AND r.created_at<=? AND r.created_at>=? AND NOT ${SETTLED_RESULT}
         AND NOT EXISTS(SELECT 1 FROM thread_message_items i WHERE i.request_id=t.request_id AND i.question_id='')
       ORDER BY r.created_at`).all(...args,iso(at-rules.graceMs),iso(Math.max(from,oldest)))
-      .filter(row=>!store.verificationSettling(row.request_id));
+      .filter(row=>!store.verificationSettling(row.request_id)&&!store.workOwner?.taken(row.request_id));
     return [...questions.map(q=>({...q,question:true,human:q.purpose!=='clarification'})),...results.map(r=>({...r,question_id:'',question:false}))];
   }
   /** Jobs that need no message any more leave the open list, so each look stays small. */
@@ -292,7 +293,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   }
 
   const unread=messageId=>db.prepare(`SELECT i.request_id,i.question_id,NOT ${SETTLED_RESULT} open FROM thread_message_items i JOIN assignments a USING(request_id) WHERE i.message_id=?`)
-    .all(messageId).some(row=>row.question_id===''?row.open===1:waits(row.request_id,row.question_id));
+    .all(messageId).some(row=>row.question_id===''?row.open===1&&!store.workOwner?.taken(row.request_id):waits(row.request_id,row.question_id));
   /** A thread that is told in a helper's place is not the reader that the job names, so its read leaves no receipt. The status then goes by
    *  the first read of the result by anybody. */
   const readInPlace=messageId=>!db.prepare(`SELECT 1 FROM thread_message_items i JOIN thread_messages m USING(message_id) JOIN thread_returns t USING(request_id)

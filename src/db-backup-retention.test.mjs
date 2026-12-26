@@ -136,6 +136,21 @@ test('a verified update with no writable replacement copy leaves prior managed c
   for(const persisted of first.kept)assert.ok(fs.existsSync(persisted));
 });
 
+test('the copies of an update and of the automatic check count too, and an update leaves a copy made by hand',t=>{
+  const {root,file,witnessRoot,configRoot}=fixture(t), manual=keep=>makeManagedBackup(file,{configRoot,witnessRoot,keep});
+  const checked=(time,marked=true)=>backupDatabase(file,{configRoot,witnessRoot,now:time,managedCheck:marked,out:path.join(root,`bridge.db.backup-${new Date(time).toISOString().replace(/[-:]/g,'').replace(/\.\d+Z$/,'Z')}.bak`)}).path;
+  const update=()=>retainVerifiedUpdateBackup(file,{configRoot,commit,migration:migration('a',false),witnessRoot});
+  const unmarked=checked(oldTime,false), first=checked(oldTime+1000), second=checked(oldTime+2000), byHand=manual(9).path;
+  const after=update(), left=file=>fs.existsSync(file);
+  assert.deepEqual(after.deleted.map(x=>x.path).sort(),[first,second]);
+  assert.ok(left(byHand)&&left(after.kept[0])&&left(unmarked));
+  const next=manual();
+  assert.equal(next.backup_retention.kept_count,2);
+  assert.equal(next.backup_retention.deleted.length,1);
+  assert.ok(left(next.path)&&left(unmarked),'a copy without a mark is only named');
+  assert.deepEqual(next.backup_retention.refusals.map(x=>x.path),[unmarked]);
+});
+
 test('the public manual command rotates a newly written standard backup',t=>{
   const {root,file,witnessRoot,configRoot}=fixture(t);
   const context={dbFile:file,bridgeHome:root,configRoot,json:true,witnessRoot};

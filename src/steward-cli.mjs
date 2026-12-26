@@ -45,7 +45,8 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     baseTip: (repo, entry, base) => baseTipOrNull({ clone: entry.clone, repo, remote: remoteFor(entry.clone, repo), base }),
     changesOnBase: (repo, entry, pull, baseTip) => changesOnBase({ clone: entry.clone, repo, remote: remoteFor(entry.clone, repo), base: pull.base ?? entry.pr_base, baseTip, ...(pull.number ? { number: pull.number } : { branch: pull.head }), headSha: pull.headSha }),
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
-    async materialize({ id, clone, prBase, recordPrepared }) {
+    previewPublication(options) { return this.materialize({ ...options, dryRun: true }); },
+    async materialize({ id, clone, prBase, recordPrepared, dryRun = false }) {
       const h = headers(id);
       // Every question and every write of the steward says that no person asked for it.
       const ask = (route, payload) => deps.request(route, 'POST', { ...payload, automatic: true }, h);
@@ -61,7 +62,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
         return job;
       };
       const got = await readJob();
-      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, automatic: true, defaultPrBase: prBase, recordPrepared, ledger: publicationLedgerOver(ask),
+      return materialize({ id, got, grantFile, dir: clone, dryRun, standingOnly: true, automatic: true, defaultPrBase: prBase, recordPrepared, ledger: publicationLedgerOver(ask),
         recheck: readJob, download: art => deps.downloadBytes(art.artifact_id, h) }, { verifyW4: () => proof });
     },
     async readPublicationReceipt(id, operation) {

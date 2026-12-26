@@ -55,7 +55,7 @@ for (const shell of ['bash', 'zsh']) {
 }
 
 test('each trial says once how to remove it from Claude Code, and the pages that connect Codex how to remove it there', () => {
-  const pages = { 'README.md': [1, 0], 'docs/connect-muse-or-chatgpt.md': [1, 0], 'docs/whole-repositories.md': [0, 1], 'docs/getting-started.md': [1, 1], 'docs/service-setup.md': [1, 1] };
+  const pages = { 'README.md': [0, 0], 'docs/connect-muse-or-chatgpt.md': [1, 0], 'docs/whole-repositories.md': [0, 1], 'docs/getting-started.md': [2, 1], 'docs/service-setup.md': [1, 1] };
   for (const [page, [claude, codex]] of Object.entries(pages)) {
     const text = fs.readFileSync(new URL(`../${page}`, import.meta.url), 'utf8');
     assert.equal(text.split('claude mcp remove dalan --scope local').length - 1, claude, `${page}: remove from Claude Code`);
@@ -81,7 +81,7 @@ test('the published guide still has every command the release walk runs', () => 
 test('the guide still has the commands and the job file of its path to a code change', () => {
   const commands = readmeCommands(readme);
   for (const command of ['dalan service workspace on', 'dalan worker allow assistant OWNER/REPO', 'dalan worker list assistant --json',
-    'dalan submit --worker assistant --execution none --consumer owner-digest --file change-job.json --wait', 'dalan apply REQUEST_ID --dir PATH', 'dalan worker deny assistant OWNER/REPO']) readmeCommand(commands, command);
+    'dalan submit --worker assistant --consumer owner-digest --file change-job.json --wait', 'dalan apply REQUEST_ID --dir PATH', 'dalan worker deny assistant OWNER/REPO']) readmeCommand(commands, command);
   assert.deepEqual(readmeJson(readme, '"execution_scope": "implementation"').scope_paths, ['README.md']);
 });
 

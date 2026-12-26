@@ -1,7 +1,7 @@
 {
   "name": "@tnunamak/dalan",
-  "version": "0.9.130",
-  "description": "Let Claude Code hand work to Muse or ChatGPT. The fix comes back into your terminal.",
+  "version": "0.9.131",
+  "description": "Remote subagents for your coding agent. They feel the same as local ones.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/tnunamak/dalan.git"

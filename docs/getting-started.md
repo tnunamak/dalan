@@ -1,6 +1,8 @@
 # Getting started: keep Dalan running
 
-The [README](../README.md) shows a trial that stops when you close it. This guide sets Dalan up to stay: it runs in the background, one agent is connected to it, and your coding agent sends it jobs. It then covers jobs on your repositories, patches and pull requests.
+The [README](../README.md) has the short way. This guide has the same steps with every detail: Dalan runs in the background, one agent is connected to it, and your coding agent hands it work by itself. It then covers jobs on your repositories, patches and pull requests.
+
+Want to look first, without installing anything for good? [Try it on an example project](#try-the-example).
 
 One Dalan serves one person. Two people run two.
 
@@ -138,11 +140,15 @@ Keep the connector URL and pairing codes private. Worker-specific steps are in t
 
 You can skip this until after your first result: the first job below is sent from your terminal.
 
-Any agent that can run a shell command can use the `dalan` CLI directly. An agent that speaks MCP can use Dalan's local tools. For [Claude Code](clients/claude-code.md):
+**Claude Code** gets a plugin. With it, Claude Code hands out whole tasks by itself, without being told to use Dalan:
 
 ```sh
-claude mcp add --scope user dalan -- "$(command -v dalan)" mcp
+claude plugin install dalan --marketplace tnunamak/dalan
 ```
+
+It does so in each repository that a worker may use, so allow yours: [`dalan worker allow`](#separate-repository-assignment). More: [Claude Code](clients/claude-code.md).
+
+Any other agent that can run a shell command can use the `dalan` CLI directly. An agent that speaks MCP can use Dalan's local tools.
 
 **If you added a trial of Dalan to this agent before,** remove that entry first, or the agent goes on asking the stopped trial. For Claude Code, run `claude mcp remove dalan --scope local` in the project where you added it. For Codex CLI, run `codex mcp remove dalan`.
 
@@ -168,7 +174,7 @@ Send a first job that needs no repository:
 dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief "Explain what a database index does. Do not read files, run commands or call external services."
 ```
 
-`--execution none` lets the job run no commands on your computer. `--consumer owner-digest` says you read the result yourself. In a terminal that is the default. Inside a Claude Code or Codex session, leave it out and that session takes the result. `--wait` keeps the command running and prints the result here when the worker finishes. Dalan first prints a request ID.
+`--execution none` means that Dalan runs nothing on your computer for this job. It does not stop the worker from running commands on a computer of its own; the brief above does. `--consumer owner-digest` says you read the result yourself. In a terminal that is the default. Inside a Claude Code or Codex session, leave it out and that session takes the result. `--wait` keeps the command running and prints the result here when the worker finishes. Dalan first prints a request ID.
 
 If `dalan worker run` is running, it takes the job by itself. Otherwise paste the line that starts with `Send your worker:` into the worker's chat. This is the one thing you tell the worker: a hosted chat agent acts only when someone messages it, so Dalan cannot start it from outside. You can also [ask Muse to look for jobs by itself](workers/muse.md#let-muse-check-by-itself). If your worker runs on a schedule, skip it; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](pull-workers.md).
 
@@ -264,10 +270,10 @@ The same grant lets a job return a patch. Save this as `change-job.json`, with y
 ```
 
 ```sh
-dalan submit --worker assistant --execution none --consumer owner-digest --file change-job.json --wait
+dalan submit --worker assistant --consumer owner-digest --file change-job.json --wait
 ```
 
-`--execution none` means that no tests are asked for: the worker still changes files and hands in a patch, and says that no tests ran. Without the option, the worker may also run tests on its own machine. To get changes back tested, [turn on tested results](features/tested-results.md).
+The worker changes files, may run tests on its own machine, and hands in a patch. Leave `--execution` out: when you have approved a check for this repository, Dalan then runs it on your computer. `--execution none` only means that Dalan runs nothing there; it forbids the worker nothing on its own machine. If no command may run at all, say so in the brief. To get changes back tested by Dalan, [turn on tested results](features/tested-results.md).
 
 ### Apply or publish a patch
 
@@ -284,6 +290,96 @@ Remove access when the worker no longer needs it:
 ```sh
 dalan worker deny assistant OWNER/REPO
 ```
+
+<a id="try-the-example"></a>
+
+## Try it on an example project
+
+**This needs no Muse, no ChatGPT and no public web address.** Two of three tests in a small example shop fail. Claude Code hands them to [opencode](https://opencode.ai), a coding agent, and in the end all three pass. opencode uses a free model on the internet, whose provider can read the example.
+
+You need:
+
+- **Claude Code**
+- **macOS or Linux.** On Windows, use WSL.
+- **[Node.js](https://nodejs.org) 24 or newer, and Git**
+- **On Linux, `bubblewrap`,** which keeps opencode away from your other files. On Ubuntu: `sudo apt install bubblewrap`
+
+**1. Start Dalan** and leave it running. If npm asks whether to install it, type `y`.
+
+```sh
+npx @tnunamak/dalan try --local
+```
+
+**2. In a second terminal, let opencode wait for jobs.** The first line installs it.
+
+```sh
+npm install -g --allow-scripts=@opencode/cli @opencode/cli
+DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker run local -- opencode run --standalone --auto
+```
+
+**If both terminals show the same code, it is your own program that asks to come in: type `y` in the first one.** If the codes differ, type `n`. opencode answers a one-line test job; type `y` again to accept it. The first terminal then names a next command of its own. You don't need it: go on with step 3 here.
+
+**3. In a third terminal, open Claude Code in the example.** Say yes when it asks whether you trust the folder.
+
+```sh
+cd ~/.local/share/dalan-trial/example
+claude mcp add dalan --env DALAN_HOME="$HOME/.local/share/dalan-trial" -- npx -y @tnunamak/dalan mcp
+claude
+```
+
+Then say:
+
+> npm test fails. Have another agent fix it with Dalan.
+
+**All three tests pass** when Claude Code has put the fix in.
+
+**To remove the trial:**
+
+1. Press Ctrl-C in the first two terminals, and close Claude Code.
+2. In the example's folder, run `claude mcp remove dalan --scope local`.
+3. Delete the folder `~/.local/share/dalan-trial`.
+
+<details>
+<summary>Something looks different?</summary>
+
+<br>
+
+- **The folder.** The first line of step 1 names the trial's folder. If it is not `~/.local/share/dalan-trial`, use yours in the commands.
+- **The tests pass before the fix.** The example is from an earlier trial. Remove that trial as described above, and start again.
+- **The first terminal shows a line for Claude Code.** It did not find opencode yet. Use the lines of step 2.
+- **The installation stops with `EEXIST`.** You have opencode 1. Remove it with `npm uninstall -g opencode-ai` and run the line again. Or keep it, and run only the second line, without `--standalone`.
+- **The free model has reached its limit.** Everyone behind the same internet address shares it. The second terminal says so, and shows the line that lets another agent do the job. After you run that line, tell Claude Code: "The runner is back. Wait for the job again." If the job had already come back as blocked, ask for the fix again.
+- **Claude Code asks before it uses Dalan.** Allow it. To see the fix first, add to your request: "Show me the fix before you put it in."
+
+Without `--standalone`, Dalan cannot stop opencode 2.
+
+</details>
+
+<details>
+<summary>What can opencode see and change?</summary>
+
+<br>
+
+With `--auto`, opencode works without asking you. Dalan keeps it in its job's folder: it cannot change your other files or read your home folder. If your computer can't do that, Dalan says so and asks you before anything runs. opencode can still use the network, and servers on this computer. The provider of its free model can read the example. [More](worker-run.md#in-a-trial-the-agent-is-kept-in-its-jobs-folder)
+
+</details>
+
+<details>
+<summary>You work in opencode, not in Claude Code?</summary>
+
+<br>
+
+In step 3, run this in the place of the two `claude` lines, then start `opencode` and say the same. Have 4 GB of memory free, because opencode then runs twice: once to ask, and once to do the job.
+
+```sh
+DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan setup --client opencode --write
+```
+
+To take Dalan out again, delete the `dalan` entry in `~/.config/opencode/opencode.json`.
+
+</details>
+
+To have an agent in the cloud do the same job, see [Connect Muse or ChatGPT](connect-muse-or-chatgpt.md).
 
 ## What else you can do
 

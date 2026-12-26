@@ -364,6 +364,19 @@ test('I2: a binary file that holds a secret is left out of the patch and named, 
   assert.equal(ws.artifact(snapshot.patch_artifact.artifact_id, a.id).bytes.toString(), raw);
 });
 
+test('I2: a binary file whose name is not UTF-8 is left out of the patch and named; the other files stay', () => {
+  const a = open({ scope_paths: ['image.bin', 'source.mjs'] });
+  const raw = Buffer.concat([Buffer.from(a.dir + '/caf'), Buffer.from([0xe9]), Buffer.from(' "x".bin')]);
+  fs.writeFileSync(raw, Buffer.from(`a\0${token}\n`));
+  fs.writeFileSync(path.join(a.dir, 'image.bin'), Buffer.from([0x50, 0, 1, 2]));
+  assert.equal(spawnSync('git', ['-C', a.dir, 'add', '-A']).status, 0);
+  const { patch, omissions } = ws.diff(a.dir, base);
+  assert.deepEqual(omissions.map(item => item.reason), ['non_utf8_name']);
+  assert.match(omissions[0].path, /caf/);
+  assert(!patch.includes('caf'), 'nobody could look into it, so it does not travel');
+  assert.match(patch, /^diff --git a\/image\.bin b\/image\.bin$/m);
+});
+
 test('I2: archives without a secret go through unchanged; one with a secret inside is left out', () => {
   const files = {
     'report.docx': zipOf('word/document.xml', Buffer.from('ordinary text '.repeat(50)), 8), 'stored.zip': zipOf('a.txt', Buffer.from('hello'), 0),

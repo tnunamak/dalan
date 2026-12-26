@@ -30,12 +30,6 @@ const facts = new Map(Object.entries({
   return_mode_invalid:['admission','That return mode is not supported for this job.','Ask your user whether the result may go to their inbox instead; then leave the return mode out.'],
   return_mode_requires_native_tasks:['admission','That return mode needs a client with MCP Tasks.','Ask your user whether the result may go to their inbox instead; then leave the return mode out.'],
   return_mode_conflict:['admission','The return mode does not agree with where the result was asked to go.','Ask your user whether the result may go to their inbox instead; then leave the return mode out.'],
-  worker_push_invalid:['admission','worker_push must be true or false.','Set worker_push to true or false, or leave it out.'],
-  worker_push_not_requester:['admission','Only the sender of this job may ask for worker push.','Only the sender of the job can ask for it. Tell your user, and ask your user whether to go without it: you then get the patch back.'],
-  worker_push_not_owner:['admission','Only the owner may ask for worker push on this job.','Only the owner of this Dalan can ask for it. Tell your user, and ask your user whether to go without it: you then get the patch back.'],
-  worker_push_changed:['admission','This request ID was already used with another worker_push value.','Use the value of the first send, or send the job under a new request_id.'],
-  worker_push_misplaced:['admission','worker_push is in the wrong place.','Put worker_push at the top level of the tool call.'],
-  worker_push_route_unsupported:['admission','Worker push is not available for this kind of job.','Ask your user whether to go without it: you then get the patch back.'],
   work_offer_conflict:['admission','A different job already has this request ID.','Read the first job by its ID, or send this one under a new request_id.'],
   patch_artifact_mismatch:['admission','The patch that was sent does not match the named stored patch.','Read the stored patch again and send its exact ID and digest.'],
   deleted:['admission','The job with this ID was deleted.','Send the work under a new request_id.'],
@@ -439,7 +433,7 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     const typed=sent.map(adviceFor).find(item=>item&&item.code!=='owner_request_refused'&&(item.stage==='admission'||action==='submit'));
     if(typed) {
       const item=hasPathDetail(typed.code)?scopedAdvice(typed.code):typed;
-      const knownFields=new Set([...pathFields,'assignment','checks','publication','base_ref','return_mode','worker_push','valid_until','required_acceptance_checks']);
+      const knownFields=new Set([...pathFields,'assignment','checks','publication','base_ref','return_mode','valid_until','required_acceptance_checks']);
       return {code:'owner_request_refused',cause_code:item.code,
         ...(verdicts.has(error.verdict)?{verdict:error.verdict}:{}),
         ...(knownFields.has(error.field)?{field:error.field}:{}),

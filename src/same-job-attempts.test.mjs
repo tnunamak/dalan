@@ -207,16 +207,20 @@ test('T4: a job never moves to a worker that is not allowed for its repository n
   assert.deepEqual(copies,[['job_copied','lark','heron']]);
 });
 
-test('T9: a job that can have effects outside Dalan by a granted write tool or a requested push is not moved',t=>{
+test('T9: a job that can have effects outside Dalan by a granted write tool is not moved',t=>{
   const f=bridge(t);
   f.submit('job_tool'); f.claim('lark','job_tool');
   f.store.outsideEffectTools=()=>['deploy']; f.quiet();
   assert.deepEqual([f.job('job_tool').target_worker,f.job('job_tool').attempts.list.length],['lark',1]);
-  const g=bridge(t);
-  g.submit('job_push'); const c=g.claim('lark','job_push');
-  g.store.workerPushAsk=()=>({request_id:'job_push'});
-  g.release('lark',c,'cannot',{end_kind:'tool_unavailable',detail:'required_tool_missing'});
-  assert.equal(g.job('job_push').target_worker,'lark');
+});
+
+test('a job whose worker was told to push its own branch moves like any other, and the record says that the first run may still have acted',t=>{
+  const f=bridge(t);
+  f.submit('job_push'); f.claim('lark','job_push');
+  f.store.db.prepare("INSERT INTO worker_push_jobs(request_id,asked_by,asked_at,guided_at,guided_worker,guided_branch) VALUES('job_push','owner',?,?,'lark','worker/lark/job_push')").run(f.store.stamp(),f.store.stamp());
+  f.quiet();
+  assert.equal(f.job('job_push').target_worker,'heron');
+  assert.equal(f.store.db.prepare("SELECT residual FROM stop_unproved_holds WHERE request_id='job_push'").get().residual,'worker_unmediated_effects_possible');
 });
 
 test('a job lent an outside tool stays with its worker also after its runs are proved stopped',t=>{
@@ -1462,7 +1466,6 @@ test('a cancelled run that asked a question keeps its place while something spea
       sql("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES('fixture_publish','t','{}','write','{\"kind\":\"command\"}',?,1,?)",'0'.repeat(64),f.store.stamp());
       sql("INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES('fixture_publish','lark',?,NULL,NULL)",f.store.stamp());
     },
-    'the worker may push':(f,sql)=>sql("INSERT INTO worker_push_jobs(request_id,asked_by,asked_at,guided_at) VALUES('job_dropped','owner',?,?)",f.store.stamp(),f.store.stamp()),
     'such a tool was shown to the run':(f,sql)=>sql("UPDATE claims SET effect_exposed_at=?,effect_exposed_basis='{\"edge\":\"call_tool_write\",\"tools\":[]}' WHERE request_id='job_dropped'",f.store.stamp()),
     'a native protocol job':f=>{f.store.isProtocolJob=()=>true;},
   };
@@ -1577,11 +1580,9 @@ test('a cancelled job held before a missing entry counted as true gets its slot 
 });
 
 test('a cancelled job keeps its slot after the lease when the run could still act through Dalan',t=>{
-  for(const act of [f=>{f.store.outsideEffectTools=()=>['deploy'];},f=>{f.store.workerPushGuided=()=>true;}]) {
-    const f=cancelledRun(t,{unmediated_effects:undefined},act);
-    f.quiet(7_200_000);
-    assert.throws(()=>f.claim('lark','job_next'),full);
-  }
+  const f=cancelledRun(t,{unmediated_effects:undefined},f=>{f.store.outsideEffectTools=()=>['deploy'];});
+  f.quiet(7_200_000);
+  assert.throws(()=>f.claim('lark','job_next'),full);
 });
 
 test('a job passes to at most two further workers, also when a fourth is allowed',t=>{
@@ -1674,6 +1675,48 @@ test('what an ended attempt changed never reaches the next worker, however and w
   }
 });
 
+// Backlog 374. A worker's own finish hands in what it changed, and a cancel gives it up. When Dalan ends a job, nobody did either.
+test('what a worker changed is still readable after Dalan ended its job, and nothing else is said to be its change',async t=>{
+  const base=fixtureRepo(), source=process.env.DALAN_GITHUB_REPO_URL_ACME_SAPP;
+  const git=(...args)=>execFileSync('git',['-C',source,'-c','user.name=fixture','-c','user.email=fixture@example.invalid',...args],{encoding:'utf8'}).trim();
+  fs.writeFileSync(path.join(source,'pull.txt'),'the pull request\n'); git('add','.'); git('commit','-qm','head');
+  const head=git('rev-parse','HEAD'), pin={github_repo:repo,base_sha:base}, sent=newFile('sent.txt','from the sender');
+  const edit=newFile('left.txt','never handed in'), code='implementation';
+  const cases={
+    hand_backs:{input:pin,scope:code,edit,kept:/never handed in/},
+    expired:{input:pin,scope:code,edit,kept:/never handed in/,end:'expired'},
+    cancel:{input:pin,scope:code,edit,end:'cancel'},
+    review:{input:{...pin,head_sha:head},scope:'read-only'},
+    sent_only:{input:{...pin,input_patch:sent},scope:code},
+    sent_and_removed:{input:{...pin,input_patch:sent},scope:code,edit:sent.replace('new file','deleted file').replace('--- /dev/null\n+++ b/sent.txt','--- a/sent.txt\n+++ /dev/null').replace('@@ -0,0 +1 @@\n+','@@ -1 +0,0 @@\n-'),kept:/deleted file mode[\s\S]*-from the sender/},
+    sent_and_edit:{input:{...pin,input_patch:sent},scope:code,edit,kept:/never handed in/},
+  };
+  for(const [name,{input,scope,edit:change,kept,end='hand-backs'}] of Object.entries(cases)) {
+    const f=bridge(t,{names:['lark'],worker:{lark:{workspaceAllowed:true}},copyRepositoryPin:copyPinnedSource});
+    prepareGithubRepo(input,{worker:'lark'});
+    const space=new Workspace(f.store,false), id=`job_ended_${name}`, dir=path.join(tmp,'work/worktrees',id);
+    f.submit(id,{inputs:[input],execution_scope:scope});
+    let claim=f.claim('lark',id);
+    if(change) space.apply(id,claim.claim_id,subject,change,'lark'); else space.read(id,claim.claim_id,subject,'allowed.txt',1,5,'lark');
+    if(end==='cancel') f.store.cancel(id,'not needed');
+    else for(let run=1;run<=10;run++) {
+      f.release('lark',claim,'out of time');
+      if(end==='expired') { f.store.db.prepare("UPDATE assignments SET valid_until=?,valid_until_source='owner' WHERE request_id=?").run(new Date(start).toISOString(),id); f.tick(60_000); assert.deepEqual([...f.store.sweepExpired()],[id]); }
+      if(f.job(id).status!=='queued') break;
+      claim=f.claim('lark',id);
+    }
+    assert.equal(f.job(id).status,end==='hand-backs'?'finished':'cancelled',name);
+    assert.equal(await space.removeTerminalWorkspace(id),'removed',name);
+    assert.equal(fs.existsSync(dir),false,name);
+    const aside=f.store.db.prepare("SELECT id FROM artifacts WHERE request_id=? AND kind='set-aside-patch'").all(id), shown=formatGetSummary(f.job(id),{id,cli:'dalan'});
+    assert.equal(aside.length,kept?1:0,name);
+    if(!kept) { assert.doesNotMatch(shown,/Set aside/,name); continue; }
+    const patch=String(space.artifact(aside[0].id,id).bytes);
+    assert.match(patch,kept,name); assert.doesNotMatch(patch,/\+from the sender/,name);
+    assert.ok(shown.includes(`Set aside: what lark changed before Dalan ended the job is not part of it. Read it with: dalan artifact ${aside[0].id} --output`),`${name}: ${shown}`);
+  }
+});
+
 // `dalan worker run` makes its change in a new folder of its own; every other worker edits in Dalan's copy and goes on there.
 test('a runner that takes its job again starts from a clean copy, and any other worker finds its edits',t=>{
   const base=fixtureRepo(), inputs=[{github_repo:repo,base_sha:base}];
@@ -1707,7 +1750,7 @@ test('a runner that takes its job again starts from a clean copy, and any other 
   }
 });
 
-test('a token or a left-out file in what an ended attempt changed keeps its folder, and the sender is told why',t=>{
+test('a token or a left-out file in what an ended attempt changed keeps its folder, and the sender is told why',async t=>{
   const base=fixtureRepo(), inputs=[{github_repo:repo,base_sha:base}], token=['gh','p_'].join('')+'a1B2'.repeat(9);
   const cases={
     text:[dir=>fs.writeFileSync(path.join(dir,'notes.txt'),`token=${token}\n`),/Its files are in (\S+)\. Dalan does not hand out a patch of them, because it holds something that looks like a password or token\./,'notes.txt'],
@@ -1735,6 +1778,13 @@ test('a token or a left-out file in what an ended attempt changed keeps its fold
     // The next worker is told that something was set aside, and nothing of what or where.
     assert.doesNotMatch(JSON.stringify(f.store.forNextWorker(f.job(id)).progress),new RegExp(`${name.replace('.','\\.')}|Its files are in`),kind);
     assert.equal(space.result(id,next.claim_id,subject,'heron').diff_bytes,0,kind);
+    // The next checkout can still be removed, and the kept folder goes after the time that the note names.
+    f.store.cancel(id,'not needed');
+    assert.equal(await space.removeTerminalWorkspace(id),'removed',kind);
+    const failures=[], sweep=()=>space.sweepSetAside((entry,error)=>failures.push(error.message));
+    f.tick(Date.now()-f.clock()[0]+13*86_400_000); await sweep(); assert.ok(fs.existsSync(kept),kind);
+    f.tick(2*86_400_000); await sweep(); assert.equal(fs.existsSync(kept),false,kind);
+    assert.deepEqual(failures,[],kind);
   }
 });
 
@@ -1763,21 +1813,21 @@ const EVERY_ATTEMPT={
     ['service-recovery-custody','SELECT path,size,sha256,sealed FROM artifacts'],['workspace-reclaim','SELECT 1 FROM job_input_bindings'],
     ['workspace-reclaim','SELECT 1 FROM w2_return_terminal'],['workspace-reclaim','SELECT path,claim_id FROM workspaces'],
     ['workspace','SELECT count(*) count,total(bytes) bytes',2],['workspace','SELECT request_id,path FROM workspaces'],['workspace','SELECT 1 FROM workspaces WHERE request_id=?',2],
-    ['workspace','SELECT path FROM workspaces'],['workspace','SELECT id FROM artifacts WHERE retention_until'],['workspace','SELECT 1 FROM artifacts WHERE id=? OR path=?'],
+    ['workspace','SELECT id FROM artifacts WHERE retention_until'],['workspace','SELECT 1 FROM artifacts WHERE id=? OR path=?'],
     ['workspace','SELECT w.request_id,w.path,a.payload']],
   'the job has one checkout; an ended attempt\'s is set aside before the next claim':[
     ['owner-use','SELECT fetched_at FROM workspaces'],['owner-use','SELECT count(*) finished'],['workspace','SELECT claim_id,base_sha,path,initial_patch_applied'],
-    ['workspace','SELECT claim_id,path FROM workspaces'],['workspace','SELECT * FROM workspaces WHERE request_id=?',2],['workspace','SELECT * FROM workspaces WHERE path=?'],
+    ['workspace','SELECT claim_id,path FROM workspaces'],['workspace','SELECT * FROM workspaces WHERE request_id=?',3],['workspace','SELECT * FROM workspaces WHERE path=?'],
     ['workspace','SELECT path,base_sha FROM workspaces'],['workspace','SELECT r.claim_id,r.workspace_evidence,rr.body']],
   'reads only the named worker\'s or epoch\'s own rows; no worker has two attempts of a job':[
-    ['store','SELECT 1 FROM work_checkpoints'],['store','SELECT accepted_at FROM work_checkpoints'],['w2-question-park','SELECT seq,intent FROM work_checkpoints'],
+    ['store','SELECT 1 FROM progress WHERE request_id=? AND worker=?'],['store','SELECT 1 FROM work_checkpoints'],['store','SELECT accepted_at FROM work_checkpoints'],['w2-question-park','SELECT seq,intent FROM work_checkpoints'],
     ['w2-question-park','SELECT intent,summary,artifact_refs'],['work-recovery','SELECT seq,intent,accepted_at'],['work-recovery','SELECT * FROM work_checkpoints']],
   'history, and the notes of every attempt as the sender reads them':[
     ['same-job-attempts',"SELECT note FROM progress WHERE request_id=? AND note LIKE '[bridge] BLOCKED"],['server',"SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='set-aside-patch'"],
     ['lifecycle','SELECT request_id,note,created_at FROM progress'],['lifecycle','SELECT j.*,r.phase'],['owner-report-artifact','SELECT id,typeof(note)'],
     ['owner-unseen','SELECT p.request_id,p.note'],
     // What Dalan told the sender about the last failed command. It is read from that failure on, and a later run or a move ends it.
-    ['same-job-attempts','SELECT note FROM progress WHERE request_id=? AND created_at>=?'],['same-job-attempts','SELECT note FROM progress',3],['server','SELECT note FROM progress'],
+    ['same-job-attempts','SELECT note FROM progress WHERE request_id=? AND created_at>=?'],['same-job-attempts','SELECT note FROM progress',4],['server','SELECT note FROM progress'],
     ['store','SELECT count(*) n FROM check_runs'],['store','SELECT id,note text FROM progress'],['store','SELECT count(*) n FROM progress'],
     ['store','SELECT note,created_at FROM progress'],['w2-owner-inbox','SELECT request_id,at,open_q,rn']],
   'the next worker\'s copy is marked where the rows become notes':[['store','SELECT CAST(p.id AS TEXT) AS cursor']],
@@ -2105,8 +2155,8 @@ test('a job does not pass to a worker the owner has put on a break',t=>{
 
 test('the hint names only workers that a move from the chosen one would accept, and refusals never lead to it',t=>{
   const sender='session:claude:00000000-0000-4000-8000-000000000001', inputs=[{github_repo:repo,base_sha:'a'.repeat(40)}];
-  const relate=(f,name,push=null)=>f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,worker_push_grant) VALUES(?,'[]',?,'outbound_only','unknown','none',?,?)")
-    .run(`rel_${name}`,name,new Date(start).toISOString(),push);
+  const relate=(f,name,publish=null)=>f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,publish_grant) VALUES(?,'[]',?,'outbound_only','unknown','none',?,?)")
+    .run(`rel_${name}`,name,new Date(start).toISOString(),publish);
   // lark gives three jobs back, each with `summary`; then the sender names lark for one more.
   const record=(differ,summary='reason: tests_not_runnable no compiler',push=null,failure=undefined)=>{
     const f=bridge(t), send=id=>{ f.submit(id,{inputs,named:true}); f.store.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(sender,id); };
@@ -2119,7 +2169,7 @@ test('the hint names only workers that a move from the chosen one would accept, 
     return workerRecord(f.store,{worker:'lark',consumer:sender,named:true,payload:JSON.parse(f.store.db.prepare("SELECT payload FROM assignments WHERE request_id='job_next'").get().payload)});
   };
   for(const [label,differ] of Object.entries({
-    push:f=>relate(f,'heron',JSON.stringify({repos:[repo]})),
+    publish:f=>relate(f,'heron',JSON.stringify({repos:[repo]})),
     outside:f=>f.configure(c=>{c.heron.unmediated_effects=true;return c;}),
     repository:f=>f.configure(c=>{c.heron.repos=['acme/other'];return c;}),
     // No job passes from a computer approved from an app to another worker, nor while the record of them cannot be read.
@@ -2158,21 +2208,20 @@ test('a message about an earlier move is not sent any more once the job has move
 });
 
 test('a quiet job does not move to a free worker that may do more, and its sender reads which right; with equal rights it moves',t=>{
-  const relate=(f,name,grants={})=>f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,publish_grant,worker_push_grant) VALUES(?,'[]',?,'outbound_only','unknown','none',?,?,?)")
-    .run(`rel_${name}`,name,new Date(start).toISOString(),grants.publish??null,grants.push??null);
+  const relate=(f,name,grants={})=>f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,publish_grant) VALUES(?,'[]',?,'outbound_only','unknown','none',?,?)")
+    .run(`rel_${name}`,name,new Date(start).toISOString(),grants.publish??null);
   const some=JSON.stringify({repos:[repo]}), inputs=[{github_repo:repo,base_sha:'a'.repeat(40)}];
   // heron is free and listening in every case. What differs is what the owner lets it do, and in the last case nothing does.
   const cases={
     repository:[f=>f.configure(c=>{c.heron.repos=['acme/other','acme/more'];return c;}),`heron is not allowed for ${repo}`],
     publish:[f=>relate(f,'heron',{publish:some}),'what heron may publish is not the same as for lark'],
-    push:[f=>relate(f,'heron',{push:some}),'what heron may push is not the same as for lark'],
     outside:[f=>f.configure(c=>{c.heron.unmediated_effects=true;return c;}),'heron may change things outside Dalan, which lark may not'],
     equal:[()=>{},null],
   };
   for(const [name,[differ,why]] of Object.entries(cases)) {
     const f=bridge(t), id=`job_rights_${name}`;
     // The same rights on both, given before the job is admitted so that it is admitted under them.
-    if(!why) { relate(f,'lark',{publish:some,push:some}); relate(f,'heron',{publish:some,push:some}); }
+    if(!why) { relate(f,'lark',{publish:some}); relate(f,'heron',{publish:some}); }
     f.submit(id,{inputs}); f.claim('lark',id);
     differ(f);
     f.quiet();
@@ -2525,6 +2574,23 @@ test('a late ending from a runner that is no refusal is kept for the sender and 
     f.finish('heron',next,'completed','heron did it');
     assert.deepEqual([f.job(id).report.worker,f.job(id).report.outcome],['heron','completed'],code);
   }
+});
+
+test('the last note of a worker that gives a job back too late is kept once, and frees or changes nothing',t=>{
+  const f=bridge(t), id='job_late_release';
+  f.submit(id); const old=f.claim('lark',id); f.quiet(); const next=f.claim('heron',id);
+  const late=(text='The parser is done; the tests are missing.')=>f.release('lark',old,text);
+  assert.throws(()=>late(),/claim/);
+  assert.throws(()=>late(),/claim/);
+  const notes=()=>f.job(id).progress.filter(p=>p.note.includes('The parser is done'));
+  assert.deepEqual(notes().map(p=>p.note),["From lark's earlier run, which had already ended: The parser is done; the tests are missing."]);
+  assert.deepEqual([f.job(id).status,f.job(id).target_worker],['claimed','heron']);
+  // A claim that was never this worker's says nothing.
+  assert.throws(()=>f.release('lark',{...old,claim_id:next.claim_id,epoch:next.epoch},'not mine'));
+  assert.equal(f.job(id).progress.some(p=>p.note.includes('not mine')),false);
+  f.finish('heron',next,'completed','heron did it');
+  assert.throws(()=>late('A word after the end.'));
+  assert.equal(f.job(id).progress.some(p=>p.note.includes('after the end')),false,'a finished job stays as it is');
 });
 
 test('dalan get shows Dalan\'s word on a stuck job also while its run is still held, and drops it once another run begins',t=>{

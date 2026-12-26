@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { assertTarget, earlierWorkerRefusal, lenderNames, ownWorkers, removeWorker, setWorkerSelfPush, submitTarget } from './workers.mjs';
+import { assertTarget, earlierWorkerRefusal, lenderNames, ownWorkers, removeWorker, submitTarget, updateWorkerRepoPolicy } from './workers.mjs';
 import { reinstallWorkerConflictMessage } from './service.mjs';
 
 const unread = /Dalan cannot read which workers were made for other people's computers/;
@@ -58,7 +58,7 @@ test('a command that names an unknown worker lists the owner\'s own ones only', 
   const db = new DatabaseSync(record);
   db.exec("CREATE TABLE app_workers(worker TEXT PRIMARY KEY); INSERT INTO app_workers VALUES('lent')");
   db.close();
-  assert.throws(() => setWorkerSelfPush(file, 'missing', true), /unknown worker "missing"; configured workers: local$/);
+  assert.throws(() => updateWorkerRepoPolicy(file, 'missing', 'allow', 'acme/widgets'), /unknown worker "missing"; configured workers: local$/);
   fs.writeFileSync(record, 'not a database '.repeat(100));
-  assert.throws(() => setWorkerSelfPush(file, 'missing', true), error => unread.test(error.message) && !/local|lent\b/.test(error.message));
+  assert.throws(() => updateWorkerRepoPolicy(file, 'missing', 'allow', 'acme/widgets'), error => unread.test(error.message) && !/local|lent\b/.test(error.message));
 });

@@ -19,15 +19,6 @@ export function statedMinutesRefusal(longest, worker, minutes, others) {
     reasons: [{ code: STATED_MINUTES_TOO_LONG, field: 'minutes', message, fix, worker_limit_minutes: longest[worker], workers: others }] });
 }
 
-// Muse has no known time limit for a run, but it hands long jobs back unfinished more often: on one bridge in December 2026 a job
-// that needed one run took 5 minutes, one that needed more took 16 (medians). Until it comes back, nothing tells the sender.
-/** app: the name of the agent that gets the job, or null. others: active workers that could take it instead. */
-export function shortStretchNote({ app, minutes, others = [] }) {
-  if (app !== 'Muse' || minutes !== undefined) return null;
-  return 'Muse hands a long job back unfinished more often than a short one. If this one takes more than about ten minutes, ' +
-    `${others.length ? `give it to another worker (${others.join(', ')}) or split it` : 'split it'}.`;
-}
-
 /** For a client that shows no free text of the bridge: the worker names of the refusal, each one checked. */
 export function otherWorkers(error) {
   const names = error?.reasons?.[0]?.code === STATED_MINUTES_TOO_LONG ? error.reasons[0].workers : null;

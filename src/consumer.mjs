@@ -54,11 +54,26 @@ export function consumerCandidates({ explicit = null, thread = null, env = proce
   return [...new Set(found.filter(isConsumerName))];
 }
 
+/** The agent that this program runs for, as it goes with each job that it sends. */
+export const sentBy = (env = process.env) => ({ session: sessionNoticeConsumer(env), thread: currentThread(env) });
+
+export const SENT_BY_HEADER = 'x-dalan-sent-by';
+export const sentByHeader = (env = process.env) => ({ [SENT_BY_HEADER]: JSON.stringify(sentBy(env)) });
+export function readSentBy(value) {
+  try { const { session, thread } = JSON.parse(value); return { session, thread }; } catch { return {}; }
+}
+
 /** The names a read speaks as: the above and the T3 thread this program runs in, which can hold several agent sessions over time. */
 export const readerNames = options => {
   const thread = currentThread(options?.env ?? process.env);
   return [...new Set([...consumerCandidates(options), ...(thread ? consumerCandidates({ thread, env: {} }) : [])])];
 };
+
+// A terminal can be a person reading. An anonymous pipe is only inspection.
+export function resultReaderQuery(names,{terminal=false,peek=false}={}) {
+  const inspection=!names.length&&!terminal;
+  return (peek||inspection?'&peek=1':'')+(inspection?'':'&reader='+encodeURIComponent((names.length?names:['owner-digest']).join(',')));
+}
 
 // A model copying the tool description can send its placeholder as if it were a name. Such a name is well-formed to the
 // pattern above but names nobody, so a job naming it would be woken and read by no one (W2a-11: the reader can take the result in).

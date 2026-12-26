@@ -24,6 +24,9 @@ export function admissionExecution({requested, admitted, profileDefault, implici
   return {explicit,effective:implicitHostReady===true?'host':implicitWorker===true?'worker':'none'};
 }
 
+/** What `none` means for a job that asks for a change, in one line for the person or agent that sent it. */
+export const NONE_FOR_A_CHANGE='execution none: Dalan runs nothing on your computer. The worker may still run tests on a computer of its own; to forbid that, say so in the brief.';
+
 // A new job that asks for a change and names no execution lets the worker run commands on its own machine. The fields of the
 // job decide, never its words. A review changes nothing, so it keeps the profile's mode, and so does a read-only job.
 export function mayFillInWorker({requested, admitted, profileDefault, assignment, isNew, review = false}) {

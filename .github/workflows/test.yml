@@ -131,17 +131,49 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           node scripts/hosted-test-lanes.mjs --plan "$RUNNER_PLAN" --manifest-sha256 "$MANIFEST_SHA256"
 
+  host-checks:
+    name: Checks on a real host
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: apt-cache-key
+        run: echo "key=test-tools-apt-v2-$ImageOS-$RUNNER_ARCH-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt-cache-key.outputs.key }}
+      - name: Install test tools
+        timeout-minutes: 8
+        run: bash scripts/install-ci-test-tools.sh shard
+      - run: npm ci --prefer-offline
+      # The shards set DALAN_HOST_CHECKS=0, so these tests skip themselves there. A check needs user namespaces and a user systemd.
+      - name: Run the tests that start a real check
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          for _ in $(seq 20); do systemd-run --user --wait -q true 2>/dev/null && break; sleep 0.5; done
+          systemd-run --user --wait -q true
+          node scripts/run-host-checks.mjs
+
   test:
     if: always()
-    needs: [performance-policy, test-plan, test-shard]
+    needs: [performance-policy, test-plan, test-shard, host-checks]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every test shard and the performance policy
+      - name: Require every test shard, the host checks and the performance policy
         env:
           POLICY_RESULT: ${{ needs.performance-policy.result }}
           PLAN_RESULT: ${{ needs.test-plan.result }}
           SHARD_RESULT: ${{ needs.test-shard.result }}
+          HOST_CHECKS_RESULT: ${{ needs.host-checks.result }}
         run: |
           test "$POLICY_RESULT" = success
           test "$PLAN_RESULT" = success
           test "$SHARD_RESULT" = success
+          test "$HOST_CHECKS_RESULT" = success

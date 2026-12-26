@@ -78,17 +78,21 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
     const harness=value('--harness')??'claude';
     if(harness!=='claude') throw new Error('only --harness claude can be woken');
     if(action==='on') {
+      // Named first: with a stale program the bridge refuses, and only this line says what to do.
+      if(wakeStatus(await ask('status','GET')).installation?.isolation==='isolated-account') wakeShimPreflight({home:env.HOME});
       const result=await ask('on','POST',{clarify:parsed.has('--clarify')});
       if(!result?.ok) throw unavailable(result?.reason??'bridge_refused',result?.fix,result?.detail);
     } else await ask('off');
     const status=wakeStatus(await ask('status','GET'));
-    // An update says nothing about the separate account's program while waking is off, so turning it on names a stale one.
-    if(action==='on'&&status.installation?.isolation==='isolated-account') wakeShimPreflight({home:env.HOME,isOn:()=>true});
     return {...status,harness,changed:action,
       note:action==='on'?'Each wake is a model turn on your own plan. Results stay in the inbox either way.':'Results stay in the inbox.'};
   }
   if(action==='status'&&onlyJson&&parsed.positionals.length===1) return wakeStatus(await ask('status','GET'));
-  if(action==='pair') return requireWakeChange(await ask('pair','POST',{isolation:value('--isolation')??'isolated-account'}),'pair');
+  if(action==='pair') {
+    const isolation=value('--isolation')??'isolated-account';
+    if(isolation==='isolated-account') wakeShimPreflight({home:env.HOME});
+    return requireWakeChange(await ask('pair','POST',{isolation}),'pair');
+  }
   if(action==='depair') return ask('depair');
   if(action==='policy') {
     const zone=value('--zone');

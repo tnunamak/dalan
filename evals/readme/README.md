@@ -13,7 +13,7 @@ Each reader is a new session of a language model without tools, memory or this r
 | `skim` | what a scanning person sees: headings, bold words, code, and the first 12 words of each paragraph, list item and table row |
 | `full` | the whole page, with closed folds closed |
 
-There are 30 questions, such as "You pay for a personal ChatGPT plan. Will it work for you?" The readers answer in their own words; nobody offers them a choice of answers. A stronger model compares each answer with the key. It does not see the page, or which version was read.
+There are 30 questions, such as "What does the person have to do each time, so that work goes to another agent?" The readers answer in their own words; nobody offers them a choice of answers. A stronger model compares each answer with the key. It does not see the page, or which version was read.
 
 **Score:** the share of right answers, where each question in each view counts the same. A third of the questions is held back: they are scored every time, but nobody reads their answers while the page is being improved. One local kind of reader and two readers from other companies are held back until the end.
 

@@ -9,7 +9,9 @@ import { processCommand } from './process-inspection.mjs';
 export const RUN_MARKER = 'DALAN_WORKER_RUN';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+let macBoot = null; // it cannot change while this program runs
 export function bootId(platform = process.platform) {
+  if (platform === 'darwin') return macBoot ??= spawnSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], { encoding: 'utf8', timeout: 5000 }).stdout?.trim() || null;
   if (platform !== 'linux') return null;
   try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null; } catch { return null; }
 }
@@ -27,11 +29,8 @@ function processTable(platform, marker, ps) {
     const out = ps();
     if (out.status !== 0) return null;
     // macOS prints the environment after the command, but only of this user's processes and never of Apple's own programs.
-    // There are always many of those, so there they count as 'other'.
-    return out.stdout.trim().split('\n').map(line => {
-      const [pid, group, stat] = line.trim().split(/\s+/, 3);
-      return { pid: Number(pid), group: Number(group), zombie: String(stat).startsWith('Z'), mark: `${line} `.includes(` ${RUN_MARKER}=${marker} `) ? 'ours' : 'other' };
-    });
+    // There are always many of those, so here they count as 'other', and `macLeftovers` looks at them.
+    return macRows(out.stdout).map(row => ({ ...row, mark: ` ${row.text} `.includes(` ${RUN_MARKER}=${marker} `) ? 'ours' : 'other' }));
   }
   const rows = [], seen = new Set();
   // A process that ended between the list and the look at it can have started another one that is not in the list. So the
@@ -63,6 +62,15 @@ function processTable(platform, marker, ps) {
   return null;
 }
 
+// The systemd service that a control group belongs to, or null: "/user.slice/…/app.slice/editor.service" gives all of it.
+const serviceOf = cgroup => /^0::(.*\.service)(?:\/(?!.*\.(?:service|scope)).*)?$/m.exec(cgroup ?? '')?.[1] ?? null;
+// Linux: a marked process in a systemd service other than the runner's was started by systemd, not by the command: a command
+// that copies its whole environment into the login session hands the mark on to every service that starts later. A program that
+// the command itself moves (systemd-run --scope, a container) is in a scope, and still counts.
+const isAService = (record, pid) => {
+  const service = record.cgroup ? serviceOf(cgroupOf(pid)) : null;
+  return service !== null && service !== serviceOf(record.cgroup);
+};
 const cgroupOf = pid => { try { return fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8'); } catch { return null; } };
 // Linux: the present moment as /proc counts the start of a process, in hundredths of a second since the computer started. What
 // is started from now on is not older.
@@ -88,10 +96,65 @@ function canBeOf(record, pid) {
 }
 // -E adds the environment, -ww keeps the whole line.
 const macProcesses = () => spawnSync('ps', ['-A', '-E', '-ww', '-o', 'pid=,pgid=,stat=,command='], { encoding: 'utf8', timeout: 5000, maxBuffer: 256 * 1024 * 1024 });
+const macRows = text => text.trim().split('\n').map(line => {
+  const [, pid, group, stat, command] = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line) ?? [];
+  return { pid: Number(pid), group: Number(group), zombie: String(stat).startsWith('Z'), text: command ?? '' };
+});
+// macOS: who a process is, for each number given and for the asking program itself (last). The kernel numbers all processes in
+// the order of their start and never uses a number again (`serial`). A process keeps the serial of the one that started it
+// (`parent`) after that one has ended, and it stays in the coalition of the terminal or service that it was started from, as a
+// Linux process stays in its control group. libproc gives both (PROC_PIDUNIQIDENTIFIERINFO, PROC_PIDCOALITIONINFO), and Perl,
+// which is part of macOS, can ask without a compiled helper. Null when it cannot be asked.
+// One that lost its parent and then becomes another program (exec) names launchd, process 1, as its parent. Its first parent's
+// version stays, so that `parent` is null then: it has ended, and nobody knows which one it was.
+const MAC_IDENTITY = `for my $pid (split(' ', <STDIN> // ''), 1, $$) {
+  my ($who, $where) = ("\\0" x 56, "\\0" x 40);
+  my $ok = syscall(336, 2, $pid + 0, 17, 0, $who, 56) == 56 && syscall(336, 2, $pid + 0, 20, 0, $where, 40) == 40;
+  print join(' ', $pid, $ok ? (unpack('x16 Q Q', $who), unpack('Q', $where), unpack('x32 l l', $who)) : $!{ESRCH} ? 'gone' : 'closed'), "\\n";
+}`;
+export function macIdentities(pids = []) {
+  const out = spawnSync('/usr/bin/perl', ['-MErrno', '-e', MAC_IDENTITY], { input: `${pids.join(' ')}\n`, encoding: 'utf8', timeout: 5000, maxBuffer: 16 * 1024 * 1024 });
+  if (out.status !== 0) return null;
+  const rows = out.stdout.trim().split('\n').map(line => {
+    const [pid, serial, parent, coalition, version, parentVersion] = line.split(' ');
+    return coalition ? { pid: Number(pid), serial: Number(serial), parent: Number(parent), coalition: Number(coalition), version, parentVersion } : { pid: Number(pid), [serial]: true };
+  });
+  const [launchd] = rows.splice(-2, 1);
+  if (rows.length !== pids.length + 1 || !rows.at(-1).serial || !launchd.serial) return null;
+  return rows.map(({ version, parentVersion, ...id }) => id.parent === launchd.serial && parentVersion !== '0' && parentVersion !== launchd.version ? { ...id, parent: null } : id);
+}
+// macOS: the living processes that hid their mark and can still be the command's: { hidden: pids }, or null when they cannot
+// be read, or { again: true } when `table` was out of date. The second list, without environments, tells which processes show
+// none, and it is newer than the first: what is only in it can be the command's and show its mark.
+function macLeftovers(record, table, { plain = macPlain, identities = macIdentities }) {
+  const out = plain();
+  if (out.status !== 0) return null;
+  const now = macRows(out.stdout).filter(row => !row.zombie && row.pid !== out.pid), before = new Map(table.map(row => [row.pid, row]));
+  const ids = identities(now.map(row => row.pid));
+  if (!ids) return null;
+  if (ids.some(id => id.gone)) return { again: true };
+  const shows = new Set();
+  for (const { pid, text } of now) {
+    const first = before.get(pid)?.text;
+    if (first === undefined || first === text) continue;
+    if (first.startsWith(`${text} `)) shows.add(pid); else before.delete(pid); // it became another program between the lists
+  }
+  const bySerial = new Map(ids.filter(id => id.serial).map(id => [id.serial, id]));
+  const possible = id => {
+    if (id.coalition !== record.coalition || id.pid === process.pid || id.parent !== null && id.parent <= record.serial) return false;
+    // Up through the parents that still live. One that is older than the command, or that shows an environment without the
+    // mark, is not the command's, and neither is what it started. Where a parent has ended, nothing speaks against it.
+    for (let at = id; at; at = bySerial.get(at.parent)) if (at.serial <= record.serial || shows.has(at.pid)) return false;
+    return true;
+  };
+  const left = ids.slice(0, -1).filter(possible).map(id => id.pid); // the last one is the program that asked
+  return left.some(pid => !before.has(pid)) ? { again: true } : { hidden: left };
+}
+const macPlain = () => spawnSync('ps', ['-A', '-ww', '-o', 'pid=,pgid=,stat=,command='], { encoding: 'utf8', timeout: 5000, maxBuffer: 256 * 1024 * 1024 });
 const groupIsEmpty = group => { try { process.kill(-group, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
 
 // What is left of one start: { state: 'ended' } (proved), { state: 'running', pids } or { state: 'unknown', pids, why }.
-// `record` is { pid, start, after, boot, marker, cgroup }; `after` is a moment before the start, for when `start` was never
+// `record` is { pid, start, after, boot, marker, cgroup }, on a Mac with `serial` and `coalition`; `after` is a moment before the start, for when `start` was never
 // saved. `own` is true while the process that started the command asks: a group keeps its number while it has a member, so
 // what is in it is still that start's. A later process must prove it, and must also rule out what hides its mark.
 export function whatIsLeft(record, look = {}) {
@@ -105,7 +168,7 @@ export function whatIsLeft(record, look = {}) {
 }
 
 // One look, or null when the list was out of date before the look was over.
-function lookOnce(record, { own = false, platform = process.platform, inspect = processCommand, ps = macProcesses, list = processTable }) {
+function lookOnce(record, { own = false, platform = process.platform, inspect = processCommand, ps = macProcesses, list = processTable, ...mac }) {
   const boot = bootId(platform);
   if (record.boot && boot && record.boot !== boot) return { state: 'ended' }; // the computer restarted since
   // The group first, then the list: a process born in between is then in the list.
@@ -113,7 +176,7 @@ function lookOnce(record, { own = false, platform = process.platform, inspect = 
   const table = list(platform, record.marker, ps);
   if (!table) return { state: 'unknown', pids: [], why: 'the list of processes cannot be read' };
   const living = mark => table.filter(row => !row.zombie && row.pid !== process.pid && row.mark === mark).map(row => row.pid);
-  const marked = living('ours');
+  const marked = living('ours').filter(pid => !(platform === 'linux' && isAService(record, pid)));
   let inGroup = [], group = false;
   if (!empty) {
     const rows = table.filter(row => row.group === record.pid);
@@ -134,6 +197,14 @@ function lookOnce(record, { own = false, platform = process.platform, inspect = 
   }
   if (group || marked.length) return { state: 'running', pids: [...new Set([...inGroup, ...marked])], group };
   if (record.pid == null && platform !== 'linux') return { state: 'unknown', pids: [], why: 'its process number was never saved' };
+  if (platform !== 'linux') {
+    // A record from before 0.9.132 has no coalition. The process that started the command does not ask, as on Linux.
+    if (own || record.coalition === undefined) return { state: 'ended' };
+    const left = record.coalition === null ? null : macLeftovers(record, table, mac);
+    if (left?.again) return null;
+    if (!left) return { state: 'unknown', pids: [], why: 'the system does not say which processes the command started' };
+    return left.hidden.length ? { state: 'unknown', pids: left.hidden, why: 'the system does not show whether the command started it' } : { state: 'ended' };
+  }
   const answers = living('hidden').map(pid => [pid, canBeOf(record, pid)]), are = answer => answers.filter(([, a]) => a === answer).map(([pid]) => pid);
   if (are('ours').length) return { state: 'running', pids: are('ours'), group };
   if (are('gone').length) return null;
@@ -168,6 +239,11 @@ export async function endCommand(record, { graceMs = 10_000, killMs = 10_000, ev
 export function startCommand(argv, { cwd, env, marker, files = [], note = () => {} }) {
   const linux = process.platform === 'linux';
   const record = { pid: null, start: null, after: linux ? ticksNow() : null, boot: bootId(), marker, cgroup: linux ? cgroupOf('self') : null };
+  if (process.platform === 'darwin') {
+    // The program that asks starts just before the command, so all that the command starts has a higher serial.
+    const asked = macIdentities()?.at(-1);
+    Object.assign(record, { serial: asked?.serial ?? null, coalition: asked?.coalition ?? null });
+  }
   note(record);
   const child = spawn(argv[0], argv.slice(1), { cwd, env: { ...env, [RUN_MARKER]: marker }, detached: true, stdio: ['ignore', 'pipe', 'pipe', ...files] });
   record.pid = child.pid ?? null;

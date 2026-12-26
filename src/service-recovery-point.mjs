@@ -163,11 +163,14 @@ function reserveReportCheck(root,now) {
 // A report-only check never adds a second several-GB copy while an earlier
 // published copy is still kept unverified: each six-hour retry would otherwise
 // leave one more copy beside the database until the disk fills.
+// A copy that only fell behind because the owner changed a setting can never verify again. Its name is returned: the check
+// makes one new copy, which then takes its place.
 function refuseWhileKeptCopyUnverified(root,parent) {
-  let kept=null;
-  try { kept=JSON.parse(fs.readFileSync(path.join(root,'last-publish-note.json'),'utf8'))?.file; } catch { return; }
-  if(typeof kept!=='string'||kept!==path.basename(kept))return;
-  if(!fs.lstatSync(path.join(parent,kept),{throwIfNoEntry:false})?.isFile())return;
+  let kept=null,note=null;
+  try { note=JSON.parse(fs.readFileSync(path.join(root,'last-publish-note.json'),'utf8'));kept=note?.file; } catch { return null; }
+  if(typeof kept!=='string'||kept!==path.basename(kept))return null;
+  if(!fs.lstatSync(path.join(parent,kept),{throwIfNoEntry:false})?.isFile())return null;
+  if(note.settings_changed===true)return kept;
   throw operatorError(`The backup ${path.join(parent,kept)} from an earlier check is kept but has not verified, so the report-only check will not make another copy. Remove that file or run \`dalan backup\` to make a new one.`);
 }
 
@@ -199,6 +202,8 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
   const newestRecord=()=>{ try { return latestBackupWitness(witnessRoot,homeIdOf(dbFile))?.witness_generation??null; } catch { return null; } };
   let knownRecord=null;
   const accept=proof=>{verified=true;return proof;};
+  // The copy of an earlier check that a changed setting made useless; the next copy that this check publishes takes its place.
+  let outdated=null;
   try {
     if(reportOnly)cooldownFile=reserveReportCheck(root,now);
     knownRecord=newestRecord();
@@ -259,7 +264,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     };
     const publish=(candidate,proof)=>{
       const base=path.basename(candidate,'.bak');
-      let file=null;
+      let file=null,made=null;
       // Repeated races must not accumulate copies: if identical bytes are
       // already published beside the database (under any stamp), reuse that
       // copy instead of linking another one.
@@ -275,7 +280,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       for(let n=0;!file&&n<128;n++){
         const name=`${base}${n?`-${n}`:''}.bak`;
         const next=path.join(parent,name);
-        try { fs.linkSync(candidate,next); file=next; break; }
+        try { fs.linkSync(candidate,next); file=next; made=path.basename(next); break; }
         catch(error){
           if(error.code!=='EEXIST') throw error;
           const a=fs.lstatSync(candidate),b=fs.lstatSync(next);
@@ -290,6 +295,12 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       syncDirectory(parent);
       fs.unlinkSync(candidate);
       syncDirectory(staged);
+      if(outdated&&made&&made!==outdated) {
+        // The new copy is sealed, recorded as the newest and proved in staging. Only the check's own older copy goes.
+        const old=path.join(parent,outdated),stat=fs.lstatSync(old,{throwIfNoEntry:false});
+        if(stat?.isFile()&&stat.nlink===1&&stat.uid===process.getuid()){fs.unlinkSync(old);syncDirectory(parent);}
+        outdated=null;
+      }
       // Linking/unlinking changes the inode metadata. Recheck the published path rather than returning a proof for scratch.
       let finalProof=null,recheckError=null;
       try { finalProof=certify(file,{knownConfig:true}); } catch(error) { recheckError=error; }
@@ -301,7 +312,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         const reason=`published copy kept after the post-publish recheck did not verify${recheckError?` (${recheckError.code??'error'})`:''}; the next recovery check will re-verify it in place`;
         try {
           fs.writeFileSync(path.join(root,'last-publish-note.json'),
-            JSON.stringify({file:path.basename(file),reason,at:new Date().toISOString()})+'\n',{mode:0o600});
+            JSON.stringify({file:path.basename(file),reason,at:new Date().toISOString(),...(recheckError?.ownerConfigurationChanged===true&&made===path.basename(file)?{settings_changed:true}:{})})+'\n',{mode:0o600});
         } catch { /* the note explains the hold; failing to write it must not delete the copy */ }
         throw Object.assign(operatorError(`The backup ${file} was published and kept, but its post-publish recheck did not verify, so ${reportOnly?'the backup check remains unverified':'new work stays on hold'} until the next recovery check re-verifies it. ${reason}.`),
           {ownerConfigurationChanged:recheckError?.ownerConfigurationChanged===true,movedDuringCheck:MOVED_DURING_CHECK.has(recheckError?.code)});
@@ -399,10 +410,10 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       if(!now||now.witness_generation===newest?.witness_generation)break;
       newest=now;
     }
-    if(reportOnly)refuseWhileKeptCopyUnverified(root,parent);
+    outdated=reportOnly?refuseWhileKeptCopyUnverified(root,parent):null;
     const name=`${path.basename(dbFile)}.backup-${stampOf(now())}.bak`;
     const out=path.join(staged,name);
-    const copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch});
+    const copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch,managedCheck:true});
     if(copy.path!==out)throw new Error(RECOVERY_POINT_REQUIRED);
     if(recordedName()===name)knownRecord=newestRecord();
     // The new copy is sealed and recorded, so an older staged copy is no longer the newest recovery point.

@@ -45,7 +45,7 @@ In a folder that is kept, Git's settings and hooks get a new name with `.set-asi
 - Servers on your computer that do things for whoever asks, such as a debugger or a Docker that listens on a port. They act with your rights, not with the agent's.
 - Claude Code's pass. The agent can read it, and somebody who gets it can use your Claude account until it ends.
 - The result. When you put the change into your project and run it or its tests, it runs with your rights. Read it first.
-- On a Mac, a program that the agent started can go on after the job. It stays shut in, but it keeps the network and the pass.
+- On a Mac, a program that the agent started can go on after the job. It stays shut in, but it keeps the network and the pass. When Dalan itself was cut off, it gives the job out again only after such a program has ended, and names its process number until then.
 - Names. On a Mac it can see that a file exists, and its size and date, but not what is in it.
 - How much memory, processor time and disk it uses.
 - Printing the list of processes: `ps` does not run in there on a Mac, and `mktemp` needs a file name there, because macOS gives it a folder that is closed.

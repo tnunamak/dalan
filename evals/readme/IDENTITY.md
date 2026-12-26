@@ -4,37 +4,44 @@ This page is the standard for the README test. A question in `cases.json` has a 
 
 ## Goal
 
-The AI agents a person already has can work for each other. You stay in the agent you like, and a different one, often from another company, does a job for it.
+Your coding agent has remote subagents, and they feel the same as local ones. You ask for something normal. Your agent decides by itself what to hand out and goes on working. The finished work comes back to it.
 
 ## Who it is for
 
-A person who works in a coding agent such as Claude Code or Codex CLI, and who also has another agent, such as Muse or ChatGPT, under their own account.
+A person who works in a coding agent on projects that are on GitHub. They have, or can get, at least one more agent that can do jobs: in the cloud, or on their own computer.
 
 ## What it gives them
 
-- **Uses they did not have before.** An agent that lives in a chat window or in the cloud gets a job from your coding agent, and its result comes back to where you work. No copying between windows.
-- **A different pair of eyes.** Another model tries the bug that yours has failed on, or reviews the change before you merge it.
-- **Work goes on when one agent has reached its limit.** You can send the job yourself from a terminal.
-- **Your own accounts.** Each agent works under the account you have with it. No API key.
-- **Your own computer.** Dalan runs there, has no server of its own, and is open source.
+In this order. The first one is the main use, and the opening of the page belongs to it.
+
+- **Hands-off delegation.** After the setup, nobody has to name Dalan, choose an agent or carry a message. A normal request is enough.
+- **Whole features on your own GitHub repositories.** A remote subagent reads the repository, makes the change and runs the tests on its own machine. A patch comes back, or a draft pull request if you turn that on.
+- **Several at once.** Separate parts of a request go to several remote subagents, while your agent does another part itself.
+- **Their own machines and accounts.** A cloud agent does not use your computer's processor and memory. Each agent works under the account you have with it. No API key.
+- **Any provider.** Any agent that speaks MCP can do jobs or send them.
+- **Your own computer keeps the books.** Dalan runs there, has no server of its own, and is open source.
+
+Lower down, as small examples and never as the opening: another model tries a bug or reviews a change; work goes on when one agent has reached its limit.
 
 ## What it is not
 
-- Not a better way to start copies of the same agent. Claude Code already starts its own sub-agents; Dalan is for the agent that Claude Code cannot start.
-- Not Claude calling Claude. The first example on the page must show a different agent.
-- Not a model, not a chat app, not a paid service, and not more quota for the agent you already use.
-- Not made or approved by Meta, OpenAI or Anthropic.
+- Not a window that you copy text into, and not a person who carries messages between agents.
+- Not a tool for the moment when something fails. A page that opens with failure, a second opinion or a limit has missed the point.
+- Not tied to one provider. The headline and the first paragraph name none.
+- Not Claude calling Claude as the main example. That it can do so stands in the table.
+- Not a model, not a chat app and not a paid service.
+- Not made or approved by the companies whose agents it connects.
 
 ## What a reader must know before they rely on it
 
-Show what works and leave out the rest. The page does not write about testing or proof, and doubt earns it no points. It warns only where somebody could lose data or money, or give access without knowing it: one sentence, at that step.
+Show what works and leave out the rest. The page does not write about testing or proof of Dalan, and doubt earns it no points. It warns only where somebody could lose data or money, or give access without knowing it, and it does that in one short part, "Where your code goes":
 
-- Dalan cannot start Muse or ChatGPT. Somebody tells them to take a job, or sets Muse up once to look for jobs.
 - What an agent reads goes to the company behind it.
-- An agent in the cloud reaches your computer through a web address. With the temporary one, an outside service sits in between and could read or change what passes.
-- The computer must stay on and online.
-- ChatGPT works with a personal plan.
+- Remote subagents read only the repositories you allow.
+- An agent that you let Dalan start on your own computer works with your rights.
+- An address on the internet makes Dalan reachable for a cloud agent. Whoever runs a temporary address could read or change what passes.
+- Nothing changes your files by itself. Your agent puts a change in, so read it like a pull request.
 
 ## What a reader must be able to do
 
-Say after a few seconds what it is and when they would use it. Decide whether they have what it needs. Type the first command. Reach the first result on the example project. Know where the files went, and how to remove everything.
+Say after a few seconds what it is and when they would use it: every day, for normal requests. Decide whether they have what it needs. Type the first command. Get to the point where their coding agent hands out work by itself. Find the guide that connects an agent in the cloud, and the guide for the trial on an example project.

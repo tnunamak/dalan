@@ -41,9 +41,8 @@ test('a zero-byte snapshot is not promoted as a partial patch or an acceptance',
 });
 
 test('draft guidance requires proof against the named branch and keeps the branch-only fallback', () => {
-  const named = workerPushGuidance('worker/fixture/example', 'release/next');
-  assert.match(named,/only if the pinned base commit is an ancestor of the current tip of the branch release\/next \(check with git merge-base --is-ancestor\), open a draft pull request against that branch\./);
-  assert.match(named,/If that ancestry cannot be confirmed, open no pull request, push the branch alone and say so in the report/);
-  assert.doesNotMatch(named,/against the repository's default branch/);
-  assert.match(workerPushGuidance('worker/fixture/example'),/only if the pinned base commit is an ancestor of the current tip of the repository's default branch/);
+  const named = workerPushGuidance({ branch: 'worker/fixture/example', target: 'release/next' });
+  assert.match(named,/open a draft pull request against the branch release\/next\./);
+  assert.match(named,/If the pinned base commit is not an ancestor of the current tip of release\/next \(check with git merge-base --is-ancestor\), push the branch, open no pull request and say so in the report/);
+  assert.match(named,/Never push to release\/next or any other existing branch/);
 });
