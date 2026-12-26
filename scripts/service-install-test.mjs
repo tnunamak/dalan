@@ -319,7 +319,10 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   assert.equal(createRuntimeFixture().status, 0, 'hostGitEnv restores its private askpass file for later runtime use');
 
   const runtimeRoot = generatedRuntime.runtime;
-  for (const directory of ['artifacts', 'caches', 'host-receipts', 'mirrors', 'run', 'worktrees']) {
+  // Each folder that Dalan makes at the top of its workspace, read from the code: a new one that the installer does not know fails here.
+  const made = [...fs.readFileSync(new URL('../src/workspace.mjs', import.meta.url), 'utf8').matchAll(/path\.join\(root,'([\w-]+)'/g)].map(match => match[1].endsWith('-') ? `${match[1]}a1B2c3` : match[1]);
+  assert.ok(made.includes('worktrees') && made.includes('materialized-candidates') && made.includes('candidate-check-a1B2c3'), made.join(', '));
+  for (const directory of new Set(made)) {
     fs.mkdirSync(path.join(runtimeRoot, directory), { mode: 0o700 });
   }
   const worktree = path.join(runtimeRoot, 'worktrees/req_fixture');
