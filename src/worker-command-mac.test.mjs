@@ -69,7 +69,8 @@ for (const [how, env] of [['one of Apple\'s programs', ''], ['a program with an 
     if (env) assert.equal(left.state, 'unknown'); else assert.match(left.state, /^(unknown|running)$/);
     assert.deepEqual(left.pids, [pid]);
     ends(pid);
-    for (let turn = 0; turn < 50 && whatIsLeft(kept).state !== 'ended'; turn++) await new Promise(resolve => setTimeout(resolve, 50));
-    assert.deepEqual(whatIsLeft(kept), { state: 'ended' });
+    let last;
+    for (let look = 0; look < 50 && last?.state !== 'ended'; look++) last = whatIsLeft(kept);
+    assert.deepEqual(last, { state: 'ended' });
   });
 }
