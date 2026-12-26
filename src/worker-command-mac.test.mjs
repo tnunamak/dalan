@@ -65,7 +65,9 @@ for (const [how, env] of [['one of Apple\'s programs', ''], ['a program with an 
     // A window that is opened later in the same terminal is not the command's.
     const later = spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore' }); t.after(() => later.kill('SIGKILL'));
     const kept = JSON.parse(JSON.stringify(saved)), left = whatIsLeft(kept);
-    assert.deepEqual([left.state, left.pids], ['unknown', [pid]]);
+    // A Mac with its system protection off, as at GitHub, shows the environment of Apple's programs too, and so the mark.
+    if (env) assert.equal(left.state, 'unknown'); else assert.match(left.state, /^(unknown|running)$/);
+    assert.deepEqual(left.pids, [pid]);
     ends(pid);
     for (let turn = 0; turn < 50 && whatIsLeft(kept).state !== 'ended'; turn++) await new Promise(resolve => setTimeout(resolve, 50));
     assert.deepEqual(whatIsLeft(kept), { state: 'ended' });
