@@ -82,7 +82,7 @@ Some hosted agents keep a rule of their own, from you or from their provider, th
 
 The worker's link is only its word, so `dalan get REQUEST_ID` and `dalan_result` ask GitHub about it, with your `gh` login:
 
-- **It holds exactly this result** when the pull request is in the job's repository, on the branch the worker was told to use, against the job's target branch, built on the commit the job started from, and its files are the ones of the sealed patch. Its checks are then shown as the checks of this result.
+- **It holds exactly this result** when the pull request is in the job's repository, against the job's target branch, built on the commit the job started from, and its files are the ones of the sealed patch. Its checks are then shown as the checks of this result.
 - **Do not take it as this result** when one of these is wrong. The line names the first one, and no checks are shown. A commit added to the pull request later has the same effect.
 - **Not checked** when GitHub did not answer.
 

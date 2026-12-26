@@ -9427,8 +9427,7 @@ export class Store {
     // any other result is ordinary text, never refused or labelled. A ref in the reserved publisher namespace refuses the finish
     // before anything is stored, so the worker reports again without it. A cancelled job's finish is late evidence and is kept as is.
     const workerPublished=a.status!=='cancelled'&&a.execution_scope==='implementation'&&this.workerPushGuided(id)
-      ?parseWorkerPublished(result,{branch:this.workerPushRow(id)?.guided_branch??null,
-        repo:JSON.parse(a.payload).inputs?.find?.(input=>typeof input?.github_repo==='string')?.github_repo??null}):[];
+      ?parseWorkerPublished(result,JSON.parse(a.payload).inputs?.find?.(input=>typeof input?.github_repo==='string')?.github_repo??null):[];
     if(a.status==='cancelled') {
       if(a.cancelled_reason!=='requester_authority_revoked')this.recordClaimDenials(id,`${summary}\n${result}`,worker);
       const limits=Store.lateEvidenceLimits, full=createHash('sha256').update(summary+result).digest('hex');

@@ -91,7 +91,7 @@ try {
   await add(could.request_id, 'new/could', 'new', { result: `PR: https://github.com/${REPO}/pull/9\nDone.` });
   await add(couldNot.request_id, 'new/not', 'new', { result: 'I may not push here. The patch is complete.' });
   assert.ok(JSON.parse(dalan('get', couldNot.request_id).out).worker_push?.branch.endsWith(`/${couldNot.request_id}`), 'the worker was told to push');
-  const asked = ticked('--dry-run'); assert.equal(said(asked, couldNot.request_id), 'would_publish', JSON.stringify(asked)); assert.equal(said(asked, could.request_id), 'would_not_publish: worker_opened_pull_request');
+  const asked = ticked('--dry-run'); assert.equal(said(asked, couldNot.request_id), 'would_publish', JSON.stringify(asked)); assert.equal(said(asked, could.request_id), '');
   assert.match(said(ticked(), couldNot.request_id), /published/); count(4, 'only the change without a pull request');
   console.log('PASS a worker that was told to push and could not still gets its draft');
 

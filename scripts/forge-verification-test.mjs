@@ -371,9 +371,10 @@ test('a pull request that the worker opened counts for a result only when it hol
   const compare = { merge_base_commit: { sha: BASE }, commits: [{ sha: OLD, commit: { tree: { sha: OLD } } }, { sha: NEW, commit: { tree: { sha: TREE } } }] };
   const look = (pr = pull, compared = compare, row = done()) => checkWorkerPull(row, { readPull: () => pr, readCompare: asked => { assert.deepEqual(asked, { repo: REPO, base: BASE, head: NEW }); return compared; } });
   const good = look(); assert.equal(good.state, 'matches'); assert.equal(good.publication.head_sha, NEW); assert.equal(good.pull, 'draft');
+  assert.equal(look({ ...pull, head: { ...pull.head, ref: 'fix/own-name' } }).state, 'matches', 'the name of the branch does not decide');
   for (const [what, pr, compared, detail] of [
     ['a fork', { ...pull, head: { ...pull.head, repo: { full_name: 'someone/example-repo' } } }, compare, /another repository/], ['another target', { ...pull, base: { ...pull.base, ref: 'release' } }, compare, /against release, not main/],
-    ['another branch', { ...pull, head: { ...pull.head, ref: 'main' } }, compare, /branch this worker/], ['another base', pull, { ...compare, merge_base_commit: { sha: OLD } }, /commit this job started from/],
+    ['another base', pull, { ...compare, merge_base_commit: { sha: OLD } }, /commit this job started from/],
     ['more changes', pull, { ...compare, commits: [{ sha: NEW, commit: { tree: { sha: OLD } } }] }, /exactly the change/], ['no commit', pull, { ...compare, commits: [] }, /exactly the change/],
   ]) { const seen = look(pr, compared); assert.equal(seen.state, 'differs', what); assert.match(seen.detail, detail, what); assert.equal(seen.publication, undefined, what); }
   assert.equal(look({ ...pull, number: 8 }).state, 'unknown');

@@ -2,6 +2,7 @@
 // A contract-faithful fake Gozar (src/test-support/gozar-fake.mjs) answers the route questions; a relay on its own port stands behind the
 // fake's HTTPS origin so the public address is not the bridge's bind address, and a scripted hosted client signs in through it. The bridge,
 // its OAuth server, its MCP tools and the CLI are the real ones. Real Gozar integration is not exercised here.
+import { trustWorker } from './lib/trust-worker.mjs';
 import assert from 'node:assert/strict';
 import { ownerCheck } from '../src/projects.mjs';
 import { randomBytes } from 'node:crypto';
@@ -153,9 +154,7 @@ test('the public trial screen says what approval means, and a grant added at the
     assert.ok(shown.startsWith('ChatGPT (chatgpt.com, checked by its address, not whose account it is) wants to be your worker "hosted".\n'), shown);
     assert.match(shown, /no tool to send, approve or publish a job\.\nIt can reach Dalan only while this trial runs, (3 h 00|2 h 59) min more at most\.\nUndo: stop the trial \(Ctrl-C\)\.\nCode [-A-Z0-9]+\. Approve only if you see this code on the page you opened or in the terminal where you started "dalan worker run", or your teammate read it to you\.\n\ncode /);
     run.out = '';
-    const push = spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'worker', 'push', 'hosted', 'on'],
-      { env: { PATH: process.env.PATH, HOME: run.home, DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.errorContext.bindPort) }, encoding: 'utf8' });
-    assert.equal(push.status, 0, push.stderr);
+    trustWorker(run.home, 'hosted');
     run.input.write('y\n');
     await run.until(/What this worker may do changed while you were reading[\s\S]*may also push its own branch[\s\S]*Approve this connection\? \[y\/N\] /);
     assert.doesNotMatch(run.out, /Connection approved|no tool to send/);

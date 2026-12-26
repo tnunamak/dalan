@@ -276,7 +276,6 @@ test('A12-4 a run that was told to push and went silent frees its place with the
   const next=store.claim(id,'helper','local-principal',2,null,'helper','acq-second');
   const text=store.guidanceFor('helper',stored,next.claim_id), branch=`worker/helper/${id}-run${next.epoch}`;
   assert.ok(next.epoch>1&&text.includes(`named ${branch},`),text);
-  assert.throws(()=>store.finish(id,next.claim_id,'completed','Done.',`Branch: worker/helper/${id}\nDone.`,'local-principal',null,'helper'),{code:'worker_published_invalid'},'the branch of the earlier run is not this result');
   store.finish(id,next.claim_id,'completed','Done.',`Branch: ${branch}\nDone.`,'local-principal',null,'helper');
   assert.deepEqual(store.get(id).worker_published.map(item=>item.ref),[branch]);
 });
@@ -333,16 +332,14 @@ test('M-145 A12 falsifier: a reported ref in Dalan\'s own branch namespace is re
   for(const ref of ['dalan/V1/abc','Dalan/v1/abc','refs/heads/DALAN/v1/abc','refs/heads/dalan/V1','dalan/req_12345678','refs/heads/dalan/req_12345678','DALAN/REQ_12345678','dalan/v1/'+'a'.repeat(40)])
     assert.throws(()=>parseWorkerPublished(`Branch: ${ref}\nPatch sealed.`),{code:'worker_published_reserved_ref'},ref);
   for(const ref of ['worker/helper/req_12345678','dalan-fix','fix/dalan/req_12345678','dalan/short'])
-    assert.deepEqual(parseWorkerPublished(`Branch: ${ref}\nPatch sealed.`,{repo:'owner/example',branch:ref}),[{kind:'branch',ref,url:null}],ref);
+    assert.deepEqual(parseWorkerPublished(`Branch: ${ref}\nPatch sealed.`,'owner/example'),[{kind:'branch',ref,url:null}],ref);
 });
 
-test('M-377 a worker may only report the repo and branch this job was told to push',()=>{
-  const allowed={repo:'owner/example',branch:'worker/helper/req_12345678'};
-  assert.equal(parseWorkerPublished('PR: https://github.com/Owner/Example/pull/3\nBranch: refs/heads/worker/helper/req_12345678\nDone.',allowed).length,2);
-  for(const report of ['Branch: worker/helper/other\nDone.','Branch: main\nDone.','PR: https://github.com/evil/example/pull/3\nDone.','PR: https://github.com/owner/other/pull/3\nDone.'])
-    assert.throws(()=>parseWorkerPublished(report,allowed),{code:'worker_published_invalid'},report);
-  assert.throws(()=>parseWorkerPublished('Branch: worker/helper/req_12345678\nDone.'),{code:'worker_published_invalid'});
-  assert.throws(()=>parseWorkerPublished('PR: https://github.com/owner/example/pull/3\nDone.',null),{code:'worker_published_invalid'});
+test('M-377 a report keeps the branch name that the worker used, and a pull request of another repository is not recorded',()=>{
+  const read=report=>parseWorkerPublished(report,'owner/example').map(item=>item.url??item.ref);
+  assert.deepEqual(read('PR: https://github.com/Owner/Example/pull/3\nBranch: refs/heads/fix/gate-close\nDone.'),['https://github.com/Owner/Example/pull/3','refs/heads/fix/gate-close'],'a name of its own does not cost the worker its result');
+  for(const report of ['PR: https://github.com/evil/example/pull/3\nDone.','PR: https://github.com/owner/other/pull/3\nDone.']) assert.deepEqual(read(report),[],report);
+  assert.deepEqual(parseWorkerPublished('PR: https://github.com/owner/example/pull/3\nDone.',null),[],'a job without a repository has no pull request');
 });
 
 function reportFinishFixture(t,id) {

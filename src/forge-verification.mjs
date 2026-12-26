@@ -494,7 +494,7 @@ export async function readJobVerificationWithRecovery(job, options={}) {
 }
 
 // A pull request that the worker says it opened. Its link proves nothing by itself, so GitHub is asked whether this is the result of this
-// job: in the job's repository, on the branch the worker was told to use, against the job's target branch, built on the pinned commit, and
+// job: in the job's repository (its branch may have any name), against the job's target branch, built on the pinned commit, and
 // holding exactly the sealed change. `matches`, `differs` (with the first fact that is wrong) or `unknown` (GitHub did not answer).
 // It is still the worker's own publication (v3 Amendment 12): nothing is stored and no route counts it.
 export function checkWorkerPull(job,{readPull=readPublicationPull,readCompare=readPullCompare}={}) {
@@ -511,7 +511,6 @@ export function checkWorkerPull(job,{readPull=readPublicationPull,readCompare=re
     const pull=pr.merged===true?'merged':pr.state==='closed'?'closed':pr.draft===true?'draft':'open', target=delegated.requirements?.pr_base??input.base_ref??pr.base?.repo?.default_branch;
     if(!same(pr.base)||!same(pr.head)) return say('differs','it comes from another repository',{pull});
     if(pr.base.ref!==target) return say('differs',`it is against ${text(pr.base.ref)}, not ${target}`,{pull});
-    if(!job.worker_push?.branch||pr.head.ref!==job.worker_push.branch) return say('differs','it is not on the branch this worker was told to use',{pull});
     const compared=readCompare({repo,base:input.base_sha,head}), last=compared?.commits?.at(-1);
     if(compared?.merge_base_commit?.sha!==input.base_sha) return say('differs','it is not built on the commit this job started from',{pull});
     if(last?.sha!==head||last.commit?.tree?.sha!==tree) return say('differs','it does not hold exactly the change of this result',{pull});

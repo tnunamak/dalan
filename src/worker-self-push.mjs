@@ -38,10 +38,9 @@ export const WORKER_PUBLISHED_LABEL='worker_published: the worker pushed this un
 // not hands in the patch alone, and that patch still has to become the draft.
 export const openedByWorker=job=>job?.worker_published?.some(item=>item.kind==='pull_request')===true;
 const PR_URL=/^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\/pull\/[1-9]\d{0,9}$/;
-// allowed is the ref this job was told to use ({repo,branch} from workerPushDecision, recorded when guidance was
-// given). A reported branch must be that branch and a reported PR must be in that repository; anything else is
-// refused (fail closed when allowed is missing) so a worker cannot get another repo/branch labelled for this job.
-export function parseWorkerPublished(result,allowed=null) {
+// repo is the repository of this job. A pull request elsewhere is not recorded for this job. Another branch name than the one that the
+// worker was told is recorded as it is: the change is the worker's either way, and refusing the report over a name would lose the result.
+export function parseWorkerPublished(result,repo=null) {
   if(typeof result!=='string') return [];
   const out=[];
   for(const line of result.split(/\r?\n/)) {
@@ -51,18 +50,13 @@ export function parseWorkerPublished(result,allowed=null) {
     if(out.length>=8) throw refuse('worker_published_invalid','report at most 8 published items');
     if(match[1]==='PR') {
       if(!PR_URL.test(value)) break; // not a report line: the report ends here
-      const repo=value.slice('https://github.com/'.length).split('/pull/')[0];
-      if(typeof allowed?.repo!=='string'||repo.toLowerCase()!==allowed.repo.toLowerCase())
-        throw refuse('worker_published_invalid',`a worker may only report a pull request in the repository this job was told to push to (${allowed?.repo??'none recorded'}); report the pull request it actually opened there`);
+      if(typeof repo!=='string'||value.slice('https://github.com/'.length).split('/pull/')[0].toLowerCase()!==repo.toLowerCase()) break;
       out.push({kind:'pull_request',ref:null,url:value});
     } else {
       if(value.length>300||/[\s\u0000-\u001f\u007f]/.test(value)) break; // not one branch name: the report ends here
       const full=(value.startsWith('refs/')?value:`refs/heads/${value}`).toLowerCase();
       if(`${full}/`.startsWith(RESERVED_PUBLISHER_NAMESPACE)||(full.startsWith('refs/heads/')&&isDalanBranch(full.slice('refs/heads/'.length))))
         throw refuse('worker_published_reserved_ref','a worker may not report a branch Dalan publishes under (refs/heads/dalan/v1/ or a legacy dalan/<request id>, in any letter case); report the branch it actually used');
-      const branch=value.startsWith('refs/heads/')?value.slice('refs/heads/'.length):value;
-      if(typeof allowed?.branch!=='string'||branch!==allowed.branch)
-        throw refuse('worker_published_invalid',`a worker may only report the branch this job was told to push (${allowed?.branch??'none recorded'}); report that branch`);
       out.push({kind:'branch',ref:value,url:null});
     }
   }
