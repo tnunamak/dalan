@@ -79,6 +79,8 @@ const UNSEEN_SCOPES = unseen.ACTIVE_INBOX_SCOPES_SQL ? [
 // narrow; a changed statement must earn its entry again. A regular expression is refused: it would have to be anchored at both
 // ends, and then it is an exact string with extra steps.
 export const ALLOWED = [
+  { table: "settlement_envelopes", cache: null, scope: 'idle', sql: "SELECT 1 FROM settlement_envelopes WHERE tenant=? AND state IN ('open','isolated') LIMIT 1",
+    reason: "whether any obligation is open: stops at the first row of the covering index settlement_due, and finished obligations are in another state" },
   { table: "settlement_envelopes", cache: null, sql: "SELECT count(*) n FROM settlement_envelopes WHERE kind='batch_slot' AND due_source='admission' AND admitted_at>=? AND admitted_at<=?",
     reason: "release-fill slot count: bounded by the requested time window and answered from the partial covering index settlement_batch_admitted (batch slots only), never a walk of all envelopes" },
   { table: "w2_effects", cache: null, sql: "SELECT e.binding_id, count(*) FILTER (WHERE e.state IN ('host_accepted','turn_started','used')) AS accepted_alerts_24h, count(*) FILTER (WHERE e.state='suppressed' AND e.reason GLOB 'suppressed:attention_cap*' AND NOT EXISTS (SELECT 1 FROM w2_effects newer WHERE newer.owner_ref=e.owner_ref AND newer.request_id=e.request_id AND newer.event_id=e.event_id AND newer.action_kind=e.action_kind AND newer.revision>e.revision)) AS cap_suppressed_24h FROM w2_effects e WHERE e.owner_ref=? AND e.action_kind='attention' AND e.reserved_ms>? GROUP BY e.binding_id",

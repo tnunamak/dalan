@@ -3,11 +3,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
+import { ensureRecentOwnerInboxIndexes } from './w2-owner-inbox.mjs';
 import { workerResultsAlerts } from './worker-results.mjs';
 
 const DAY=86400000, iso=ms=>new Date(ms).toISOString();
 function watched(t) {
-  const store=new Store(':memory:'); t.after(()=>store.db.close());
+  const store=new Store(':memory:'); t.after(()=>store.db.close()); ensureRecentOwnerInboxIndexes(store.db); // as the service does at its start
   const sent=[], prepare=store.db.prepare.bind(store.db);
   store.db.prepare=sql=>{ sent.push(sql); return prepare(sql); };
   const plan=part=>{

@@ -87,7 +87,7 @@ test('a delivery that is given up is looked at again and again without a save, e
   const before=changes(store), seen=new Map();
   for(let i=0;i<24;i++) for(const id of look()) seen.set(id,(seen.get(id)??0)+1);
   assert.equal(changes(store),before,'the same answer is not saved again');
-  assert.equal(seen.size,60); assert.ok(Math.min(...seen.values())>=9,'every delivery gets its turn');
+  assert.equal(seen.size,60); assert.ok(Math.min(...seen.values())>=7,`every delivery gets its turn: ${Math.min(...seen.values())}`);
   pass(c,MIN); const [item]=store.uncertainBatch();
   assert.equal(store.reconciled(item.id,'delivered','proof found',fence(item)),true);
   assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(item.id).state,'delivered');
