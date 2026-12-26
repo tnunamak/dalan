@@ -81,8 +81,8 @@ try {
 
   // ---- F2: size refusals say which part is over and by how much
   await step('oversize refusals name the request bytes, the added bytes, the limit and the bytes to cut', async () => {
-    const big = 'é'.repeat(8300); // 16,600 bytes of request: over the brief limit on its own
-    await assert.rejects(prep(big), e => e instanceof Refusal && e.message === `brief is 16,600 bytes: your request alone; the limit is 16,384; cut at least 216 bytes from your request`, 'request alone');
+    const big = 'é'.repeat(12400); // 24,800 bytes of request: over the brief limit on its own
+    await assert.rejects(prep(big), e => e instanceof Refusal && e.message === `brief is 24,800 bytes: your request alone; the limit is 24,576; cut at least 224 bytes from your request`, 'request alone');
     // A synthetic request plus adapter context exceeds the brief limit.
     assert.equal(sizeRefusal('brief: 20000 UTF-8 bytes exceeds 16384; cut at least 3616 bytes', 4000), 'brief is 20,000 bytes: your request 4,000 + context added by the adapter and bridge 16,000; the limit is 16,384; cut at least 3,616 bytes from your request (pushing your local work drops the added context)');
     assert.match(sizeRefusal('task instructions: 25000 UTF-8 bytes exceeds 24576', 9000), /^task instructions \(brief, expected output and scope\) are 25,000 bytes: your request 9,000 \+ context added by the adapter and bridge 16,000; the limit is 24,576; cut at least 424 bytes/);

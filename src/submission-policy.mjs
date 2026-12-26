@@ -17,7 +17,11 @@ import { firstSegment, laterSegment, readablePath, hasRouterSyntax } from './pat
 import { assertPortableRequesterMetadata, assertRequesterLocalContextPath, decodeRequesterLocalContext, requesterLocalContextMarker, withRequesterLocalContext } from './requester-local-context.mjs';
 
 const infrastructureError=message=>Object.assign(new Error(message),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
-export const submissionLimits = Object.freeze({brief:16384,instructions:24576,note:4096,notes:16384});
+// UTF-8 bytes. A worker reads the whole task in one answer, and a client may cut a long answer without a word: the end of the
+// brief would be missing and nobody would know. The largest answer that a worker confirmed whole, to its last line, held
+// 33,351 bytes (ChatGPT, 26 December 2026). So all instructions together stay below that, and the brief leaves room for the
+// scope list and Dalan's own guidance. Raise the numbers only after a worker quoted the end of a longer answer.
+export const submissionLimits = Object.freeze({brief:24576,instructions:32768,note:4096,notes:16384});
 export const malformedSubmissionBytes=invalid_fields=>({brief:null,instructions:null,after_expansion:null,limits:{...submissionLimits},over_by:null,invalid_fields});
 function bytes(value) { return Buffer.byteLength(value,'utf8'); }
 // What the worker is told besides the brief: the instruction total that submissionLimits.instructions caps.

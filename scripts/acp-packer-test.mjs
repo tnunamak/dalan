@@ -324,19 +324,19 @@ try {
   assert.notEqual(withoutNote(changed.brief + '\nforged trailing instructions'), request.brief);
   pass('attach identity depends only on requester text and rejects arbitrary trailing instructions');
 
-  write('huge.txt', 'é'.repeat(10000));const huge = await pack();
+  write('huge.txt', 'é'.repeat(15000));const huge = await pack();
   assert.deepEqual(huge.inputs, []);assert.ok(huge.brief.startsWith(NO_REPO_NOTE));
   assert.match(huge.brief, /changed: huge.txt/);assert.match(huge.brief, /changed: a.txt/);assert.match(huge.brief, /omitted: \.env.production \(sensitive\)/);
   assert.doesNotMatch(huge.brief, /```diff|é/);assert.equal(withoutNote(huge.brief), request.brief);validateSubmission(huge);
   pass('oversize UTF-8 diff falls back to text-only with changed file names and stable identity');
   fs.unlinkSync(join(work, 'huge.txt'));
-  const near = await pack({ brief: 'é'.repeat(7800) });assert.deepEqual(near.inputs, []);validateSubmission(near);
+  const near = await pack({ brief: 'é'.repeat(11896) });assert.deepEqual(near.inputs, []);validateSubmission(near);
   assert.ok(Buffer.byteLength(near.brief) <= submissionLimits.brief);
-  await assert.rejects(pack({ brief: 'é'.repeat(8200) }), /brief is [\d,]+ bytes: .*the limit is 16,384; cut at least [\d,]+ bytes/);
-  pass('the original brief, context framing and fallback share the 16 KiB byte limit');
+  await assert.rejects(pack({ brief: 'é'.repeat(12400) }), /brief is [\d,]+ bytes: .*the limit is 24,576; cut at least [\d,]+ bytes/);
+  pass('the original brief, context framing and fallback share the 24 KiB byte limit');
 
   // Many individually safe file names can make the fallback too large; report the remainder, never truncate a name.
-  for (let i = 0; i < 200; i++) write(`many/${String(i).padStart(3, '0')}-${'x'.repeat(90)}.txt`, 'text\n');
+  for (let i = 0; i < 300; i++) write(`many/${String(i).padStart(3, '0')}-${'x'.repeat(90)}.txt`, 'text\n');
   const many = await pack();assert.deepEqual(many.inputs, []);assert.match(many.brief, /more changed file names exceed/);validateSubmission(many);
   pass('a large changed-file list also respects the brief cap');
   git('clean', '-fdq');git('reset', '--hard', 'HEAD');
@@ -352,10 +352,10 @@ try {
   const short = await pack(), narrowed = admitted(short);
   assert.ok(narrowed.scope_paths.length > 170);assert.match(narrowed.brief, /Bridge scope note:/);
   assert.equal(withoutNote(narrowed.brief), request.brief);
-  assert.throws(() => admitted({ ...short, brief: short.brief + 'x'.repeat(6000) }), /task instructions: .*UTF-8 bytes exceeds/);
-  const instructionCap = await pack({ brief: 'x'.repeat(6000) });
+  assert.throws(() => admitted({ ...short, brief: short.brief + 'x'.repeat(14200) }), /task instructions: .*UTF-8 bytes exceeds/);
+  const instructionCap = await pack({ brief: 'x'.repeat(14200) });
   assert.deepEqual(instructionCap.inputs, []);validateSubmission(instructionCap);
-  pass('scope narrowing and its appended note count toward the 24 KiB cap; stored packing still strips to requester text');
+  pass('scope narrowing and its appended note count toward the 32 KiB cap; stored packing still strips to requester text');
   git('reset', '--hard', 'HEAD');
 
   git('rm', 'a.txt');write('a.txt', 'recreated as untracked\n');
