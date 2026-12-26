@@ -480,6 +480,7 @@
   "node scripts/protocol-retention-queue-test.mjs",
   "node scripts/protocol-retention-break-alert-test.mjs",
   "node scripts/protocol-finish-test.mjs",
+  "node --test src/protocol-finish-note.test.mjs",
   "node --test scripts/harness-idempotency-finish.test.mjs",
   "node scripts/protocol-artifact-commands-test.mjs",
   "node scripts/protocol-owner-waiters-http-test.mjs",

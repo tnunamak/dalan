@@ -26,6 +26,15 @@ Cancel gets a `stop_report` in plain words:
 
 `compute_stopped` keeps its meaning (verified bridge-host stop only). The text states the part it cannot see.
 
+## A protocol job's finish
+
+A protocol job (a job under a work contract, with several rounds) could finish without its worker having read the owner's last note. Two answers were possible: turn its finish back with the note, as for an ordinary job, or refuse notes to such a job and name the correction instead. We turn the finish back. A correction withdraws the running job, so it is no substitute for a note that only adds something, and notes sent before the claim already work.
+
+- The check stands where the ordinary one stands, in `finishOnce`, before anything is stored. The keyed command is rolled back whole: its key is not spent, the revision does not move and no event is written. The same command, sent again, is accepted, and from then on it gives its stored answer.
+- It is turned back once per claim and newest note. The marker is a bridge note (`note_bridge_unseen_…`), like the other finishes that are turned back once. A newer note turns the finish back again.
+- An ordinary finish is turned back until the worker calls `get`. A protocol worker cannot always do that: past its fixed deadline, or on a second claim, its `get` records no reading. So its next finish counts. The note then shows `superseded`, and the marker says that the reply carried its text.
+- What stays: when the reply with the note is lost and the worker repeats its finish, the finish is stored without the note. The owner sees `superseded`.
+
 ## Prior art
 
 Cursor's background-agent follow-up returns 202 when the message lands, and a retry can deliver it twice. Codex `turn/steer` and `interrupt_agent` separate steering from stopping. A2A message send returns a task state. We take the same shape (an accepted-and-state reply), and make delivery exactly-once by keying on the note ID.
@@ -37,7 +46,6 @@ The delivery points are the same code paths that build the responses carrying `o
 ## Not built
 
 - Worker read-acknowledgment (the worker saying "I applied it"); the receipt proves delivery, not use.
-- Receipts on protocol jobs; their notes already travel as keyed protocol events.
 - Stopping a worker's own compute; a cancel refuses its next call but cannot interrupt a hosted agent.
 - Correction-with-open-question ordering (F13), which depends on B3.
 - A schema version bump: `note_deliveries` is created if missing, like the read indexes, so older code still opens the database.

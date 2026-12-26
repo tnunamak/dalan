@@ -24,7 +24,7 @@ import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {completionFacts} from './build-test-summary.mjs';
 import {blockedReportReason,blockedSummary,checkBlockedReportReason,checkFinishResult,invalidFinishOutcome,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
-import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,patchLeftOutNote,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
+import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,patchLeftOutNote,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,NOTE_TURN_BACK,PROTOCOL_NOTE_GUIDANCE,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema,starvationSampleMs} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
@@ -9300,6 +9300,10 @@ export class Store {
       if(error instanceof SealedPatchTurnBack) return this.transaction(()=>this.turnBackSealedPatch(id,claimId,subject,worker,connectionId));
       if(error instanceof ProtocolFinishTurnBack) return this.transaction(()=>{
         const claim=this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);
+        if(error.reply.owner_notes) {
+          this.db.prepare('INSERT OR IGNORE INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(Store.noteTurnBackId(claimId,error.reply.owner_notes),id,this.stamp(),NOTE_TURN_BACK);
+          return error.reply;
+        }
         const note=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
         if(note)return note;
         if(this.db.prepare('SELECT 1 FROM owner_notes WHERE id=? AND request_id=?').get(`note_bridge_unread_${claimId}`,id))return error.reply;
@@ -9327,6 +9331,8 @@ export class Store {
     const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     return !!c&&this.leaseExpired(c)&&!!this.stopUnprovedHold(id,claimId);
   }
+  // The marker of a protocol finish turned back for owner notes: one per claim and newest note, so a later note counts again.
+  static noteTurnBackId(claimId,notes) { return `note_bridge_unseen_${claimId}_${notes.at(-1).id}`; }
   // Guidance is not a finish. Check the same holder without restoring an expired lease or resolving its stop hold.
   assertFinishNoteClaim(id,claimId,subject,worker,connectionId) {
     if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(id)||
@@ -9484,7 +9490,8 @@ export class Store {
     // A blocked ending that does not clearly say the worker cannot is turned back once like any other: what it says about
     // passing the job on is already written, so a worker that then goes quiet keeps the job.
     const unclear=outcome==='blocked'&&!this.isProtocolJob(id)&&sameJobAttempts.keepsJob({outcome,summary,failureType})==='unclear';
-    if(!refused&&!this.isProtocolJob(id)) {
+    if(!refused) {
+      const protocol=this.isProtocolJob(id);
       let unseenNotes=this.db.prepare("SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? AND id NOT GLOB 'note_bridge_*' ORDER BY sequence")
         .all(id,claim.last_seen_note_seq??0);
       if(unseenNotes.some(note=>!note.id.startsWith('note_owner_'))) {
@@ -9497,9 +9504,11 @@ export class Store {
         });
       }
       // Leave the note watermark alone until the authenticated holder reads the job.
-      if(unseenNotes.length) {
+      // A protocol job is turned back once for its newest note: past its fixed deadline, or after a second claim, its worker has
+      // no get that records the reading, so waiting for one could hold the job for ever.
+      if(unseenNotes.length&&!(protocol&&this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(Store.noteTurnBackId(claimId,unseenNotes)))) {
         return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
-          guidance:'New owner notes arrived. Call get with this exact claim_id if your get tool lists that field; otherwise call get for the assignment. This records the current note carrier and supplies revision_seq and kind. Consider the notes, send note_acks if your finish tool lists that field, and finish again.'};
+          guidance:protocol?PROTOCOL_NOTE_GUIDANCE:'New owner notes arrived. Call get with this exact claim_id if your get tool lists that field; otherwise call get for the assignment. This records the current note carrier and supplies revision_seq and kind. Consider the notes, send note_acks if your finish tool lists that field, and finish again.'};
       }
     }
     if(outcome==='blocked'&&!refused) summary=blockedSummary(summary,result);
