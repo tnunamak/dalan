@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.9.132 (not released)
+## 0.9.132
+
+Claude Code hands work to your remote agents by itself, and nothing is lost when Dalan ends a job.
 
 - **Claude Code hands out work by itself after one command.** `claude plugin install dalan --marketplace tnunamak/dalan` installs the plugin for good; before, there was nothing to install it from. When you open a repository that one of your remote agents may use, and that agent is there, a normal request for a feature or a review goes out without naming Dalan. Small edits stay with Claude Code. A handed-out change is no longer refused because it names no worker when you have only one.
 - **On a Mac, a job is not done twice at the same time after a crash.** When `dalan worker run` was cut off, it could start the job again while a program of the first run was still working. It now names that program and waits with the job until you start it again after the program has ended.
