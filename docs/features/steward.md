@@ -171,6 +171,7 @@ To run it on a schedule, call `dalan steward tick` from a timer or cron entry ev
 
 - It never merges, approves or reviews.
 - It never changes a pull request that a person opened, or one that a person pushed to.
+- It leaves its own pull request alone once a person has pointed it at another base branch.
 - It never writes to a remote: no push of any kind, no merge, no rebase, no retarget, no delete. A fix or a conflict becomes a `fix_ready` or `conflict` record for you.
 - It never publishes with a per-pull-request grant, and it uses no permission you could not use by hand with `dalan materialize`.
 - It never writes code. Every change comes from a worker job.

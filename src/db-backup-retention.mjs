@@ -220,9 +220,11 @@ export function retainVerifiedUpdateBackup(dbFile,{commit,migration,witnessRoot,
     if(!fresh||fresh.proof.schema!==migration.schema_to)throw new Error('The new post-update copy was not verified; older copies were left alone');
     const pre=migrated?matchingPre(copies):[];
     if(migrated&&pre.length!==1)throw missingPre();
+    // Newest first. The new copy and the one from before a migration count toward the number that stays.
+    const older=copies.filter(row=>row!==fresh&&!pre.includes(row)).slice(DEFAULT_BACKUP_KEEP-1-pre.length);
     return {kept:[copy.path,...pre.map(row=>row.file)],
       ...(() => {
-        const rotation=disclose(pruneAfterProof(dbFile,copy,copies.filter(row=>row!==fresh&&!pre.includes(row)&&!byHand(row)),key,{witnessRoot,configRoot}),refusals);
+        const rotation=disclose(pruneAfterProof(dbFile,copy,older.filter(row=>!byHand(row)),key,{witnessRoot,configRoot}),refusals);
         return copy.warnings?.length?{...rotation,warnings:[...copy.warnings,...(rotation.warnings??[])]}:rotation;
       })()};
   }finally{key?.fill(0);release();}
