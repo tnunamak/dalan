@@ -32,8 +32,8 @@ An agent that reaches Dalan only through MCP can call `dalan_publish` with `requ
 
 Each failure names its fix:
 
-- `gh_missing`: install the GitHub CLI (https://cli.github.com) and run `gh auth login`.
-- `gh_not_signed_in`: run `gh auth login`.
+- `gh_missing`: install the GitHub CLI (https://cli.github.com), then sign the publisher login in as below.
+- `gh_not_signed_in`: run `GH_CONFIG_DIR=<publisher-gh folder> gh auth login --insecure-storage --with-token < TOKEN_FILE`. Your own GitHub login is not used.
 - `no_push_remote`: the clone has no single GitHub push URL for the job's repository. The message lists the remotes it found and gives the command, for example `git -C /path/to/clone remote set-url --push origin git@github.com:OWNER/REPO.git`. An ssh host alias such as `git@work-gh:OWNER/REPO.git` is accepted when `ssh -G work-gh` resolves to github.com.
 - `forge_unsupported`: the remote is on another host. Dalan publishes to GitHub only; run `dalan apply REQUEST_ID --dir /path/to/clone` and push the change yourself.
 - `git_identity_missing`: `publisher.json` holds no usable commit identity. The commit is authored as the publisher login, not as your clone's git user; fix `principal` or the optional `commit_email` in `publisher.json`.

@@ -48,7 +48,9 @@ export async function workerResultsAlerts(store,send) {
   const now=store.nowMs(), last=time('worker_results_checked');
   if(last<=now&&now-last<LOOK) return;
   keep('worker_results_checked',now);
-  const rows=workerResultRows(db);
+  // With a long history this takes a third of a second: it is read beside the thread that answers everybody.
+  const rows=store.historyThread&&store.hasLongHistory()
+    ?await store.historyThread.read('worker_results',now).then(read=>read.value,()=>workerResultRows(db)):workerResultRows(db);
   for(const worker of ownWorkers(store.workers)) {
     const view=compareWorkerResults(rows.filter(row=>row.worker===worker),now);
     if(!view) continue;

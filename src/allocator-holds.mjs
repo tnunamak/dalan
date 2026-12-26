@@ -97,6 +97,7 @@ export const allocatorHoldMethods={
       this.db.prepare('UPDATE w1_holds SET cleared_at=?,cleared_by=? WHERE id=?')
         .run(this.stamp(),`superseded-by-verified:${issuer}/${authority}`,existing.id);
     }
+    this.settlement.saveClockInTransaction();
     const {lastInsertRowid}=this.db.prepare(`INSERT INTO w1_holds(pool,realm,capability,issuer,authority,since,until,until_wall_ms,boot_id,until_monotonic_ms,provenance)
       VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(pool,realm,capability,issuer,authority,this.stamp(),new Date(untilMs).toISOString(),untilMs,boot,
       boot?this.monotonicDeadlineFor(untilMs):null,provenance);

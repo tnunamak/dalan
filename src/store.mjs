@@ -24,13 +24,14 @@ import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {completionFacts} from './build-test-summary.mjs';
 import {blockedReportReason,blockedSummary,checkBlockedReportReason,checkFinishResult,invalidFinishOutcome,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
-import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,patchLeftOutNote,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
+import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,patchLeftOutNote,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,NOTE_TURN_BACK,PROTOCOL_NOTE_GUIDANCE,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema,starvationSampleMs} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
 import {workerPushDecision,parseWorkerPublished,WORKER_PUBLISHED_LABEL} from './worker-self-push.mjs';
 import {ensureWorkerModeTable,readOnlyWorkerMode,refreshWorkerMode} from './worker-mode.mjs';
+import {workerResultRows} from './worker-results.mjs';
 import {ensureWorkerPausesTable,pruneWorkerPauses,recordPause} from './worker-rhythm.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
@@ -170,6 +171,8 @@ const ADMISSION_RESERVATION_MS = 15_000;
 // W1-20 v3-silent: a held-job notice the owner channel did not take is retried after ten minutes (src/alerts.mjs).
 const HELD_NOTICE_RETRY_MS = 600_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
+// last_error of a wake row retired unsent by retireUnsentWakes.
+const unsentWakeRetired='job left the queue before this wake was sent';
 function systemBootId() {
   if(process.platform!=='linux') return null;
   try { const id=fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(); return id||null; }
@@ -416,13 +419,14 @@ export const HISTORY_READS=Object.freeze({
   unconsumed_results:(db,at)=>unreadStatus(db,at),
   result_decisions:(db,at,{staleDays})=>decisionCounts(db,staleDays,at),
   [OWNER_UNSEEN_SLOW_CACHE_KEY]:(db,at)=>unseenCounts(db,at,SLOW_KINDS),
+  worker_results:db=>workerResultRows(db),
   // The figures of one forecast. Their methods need the database and the time, nothing else of a Store.
   forecast:(db,at,{worker,kind})=>{
     const view=Object.assign(Object.create(Store.prototype),{db,nowMs:()=>at});
     return Object.fromEntries(Object.entries(FORECAST_READS).map(([name,method])=>[name,view[method](worker,kind)]));
   },
 });
-const STATUS_HISTORY_READS=Object.keys(HISTORY_READS).filter(name=>name!=='forecast');
+const STATUS_HISTORY_READS=Object.keys(HISTORY_READS).filter(name=>!['forecast','worker_results'].includes(name));
 // Forecast figure -> the method that reads it. admissionTimes leaves the leases of running jobs to the Store itself.
 const FORECAST_READS=Object.freeze({trackRecord:'trackRecord',admissionEvidence:'admissionTimes',queueWaitEvidence:'queueWaitEvidence'});
 // In a busy week the figures of a forecast are kept: made again after one minute, and never used when older than two.
@@ -854,6 +858,7 @@ export class Store {
     this.callsInFlight=new Map();
     this.reserveIdleMinutesCache=new Map();
     this.batchSettlements=new Map();
+    this.unpreparedJobs=new Map(); // request ID -> {worker,until}: batch claims pass over a job that could not be prepared (listPending)
     this.limits=options.limits??{...defaultRedeliveryLimits};
     this.w1Discovery=options.w1Discovery??null; // test-only override of the W1 discovery window and slices per call
     this.w1QualifiedReservationWidth=options.w1QualifiedReservationWidth??null; // fixtures modelling a qualified route (W1-03); never set by config
@@ -865,6 +870,7 @@ export class Store {
     this.repositoryOfferReady=options.repositoryOfferReady??this.repositoryReady;
     this.copyRepositoryPin=options.copyRepositoryPin??null;
     this.unclaimedPassAt=-Infinity;
+    this.repeatedLooks=new Map(); // notification id -> time of a look at a given-up delivery that found nothing new
     this.copyRests=new Map();
     this.batchWorkerWakes=options.batchWorkerWakes===true;
     this.stamp=()=>new Date(this.nowMs()).toISOString();
@@ -5484,7 +5490,7 @@ export class Store {
       try {current=this.destinationSnapshot(sub.worker,assignment.execution,JSON.parse(assignment.payload),{required:true});}catch{return 'destination_approval_changed';}
       if(current?.revision!==approved.revision||current.policy?.allowed!==true)return 'destination_approval_changed';
     }
-    const earlier=this.db.prepare(`SELECT state,attempt_started_at,created_at FROM notifications
+    const earlier=this.db.prepare(`SELECT state,last_error,attempt_id,attempt_started_at,created_at FROM notifications
       WHERE request_id=? AND subscription_id=? AND wake_kind IN ('submit','rewake') AND id IS NOT ?
       ORDER BY rowid DESC LIMIT 1`).get(id,sub.id,eventId);
     // Older submit notifications could name a different job. An unresolved
@@ -5498,10 +5504,19 @@ export class Store {
     // cap ended) is the exception: it was claimed, so a worker demonstrably
     // had it, and requiring a prior delivered wake deadlocked it forever
     // when the original submit wake was pending/failed or never sent.
-    // Cadence, next_due_at and wake credit still apply.
+    // A wake dropped before any send attempt is the other exception: retired
+    // by retireUnsentWakes, or found stale by startAttempt ('re-wake not
+    // sent: ...'). It never reached a worker, so it fences nothing; otherwise
+    // a job whose next wake was not queued (released or handed back while the
+    // subscription could not take a wake, or a re-wake dropped during a
+    // capacity hold) would never be woken again. Cadence still runs from the
+    // dropped row, so this cannot churn a new wake every tick; next_due_at
+    // and wake credit still apply.
     const requeued=this.db.prepare(`SELECT abandoned_at FROM claims WHERE request_id=? AND state='abandoned'
       AND (abandon_reason LIKE 'lease_expired%' OR abandon_reason LIKE 'silent:%' OR abandon_reason='run_cap_ended')`).get(id);
-    if(earlier?.state!=='delivered'&&!requeued)return 'prior_wake_not_delivered';
+    const droppedUnsent=earlier?.state==='suppressed'&&earlier.attempt_id==null&&
+      (earlier.last_error===unsentWakeRetired||earlier.last_error?.startsWith('re-wake not sent: '));
+    if(earlier?.state!=='delivered'&&!requeued&&!droppedUnsent)return 'prior_wake_not_delivered';
     const previous=Date.parse(earlier?.attempt_started_at??earlier?.created_at??requeued?.abandoned_at??'');
     if(!Number.isFinite(previous)||now-previous<cadence)return 'rewake_cadence';
     if(!eventId){
@@ -5516,10 +5531,11 @@ export class Store {
     const summary=this.db.prepare(`SELECT count(*) subscriptions_with_intent,coalesce(sum(r.count),0) generations_for_retained_jobs,
       max(r.last_announced_at) last_intent_at
       FROM assignment_reannouncements r CROSS JOIN assignments a ON a.request_id=r.request_id WHERE a.target_worker='dot' AND a.caller_waiting=1`).get();
+    // The repeated wake_kind term lets SQLite use notifications_wake_latest and read only the last day (see RECENT_NAMED_WAKES_SQL).
     const rows=this.db.prepare(`SELECT n.state,count(*) n FROM assignment_reannouncements r
       CROSS JOIN notifications n ON n.request_id=r.request_id AND n.subscription_id=r.subscription_id
       CROSS JOIN assignments a ON a.request_id=r.request_id
-      WHERE a.target_worker='dot' AND a.caller_waiting=1 AND n.wake_kind='rewake' AND n.created_at>=? GROUP BY n.state`).all(recent);
+      WHERE a.target_worker='dot' AND a.caller_waiting=1 AND n.wake_kind='rewake' AND n.wake_kind IN ('submit','rewake') AND n.created_at>=? GROUP BY n.state`).all(recent);
     // Delay includes delivered re-wakes for all workers and does not filter caller_waiting.
     // Correlate by request before examining claim rows. Unary + keeps the type/at index out of this lookup.
     const hops=this.db.prepare(`SELECT created_at,claim_at FROM (
@@ -5527,21 +5543,26 @@ export class Store {
         WHERE l.request_id=n.request_id AND +l.type='claimed' AND l.source='live' AND l.at>=n.created_at) claim_at
       FROM assignment_reannouncements r
       CROSS JOIN notifications n ON n.request_id=r.request_id AND n.subscription_id=r.subscription_id
-      WHERE n.wake_kind='rewake' AND n.created_at>=? AND n.state='delivered') WHERE claim_at IS NOT NULL`).all(recent);
+      WHERE n.wake_kind='rewake' AND n.wake_kind IN ('submit','rewake') AND n.created_at>=? AND n.state='delivered') WHERE claim_at IS NOT NULL`).all(recent);
     const delays=hops.map(r=>Date.parse(r.claim_at)-Date.parse(r.created_at)).sort((a,b)=>a-b);
     return {...summary,wake_states_24h:Object.fromEntries(rows.map(r=>[r.state,r.n])),
       claim_delay_24h:{basis:'same_request_after_callback_intent',causal:false,observed:delays.length,p50_ms:delays.length?delays[Math.ceil(delays.length/2)-1]:null}};
   }
-  // A wake for a job that left the queue (claimed, finished, cancelled) before it
+  // A wake whose job left the queue (claimed, finished, cancelled) before it
   // was ever sent offers nothing, and due() may skip it forever. Left pending, it
   // counted as an in-flight wake below and held the wave full, so no re-wake was
-  // issued for that subscription again. Only never-attempted rows are retired:
-  // nothing about their delivery is unknown. A row whose own job is still queued
-  // stays, because it is that job's wake evidence.
-  retireUnsentWakesForUnqueuedJobs() {
-    return this.db.prepare(`UPDATE notifications SET state='suppressed',last_error='job left the queue before this wake was sent'
-      WHERE kind='event' AND wake_kind IN ('submit','rewake') AND state='pending' AND attempt_id IS NULL
-        AND EXISTS(SELECT 1 FROM assignments a WHERE a.request_id=notifications.request_id AND a.status<>'queued')`).run().changes;
+  // issued for that subscription again. A submit wake can name the queue head
+  // rather than its own job; due() offers the named job, so either job leaving
+  // the queue strands the row. Only never-attempted rows are retired: nothing
+  // about their delivery is unknown, and ordinaryRewakeGate does not let a
+  // retired row fence the job's next wake. Scoped to one subscription so the
+  // per-tick scan uses notifications_wake_gate; it runs before the hold checks
+  // so a held subscription's stale rows do not fence or dedupe its next wake.
+  retireUnsentWakes(subscriptionId) {
+    return this.db.prepare(`UPDATE notifications SET state='suppressed',last_error=?
+      WHERE subscription_id=? AND wake_kind IN ('submit','rewake') AND state='pending' AND kind='event' AND attempt_id IS NULL AND attempts=0
+        AND EXISTS(SELECT 1 FROM assignments a WHERE a.status<>'queued' AND a.request_id IN
+          (notifications.request_id,CASE WHEN json_valid(notifications.body) THEN json_extract(notifications.body,'$.data.request_id') END))`).run(unsentWakeRetired,subscriptionId).changes;
   }
   // Each cadence can offer one distinct job per free lane on a named callback
   // route, or one queue-head notification on other routes. In-flight sends
@@ -5557,7 +5578,6 @@ export class Store {
     // A lane freed since the last tick (laneFreed) waives the rewakeMs cadence once; every other gate below still applies.
     const dispatchNow=this.dispatchWake; this.dispatchWake=false;
     if (this.paused()||!this.db.prepare("SELECT 1 FROM assignments WHERE status='queued'").get()) return {announced:0};
-    this.retireUnsentWakesForUnqueuedJobs();
     const now=this.nowMs(), rewakeMs=dispatchNow?0:limits.rewakeMs??defaultRedeliveryLimits.rewakeMs;
     // During an owner-confirmed usage break the only re-wake is one probe every breakProbeMs (first one breakProbeMs after
     // since). An inferred break is silence, not evidence, so it does not pace re-wakes.
@@ -5569,6 +5589,7 @@ export class Store {
       UNION ALL SELECT max(COALESCE(attempt_started_at,created_at)) FROM notifications WHERE subscription_id=?1 AND state='sending' AND wake_kind IN ('submit','rewake','owner_note'))`);
     let announced=0;
     for (const sub of this.activeSubscriptions()) {
+      this.retireUnsentWakes(sub.id);
       if(this.capacityHoldUntil(sub.worker)) {heldCapacity=true;continue;}
       const brk=this.holdingBreak(sub.worker);
       if(brk&&(probed.has(sub.worker)||now-Date.parse(brk.last_probe_at??brk.since)<(limits.breakProbeMs??defaultRedeliveryLimits.breakProbeMs))) {heldBreak=true;continue;}
@@ -6914,6 +6935,7 @@ export class Store {
               refused.set(slot,preparationRefusal);
               continue;
             }
+            let unprepared=false;
             try {
               let reply;
               this.w1BatchMemos.set(perJob(id,slot),planMemo);
@@ -6921,11 +6943,13 @@ export class Store {
               finally {this.w1BatchMemos.delete(perJob(id,slot));}
               if(!reply) break; // The transport stopped asking for more grants.
               if(reply.claim_id&&!reply.error) {
+                this.unpreparedJobs.delete(id);
                 firstReplies.set(id,reply);
                 continue;
               }
             } catch(error) {
               recordConnectionRevocation(error);
+              unprepared=error?.code==='DOT_BRIDGE_INFRASTRUCTURE';
               if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended','route_width_changed','worker_disk_full','workspace_unavailable','no_compatible_run_window','pinned_checkout_prepared_dependencies_unavailable'].includes(error?.code))
                 refused.set(slot,error.code);
               if(error?.code==='capacity_full'||error?.message==='capacity_full'||error?.code==='capacity_unavailable') refused.set(slot,'capacity_unavailable');
@@ -6934,6 +6958,7 @@ export class Store {
             // If a grant committed before the reply failed, preserve the issued prefix.
             // A refusal before commit affects only this slot, not the remaining planned jobs.
             if(this.batchPlan(key).settlement.slots[slot]?.status!=='pending') break;
+            if(unprepared)this.unpreparedJobs.set(id,{worker,until:this.nowMs()+SKIP_AFTER_ELIGIBLE_MS});
             if(!refused.has(slot))refused.set(slot,'claim_refused');
           }
         } catch(error) {recordConnectionRevocation(error);throw error;}
@@ -7155,7 +7180,9 @@ export class Store {
     return !isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
   }
   // W4.3: a job blocked on a revoked or unavailable input is never a queue head, so it cannot hold up later jobs.
-  pendingBlocked(a,blocked) { return !!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)||this.inputAuthority.isBlocked(a.request_id); }
+  // A job that has moved to another worker since is not held back for what the worker before could not prepare.
+  unprepared(a) { const entry=this.unpreparedJobs.get(a.request_id); return !!entry&&entry.worker===a.target_worker&&entry.until>this.nowMs(); }
+  pendingBlocked(a,blocked,batch=false) { return !!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)||this.inputAuthority.isBlocked(a.request_id)||batch&&this.unprepared(a); }
   // W1 v3-silent: the chooser orders queued assignments. Native protocol jobs pass it in their own profile (w1DomainOf);
   // a pull-queue child is chosen among its orders (w1PullGateInTransaction), not here.
   w1Chooses(a) { return w1Live()&&!this.pullQueue.row(a.request_id); }
@@ -7239,7 +7266,7 @@ export class Store {
     const fillerOpen=!(this.activeCallerReserve(worker)>0)||this.fillerRoom(worker)>0;
     const legacy=this.workers.legacy, legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
     const hasClaim=this.db.prepare('SELECT 1 FROM claims WHERE request_id=?');
-    return {reservedId:handoff?null:reservedId,blocked,selectable:row=>this.w1Visible(row,worker,batch,memo)&&!this.pendingBlocked(row,blocked)&&!this.queuedOfferUncertain(row.request_id,hasClaim)&&
+    return {reservedId:handoff?null:reservedId,blocked,selectable:row=>this.w1Visible(row,worker,batch,memo)&&!this.pendingBlocked(row,blocked,batch)&&!this.queuedOfferUncertain(row.request_id,hasClaim)&&
       !(legacyClosed&&w1IsLegacyRow(row)&&row.request_id!==requeuedId)&&
       (row.reserve_hold===1||fillerOpen)&&this.w1Chooses(row)&&(!batch||!legacy||row.skipped_at===null)&&
       (!handoff||row.request_id!==reservedId&&!this.handoffLapsed(row.request_id,worker))};
@@ -7521,7 +7548,16 @@ export class Store {
   // a reader that needs the queue's order (the pass-over count) must not read that page.
   // withMessages:false: the plain page as it is with an empty inbox (resume offers and the 50-entry cut kept, no messages), for a reader
   // that counts or suggests jobs and must not have its answer changed by how many messages are waiting. list_pending keeps the default.
-  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null,generation=undefined,assignmentsOnly=false,withMessages=true,workerPoll=false,inbox=null}={}) {
+  // A batch claim takes the first jobs in order. One that could not be prepared, such as a review whose pull request GitHub
+  // cannot read, would be first again each time, so the others go ahead of it for a while. With no other job left it is tried again.
+  listPending(worker='dot',options={}) {
+    const rows=this.readPending(worker,options);
+    if(!options.batch||!this.unpreparedJobs.size||options.batchReadyLimit===0||(options.signalCount?rows:rows.some(row=>!row.blocked))) return rows;
+    let dropped=false;
+    for(const [id,entry] of this.unpreparedJobs) if(entry.worker===worker) dropped=this.unpreparedJobs.delete(id);
+    return dropped?this.readPending(worker,options):rows;
+  }
+  readPending(worker,{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null,generation=undefined,assignmentsOnly=false,withMessages=true,workerPoll=false,inbox=null}={}) {
     const blocked=this.destinationBlockRecheck();
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
@@ -7538,7 +7574,7 @@ export class Store {
       JOIN claims c USING(request_id,claim_id,epoch) WHERE r.worker=? AND r.hold_until>? AND c.state='abandoned'
       AND r.generation_key IS NOT ?`).all(worker,this.stamp(),holdKey).map(r=>r.request_id));
     const visible=a=>!(legacyClosed&&w1IsLegacyRow(a))&&!otherHandbacks?.has(a.request_id)&&this.w1Visible(a,worker,batch)&&!this.queuedOfferUncertain(a.request_id,hasPriorClaim);
-    const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked)});
+    const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked,batch)});
     const display=a=>({kind:'assignment',request_id:a.request_id,title:withoutRequesterLocalContext(JSON.parse(a.payload).brief).slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
     // W1.1: within each fairness domain the listing follows the chooser's service order, so the
     // first listed job of a domain is the one claim() will grant. A finish handoff never takes the
@@ -9284,6 +9320,10 @@ export class Store {
       if(error instanceof SealedPatchTurnBack) return this.transaction(()=>this.turnBackSealedPatch(id,claimId,subject,worker,connectionId));
       if(error instanceof ProtocolFinishTurnBack) return this.transaction(()=>{
         const claim=this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);
+        if(error.reply.owner_notes) {
+          this.db.prepare('INSERT OR IGNORE INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(Store.noteTurnBackId(claimId,error.reply.owner_notes),id,this.stamp(),NOTE_TURN_BACK);
+          return error.reply;
+        }
         const note=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
         if(note)return note;
         if(this.db.prepare('SELECT 1 FROM owner_notes WHERE id=? AND request_id=?').get(`note_bridge_unread_${claimId}`,id))return error.reply;
@@ -9311,6 +9351,8 @@ export class Store {
     const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     return !!c&&this.leaseExpired(c)&&!!this.stopUnprovedHold(id,claimId);
   }
+  // The marker of a protocol finish turned back for owner notes: one per claim and newest note, so a later note counts again.
+  static noteTurnBackId(claimId,notes) { return `note_bridge_unseen_${claimId}_${notes.at(-1).id}`; }
   // Guidance is not a finish. Check the same holder without restoring an expired lease or resolving its stop hold.
   assertFinishNoteClaim(id,claimId,subject,worker,connectionId) {
     if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(id)||
@@ -9468,7 +9510,8 @@ export class Store {
     // A blocked ending that does not clearly say the worker cannot is turned back once like any other: what it says about
     // passing the job on is already written, so a worker that then goes quiet keeps the job.
     const unclear=outcome==='blocked'&&!this.isProtocolJob(id)&&sameJobAttempts.keepsJob({outcome,summary,failureType})==='unclear';
-    if(!refused&&!this.isProtocolJob(id)) {
+    if(!refused) {
+      const protocol=this.isProtocolJob(id);
       let unseenNotes=this.db.prepare("SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? AND id NOT GLOB 'note_bridge_*' ORDER BY sequence")
         .all(id,claim.last_seen_note_seq??0);
       if(unseenNotes.some(note=>!note.id.startsWith('note_owner_'))) {
@@ -9481,9 +9524,11 @@ export class Store {
         });
       }
       // Leave the note watermark alone until the authenticated holder reads the job.
-      if(unseenNotes.length) {
+      // A protocol job is turned back once for its newest note: past its fixed deadline, or after a second claim, its worker has
+      // no get that records the reading, so waiting for one could hold the job for ever.
+      if(unseenNotes.length&&!(protocol&&this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(Store.noteTurnBackId(claimId,unseenNotes)))) {
         return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
-          guidance:'New owner notes arrived. Call get with this exact claim_id if your get tool lists that field; otherwise call get for the assignment. This records the current note carrier and supplies revision_seq and kind. Consider the notes, send note_acks if your finish tool lists that field, and finish again.'};
+          guidance:protocol?PROTOCOL_NOTE_GUIDANCE:'New owner notes arrived. Call get with this exact claim_id if your get tool lists that field; otherwise call get for the assignment. This records the current note carrier and supplies revision_seq and kind. Consider the notes, send note_acks if your finish tool lists that field, and finish again.'};
       }
     }
     if(outcome==='blocked'&&!refused) summary=blockedSummary(summary,result);
@@ -10760,8 +10805,9 @@ export class Store {
   // records at most `limit` per call, oldest first, so a first run on an old database stays small.
   // How many days a result may wait for a decision before the sweep files it as stale.
   get decisionStaleDays() { const days=Number(readEnv('DALAN_DECISION_STALE_DAYS')); return Number.isFinite(days)&&days>0?days:7; }
+  // CROSS JOIN: nearly every report has a decision, and that is seen from two indexes. Starting from the finished jobs reads each one.
   sweepStaleDecisions(days,{limit=500,now=Date.now()}={}) { return this.transaction(() => {
-    const ids=this.db.prepare(`SELECT r.request_id FROM reports r JOIN assignments a USING(request_id) WHERE a.status='finished' AND r.created_at<? AND r.created_at>=?
+    const ids=this.db.prepare(`SELECT r.request_id FROM reports r CROSS JOIN assignments a USING(request_id) WHERE a.status='finished' AND r.created_at<? AND r.created_at>=?
       AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=r.request_id) AND NOT ${correctedSql('r.request_id')}
       AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=r.request_id AND (e.type='accepted' OR e.type='consumed' AND e.reason LIKE 'rejected%'))
       ORDER BY r.created_at LIMIT ?`).all(new Date(now-days*86400000).toISOString(),new Date(now-90*86400000).toISOString(),limit).map(r=>r.request_id);
@@ -10864,13 +10910,19 @@ export class Store {
       .iterate(Date.now()).filter(row=>this.workerWakeSourceReady(row,blocked)).take(10).toArray();
   }
   uncertain(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND (? IS NULL OR request_id=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC").all(id??null,id??null); }
-  uncertainOne(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND request_id=? ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC LIMIT 1").get(id)??null; }
+  uncertainOne(id) {
+    const row=this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND request_id=? ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC LIMIT 1").get(id)??null;
+    return row&&this.repeatedLooks.has(row.id)?{...row,last_reconciled_at:this.repeatedLooks.get(row.id)}:row;
+  }
   uncertainDue(now=this.nowMs()) { return this.uncertainBatch(now,1)[0]??null; }
   uncertainBatch(now=this.nowMs(),limit=25,{excludeFixtureT3=false}={}) {
     if(!Number.isFinite(now)||!Number.isInteger(now)||!Number.isFinite(new Date(now-60000).getTime())) return [];
     if(!Number.isInteger(limit)||limit<1||limit>25) throw new Error('invalid reconciliation batch limit');
     const liveOnly=excludeFixtureT3?` AND NOT (${T3_OWNER_NOTICE})`: '';
-    return this.db.prepare(`SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','event') AND next_at<=? AND (last_reconciled_at IS NULL OR last_reconciled_at<=?) AND NOT EXISTS(SELECT 1 FROM job_deletions WHERE request_id=notifications.request_id)${liveOnly} ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC,id ASC LIMIT ?`).all(now,iso(now-60000),limit);
+    const due=this.db.prepare(`SELECT id,last_reconciled_at FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','event') AND next_at<=? AND (last_reconciled_at IS NULL OR last_reconciled_at<=?) AND NOT EXISTS(SELECT 1 FROM job_deletions WHERE request_id=notifications.request_id)${liveOnly} ORDER BY created_at ASC,id ASC`).all(now,iso(now-60000));
+    const lookedAt=row=>this.repeatedLooks.get(row.id)??row.last_reconciled_at??'';
+    const one=this.db.prepare('SELECT * FROM notifications WHERE id=?');
+    return due.filter(row=>lookedAt(row)<=iso(now-60000)).sort((a,b)=>lookedAt(a)<lookedAt(b)?-1:lookedAt(a)>lookedAt(b)?1:0).slice(0,limit).map(row=>one.get(row.id));
   }
   fixtureT3AckBatch(after=null,now=this.nowMs()) {
     if(!Number.isFinite(now)||!Number.isInteger(now)||!Number.isFinite(new Date(now-60000).getTime())) return [];
@@ -10889,6 +10941,13 @@ export class Store {
     if(JSON.stringify(report)!==reportSnapshot) return false;
     // Missing proof cannot turn an aged unknown into a fresh retry cycle.
     if(row.state==='uncertain_terminal'&&state==='uncertain') state='uncertain_terminal';
+    // The same answer again for a delivery that is already given up: only the time of the look is new. It stays in memory and
+    // orders the next looks; after a restart these rows are looked at once more.
+    if(state==='uncertain_terminal'&&row.last_reconciled_at&&row.uncertain_reason===reason&&row.last_error===reason) {
+      this.repeatedLooks.set(id,this.stamp());
+      return true;
+    }
+    this.repeatedLooks.delete(id);
     const changed=this.db.prepare("UPDATE notifications SET state=?,last_reconciled_at=?,uncertain_reason=?,last_error=?,next_at=? WHERE id=? AND state IN ('uncertain','uncertain_terminal') AND attempt_id IS ? AND attempt_started_at IS ? AND body IS ? AND argv IS ?").run(state,this.stamp(),['uncertain','uncertain_terminal'].includes(state)?reason:null,reason,this.nowMs()+60000,id,attemptId,attemptStartedAt,body,argv).changes;
     if(changed&&state==='delivered'&&row.request_id&&!['break','event'].includes(row.kind)) this.lifecycle(row.request_id,'reconciled','system',row.kind);
     return changed===1;
@@ -11338,6 +11397,23 @@ export class Store {
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
     return {release_fill:this.releaseFillEvidence(iso(statusNow)),...(limits.dotLivenessLadder?{dot_liveness:dotLivenessStatus(this.db)}:{}),lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.heldWakes(),dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause,pause_reason:pause?.reason??null,paused_until:pause?.until?iso(pause.until):null,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
   }
+  // Where the reserved-lane count starts: at `windowStart`, or at the worker's first recorded event when that is later
+  // (a claim it held, an event, or the first job ever queued for it); null when nothing is recorded. One record before
+  // the window settles it, so the cheapest read comes first: the first claim has its own index, the jobs are read by
+  // worker, and lifecycle_events has no index by worker. That last read is one pass over the table; asking by type
+  // through the (type,at) index takes about ten times as long for a worker without events.
+  reserveHistoryStart(worker,windowStart) {
+    const read=sql=>this.db.prepare(sql).get(worker)?.first??null, edge=iso(windowStart), firsts=[];
+    for(const first of [()=>this.claimHistoryTime(worker),
+      ()=>read('SELECT min(created_at) first FROM assignments WHERE target_worker=?'),
+      ()=>read('SELECT min(at) first FROM lifecycle_events WHERE worker=?')]) {
+      const at=first();
+      if(at===null) continue;
+      if(at<=edge) return windowStart;
+      if(Number.isFinite(Date.parse(at))) firsts.push(Date.parse(at));
+    }
+    return firsts.length?Math.min(...firsts):null;
+  }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler
   // jobs may hold at most capacity minus reserve lanes, so a lane free while claims are below capacity is a
@@ -11358,14 +11434,8 @@ export class Store {
     const cached=this.reserveIdleMinutesCache.get(worker);
     if(cached&&now>=cached.at&&now-cached.at<MINUTE) return cached.value;
     const remember=value=>{this.reserveIdleMinutesCache.set(worker,{at:now,value});return value;};
-    // History can only start at the worker's first recorded event: a claim the worker held, or the first job
-    // ever queued for the worker.
-    const firsts=[this.db.prepare('SELECT min(at) first FROM lifecycle_events WHERE worker=?').get(worker)?.first,
-      this.db.prepare('SELECT min(created_at) first FROM assignments WHERE target_worker=?').get(worker)?.first,
-      this.claimHistoryTime(worker)]
-      .map(at=>typeof at==='string'?Date.parse(at):NaN).filter(Number.isFinite);
-    if(!firsts.length) return remember(0);
-    const start=Math.max(windowStart,Math.min(...firsts));
+    const start=this.reserveHistoryStart(worker,windowStart);
+    if(start===null) return remember(0);
     const buckets=Math.max(0,Math.floor((now-start)/60000));
     if(!buckets) return remember(0);
     const lookback=iso(now-7*24*HOUR), startText=iso(start), nowText=iso(now);

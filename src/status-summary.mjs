@@ -147,6 +147,12 @@ export function folderSizeLine(size, { now = Date.now() } = {}) {
   return `Folder size: ${size.complete === false ? 'at least ' : ''}${gb(size.total_bytes)}${parts.length ? `, most of it: ${parts.join(', ')}` : ''} (measured ${minutes < 120 ? `${minutes} min` : `${Math.round(minutes / 60)} h`} ago)`;
 }
 
+// Only when the disk is so full that Dalan already removes what it no longer needs: from there on the owner has to free space.
+export function diskLowLine(disk) {
+  if (!Number.isFinite(disk?.free_bytes) || !(disk.free_bytes < disk.low_below_bytes)) return null;
+  return `Disk almost full: ${gb(disk.free_bytes)} free on the disk with the job folders. Below ${gb(disk.low_below_bytes)} Dalan removes its unused copies early. If this stays, free some space on that disk: jobs, backups and updates can fail without it`;
+}
+
 export function formatStatusSummary(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', envHome = null } = {}) {
   const byWorker = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b));
   // The bridge reports the oldest queued age for all workers together, so it is shown only when one worker has queued work.
@@ -169,6 +175,8 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   }
   const size = folderSizeLine(status?.folder_size, { now });
   if (size) lines.push(terminalSafeLine(size));
+  const diskLow = diskLowLine(status?.disk);
+  if (diskLow) lines.push(diskLow);
   if(status?.w1 && !status.w1.enforced) lines.push(terminalSafeLine(status.w1.notice ?? 'W1 order and caps are not enforced'));
   if(status?.worker_destinations_state==='unavailable') lines.push('Worker destination declarations: unavailable');
   for (const [name, fields] of Object.entries(status?.worker_destinations ?? {}).sort(([a], [b]) => a.localeCompare(b))) {

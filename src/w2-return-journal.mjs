@@ -373,10 +373,10 @@ export function appendW2ExpiryNotices(db,nowMs,{limit=500}={}) {
   if(!epochMs(nowMs))throw new Error('invalid clock');
   const rows=db.prepare(`SELECT t.request_id AS id,b.seconds,t.occurred_ms FROM w2_return_terminal t
     JOIN w2_return_binding b ON b.request_id=t.request_id JOIN assignments a ON a.request_id=t.request_id
-    WHERE t.occurred_ms>? AND t.occurred_ms+b.seconds*1000>? AND t.outcome<>'cancelled'
+    WHERE t.occurred_ms>? AND t.occurred_ms+b.seconds*1000>? AND t.occurred_ms+b.seconds*1000<=? AND t.outcome<>'cancelled'
       AND NOT EXISTS(SELECT 1 FROM job_deletions d WHERE d.request_id=t.request_id)
       AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=t.request_id AND c.consumer=a.consumer)
-    ORDER BY t.occurred_ms+b.seconds*1000 LIMIT ?`).all(nowMs-W2_DEFAULT_RETENTION_SECONDS*1000,nowMs,limit);
+    ORDER BY t.occurred_ms+b.seconds*1000 LIMIT ?`).all(nowMs-W2_DEFAULT_RETENTION_SECONDS*1000,nowMs,nowMs+W2_EXPIRY_NOTICE_LEAD_MS['7d'],limit);
   const append=db.prepare(`INSERT OR IGNORE INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason)
     VALUES(?,NULL,NULL,'result_expiring',?,'live',?)`);
   const at=new Date(nowMs).toISOString();

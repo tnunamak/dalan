@@ -39,9 +39,19 @@ test('on/off persist the preference and control only this timer', async () => {
   const f = fixture(), calls = [];
   try {
     const spawn = (cmd, args) => { calls.push([cmd, ...args]); return { status: 0 }; };
+    const receipt = path.join(f.config, 'service-install.json');
+    fs.writeFileSync(receipt, JSON.stringify({ ...JSON.parse(fs.readFileSync(receipt, 'utf8')), auto_update: false }));
     await setAutoUpdate({ home: f.home, enabled: false }, { spawn, platform: 'linux' });
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'))).auto_update, false);
+    assert.deepEqual([fs.readdirSync(f.unitDir), calls], [[], []], 'off without an installed timer makes no files and asks systemd nothing');
+    await setAutoUpdate({ home: f.home, enabled: true }, { spawn, platform: 'linux' });
+    await setAutoUpdate({ home: f.home, enabled: false }, { spawn, platform: 'linux' });
     assert(calls.some(call => call.join(' ') === 'systemctl --user disable --now dalan-123-update.timer'));
+    await setAutoUpdate({ home: f.home, enabled: true }, { spawn, platform: 'linux' });
+    for (const name of fs.readdirSync(f.unitDir)) fs.unlinkSync(path.join(f.unitDir, name));
+    calls.length = 0;
+    await setAutoUpdate({ home: f.home, enabled: false }, { spawn, platform: 'linux' });
+    assert(calls.some(call => call.join(' ') === 'systemctl --user disable --now dalan-123-update.timer'), 'a loaded timer is stopped although its files are gone');
     await setAutoUpdate({ home: f.home, enabled: true }, { spawn, platform: 'linux' });
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'))).auto_update, true);
     assert(calls.some(call => call.join(' ') === 'systemctl --user enable --now dalan-123-update.timer'));

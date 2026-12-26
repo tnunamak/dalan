@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.9.130
+
+Dalan is quieter and quicker when it runs for weeks, and your last note reaches the agent before its result counts.
+
+- **A note reaches the agent on a longer job too.** When you send a note to an agent on a job with several rounds, and the agent finishes without having read it, Dalan gives the agent the note first and stores nothing. This happens once for each new note. If the agent finishes again without reading it, that result counts and you see that the note was not read.
+- **One pull request that GitHub cannot read no longer holds back the other reviews.** The worker takes the next jobs first and tries that one again later.
+- **A public trial that fails says why first,** and then what could not be cleaned up.
+- **On a Mac, moving a worker's service refuses a service file that starts another program,** as on Linux. Before, it could say that all was well while the old program kept running.
+- **Dalan leaves the disk alone when nothing happens.** With no job open it saved its clock and a receipt every five seconds; it now does so every ten minutes. While a job is open the clock is saved as often as before.
+- **A delivery that was given up no longer costs a save at every look.** Dalan still looks for a late proof as often as before.
+- **The sign that Dalan is watching its workers is saved every third minute instead of every minute.**
+- **The hourly and per-minute looks no longer slow down as fast as your history grows.** The looks for results without a decision, for results that expire soon and for repeated wake-ups take a fraction of the time, and the comparison of a worker's results no longer makes anybody wait.
+- **No false backup warning after a restart.** When a restart stopped a backup check, Dalan said for six hours that it had no backup it can restore. It now says that the check was interrupted and when the next one comes, which is within 15 minutes.
+- **In a trial, an agent can no longer pass so easily as Muse or Claude with a name that only looks alike.** Digits and signs in the place of letters are now recognised.
+- **Someone who comes back to an old trial whose only place is still taken reads how to get a worker again.**
+- **`dalan status` says when the disk is almost full,** how much is free, and that you have to free space. Until now only `dalan doctor` said it.
+- **A job that an agent handed back is offered again,** also when Dalan's first call about it did not get through.
+- **A review that had to leave out a file says so first when your brief named that file.**
+- **The trial says how to go on.** When an agent meets its usage limit right at the start, the agent that sent the job now tells you to look at the other terminal, which has the command to go on. The first terminal says when its command would use your own Claude plan. The page names Git and bubblewrap, and says to close Claude Code before you remove the trial.
+- **Automatic updates that are off stay off.** Switching them off no longer writes two unused files, and it also stops a timer whose files were deleted by hand.
+
 ## 0.9.129
 
 Dalan keeps answering when many jobs wait. Harmless text no longer looks like a secret so often, and when Dalan does hold something back, it says where and what to do.

@@ -135,6 +135,18 @@ await test('a backup check that cannot prove a backup tells the owner once, acro
   h.recoveryPoint({state:'not_required'});await h.tick();assert.equal(count('recovered'),2,'a check that is no longer needed ends it');
 }));
 
+await test('a backup check that a restart ended says so, not that no backup is proved',()=>fixture(async h=>{
+  await h.configure(true);
+  h.recoveryPoint({state:'held',interrupted:true,next_check_at:'2026-12-25T23:15:00.000Z',message:'unused'});
+  await h.tick();h.advance(30*MIN);await h.tick();
+  assert.match(h.accepted.at(-1).body,/^backup_check_interrupted: .* tries again by itself/);
+  assert.equal(h.count('attention','backup_unproved'),0);
+  // The next check really fails: that is news, although the owner heard about the interruption before.
+  h.recoveryPoint({state:'held',message:'The backup contents could not be verified.'});
+  await h.tick();h.advance(30*MIN);await h.tick();
+  assert.equal(h.count('attention','backup_unproved'),1);
+}));
+
 await test('a delivered wake keeps its deadline through a second wake and restart',()=>fixture(async h=>{
   const job='dispatch-test-queued';
   const sub=(id)=>h.store.subscribe(id,'https://subscriber.invalid/'+id,['fixture','signature'].join('-'),new Date(h.now+86_400_000).toISOString());

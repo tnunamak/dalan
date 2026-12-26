@@ -448,7 +448,7 @@ export function connectAgent({ agent, home, cli, ownCommand }) {
 }
 // For the end of a trial that printed the Claude Code line. Claude Code keeps that entry for the one project, and there it comes
 // before the entry of an installed Dalan.
-export const removeFromClaude = 'If you added this trial to Claude Code, remove it there when you no longer use the trial, also if you install Dalan. In that project, run:\n  claude mcp remove dalan --scope local';
+export const removeFromClaude = 'If you added this trial to Claude Code, remove it there when you no longer use the trial, also if you install Dalan. Close Claude Code first, because it could write the entry back. In that project, run:\n  claude mcp remove dalan --scope local';
 // A first real job: the example project's failing tests. The sender's agent puts the files in the job, so it needs no repository.
 export const firstQuestion = who => `"npm test fails. Have ${who} fix it with Dalan."`;
 
@@ -816,6 +816,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       say(runLine((agent ?? AGENTS[0]).run));
       if (agent?.older) say(`With ${agent.older.name}, run this instead:\n${runLine(agent.older.run)}`);
       if (!agent) say(`This line starts ${AGENTS[0].name}, but Dalan did not find opencode or Claude Code on your PATH.`);
+      else if (agent.program !== AGENTS[0].program) say(`This line starts ${agent.name}, which uses your own plan. Dalan did not find ${AGENTS[0].name}, which has a free model: to use that, follow step 2 of the README instead.`);
       say(`For another agent, put its command after the two dashes. More: ${docsUrl('docs/worker-run.md')}`);
       say('');
       say(`To connect an agent by hand instead: ${docsUrl('docs/worker-clients.md')}`);

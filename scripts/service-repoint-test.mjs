@@ -112,6 +112,17 @@ test('darwin: --repoint refuses a plist whose script is not in its code director
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test('darwin: --repoint refuses a plist that is in this directory but starts another script',()=>{
+  const f=fixture('darwin');
+  try {
+    const edited=f.generated.replace(`${repo}/src/server.mjs`,`${OLD}/src/server.mjs`);
+    assert.notEqual(edited,f.generated);
+    fs.writeFileSync(f.file,edited);
+    assert.throws(()=>run(['--repoint','--worker','fern'],f.seams),/runs a script other than/);
+    assert.equal(fs.readFileSync(f.file,'utf8'),edited,'a refusal leaves the plist unchanged');
+  } finally { fs.rmSync(f.root,{recursive:true,force:true}); }
+});
+
 // `launchctl kickstart` fails with exit 113 on an agent that `bootout` unloaded. The upgrade guide stops the service with
 // bootout, so every kickstart command in it comes right after a bootstrap command.
 test('the upgrade guide loads the macOS agent before it kicks it', () => {

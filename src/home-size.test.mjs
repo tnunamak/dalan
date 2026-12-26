@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHomeSize, measureFolders } from './home-size.mjs';
+import { createHomeSize, diskRoom, measureFolders } from './home-size.mjs';
 import { folderSizeLine, formatStatusSummary } from './status-summary.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 
@@ -52,6 +52,17 @@ test('the status names the size, its three largest parts and its age, and says w
   assert.match(line(size.status()), /^Folder size: 2 MB, most of it: (?:[a-z ]+ 1 MB(?:, )?){3} \(measured 5 min ago\)$/);
   assert.equal(folderSizeLine({ measured_at: '2026-12-25T10:00:00Z', total_bytes: 21.05e9, complete: false, parts: ['a', 'b', 'c', 'd'].map(name => ({ name, bytes: 2.14e9 })) }, { now: Date.parse('2026-12-25T13:00:00Z') }),
     'Folder size: at least 21.1 GB, most of it: a 2.1 GB, b 2.1 GB, c 2.1 GB (measured 3 h ago)');
+});
+
+test('the status names a nearly full disk, and only then', () => {
+  const line = disk => formatStatusSummary({ disk }, { home: '/fixture' }).split('\n').find(text => text.startsWith('Disk almost full'));
+  const room = free => diskRoom('/fixture', { floor: 30e9, statfs: () => ({ bavail: free / 4096, bsize: 4096 }) });
+  assert.match(line(room(4096e6)), /^Disk almost full: 4\.1 GB free on the disk with the job folders\. Below 30\.0 GB Dalan removes/);
+  assert.match(line(room(0)), /: 0 MB free/, 'a disk without any room is not taken for an unknown one');
+  assert.equal(line(room(30e9)), undefined, 'the sweep does not start at the limit itself either');
+  assert.equal(line(diskRoom('/fixture', { statfs: () => { throw new Error('no answer'); } })), undefined);
+  assert.equal(line(undefined), undefined, 'an older service sends none');
+  assert.ok(diskRoom(scratchDir('dalan-disk-room-')).free_bytes > 0);
 });
 
 test('a walk that fails keeps the last answer and lets the next one start', async t => {
