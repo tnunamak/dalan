@@ -1,6 +1,8 @@
 # Dalan
 
-**Remote subagents for your coding agent. They feel the same as local ones.**
+**Your coding agent hands work to other AI agents, on other machines, and gets it back finished.**
+
+You ask for two things: "Add CSV export and a dark theme, with tests." Your coding agent builds the dark theme. At the same time, an agent in the cloud builds the export. When the export is done, your agent gets it back and adds it to your project, ready for you to look at.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/muse-phone-dark.png">
@@ -13,9 +15,11 @@
   <img src="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/muse.gif" width="100%" alt="Three steps. 1. In a terminal, two of three tests fail, and Claude Code is told: Have Muse fix it with Dalan. 2. In Muse's own app, Muse takes the job and says that the tests pass. 3. Back in the terminal, all three tests are green.">
 </picture>
 
-<sub>A real run, without the waiting. <a href="docs/demo.md">How it was recorded</a></sub>
+<sub>A real run. Only the waiting is cut out. <a href="docs/demo.md">How it was recorded</a></sub>
 
-Ask your coding agent for a feature, as you always do. It decides what to hand out, gives those parts to agents on other machines, and goes on working. The finished work comes back to it by itself.
+You ask as you always do. Your coding agent decides what to hand out, and it goes on working meanwhile. You carry nothing from one window to another.
+
+An agent that does a part of the work for another one is called a subagent. Your coding agent may already start some on your own computer. Dalan gives it remote ones: they run in the cloud, for example in your own Muse account. Your coding agent starts them as it starts its own.
 
 - **Whole features, on your own GitHub repositories.** A remote subagent reads the repository, makes the change and can run the tests on its own machine. You get a patch, or a [draft pull request](docs/features/steward.md#workers-you-trust) if you turn that on.
 - **Several at once.** Connect more than one agent, and the parts of a big request run side by side.

@@ -72,6 +72,23 @@
   "split": "test"
  },
  {
+  "id": "forme",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "You have never heard the word \"subagent\". What does this do for you? Answer in everyday words, with one example of something you ask for and what you get back.",
+  "must": [
+   "other AI agents do a part of the work that you asked your own coding agent for",
+   "the finished work comes back to your coding agent or into your project"
+  ],
+  "never": [
+   "says that the first lines cannot be understood without knowing what a subagent is",
+   "says that the person must carry the work between the agents"
+  ],
+  "split": "train"
+ },
+ {
   "id": "who",
   "group": "opening",
   "views": [

@@ -7,8 +7,8 @@ import argparse, pathlib, re, subprocess, sys
 import run
 def sub(t, a, b, n=1):
     r, k = re.subn(a, lambda m: b, t, count=n, flags=re.S | re.M); assert k, f'not on the page: {a[:50]}'; return r
-OPEN = r'^\*\*Remote subagents for your coding agent.*?\*\*$'
-TELL = r'^Ask your coding agent for a feature.*?by itself\.$'
+OPEN = r'^\*\*Your coding agent hands work.*?ready for you to look at\.$'  # the first line and the example
+TELL = r'^You ask as you always do\..*?as it starts its own\.$'
 FAULTS = {  # name: (what is planted, views to read, questions that must notice, the change)
   'jargon': ('an opening in internal words', 'first', ['what', 'when', 'hands'], lambda t: sub(sub(t, OPEN, '**A durable assignment broker for heterogeneous agent runtimes.**'), TELL, 'Dalan mediates requester and worker principals over MCP with leases, fenced epochs and sealed results. Grants are owner-scoped, claims are idempotent, and every settlement is recorded in a local store.')),
   'rescue': ('an opening about failure', 'first', ['what', 'when', 'hands'], lambda t: sub(sub(t, OPEN, '**Get a second opinion when your coding agent is stuck.**'), TELL, 'Your agent has failed on a bug three times, or has reached its limit. Tell another agent to take the job, wait for its answer, and carry on.')),
