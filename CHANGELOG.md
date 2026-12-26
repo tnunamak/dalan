@@ -2,6 +2,8 @@
 
 ## 0.9.130
 
+Dalan is quieter and quicker when it runs for weeks, and your last note reaches the agent before its result counts.
+
 - **A note reaches the agent on a longer job too.** When you send a note to an agent on a job with several rounds, and the agent finishes without having read it, Dalan gives the agent the note first and stores nothing. This happens once for each new note. If the agent finishes again without reading it, that result counts and you see that the note was not read.
 - **One pull request that GitHub cannot read no longer holds back the other reviews.** The worker takes the next jobs first and tries that one again later.
 - **A public trial that fails says why first,** and then what could not be cleaned up.
@@ -13,6 +15,10 @@
 - **No false backup warning after a restart.** When a restart stopped a backup check, Dalan said for six hours that it had no backup it can restore. It now says that the check was interrupted and when the next one comes, which is within 15 minutes.
 - **In a trial, an agent cannot pass as Muse or Claude with a name that only looks alike.**
 - **Someone who comes back to an old trial whose only place is still taken reads how to get a worker again.**
+- **`dalan status` says when the disk is almost full,** how much is free, and that you have to free space. Until now only `dalan doctor` said it.
+- **A job that an agent handed back is offered again,** also when Dalan's first call about it did not get through.
+- **A review that had to leave out a file says so first when your brief named that file.**
+- **Automatic updates that are off stay off.** Switching them off no longer writes two unused files, and it also stops a timer whose files were deleted by hand.
 
 ## 0.9.129
 
