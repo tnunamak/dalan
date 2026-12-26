@@ -2,16 +2,18 @@
 
 Each recording is one real run with a released Dalan. No text in the windows was added or reworded afterwards.
 
-## Claude Code and Muse
+## Claude Code and an agent in the cloud
 
-- **When:** 25 December 2026. **Versions:** Dalan 0.9.129, Claude Code 2.1.358. Muse shows no version.
-- **Real time:** about 70 seconds from the request to the fix. Muse held the job for 33 of them. The picture tells it in nine seconds: it leaves out the waiting.
-- **The project** is three small files with two tests that fail. It is in [.github/readme/example](https://github.com/tnunamak/dalan/tree/main/.github/readme/example).
-- **Before the recording,** Dalan was installed on the maintainer's computer, and Muse had been connected to it.
-- **Claude Code:** a script typed the request. Claude Code was allowed to run commands without asking, and started without the personal settings of this computer (`--setting-sources project`). It sent the files as text in the job; Muse got no access to a repository.
-- **Muse** is Muse's own web page, in a new side chat, photographed twice while it worked, once in light and once in dark colours. "Take the next Dalan job." was typed there after Claude Code had sent the job. The lower edge, with the field for the next message and a notice about another task, is not shown.
-- **Terminal:** `npm test` was run in a plain terminal before the request and after the fix. Its output is cut at the bottom of the window.
-- **What was changed for the picture:** the home folder has a neutral name, and the frames and the three step texts were added. The screens were recorded one by one and are shown one after another.
+This is the picture on the [front page](../README.md).
+
+- **When:** 26 December 2026. **Versions:** Dalan 0.9.131 with the Claude Code plugin of 0.9.132, Claude Code 2.1.358. The agent in the cloud was Dot.
+- **Real time:** a little over five minutes from the request to the end. Claude Code handed out one feature after 26 seconds and finished its own part after less than a minute. The other part was back after four minutes. The picture tells it in ten seconds.
+- **The project** is [lukeed/mri](https://github.com/lukeed/mri), a small public library that has nothing to do with Dalan. Nothing was sent to it.
+- **The request,** in full: "Add two things to this library, with tests: a 'number' option for flags that must always be numbers, and a strict mode that reports all unknown flags at once." A script typed it. It names neither Dalan nor another agent.
+- **Before the recording,** the agent in the cloud was connected to Dalan and was allowed to read this one library. Claude Code was allowed to run commands without asking, and started without the personal settings of this computer (`--setting-sources project`). The list of older results was switched off, so that no other work is on the screen.
+- **This is not the first try.** Two runs before it were not used: one was stopped before its result came, and in one Claude Code used the result of the stopped run and showed a private path.
+- **The tests at the end** were run in a plain terminal, in the same folder, after Claude Code had finished.
+- **What was changed for the picture:** the home folder and the folder for temporary files have neutral names. The frames, the three step texts and the green line around the list of agents were added. The run plays faster, most of all where Claude Code only waits.
 
 ## Claude Code and opencode
 

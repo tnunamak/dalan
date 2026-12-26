@@ -13,17 +13,17 @@ screen() { t capture-pane -p -t asker; }
 mark() { python3 -c 'import time; print(time.time())' > "$WORK/take/$1"; echo "$1 $(date +%T)"; }
 wait_for() { for _ in $(seq $(($2 * 4))); do screen | grep -qE "$1" && return 0; sleep .25; done; echo "gave up waiting: $3"; screen; exit 1; }
 YOU=/tmp/you; SHOP=/tmp/$(basename "$REPO") # neutral names, because the agents show paths
-for name in "$YOU" "$YOU-claude" "$SHOP" "$WORK/take"; do [ ! -e "$name" ] && [ ! -L "$name" ] || { echo "$name exists; move it away first"; exit 1; }; done
-ln -s "$HOME" "$YOU"; AS_YOU=(-e HOME="$YOU")
+for name in "$YOU" "$YOU-claude" /tmp/work "$SHOP" "$WORK/take"; do [ ! -e "$name" ] && [ ! -L "$name" ] || { echo "$name exists; move it away first"; exit 1; }; done
+ln -s "$HOME" "$YOU"; mkdir -p /tmp/work; AS_YOU=(-e HOME="$YOU" -e TMPDIR=/tmp/work -e TMP=/tmp/work -e TEMP=/tmp/work -e CLAUDE_CODE_TMPDIR=/tmp/work)
 if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then ln -s "$CLAUDE_CONFIG_DIR" "$YOU-claude"; AS_YOU+=(-e CLAUDE_CONFIG_DIR="$YOU-claude"); fi
-finish() { t kill-session -t asker 2>/dev/null || true; sleep 3; rm -f /tmp/you /tmp/you-claude; }
+finish() { t kill-session -t asker 2>/dev/null || true; sleep 3; rm -f /tmp/you /tmp/you-claude; rm -rf /tmp/work; }
 trap finish EXIT
 mkdir -p "$WORK/take"; git clone -q "https://github.com/$REPO" "$SHOP"
 ( cd "$SHOP" && if [ -f package.json ]; then npm install --silent --no-audit --no-fund; fi )
 printf '{"theme":"dark-ansi"}' > "$WORK/settings.json" # the 16 colours of the terminal, so one take can be drawn dark and light
 t new-session -d -s asker -x "$W" -y "$H" "${AS_YOU[@]}" -e DISABLE_AUTOUPDATER=1 -e ENABLE_CLAUDEAI_MCP_SERVERS=false "bash --norc"
 t set -g status off; t set -g default-terminal tmux-256color
-t send-keys -t asker "cd $SHOP; clear; claude --no-chrome --setting-sources project --settings '$WORK/settings.json' --plugin-dir '$ROOT/integrations/harnesses/claude' --permission-mode acceptEdits --allowedTools Bash Agent mcp__plugin_dalan_dalan" Enter
+t send-keys -t asker "cd $SHOP; clear; claude --no-chrome --setting-sources project --settings '$WORK/settings.json' --plugin-dir '$ROOT/integrations/harnesses/claude' --permission-mode acceptEdits --allowedTools Bash Agent mcp__plugin_dalan_dalan --disallowedTools mcp__plugin_dalan_dalan__dalan_inbox" Enter
 wait_for 'Claude Code|trust this folder' 40 'Claude Code to start'
 for _ in $(seq 20); do
   screen | grep -q 'trust this folder' || break
