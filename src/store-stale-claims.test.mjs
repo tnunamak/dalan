@@ -569,3 +569,45 @@ test('host budget rejects omitted values disguised by an extra counted key', () 
   const { wall_ms: _missing, ...budget } = HOST_BUDGET_CEILINGS;
   assert.throws(() => parseHostBudget({...budget, unrelated: 1000}), /invalid host_budget.wall_ms/);
 });
+
+const promisedClaim = (t, limits = {}) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-promised-heartbeat-'));
+  let now = Date.parse('2026-12-26T20:00:00Z');
+  const store = new Store(path.join(dir, 'state.db'), { now: () => now, elapsedNow: () => now, limits: { leaseMs: 4 * 3_600_000, ...limits } });
+  t.after(() => { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  store.submit({ schema_version: 1, request_id: 'quiet', brief: 'work quietly', inputs: [], expected_output: 'one', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
+  // The same call as the claim tool makes for heartbeat_ms 60000 and run_timeout_ms 3 h.
+  const claim = () => store.claim('quiet', 'worker', 'subject', 10, null, 'dot', 'one-run', store.promisedHeartbeatLeaseMs('dot', 60_000), null, null, null, 3 * 3_600_000);
+  return { store, claim, pass: ms => { now += ms; } };
+};
+const MINUTE = 60_000;
+
+test('a promised heartbeat every minute does not cost a quiet worker its job after ten minutes', t => {
+  const { store, claim, pass } = promisedClaim(t);
+  const held = claim();
+  pass(10 * MINUTE);
+  assert.deepEqual(store.sweepStaleLeases(), []);
+  store.finish('quiet', held.claim_id, 'completed', 'done', 'done', 'subject');
+  assert.equal(store.get('quiet').status, 'finished');
+});
+
+test('a worker that promised a heartbeat and shows no life loses its job at the silence limit', t => {
+  for (const [limits, minutes] of [[{}, 20], [{ workerClaimSilenceMs: { dot: 60 * MINUTE } }, 60], [{ workerClaimSilenceMs: { muse: 60 * MINUTE }, claimSilenceMs: 30 * MINUTE }, 30]]) {
+    const { store, claim, pass } = promisedClaim(t, limits);
+    claim();
+    pass(minutes * MINUTE - 1);
+    assert.deepEqual(store.sweepStaleLeases(), [], `${minutes} minutes are not over`);
+    pass(1);
+    assert.deepEqual(store.sweepStaleLeases(), ['quiet'], `${minutes} minutes are over`);
+  }
+});
+
+test('an exact repeat of a claim from before the silence floor keeps its stored length', t => {
+  const { store, claim, pass } = promisedClaim(t);
+  const old = store.claim('quiet', 'worker', 'subject', 10, null, 'dot', 'one-run', 3 * MINUTE, null, null, null, 3 * 3_600_000);
+  pass(MINUTE);
+  assert.equal(claim().claim_id, old.claim_id);
+  assert.equal(store.db.prepare("SELECT lease_ms FROM claims WHERE request_id='quiet'").get().lease_ms, 3 * MINUTE);
+  pass(3 * MINUTE);
+  assert.deepEqual(store.sweepStaleLeases(), ['quiet']);
+});

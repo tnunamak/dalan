@@ -2898,10 +2898,12 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         // claimant's own connection is still live. The token was verified before
         // the awaited preflight/quiesce above, so a revoke in between must not
         // admit the claim. External-OAuth principals pass null and are unchanged.
-        const idleLease=a.heartbeat_ms===undefined?a.lease_ms:Math.min(a.heartbeat_ms*3,a.lease_ms??store.limits.leaseMs);
+        const idleLease=a.heartbeat_ms===undefined?a.lease_ms:store.promisedHeartbeatLeaseMs(worker,a.heartbeat_ms,a.lease_ms);
+        // A strict claim's identity holds what the worker asked for, so a repeat matches even after the owner's limit changed.
+        const claimContext=ctx&&a.heartbeat_ms!==undefined?{...ctx,requestedLeaseMs:Math.min(a.heartbeat_ms*3,a.lease_ms??store.limits.leaseMs)}:ctx;
         assertNewWorkOpen();
         mark('grant_transaction');
-        const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,idleLease,ctx,principal.builtin?(principal.connection_id??''):null,batchMode,a.run_timeout_ms,handoffStartMs,runCap,exchange,handoffReservation);
+        const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,idleLease,claimContext,principal.builtin?(principal.connection_id??''):null,batchMode,a.run_timeout_ms,handoffStartMs,runCap,exchange,handoffReservation);
         mark('prepare_reply');
         const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
         if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),
