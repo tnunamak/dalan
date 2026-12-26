@@ -4,15 +4,15 @@ Each recording is one real run with a released Dalan. No text in the windows was
 
 ## Claude Code and Muse
 
-- **When:** 24 December 2026. **Versions:** Dalan 0.9.119, Claude Code 2.1.358. Muse shows no version.
-- **Real time:** 2 minutes 46 seconds on the clock, from the first typed letter to the last picture. Muse held the job for 84 seconds of it; the rest is Claude Code reading the files, and the job waiting its turn behind other jobs of the same person.
+- **When:** 25 December 2026. **Versions:** Dalan 0.9.129, Claude Code 2.1.358. Muse shows no version.
+- **Real time:** about 70 seconds from the request to the fix. Muse held the job for 33 of them. The picture tells it in nine seconds: it leaves out the waiting.
 - **The project** is three small files with two tests that fail. It is in [.github/readme/example](https://github.com/tnunamak/dalan/tree/main/.github/readme/example).
-- **Before the recording,** Dalan was installed as a service on the maintainer's computer, and Muse had been connected to it and set to look for jobs. If your Muse is not, tell it: "Take the next Dalan job." The recording does not show that step.
-- **The left window** is Claude Code. A script typed the question. Claude Code was allowed to run commands without asking, and started without the personal settings of this computer (`--setting-sources project`). It sent the three files as text in the job; Muse got no access to a repository.
-- **The right window** is not Muse. It repeats `dalan get` for this one job, which prints what Dalan knows about it. Left out are the lines about other jobs, about the folder that Dalan is installed in, and about how long it keeps a result; long answers are cut at the bottom of the window.
-- **The tests at the end** were run by Claude Code. Dalan did not check them.
-- **What was changed for the picture:** the home folder has a neutral name, the two windows were recorded separately and placed side by side, the frame and the step labels were added, and the waiting plays faster. The clock shows the time of the real run.
-- **Your result will differ.** Muse sometimes hands a job back; then ask again. Of the first three takes, Muse did the job in all three; two were not used because the right window was cut off or Claude Code ended the recording early.
+- **Before the recording,** Dalan was installed on the maintainer's computer, and Muse had been connected to it.
+- **Claude Code:** a script typed the request. Claude Code was allowed to run commands without asking, and started without the personal settings of this computer (`--setting-sources project`). It sent the files as text in the job; Muse got no access to a repository.
+- **Muse** is Muse's own web page, in a new side chat, photographed twice while it worked, once in light and once in dark colours. "Take the next Dalan job." was typed there after Claude Code had sent the job. The lower edge, with the field for the next message and a notice about another task, is not shown.
+- **Terminal:** `npm test` was run in a plain terminal before the request and after the fix. Its output is cut at the bottom of the window.
+- **What was changed for the picture:** the home folder has a neutral name, and the frames and the three step texts were added. The screens were recorded one by one and are shown one after another.
+- **Your result will differ.** Of three takes, Muse did the job in both that reached it. The first was stopped because Claude Code showed other work on the screen. In the second, Muse's regular check took the job, not the chat that was being photographed.
 
 ## Claude Code and opencode
 

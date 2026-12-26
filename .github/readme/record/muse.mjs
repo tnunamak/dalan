@@ -6,20 +6,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const [, , work, cols, rows, theme, mode, out] = process.argv;
-const FPS = 12, SLIDE = 0.42;
+const FPS = 12, SLIDE = 0.33;
 const tool = path.resolve(work, 'tool'), take = name => fs.readFileSync(path.join(work, 'take', name), 'utf8');
 const { chromium } = createRequire(tool + '/')('playwright');
-const [start, failed, sent, fixed, end] = ['start', 'failed', 'sent', 'fixed', 'end'].map(name => Number(take(name)));
+const [start, sent] = ['start', 'sent'].map(name => Number(take(name)));
+// The plain terminal, before and after: its first lines, as many as fit.
+const tests = name => '\x1bc' + take(name + '.ansi').trimEnd().split('\n').slice(0, Number(rows) - 1).join('\r\n');
 const events = take('left.jsonl').trim().split('\n').map(line => JSON.parse(line)).map(([at, text]) => ({ at, bytes: Buffer.from(text, 'latin1') }));
 const photos = JSON.parse(fs.readFileSync(path.join(work, 'muse/order.json'), 'utf8'));
 
-// [seconds in the picture, step, real time from, real time to, photograph, Muse's window from, to]
+// The whole story fits into the first five seconds, because most readers give it no more. It starts with the failing tests.
+// [seconds in the picture, step, what is on the terminal: 'before', 'after' or [real time from, to], photograph, Muse's window from, to, all done]
 const scenes = [
-  [1.6, 1, start, failed - 1.5], [1.3, 1, failed - 1.5, failed], [2.4, 1, failed, sent - .6], [.9, 1, sent - .6, sent + .6],
-  [SLIDE, 2, sent + .6, sent + .6, photos[0][0], 0, 1],
-  ...photos.map(([name, seconds]) => [seconds, 2, sent + .6, sent + .6, name, 1, 1]),
-  [SLIDE, 3, fixed, fixed, photos.at(-1)[0], 1, 0],
-  [1.8, 3, fixed, fixed], [1.6, 3, fixed, end - 3], [.4, 3, end - 3, end], [3.6, 3, end, end, null, 0, 0, true],
+  [.75, 1, 'before'], [.85, 1, [start, sent + .6]],
+  [SLIDE, 2, null, photos[0][0], 0, 1], ...photos.map(([name, seconds]) => [seconds, 2, null, name, 1, 1]), [SLIDE, 3, 'after', photos.at(-1)[0], 1, 0],
+  [4.2, 3, null, null, 0, 0, true],
 ];
 const browser = await chromium.launch({ executablePath: process.env.CHROME || undefined, args: ['--allow-file-access-from-files'] });
 const page = await browser.newPage({ viewport: { width: 1000, height: 1000 }, deviceScaleFactor: 2 });
@@ -29,12 +30,15 @@ if (process.env.MEASURE) { console.log(box); process.exit(0); }
 fs.mkdirSync(out, { recursive: true });
 const clip = { x: 0, y: 0, width: box.width, height: box.height };
 let next = 0, frame = 0, owed = 0;
-for (const [seconds, step, from, to, photo, a = 0, b = 0, all = false] of scenes) {
+const write = text => page.evaluate(data => put(data), Buffer.from(text).toString('base64'));
+for (const [seconds, step, shown, photo, a = 0, b = 0, all = false] of scenes) {
   owed += seconds * FPS;
   const count = Math.round(owed); owed -= count;
+  if (typeof shown === 'string') { await write(tests(shown)); await page.evaluate(() => named('Terminal')); }
+  if (Array.isArray(shown)) { await write('\x1bc'); await page.evaluate(() => named('Claude Code')); }
   for (let i = 1; i <= count; i++) {
-    const now = from + (to - from) * i / count, bytes = [];
-    while (next < events.length && events[next].at <= now) bytes.push(events[next++].bytes);
+    const bytes = [];
+    if (Array.isArray(shown)) { const now = shown[0] + (shown[1] - shown[0]) * i / count; while (next < events.length && events[next].at <= now) bytes.push(events[next++].bytes); }
     if (bytes.length) await page.evaluate(data => put(data), Buffer.concat(bytes).toString('base64'));
     if (photo) await page.evaluate(url => shot(url), `../muse/${theme}/${photo}.png`);
     await page.evaluate(args => state(...args), [step, a + (b - a) * i / count, all]);
