@@ -823,7 +823,7 @@ try {
   { const tree = () => ({ files: ['docs/a.ts', 'src/x.ts', 'src/y.ts', 'src/sub/z.ts'], diffFiles: [], diff: '', symlinks: [] }), w = [];
     const grown = validateSubmission(task(['docs'], { brief: 'diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1 +1 @@\n+x\nAlso see src/y.ts; the src/sub directory is context.' }), { scanInput: tree, warnings: w });
     assert.deepEqual(grown.scope_paths, ['docs', 'src/x.ts', 'src/y.ts']); assert.ok(w.some(x => /grew by 2/.test(x)) && w.some(x => /directory src\/sub/.test(x)), w.join('|'));
-    {const warnings=[];const result=validateSubmission(task(['docs'],{execution_scope:'implementation',brief:'Edit docs; also read src/x.ts and src/y.ts.'}),{scanInput:tree,warnings});assert.deepEqual(result.scope_paths,['docs']);assert.equal(warnings.filter(w=>w.includes('gives no access')).length,2);}
+    {const warnings=[];const result=validateSubmission(task(['docs'],{execution_scope:'implementation',brief:'Edit docs; also read src/x.ts and src/y.ts.'}),{scanInput:tree,warnings});assert.deepEqual(result.scope_paths,['docs']);const outside=warnings.filter(w=>w.includes('gives no access'));assert.equal(outside.length,1,'several files give one warning');assert.match(outside[0],/src\/x\.ts.*src\/y\.ts/);}
     // a directory that holds scope entries is context, not a new read
     assert.doesNotThrow(() => validateSubmission(task(['src/x.ts'], { brief: 'Review the src module, see src/x.ts.' }), { scanInput: tree })); } }
 // Smuggling prose through diff-shaped lines: only exactly-counted hunk lines are code
