@@ -116,3 +116,11 @@ test('a claim that a promised heartbeat made 30 minutes long has 30 minutes of a
   assert.equal(store.absentSince(START)>=30*MIN,true);
   assert.equal(row(store,'req_beat').lease_deadline_at,iso(START+60*MIN));
 });
+
+test('a never-started handoff has a fixed window after repeated crashes',t=>{
+  const {clock,open,job,row}=fixture(t);let store=open();
+  watchTick(store.db,clock.now);job(store,'req_handoff');
+  store.inTransaction(()=>store.setClaimDeadlineInTransaction('req_handoff',LEASE,null,90000));
+  for(let i=0;i<20;i++){clock.now+=60000;store=open();store.creditAbsence();}
+  assert.equal(row(store,'req_handoff').lease_deadline_at,iso(START+180000));
+});
