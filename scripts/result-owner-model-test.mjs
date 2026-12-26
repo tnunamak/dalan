@@ -31,7 +31,7 @@ const holds=async options=>{ const {code,result}=await check(options); assert.eq
 const breaks=async(options,rule)=>{ const {code,result}=await check({...options,promises:[rule]}); assert.ok(code===12||code===13,`exit ${code}, expected ${rule} to fail`); assert.equal(result.name,rule); };
 
 // What holds in 0.9.130, and what the design adds. first-word: a patch is applied behind a reservation (reserveApply in src/store.mjs).
-const today=['one-record','keep-unknown','first-word'], added=['turn-tells','work-address','pass-on','person-list','cancel-tells','reads-count','sender-stored','filing-closes-nothing'], all=[...today,...added];
+const today=['one-record','keep-unknown','first-word'], added=['turn-tells','work-address','pass-on','person-list','cancel-tells','reads-count','sender-stored','filing-closes-nothing','own-reads','keeps-place'], all=[...today,...added];
 // Each one happened. [what happened, what the model allows, the rule that ends it, the promise that it broke]
 const causes=[
   ['a helper ended its turn before its result came, and nobody told the agent that started it',{events:['rest']},'pass-on','ParentTakes'],
@@ -53,15 +53,19 @@ for(const [name,scenario,rule,promise] of causes) {
 }
 // These have no case in the records. They are the ways in which a new design could go wrong, and an earlier try did (#247).
 test('a compacted context is told again at its next turn',()=>holds({kind:'patch',events:['compact','new-session'],rules:all}));
+test('a look by someone else closes a result when anybody\'s read counts',()=>breaks({events:['rest','look'],rules:all.filter(x=>x!=='own-reads')},'NotDropped'));
+test('a patch leaves the person\'s list when a read starts the time anew',()=>breaks({kind:'patch',rules:all.filter(x=>x!=='keeps-place')},'StaysThere'));
+test('looks by others and early reads, with starts: no promise breaks',()=>holds({events:['rest','look','start','limit','person-acts'],rules:all}));
 test('a start whose answer was lost and that is sent anew starts two turns',()=>breaks({events:['start','answer-lost'],rules:all.filter(x=>x!=='keep-unknown')},'StartedOnce'));
 test('two versions with a record of their own start two turns after a downgrade',()=>breaks({events:['start','version'],switches:1,rules:all.filter(x=>x!=='one-record')},'StartedOnce'));
 test('two readers after a move both act when the first word does not count',()=>breaks({kind:'patch',events:['move'],rules:all.filter(x=>x!=='first-word')},'UsedOnce'));
 test('a sender and its parent both act after a hand-on when the first word does not count',()=>breaks({kind:'patch',rules:all.filter(x=>x!=='first-word')},'UsedOnce'));
-const without=['sent-before','no-parent','new-session','compact','move','rest','wake','end','cancel','filed','version'], starts=['no-parent','rest','end','move','limit','start','answer-lost'];
+const without=['sent-before','no-parent','new-session','compact','move','rest','wake','end','cancel','filed','look','person-acts','version'], starts=['no-parent','rest','end','move','limit','start','answer-lost'];
 for(const kind of ['answer','patch','question']) for(const address of kind==='question'?['agent','digest','nobody','person']:['agent','digest','nobody']) {
   const all_at_once=`everything at once, also an update and the way back: ${kind}, for ${address}`;
   // Only a job that names its sender can start an agent (Store in the spec).
-  if(address==='agent') test(`no start twice, no use twice and one owner, with ${all_at_once}`,()=>holds({kind,address,events:[...new Set([...without,...starts])],rules:all,switches:2,promises:invariants}));
+  // Early reads are checked with starts above: here a look by someone else would only double the orders.
+  if(address==='agent') test(`no start twice, no use twice and one owner, with ${all_at_once}`,()=>holds({kind,address,events:[...new Set([...without,...starts])].filter(x=>x!=='look'),rules:all,switches:2,promises:invariants}));
   // For what is lost, a start does what "an idle agent wakes" and "it is told" do. So these promises are checked without starts, and then with them and no version.
   test(`nothing is lost, with ${all_at_once}`,()=>holds({kind,address,events:without,rules:all,switches:2}));
   test(`nothing is lost, with starts and a full limit: ${kind}, for ${address}`,()=>holds({kind,address,events:starts,rules:all}));

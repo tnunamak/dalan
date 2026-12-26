@@ -96,7 +96,7 @@ test('threads that T3 cannot tell about hold up no other one',async t=>{
 test('the look of an agent outside the line closes nothing, now or later',t=>{
   const w=world(t), id=w.finish({session:S}); w.read(id,T); assert.equal(w.hears(session(S),id),true);
   w.at(STEP); w.read(id,T); assert.equal(w.hears(session(S),id),true); assert.equal(w.person(id),true);
-  w.read(id); assert.equal(w.person(id),false,'the person read it'); assert.equal(w.hears(session(S),id),false);
+  w.read(id,'owner-digest'); assert.equal(w.person(id),false,'the person read it'); assert.equal(w.hears(session(S),id),false);
 });
 
 test('an early look by the agent above, or by the person, takes nothing from the sender, and counts from their turn on',async t=>{

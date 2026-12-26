@@ -17,6 +17,8 @@ const READ_FACTOR=48;
 const BACK_MS=7*24*60*60_000;
 /** A reply says only what has waited so long: until then the agent may be on its way to it. */
 const REPLY_AFTER_MS=10*60_000;
+/** The name that a command in a terminal without an agent reads under. */
+const PERSONS_NAME='owner-digest';
 const PERSON=3, LISTED=50, SAID=3, DAY_MS=24*60*60_000;
 
 /** What never changes about a line, who has taken what, and since when Dalan looks. An older version does not know these tables, so nothing in
@@ -127,17 +129,17 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
       unanswered.delete(id); db.prepare('INSERT OR IGNORE INTO thread_parents VALUES(?,?)').run(id,parent);
     }
   }
-  /** Somebody who proved the owner key reads a result, by these names; the person has none. For one of the line it counts from its turn on, so
+  /** Somebody who proved the owner key reads a result, by these names. For one of the line it counts from its turn on, so
    *  an early look by the agent above takes nothing from the sender, and nobody is told later of what they read. The look of anyone else changes
    *  nothing. True: it counts now, and the reader is an agent. Runs in the transaction of the read. */
   function took(requestId,names) {
     const row=db.prepare(`SELECT ${FIELDS},a.status,coalesce(r.created_at,a.cancelled_at) at FROM assignments a LEFT JOIN reports r USING(request_id) LEFT JOIN job_senders s USING(request_id)
       WHERE a.request_id=? AND a.status IN ('finished','cancelled')`).get(requestId); if(!row?.at) return false;
-    const now=store.nowMs(), {sender,above}=line(row), is=one=>one!==null&&(one.session!==null&&names.includes(one.session)||one.thread!==null&&names.includes(`t3:${one.thread}`));
-    const turn=names.includes(row.consumer)||is(sender)?0:is(above)?1:names.length>0?null:sender===null&&above===null?0:above===null?1:2; if(turn===null) return false;
+    const now=store.nowMs(), {sender,above}=line(row), person=names.every(name=>name===PERSONS_NAME), is=one=>one!==null&&(one.session!==null&&names.includes(one.session)||one.thread!==null&&names.includes(`t3:${one.thread}`));
+    const turn=names.includes(row.consumer)||is(sender)?0:is(above)?1:!person?null:sender===null&&above===null?0:above===null?1:2; if(turn===null) return false;
     const counts=Math.max(now,Date.parse(row.at)+turn*handOnMs);
     db.prepare('INSERT INTO work_reads VALUES(?,?,0) ON CONFLICT(request_id) DO UPDATE SET at=min(at,excluded.at)').run(requestId,new Date(counts).toISOString());
-    return counts<=now&&names.length>0;
+    return counts<=now&&!person;
   }
   /** `dalan inbox --mark-read`: its owner says that it is done with, whether or not somebody read it before. */
   const mark=requestId=>db.prepare('INSERT INTO work_reads VALUES(?,?,1) ON CONFLICT(request_id) DO UPDATE SET closed=1').run(requestId,store.stamp());

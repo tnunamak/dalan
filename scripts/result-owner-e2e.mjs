@@ -81,7 +81,7 @@ const scenarios={
   async 'the sender works on, and each turn says what waits until it is read'() { const me=session(randomUUID()), id=await finish(await submit(me,'works on')); await told(me,id); await told(me,id); await read(me,id); await silent(me,id); passes(id); passes(id); await notBeforePerson(id); },
   async 'the thread moved to another account'() { const thread=randomUUID(), id=await finish(await submit(session(thread),'moved')); await told(session(thread),id); },
   async 'a cancel says which question it ended, and before it the job does not look like one that nobody took'() { const me=session(randomUUID()), id=await ask(await submit(me,'asks'));
-    const list=await cli(me,'jobs'); assert.match(list.out,new RegExp(`${id}.*waits`,'i'),'the list does not say that the job waits for an answer');
+    const list=await cli(me,'jobs','--json'); assert.equal(JSON.parse(list.out).jobs.find(row=>row.request_id===id)?.waiting_on_answer?.question_id,'Q1','the list does not say that the job waits for an answer');
     const done=await cli(me,'cancel',id); assert.equal(done.code,0,done.err); assert.ok(done.out.includes('Q1'),`the reply does not name the question: ${done.out}`); },
   async 'a question that only a person may decide stands before the person at once'() { const id=await ask(await submit(session(randomUUID()),'asks a person'),'human_decision'); await beforePerson(id); },
   async 'a decision counts as a read'() { const me=session(randomUUID()), id=await finish(await submit(me,'decided')); const said=await cli(me,'decide',id,'not_useful'); assert.equal(said.code,0,said.err); await silent(me,id); },
