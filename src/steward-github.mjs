@@ -63,7 +63,7 @@ export function recordedPullIdentity(repo, number) {
     isCrossRepository: !(Number.isSafeInteger(raw?.head?.repo?.id) && raw.head.repo.id > 0 && raw.head.repo.id === raw?.base?.repo?.id) };
 }
 export function branchActivity(repo, branch) {
-  return json(['api', '--method', 'GET', 'repos/'+repo+'/activity?ref='+encodeURIComponent('refs/heads/'+branch)]);
+  return json(['api', '--method', 'GET', 'repos/'+repo+'/activity?ref='+encodeURIComponent('refs/heads/'+branch)+'&per_page=100']);
 }
 
 // The numbers of the open pull requests of one exact branch. Asked when Dalan never learned whether its own draft was opened.

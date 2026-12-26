@@ -13,7 +13,7 @@ import { encodePublicationRef, legacyRequestId } from './publication-ref.mjs';
 const HOUR_MS = 3600 * 1000;
 const CLOSED_PULL_REREAD_MS = 24 * HOUR_MS;
 // Why the steward does nothing for a pull request that it recorded. `publisher_proof_unreadable` is not here: it can pass by itself.
-const PROOF_FAILURES = new Set(['publication_receipt_ambiguous', 'publication_receipt_unverified', 'recorded_pull_changed', 'recorded_head_changed',
+const PROOF_FAILURES = new Set(['publication_receipt_ambiguous', 'publication_receipt_unverified', 'recorded_pull_changed', 'recorded_base_unknown', 'recorded_head_changed',
   'recorded_repair_unverified', 'recorded_pull_identity_unverified', 'publisher_identity_unverified', 'branch_activity_unverified', 'branch_activity_unordered',
   'branch_head_activity_changed', 'publisher_push_identity_unverified', 'recorded_pull_state_unverified', 'merge_commit_unverified']);
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
@@ -76,7 +76,7 @@ export function fixBrief({ repo, pull, failures }) {
 }
 export async function runStewardPass({ policy, record, ops, now = () => new Date(), dryRun = false }) {
   const actions = [], errors = [], refused = [];
-  const counts = { published: 0, fix_submitted: 0, fix_applied: 0, decided: 0, needs_owner: 0, waiting: 0 };
+  const counts = { published: 0, fix_submitted: 0, fix_applied: 0, decided: 0, integrated: 0, needs_owner: 0, waiting: 0 };
   const act = (object, action, key, result, count) => { actions.push({ object, action, key, result }); if (count) counts[count]++; };
   const guard = async (object, work) => { try { await work(); } catch (error) { errors.push({object,message:first(error?.message??error),
     ...(error?.code === OWNER_STATE_INVALID_RESPONSE ? {code:error.code} : {}),
@@ -524,7 +524,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (result?.pr_url) {
       const pr = pullNumber(result.pr_url);
       if (pr && result.verified_head_sha) record.addPushed(entry.name, pr, result.verified_head_sha);
-      record.settle(key, 'done', JSON.stringify({ url: result.pr_url, pr, branch: result.branch, head: result.verified_head_sha }));
+      record.settle(key, 'done', JSON.stringify({ url: result.pr_url, pr, branch: result.branch, head: result.verified_head_sha, base: result.target_base ?? entry.pr_base ?? null }));
       // A leftover the publication step could not clean up is said out loud, not dropped.
       act(id, 'publish', key, `published ${result.pr_url}${result.warnings?.length ? ` (warning: ${result.warnings.join('; ')})` : ''}`, 'published');
       return;
@@ -575,6 +575,9 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       if(!pull || pull.number!==pr || pull.url?.toLowerCase()!==url.toLowerCase() || pull.head!==branch ||
          pull.isCrossRepository!==false || pull.headRepositoryOwner?.toLowerCase()!==repo.split('/')[0].toLowerCase())
         return refuse('recorded_pull_changed');
+      // A person can point the pull request at another base branch. A merge there is not a use on the branch it was made for.
+      if(!saved.base) return refuse('recorded_base_unknown');
+      if(pull.base!==saved.base) return refuse('recorded_pull_changed');
       if(!fullHead(pull.headSha)||!record.isPushed(repo,pr,pull.headSha)) return refuse('recorded_head_changed');
       if(pull.headSha!==head) {
         // An adoption is a local assertion only, not proof of a repair.
@@ -609,9 +612,10 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       if(!moves.length||moves.some(a=>a.ref!=='refs/heads/'+branch||!fullHead(a.after)||
           !Number.isFinite(Date.parse(a.timestamp))||!Number.isSafeInteger(a.actor?.id)||a.actor.id<=0))
         return refuse('branch_activity_unverified');
-      if(moves.find(a=>a.after===head)?.actor.id!==publisher)
+      // Every push counts, not only the first and the newest: a foreign push that was undone is still a person's hand on it.
+      if(moves.some(a=>a.actor.id!==publisher)||!moves.some(a=>a.after===head))
         return refuse('publisher_push_identity_unverified');
-      if(moves[0].after!==pull.headSha||moves[0].actor.id!==publisher)
+      if(moves[0].after!==pull.headSha)
         return refuse('branch_head_activity_changed');
       if(!((pull.merged===true&&pull.state==='merged')||(pull.merged===false&&['open','closed'].includes(pull.state))))
         return refuse('recorded_pull_state_unverified');

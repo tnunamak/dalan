@@ -97,7 +97,7 @@ test('authoritative recorded publisher proof gates repair and merge, including a
   const date='2026-12-26T12:00:00Z';
   const event={activity_type:'branch_creation',ref:'refs/heads/'+branch,before:'0'.repeat(40),after:head,timestamp:date,actor:{id:12,login:'publisher',type:'User'}};
   record.begin({key:'publish:'+id,object:id,action:'publish',input:'fixture'});
-  record.settle('publish:'+id,'done',JSON.stringify({pr:9,url,branch,head}));record.addPushed(repo,9,head);
+  record.settle('publish:'+id,'done',JSON.stringify({pr:9,url,branch,head,base:'main'}));record.addPushed(repo,9,head);
   const policy={policy_sha256:'fixture',repos:{[repo]:{name:repo,repair:{worker:'dot',execution:'worker',max_fix_attempts:3},decide_merged:true}}};
   const effects=[];
   let current={number:9,url,head:branch,headSha:head,state:'open',merged:false,headRepositoryOwner:'fixture',isCrossRepository:false,authorId:12,headRepo:repo,baseRepo:repo,checks:[{name:'test',workflow:'ci',state:'failed'}],mergeable:'mergeable',base:'main'};
@@ -112,11 +112,13 @@ test('authoritative recorded publisher proof gates repair and merge, including a
   };
   const pass=async(wait=24*3600_000)=>{clock+=wait;look=0;return runStewardPass({policy,record,ops,now:()=>new Date(clock)});};
   const original=current;
-  for(const change of [{head:'renamed'},{number:10},{isCrossRepository:true,headRepo:'copy/repo'},{headSha:'b'.repeat(40)},{authorId:99}]){
+  for(const change of [{head:'renamed'},{number:10},{isCrossRepository:true,headRepo:'copy/repo'},{headSha:'b'.repeat(40)},{authorId:99},{base:'other'},
+    {base:'other',state:'merged',merged:true,mergeCommit:'c'.repeat(40)}]){
     current={...original,...change};await pass();assert.deepEqual(effects,[]);
   }
   current=original;
-  for(const wrong of [[],[{...event,actor:{...event.actor,id:99}}],[{...event,after:'b'.repeat(40)},event]]){
+  for(const wrong of [[],[{...event,actor:{...event.actor,id:99}}],[{...event,after:'b'.repeat(40)},event],
+    [{...event,activity_type:'force_push'},{...event,after:'b'.repeat(40),activity_type:'push',actor:{...event.actor,id:99}},event]]){
     activity=wrong;await pass();assert.deepEqual(effects,[]);
   }
   activity=[event];publisher=99;await pass();assert.deepEqual(effects,[]);

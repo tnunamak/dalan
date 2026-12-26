@@ -2636,7 +2636,7 @@ test('a job that started again holds its place from that start', async () => {
 test('publisher proof reads only the exact account, recorded PR and encoded branch activity', async () => {
   const {publisherNumericId,recordedPullIdentity,branchActivity}=await import('../src/steward-github.mjs');
   const branch='dalan/fixture-branch', ref='refs/heads/'+branch;
-  const activityRoute='repos/'+REPO+'/activity?ref='+encodeURIComponent(ref);
+  const activityRoute='repos/'+REPO+'/activity?ref='+encodeURIComponent(ref)+'&per_page=100';
   const raw={number:9,html_url:'https://github.com/'+REPO+'/pull/9',user:{id:17},head:{ref:branch,sha:sha('head'),repo:{id:4,full_name:REPO}},base:{repo:{id:4,full_name:REPO}}};
   const gh=fakeGh([{match:['users/publisher'],stdout:{login:'publisher',id:17}},
     {match:['repos/'+REPO+'/pulls/9'],stdout:raw},{match:[activityRoute],stdout:[{activity_type:'branch_creation',ref,after:raw.head.sha,actor:{id:17},timestamp:'2026-12-26T12:00:00Z'}]}]);
