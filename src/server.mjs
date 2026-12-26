@@ -1,6 +1,6 @@
 import { questionReminderInterval } from './w2-question-park.mjs';
 import { unreadInRepository } from './unread-in-repository.mjs';
-import { shortStretchNote, STATED_MINUTES_TOO_LONG, statedMinutesRefusal, tooLongFor } from './stated-minutes.mjs';
+import { STATED_MINUTES_TOO_LONG, statedMinutesRefusal, tooLongFor } from './stated-minutes.mjs';
 import {validateAssignmentAttemptControls,INVALID_ATTEMPT_CONTROLS} from './assignment-attempt-controls.mjs';
 import {recordNonstoredAdmission,readAdmissionRecord} from './admission-accuracy.mjs';
 import {assertManagedRestoreTreeClear,assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
@@ -2371,21 +2371,6 @@ function otherWorkersFor(worker,minutes,payload) {
     if(name===worker||tooLongFor(redeliveryLimits.workerLongestStatedMinutes,name,minutes)) return false;
     try { assertTarget(repoPolicyFor(payload),name); store.relationshipForSubmission(name); if(Array.isArray(payload?.inputs)&&payload.inputs.length) assertRepoAllowed(name,payload); return true; } catch { return false; } });
 }
-// The app that is signed in as a worker, when its sign-in address is one that Dalan knows. Without Dalan's own sign-in, the worker's name says it.
-const appOf=worker=>{
-  if(!as) return worker==='muse'?'Muse':null;
-  const connection=as.store.activeConnection(worker);
-  const agent=connection&&as.store.signedIn(connection)?agentAt(connection):null;
-  return agent?.known?agent.name:null;
-};
-const calledToday=worker=>Date.parse(store.db.prepare('SELECT max(last_call_at) AS at FROM worker_activity WHERE worker=?').get(worker).at)>store.nowMs()-24*60*60_000;
-function lengthNote(worker,minutes,payload) {
-  // The job is stored by now, so a note that cannot be made is left out and the send still succeeds.
-  try {
-    const app=appOf(worker); // a worker that has been away for a day is no advice
-    return shortStretchNote({app,minutes,others:app==='Muse'&&minutes===undefined?otherWorkersFor(worker,minutes,payload).filter(name=>calledToday(name)&&appOf(name)!==app):[]});
-  } catch(error) { log({kind:'job_length_note_failed',error:String(error?.message).slice(0,200)}); return null; }
-}
 async function submitPolicy(body,req,dryRun,statedMinutes) {
   if(req.method!=='POST')throw new Error('policy submit requires POST');
   const id=body.assignment?.request_id;
@@ -4316,12 +4301,11 @@ const adminServer=http.createServer(async(req,res)=>{
       catch(error) { log({kind:'open_results_note_failed',error:String(error?.message).slice(0,200)}); }
       if(!result.duplicate) try { handOver=handOverNote(store,payload.request_id); }
       catch(error) { log({kind:'hand_over_note_failed',error:String(error?.message).slice(0,200)}); }
-      const jobLengthNote=result.duplicate||!takesIt?null:lengthNote(takesIt,statedMinutes,stored);
             let automaticDraft=null;
             try { automaticDraft=store.automaticDraft(payload.request_id); }
             catch(error) { log({kind:'automatic_draft_note_failed',error:String(error?.message).slice(0,200)}); }
             const sentTo=!trialWorker?null:result.duplicate?takerOfJob(payload.request_id,agent):agent&&shownAgent(agent);
-            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(handOver?{hand_over:handOver}:{}),...(jobLengthNote?{job_length_note:jobLengthNote}:{}),...(openResults?{open_results:openResults}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...(automaticDraft?{automatic_draft:automaticDraft}:{}),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
+            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(handOver?{hand_over:handOver}:{}),...(openResults?{open_results:openResults}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...(automaticDraft?{automatic_draft:automaticDraft}:{}),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row||hasHeldFollowup(store.db,requestId),...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
