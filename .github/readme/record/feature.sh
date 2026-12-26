@@ -23,7 +23,7 @@ mkdir -p "$WORK/take"; git clone -q "https://github.com/$REPO" "$SHOP"
 printf '{"theme":"dark-ansi"}' > "$WORK/settings.json" # the 16 colours of the terminal, so one take can be drawn dark and light
 t new-session -d -s asker -x "$W" -y "$H" "${AS_YOU[@]}" -e DISABLE_AUTOUPDATER=1 -e ENABLE_CLAUDEAI_MCP_SERVERS=false "bash --norc"
 t set -g status off; t set -g default-terminal tmux-256color
-t send-keys -t asker "cd $SHOP; clear; claude --setting-sources project --settings '$WORK/settings.json' --plugin-dir '$ROOT/integrations/harnesses/claude' --permission-mode acceptEdits --allowedTools Bash Agent mcp__plugin_dalan_dalan" Enter
+t send-keys -t asker "cd $SHOP; clear; claude --no-chrome --setting-sources project --settings '$WORK/settings.json' --plugin-dir '$ROOT/integrations/harnesses/claude' --permission-mode acceptEdits --allowedTools Bash Agent mcp__plugin_dalan_dalan" Enter
 wait_for 'Claude Code|trust this folder' 40 'Claude Code to start'
 for _ in $(seq 20); do
   screen | grep -q 'trust this folder' || break
