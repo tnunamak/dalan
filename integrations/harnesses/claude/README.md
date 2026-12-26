@@ -6,7 +6,7 @@ claude plugin install dalan --marketplace tnunamak/dalan
 
 It needs the `dalan` command and a running Dalan. Then ask Claude Code for something normal: it hands whole tasks to the `dalan:dalan` subagent by itself, in each repository that a worker may use (`dalan worker allow NAME OWNER/REPO`). To take it out: `claude plugin uninstall dalan`.
 
-At the start of a session, the plugin tells Claude Code that remote subagents may work on this repository, and names them. It says nothing when Dalan does not answer, when no worker may use the repository, or inside a job.
+At the start of a session, the plugin tells Claude Code that remote subagents may work on this repository, and names them. It names only workers that are there: one that `dalan worker run` keeps running, one with a live connection, or one that called Dalan within the last hour. It says nothing when there is none, when Dalan does not answer, or inside a job.
 
 ## For operators
 

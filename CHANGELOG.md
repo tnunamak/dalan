@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.132 (not released)
+
+- **Claude Code hands out work by itself after one command.** `claude plugin install dalan --marketplace tnunamak/dalan` installs the plugin for good; before, there was nothing to install it from. When you open a repository that one of your remote agents may use, and that agent is there, a normal request for a feature or a review goes out without naming Dalan. Small edits stay with Claude Code. A handed-out change is no longer refused because it names no worker when you have only one.
+- **On a Mac, a job is not done twice at the same time after a crash.** When `dalan worker run` was cut off, it could start the job again while a program of the first run was still working. It now names that program and waits with the job until you start it again after the program has ended.
+- **A turn of Claude Code never waits more than about a second for Dalan.** The line about waiting results could hold the start of a turn for up to four seconds when Dalan did not answer. Now the line is left out, and comes at the next turn.
+- **Work that nobody handed in is kept when Dalan ends a job.** When Dalan gave a job up after too many tries, or because it expired, it deleted the folder with what the last worker had changed. It now keeps those changes for 14 days, as a patch or as the files themselves, and `dalan get` says how to read them. Such a patch holds only what the worker changed, not what you had sent along.
+- **An update no longer asks for an administrator command.** It could name a `sudo` line after each version, for restarting an ended Claude Code session, even where that did not work. `dalan wake pair` and `dalan wake on` name the line now, and it is needed again only when the program behind it changes.
+- **A script that fetches a result no longer counts as somebody who read it.** `dalan get` and `dalan wait` in a program without a name now only look: the result stays on the list of what nobody took, and one line on standard error says so. To say who read it, add `--consumer owner-digest` for yourself, or close it with `dalan inbox --mark-read ID`. In a terminal, in an agent's session and through the MCP tools a read counts as before.
+- **`dalan status` gives only advice that fits.** When just questions wait, it no longer tells you to mark them as read, which did nothing.
+- **The first look after a restart stays fast.** It read every report since Dalan was set up, so it took longer each month. It now begins at the oldest result that is still open.
+- **Backups take less space.** `dalan backup` kept two copies of its own, one more from the last update, and each copy that Dalan's own backup check had made, for good. It now keeps the newest two in all, once the newest is proved. `--keep N` still changes the number, and a copy that you named with `--out` always stays.
+
 ## 0.9.131
 
 Finished changes of the workers you trust can become draft pull requests by themselves, and no result is forgotten when the agent that asked for it stops.

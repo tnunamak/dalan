@@ -350,10 +350,10 @@ test('a one-dash request ID reaches each command as data, not an option', async 
       assert.equal(result.status,1,args.join(' '));
       assert.match(JSON.parse(result.stderr).error,/unknown option|needs a request ID|accepts only --json|usage:|--mark-read needs request IDs/);
     }
-    // With no name of its own, a read speaks as you (owner-digest).
+    // A program without a name only looks: nobody has read the result.
     assert.deepEqual(seen,[
-      ['GET',`/get?id=${id}&peek=1&reader=owner-digest`,null,'fixture-owner'],
-      ['GET',`/wait?id=${id}&timeout=2&reader=owner-digest`,null,'fixture-owner'],
+      ['GET',`/get?id=${id}&peek=1`,null,'fixture-owner'],
+      ['GET',`/wait?id=${id}&timeout=2&peek=1`,null,'fixture-owner'],
       // A finished wait reads the job once more for its verification evidence.
       ['GET',`/get?id=${id}&peek=1`,null,'fixture-owner'],
       ['POST','/note',{id,text:'fixture note'},'fixture-owner'],

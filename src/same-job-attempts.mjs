@@ -481,6 +481,12 @@ export function standingNotice(db,id,{status,cancelled_reason}) {
   return row.note.slice('[bridge] BLOCKED: '.length);
 }
 
+// Of a job that Dalan ended: where to read what its last worker had changed and never handed in.
+export function keptNotice(db,id,{status}) {
+  if(!['finished','cancelled'].includes(status)) return null;
+  return db.prepare("SELECT note FROM progress WHERE request_id=? AND note LIKE '[bridge] Set aside:% before Dalan ended the job %' ORDER BY id DESC LIMIT 1").get(id)?.note.slice('[bridge] '.length)??null;
+}
+
 // For the owner's inbox: the job's command ended at once with an error and nothing has run it since. Null otherwise.
 export function commandFailure(db,id,{status}) {
   const last=status==='queued'?db.prepare(lastWordSql('?','reason,at',STILL_FAILED)).get(id):null;

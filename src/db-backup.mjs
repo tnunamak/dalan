@@ -81,7 +81,7 @@ export function inspectDatabase(file, { integrity = false, writerIfNewerThan } =
 // (v3: an owner-encrypted snapshot, key custody with the owner). With no usable key it refuses with `owner_key_required` and writes nothing,
 // never a plain copy. The plain copy exists only as a scratch file beside the live database, which already holds the same bytes; it is
 // checked there, sealed to `out`, then overwritten and removed. `dalan restore` opens sealed copies with the same key.
-export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, configRoot = null, managedUpdate = false, scratchDirectory = null, managedHome } = {}) {
+export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, configRoot = null, managedUpdate = false, managedCheck = false, scratchDirectory = null, managedHome } = {}) {
   if(!assertBridgeDatabaseOpen(dbFile,{allowPristine:true,managedHome}))throw fail('no_database',`there is no bridge database at ${dbFile}; check DALAN_HOME`);
   const dir = path.dirname(dbFile), base = path.basename(dbFile), stamp = stampOf(now);
   const prefix=managedUpdate?"update-backup":"backup";
@@ -122,7 +122,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     state = historyState(scratch);
     issuer = issuerGeneration(configRoot);
     if((recoveryConfigProof(configRoot,key,{scratchDirectory:scratchDirectory??dir})?.generation??null)!==config_generation)throw Object.assign(fail('restore_config_unverified','Owner configuration changed during backup; no backup was published.'),{ownerConfigurationChanged:true});
-    try { sealFile(scratch, dest, key, { kind: 'backup', ...(managedUpdate?{managed_update:true}:!out?{managed_manual:true}:{}), backup_scope:'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, ...(token_store_binding?{token_store_binding}:{}), schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
+    try { sealFile(scratch, dest, key, { kind: 'backup', ...(managedUpdate?{managed_update:true}:managedCheck?{managed_check:true}:!out?{managed_manual:true}:{}), backup_scope:'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, ...(token_store_binding?{token_store_binding}:{}), schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
     catch (error) {
       // The snapshot writer owns its temporary name; the destination could
       // predate this attempt or have landed with unconfirmed publication.

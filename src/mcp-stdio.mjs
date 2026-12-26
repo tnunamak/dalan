@@ -753,7 +753,8 @@ async function readCli(command, id, flags = []) {
 // A continuing offer names its consumer: the explicit choice, else the agent session this server runs in, else the subagent handle.
 // With no return route bound (return_to none) the subagent reads through dalan_work_recover, so it is the consumer.
 const workConsumer = (args, handle, delivery) => args.consumer ?? (delivery === 'none' ? undefined : consumerCandidates({ env: process.env })[0]) ?? `subagent:${handle}`;
-const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--peek'] : []);
+const namedMcpReader = () => readerNames({env:process.env}).length ? [] : ['--consumer','owner-digest'];
+const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--peek'] : namedMcpReader());
 const readQuestions = id => readCli('questions', id);
 const submitJob = (args, flags = []) => {
   if (args.after === undefined && (args.pass_result !== undefined || args.on_failure !== undefined)) throw fail('pass_result and on_failure need after (the request ID of the job to wait for)');
@@ -816,7 +817,7 @@ const handlers = {
   dalan_accept: args => { if (args.note?.startsWith('-') || args.note?.includes('\u0000')) throw fail('note text must not start with a dash or contain NUL'); return cliMutation(args.verdict, [args.request_id, ...(args.note === undefined ? [] : ['--note', args.note]), '--actor-kind', 'agent', ...(args.expected_result_digest === undefined ? [] : ['--expected-result-digest', args.expected_result_digest])], args.request_id); },
   async dalan_wait(args,{signal}={}) {
     const seconds=requesterWaitSeconds(args.timeout_seconds);
-    const run = await runCli(['wait', args.request_id, '--timeout', String(seconds)], { timeoutMs:requesterWaitChildMs(seconds),signal });
+    const run = await runCli(['wait', args.request_id, '--timeout', String(seconds), ...namedMcpReader()], { timeoutMs:requesterWaitChildMs(seconds),signal });
     const invalidReply=()=>asResult({isError:true,value:{code:'wait_reply_invalid',request_id:args.request_id,error:unusableWait(args.request_id)}});
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
     const value = run.code === null ? undefined : parseJson(run.stdout);

@@ -69,6 +69,12 @@ export const readerNames = options => {
   return [...new Set([...consumerCandidates(options), ...(thread ? consumerCandidates({ thread, env: {} }) : [])])];
 };
 
+// A terminal can be a person reading. An anonymous pipe is only inspection.
+export function resultReaderQuery(names,{terminal=false,peek=false}={}) {
+  const inspection=!names.length&&!terminal;
+  return (peek||inspection?'&peek=1':'')+(inspection?'':'&reader='+encodeURIComponent((names.length?names:['owner-digest']).join(',')));
+}
+
 // A model copying the tool description can send its placeholder as if it were a name. Such a name is well-formed to the
 // pattern above but names nobody, so a job naming it would be woken and read by no one (W2a-11: the reader can take the result in).
 export const INVALID_CONSUMER = 'invalid_consumer';
