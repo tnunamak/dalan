@@ -23,7 +23,7 @@ Dalan is a small open-source program on your own computer. It works with your Gi
 
 You ask as you always do. Your coding agent decides what to hand out, and you carry nothing from one window to another.
 
-An agent that does a part of the work for another one is called a subagent. Your coding agent may already start some on your own computer. Dalan adds remote ones, for example in your own Muse account. They work side by side with the local ones, and your coding agent uses them in the same way.
+An agent that does a part of the work for another one is called a subagent. Your coding agent may already start some on your own computer. Dalan adds remote ones, in the cloud accounts that you already have, from any provider. They work side by side with the local ones, and your coding agent uses them in the same way.
 
 - **Whole features, on your own GitHub repositories.** A remote subagent reads the repository, makes the change and can run the tests on its own machine. You get a patch, or a [draft pull request](docs/features/steward.md#workers-you-trust) if you turn that on.
 - **Several at once.** Connect more than one agent, and the parts of a big request run side by side.
