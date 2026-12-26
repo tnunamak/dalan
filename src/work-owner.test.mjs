@@ -27,7 +27,7 @@ function world(t) {
   t.after(()=>{store.db.close();rmSync(root,{recursive:true,force:true});});
   const messages=createThreadMessages({store,visit:async()=>{},list:async()=>[]});
   const visit=async(id,work)=>{ if(t3.down) throw new Error('down'); t3.asked++; return work({view:{parent:t3.parents[id]}}); };
-  const make=()=>{ const part=createWorkOwner({store,visit}); store.readsFor=part.readsFor; return part; };
+  const make=()=>{ const part=createWorkOwner({store,visit}); store.workOwner=part; return part; };
   let owner=make();
   const w={store,t3,messages,at:ms=>{now+=ms;},restart:()=>{ owner=make(); },get owner() { return owner; },
     submit({consumer=S,session=null,thread=null}={}) {
@@ -39,7 +39,7 @@ function world(t) {
     },
     finish(options,evidence=null) { const id=w.submit(options); store.finish(id,store.claim(id,'fixture-run',subject,40,null,'dot',`acq-${id}`,60000).claim_id,'completed','WORKER WORDS','WORKER WORDS',subject);
       if(evidence) store.db.prepare('UPDATE reports SET workspace_evidence=? WHERE request_id=?').run(JSON.stringify(evidence),id); return id; },
-    read:(id,...names)=>store.transaction(()=>store.receiveInTransaction(id,names,'get')),
+    read:(id,...names)=>store.recordConsumed(id,'get',names),
     hears:(who,id)=>!!owner.turnLine(who)?.includes(id), person:id=>owner.forPerson().items.some(item=>item.request_id===id),
   };
   return w;
@@ -59,8 +59,8 @@ test('exactly one answers at each moment: the sender, then the agent above it, t
 
 test('T3 is asked once for each thread, and an answer that does not come leaves the result before the person',async t=>{
   const w=world(t), id=w.finish({consumer:`t3:${CHILD}`,thread:CHILD}); w.at(STEP); w.t3.down=true;
-  await assert.rejects(w.owner.learnParents()); assert.equal(w.person(id),true); w.t3.down=false;
-  await w.owner.learnParents(); await w.owner.learnParents(); assert.equal(w.t3.asked,1);
+  await w.owner.learnParents(); assert.equal(w.person(id),true); w.t3.down=false; await w.owner.learnParents(); assert.equal(w.t3.asked,0,'asked again only after a minute');
+  w.at(MIN); await w.owner.learnParents(); await w.owner.learnParents(); assert.equal(w.t3.asked,1); assert.equal(w.hears(thread(PARENT),id),true);
 });
 
 test('a sender without an agent above it: the person comes after one step',async t=>{
@@ -83,8 +83,50 @@ test('a job for the digest: its sender hears of it, and only a job without a sen
 test('a patch is listed until it is decided, an answer until it is read',t=>{
   const w=world(t), answer=w.finish({session:S}), change=w.finish({session:S},patch); w.read(answer,S); w.read(change,S);
   assert.equal(w.hears(session(S),answer),false); assert.match(w.owner.turnLine(session(S)),new RegExp(`${change} \\(completed, read but not decided: dalan decide ${change}\\)`));
-  w.at(STEP); assert.equal(w.person(change),false,'the decision may take a day'); w.at(DAY); assert.equal(w.person(change),true);
-  w.store.transaction(()=>w.store.recordDecision(change,'accepted',{actor:'owner',via:'fixture'})); assert.equal(w.person(change),false);
+  const undecided=()=>w.owner.forPerson().undecided;
+  w.at(STEP); assert.equal(undecided(),0,'the decision may take a day'); w.at(DAY); assert.equal(undecided(),1);
+  w.store.transaction(()=>w.store.recordDecision(change,'accepted',{actor:'owner',via:'fixture'})); assert.equal(undecided(),0);
+});
+
+test('threads that T3 cannot tell about hold up no other one',async t=>{
+  const w=world(t); for(let n=0;n<5;n++) w.finish({consumer:`t3:thread-unknown${n}`,thread:`thread-unknown${n}`});
+  const id=w.finish({consumer:`t3:${CHILD}`,thread:CHILD}); w.at(STEP); await w.owner.learnParents(); assert.equal(w.person(id),true); await w.owner.learnParents(); assert.equal(w.hears(thread(PARENT),id),true);
+});
+
+test('the look of an agent outside the line closes nothing, now or later',t=>{
+  const w=world(t), id=w.finish({session:S}); w.read(id,T); assert.equal(w.hears(session(S),id),true);
+  w.at(STEP); w.read(id,T); assert.equal(w.hears(session(S),id),true); assert.equal(w.person(id),true);
+  w.read(id); assert.equal(w.person(id),false,'the person read it'); assert.equal(w.hears(session(S),id),false);
+});
+
+test('an early look by the agent above, or by the person, takes nothing from the sender, and counts from their turn on',async t=>{
+  const w=world(t), old=w.finish({consumer:`t3:${CHILD}`,thread:CHILD}); w.at(STEP); await w.owner.learnParents(); w.read(old,`t3:${PARENT}`);
+  const id=w.finish({consumer:`t3:${CHILD}`,thread:CHILD}), own=w.finish({session:S}); w.read(id,`t3:${PARENT}`); w.read(own);
+  assert.equal(w.hears(thread(CHILD),id),true); assert.equal(w.store.consumptionFor(id).length,0,'no receipt, so the sender is still started'); assert.equal(w.hears(session(S),own),true);
+  w.at(STEP); assert.equal(w.hears(thread(PARENT),id),false,'it is not told of what it read'); assert.equal(w.person(id),false); assert.equal(w.person(own),false);
+});
+
+test('a mark closes it, whoever looked before, and also a patch that was read',t=>{
+  const w=world(t), change=w.finish({session:S},patch), answer=w.finish({session:S}); w.read(change,S); w.read(answer,T);
+  for(const id of [change,answer]) { assert.equal(w.hears(session(S),id),true); w.store.markInboxRead(id,'inbox-mark-read'); assert.equal(w.hears(session(S),id),false); }
+});
+
+test('a read never takes a patch back from the one it had reached',t=>{
+  const w=world(t), id=w.finish({consumer:'subagent:sg_aaaaaaaaaaaaaaaaaaaaaaaa',session:S},patch); assert.equal(w.hears(session(S),id),false); w.at(STEP); assert.equal(w.hears(session(S),id),true);
+  w.at(STEP); assert.equal(w.person(id),true); w.read(id,S); assert.equal(w.hears(session(S),id),true); assert.equal(w.person(id),false); assert.equal(w.owner.forPerson().undecided,1,'a number of its own');
+});
+
+test('what was unread at the update is in it, and what was open stays known for longer than the look back',t=>{
+  const w=world(t), before=w.finish({session:S}); w.store.db.exec('DELETE FROM work_owner_since'); w.at(6*DAY); w.restart(); assert.equal(w.hears(session(S),before),true); assert.equal(w.person(before),true);
+  for(let day=0;day<4;day++) { w.at(3*DAY); assert.equal(w.person(before),true); } w.restart(); assert.equal(w.person(before),true,'a restart finds it again');
+});
+
+test('a job that no worker began in time is told like a result, and a cancel by its owner is not',t=>{
+  const w=world(t), late=w.submit({session:S}), own=w.submit({session:S}), at=w.store.stamp();
+  for(const id of [late,own]) w.store.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='expired' WHERE request_id=?").run(at,id);
+  w.store.w2CancellationActor=id=>id===own?'owner':'system';
+  assert.match(w.owner.turnLine(session(S)),new RegExp(`1 waiting.*${late} \\(no worker finished it`)); w.at(STEP); assert.equal(w.person(late),true); assert.equal(w.person(own),false);
+  w.read(late,S); assert.equal(w.hears(session(S),late),false); assert.equal(w.person(late),false);
 });
 
 test('a read leaves a record, also when the report names no patch although the job left one',t=>{

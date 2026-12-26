@@ -10,6 +10,7 @@
 // message to a helper starts more than one agent. With helpers on, `mayStart` asks for each of them, and when a helper is gone, the
 // nearest thread above it that still exists is told in its place.
 import {createHash,randomUUID} from 'node:crypto';
+import {decidedSql} from './consumption.mjs';
 import {continuationPolicyGate} from './w2-owner-policy.mjs';
 import {W2_OWNER} from './w2-effects.mjs';
 import {isThreadId} from './requester-thread.mjs';
@@ -59,7 +60,7 @@ export function migrateThreadMessages(db) {
     CREATE TABLE IF NOT EXISTS thread_message_settings(key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;`);
 }
 
-const SETTLED_RESULT=`(EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id) OR EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id)
+const SETTLED_RESULT=`(EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id) OR ${decidedSql('a.request_id')}
   OR EXISTS(SELECT 1 FROM job_deletions x WHERE x.request_id=a.request_id))`;
 
 // Reasons that seldom change: asked again after an hour at most. Every other one after ten minutes at most.

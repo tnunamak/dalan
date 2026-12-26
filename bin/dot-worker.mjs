@@ -761,8 +761,8 @@ async function readRecentWindow(cutoff, deadline = null, consumer = null, offset
   return {ids:new Set(got.ids),receipts:receiptsFor,more:got.more===true,next_cursor:got.next_cursor};
 }
 // What the agent that runs this command has not taken yet (src/work-owner.mjs), or null. Best effort, and never a reason to fail.
-async function waitingLine({reply=false}={}) {
-  const {session,thread}=sentBy(), who=new URLSearchParams({...(session?{consumer:session}:{}),...(thread?{thread}:{}),...(reply?{reply:'1'}:{})});
+async function waitingLine({reply=false,all=false}={}) {
+  const {session,thread}=sentBy(), who=new URLSearchParams({...(session?{consumer:session}:{}),...(thread?{thread}:{}),...(reply?{reply:'1'}:{}),...(all?{all:'1'}:{})});
   if(!session&&!thread) return null;
   try { return (await request('/owner-inbox/turn?'+who,'GET',null,{'x-operator-key':operator()},3000,true)).line; } catch { return null; }
 }
@@ -775,8 +775,8 @@ async function inbox() {
   }
   // What the agent whose turn begins has not read yet. Like --notice it never fails, so a turn always begins.
   if(parsedArgs.has('--turn')) {
-    if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--turn','--json'].includes(a))) throw new Error('usage: dalan inbox --turn [--json]');
-    return {notice:await waitingLine()};
+    if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--turn','--all','--json'].includes(a))) throw new Error('usage: dalan inbox --turn [--all] [--json]');
+    return {notice:await waitingLine({all:parsedArgs.has('--all')})};
   }
   if(parsedArgs.has('--repository')) {
     const repository=option('--repository');
@@ -808,9 +808,7 @@ async function inbox() {
   const recent=!markRead&&scopeAll&&cutoff!==null?await readRecentWindow(cutoff):null;
   const receiptsInScope=recent?recent.receipts.filter(r=>r.local):producerReceipts(receipts,producer);
   if(markRead&&ids.length) {
-    const byId=new Map(receiptsInScope.map(r=>[r.id,r])), missing=ids.filter(x=>!byId.has(x));
-    if(missing.length) throw new Error(`no receipt on this host for ${missing.join(', ')}`);
-    return markInboxRead(ids.map(x=>byId.get(x)));
+    return markInboxRead(ids.map(id=>({id,token:receipt(id).token}))); // the same proof as `dalan get`
   }
   if(!markRead) {
     const owned=new Map(nativeInboxReceipts(producer).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
@@ -2512,12 +2510,12 @@ async function main() {
     }
     default: throw new Error(`unknown command "${command}"`);
   }
+  // An agent in a long turn hears here of what waits, and so does one without a hook. Before the result: many read only its last line.
+  if(['get','wait','status','jobs','recent-jobs','submit','questions','answer','decide','cancel'].includes(command)) { const waits=await waitingLine({reply:true}); if(waits) console.error(waits); }
   // JSON and piped output keep a worker's words as sent, so stderr says what they are, before them. A terminal's own views mark them.
   if(['get','wait','questions','inbox','submit'].includes(command)&&(!plainOutput||!process.stdout.isTTY)&&(workerWords||holdsWorkerWords(result))) console.error(REPORT_NOTICE_LINE);
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
   if(endNote) console.error(endNote);
-  // An agent in a long turn hears here of what waits, and so does one without a hook.
-  if(['get','wait','status','jobs','recent-jobs','submit','questions','answer','decide','cancel'].includes(command)) { const waits=await waitingLine({reply:true}); if(waits) console.error(waits); }
 }
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one
 // fix with the example, and "nothing was queued". Byte counts are shown only when the bridge measured the brief.

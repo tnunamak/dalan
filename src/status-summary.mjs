@@ -141,7 +141,7 @@ const gb = bytes => bytes < 1e8 ? `${Math.ceil(bytes / 1e6)} MB` : `${(bytes / 1
 /** What no agent took in its time, and the questions that only a person may decide (src/work-owner.mjs), or null. */
 export function noAgentTookLine(list,cli='dalan') {
   if(!(list?.count>0)) return null;
-  const what=item=>item.question_id?item.only_a_person?'a question that only you may decide':'a question':item.undecided?'read, not decided':item.outcome;
+  const what=item=>item.question_id?item.only_a_person?'a question that only you may decide':'a question':item.outcome;
   return terminalSafeLine(`No agent took: ${list.items.slice(0,5).map(item=>`${item.request_id} (${what(item)})`).join(', ')}${list.count>5?` and ${list.count-5} more (${cli} status --json)`:''}. Read a result: ${cli} get ID. A question: ${cli} questions ID`);
 }
 
@@ -324,7 +324,9 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   // Results from before jobs named a reader have nobody to wait for, so they are not counted here.
   const unread = unreadTotal(status);
   const decisions = status?.result_decisions;
+  const untakenCount = status?.waiting_for_person?.count ?? 0;
   const forYou = [
+    ...(untakenCount > 0 ? [plural(untakenCount, 'result or question', 'results and questions') + ' that no agent took'] : []),
     ...[['open_questions', 'question from a worker', 'questions from workers'], ['blocked_notes', 'note that a worker is blocked', 'notes that a worker is blocked'],
       ['failed_commands', 'job whose command failed at once', 'jobs whose command failed at once'], ['refused_notes', 'refused note', 'refused notes'], ['held', 'job on hold', 'jobs on hold'], ['unresolved_alerts', 'alert that could not be sent', 'alerts that could not be sent'], ['parked_effects', 'automatic step that could not start', 'automatic steps that could not start']].filter(([kind]) => counts[kind] > 0).map(([kind, one, many]) => plural(counts[kind], one, many)),
     ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),

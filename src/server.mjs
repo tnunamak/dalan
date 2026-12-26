@@ -67,7 +67,7 @@ import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
 import { createW2Wake } from './w2-wake-service.mjs';
 import { createThreadMessages, THREAD_MESSAGE_RULES } from './thread-messages.mjs';
-import {createWorkOwner,HAND_ON_MS,recordSender} from './work-owner.mjs';
+import {createWorkOwner,recordSender} from './work-owner.mjs';
 const visitThread=async(...args)=>(await import('./t3-thread-messages.mjs')).visitThread(...args); // a bridge without T3 never loads its T3 code
 import { isThreadId } from './requester-thread.mjs';
 import { createBuiltinHttpServer, keepConnection } from './builtin-http.mjs';
@@ -1602,8 +1602,8 @@ const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 const threadMessages=createThreadMessages({store,log,stopping:()=>sealing()||t3DeliveryDryRun(),
   rules:{...THREAD_MESSAGE_RULES,...JSON.parse(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_RULES')||'{}')}});
 // Who hears of a result that its sender does not take. A test may shorten the time.
-const workOwner=createWorkOwner({store,visit:visitThread,handOnMs:Number(readFixtureEnv('DALAN_TEST_HAND_ON_MS'))||HAND_ON_MS});
-store.readsFor=workOwner.readsFor;
+const workOwner=createWorkOwner({store,visit:visitThread});
+store.workOwner=workOwner;
 const w2Wake=createW2Wake({store,threadTold:threadMessages.owns,
   inspectSession:async sessionId=>inspectClaudeSession({dataDir,sessionId}),
   checkHarnessAccount:args=>guardStockHarnessLaunch({dataDir,...args}),
@@ -4561,7 +4561,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/owner-inbox/turn'&&req.method==='GET') { // what the agent whose turn begins has not read
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       const who={consumer:url.searchParams.get('consumer'),thread:url.searchParams.get('thread')};
-      return json(res,200,{line:url.searchParams.get('reply')==='1'?workOwner.replyLine(who):workOwner.turnLine(who)});
+      return json(res,200,{line:url.searchParams.get('reply')==='1'?workOwner.replyLine(who):workOwner.turnLine(who,{all:url.searchParams.get('all')==='1'})});
     }
     if(url.pathname==='/owner-inbox/unread'&&req.method==='GET') {
       adminOperator(req); res.setHeader('Cache-Control','no-store');
@@ -5087,8 +5087,6 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/cancel') {
       const requestId=id(body.id); cancelOwner(req,requestId);
-      const question=workOwner.questionBeforeCancel(requestId,body.reason);
-      if(question!==null) throw Object.assign(new Error(question),{code:'question_waiting'});
       // Read before the cancel: the scope text depends on whether a worker held the job. A repeated cancel finds the job already
       // cancelled, so it reads the claim that the first cancel recorded.
       const wasClaimed=store.db.prepare(`SELECT 1 FROM assignments a WHERE a.request_id=? AND (a.status='claimed' OR (a.status='cancelled'

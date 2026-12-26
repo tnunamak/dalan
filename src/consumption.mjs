@@ -28,17 +28,21 @@ export const consumptionOf = (db, id) => db.prepare('SELECT consumer,at,result_d
 const sentFrom = (db, id, thread) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_returns'").get() &&
   !!db.prepare('SELECT 1 FROM thread_returns WHERE request_id=? AND thread_id=?').get(id, thread);
 
+/** Whether one of these names is the reader that the job names. The T3 thread that sent the job reads for it too: after a change of account the
+ *  same thread is another agent session. The caller has already proved the job's owner key, so this widens who counts as the reader, never who may read. */
+export function readsAsNamed(db, id, readers) {
+  const consumer = db.prepare('SELECT consumer FROM assignments WHERE request_id=?').get(id)?.consumer;
+  return isConsumerName(consumer) && (readers.includes(consumer) || readers.some(name => name.startsWith('t3:') && sentFrom(db, id, name.slice(3))));
+}
+
 // Records the receipt when `readers` (the names the caller speaks as) include the job's stored consumer and the job has a
 // result. Returns the receipt row that was newly recorded, or null.
-// `readsFor`: whether one of these names is the agent above the sender (src/work-owner.mjs).
-export function recordReceipt(db, { id, readers, path, at, digest, readsFor = () => false }) {
+// `took`: one of these names is an agent of the job's line (src/work-owner.mjs).
+export function recordReceipt(db, { id, readers, path, at, digest, took = false }) {
   if (!RECEIPT_PATHS.includes(path)) throw new Error(`unknown consumption path ${path}`);
   const row = db.prepare('SELECT consumer,status FROM assignments WHERE request_id=?').get(id);
   if (!row || row.status !== 'finished' || !isConsumerName(row.consumer)) return null;
-  // The T3 thread that sent the job reads for it too: after a change of account the same thread is another agent session. The caller
-  // has already proved the job's owner key, so this widens who counts as the reader, never who may read.
-  if (!readers.includes(row.consumer) && !readers.some(name => name.startsWith('t3:') && sentFrom(db, id, name.slice(3))) &&
-      !readsFor(id, readers)) return null;
+  if (!took && !readsAsNamed(db, id, readers)) return null;
   const result_digest = digest();
   if (!result_digest) return null;
   const done = db.prepare('INSERT OR IGNORE INTO consumption_receipts(request_id,consumer,at,result_digest,path) VALUES(?,?,?,?,?)').run(id, row.consumer, at, result_digest, path);
