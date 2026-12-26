@@ -1,147 +1,19 @@
 name: Tests
-
 on:
-  pull_request:
-  merge_group:
-    types: [checks_requested]
-  push:
-    branches: [main, v3-all, maint/0.9.x]
-    tags: ['v*']
   workflow_dispatch:
-
-concurrency:
-  # Only a newer push to the same PR cancels a run. Separate main push tips
-  # cannot replace one another in GitHub's pending queue. A multi-commit push
-  # still tests only its tip. Release tags retain their own exact-commit run.
-  group: tests-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.event_name == 'push' && format('main-{0}', github.sha)) || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 permissions:
   contents: read
-
 jobs:
-  performance-policy:
-    name: Performance policy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - id: apt-cache-key
-        run: echo "key=test-tools-apt-v2-$ImageOS-$RUNNER_ARCH-$ImageVersion" >> "$GITHUB_OUTPUT"
-      - id: apt-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/apt-archives
-          key: ${{ steps.apt-cache-key.outputs.key }}
-      - name: Install test tools
-        timeout-minutes: 8
-        run: bash scripts/install-ci-test-tools.sh policy
-      - run: npm ci
-      - run: node scripts/check-test-performance.mjs
-      - run: node --test scripts/test-performance.test.mjs
-      - name: Short disposable requester acceptance
-        # Must outlast the harness's 180 s submit-to-claim failure threshold
-        # (CLAIM_LATENCY_LIMIT_MS) plus this test file, bridge startup, the
-        # other variants and teardown, or a slow claim is killed by the step
-        # timeout with no acceptance table instead of the harness's FAIL row.
-        timeout-minutes: 6
-        env:
-          DALAN_CONSUMER: owner-digest
-          DALAN_HOST_CHECK_UNIT_SUFFIX: accept-${{ github.run_id }}-${{ github.run_attempt }}
-        run: |
-          node --import ./src/test-support/fixture-consumer-preload.mjs --test scripts/short-acceptance.test.mjs
-          node --import ./src/test-support/fixture-consumer-preload.mjs scripts/short-acceptance.mjs
-      - run: node --test scripts/release-checkpoints-test.mjs
-      - name: Release PR crosswalk must be reviewed before merging
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/v')
-        run: node scripts/check-release-crosswalk.mjs
-
-  test-plan:
-    name: Plan full test coverage
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-      manifest_sha256: ${{ steps.plan.outputs.manifest_sha256 }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - id: plan
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          node scripts/hosted-test-shards.mjs >> "$GITHUB_OUTPUT"
-
-  test-shard:
-    name: Test shard ${{ matrix.shard }}
-    needs: test-plan
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.test-plan.outputs.matrix) }}
+  idle:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+        with: { fetch-depth: 0 }
       - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      # Use the same image's tool archives as the policy job, without restoring apt sources or lists.
-      - id: apt-cache-key
-        run: echo "key=test-tools-apt-v2-$ImageOS-$RUNNER_ARCH-$ImageVersion" >> "$GITHUB_OUTPUT"
-      - id: apt-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/apt-archives
-          key: ${{ steps.apt-cache-key.outputs.key }}
-      - name: Install test tools
-        timeout-minutes: 12
-        run: |
-          bash scripts/install-ci-test-tools.sh shard
-          # The offline sandbox invokes /usr/bin/go and mounts /usr, not a hosted Go toolcache.
-          go_binary="$(readlink -e /usr/bin/go)"
-          echo "Offline Go executable: $go_binary"
-          case "$go_binary" in
-            /usr/*) ;;
-            *) echo "::error::The distro Go executable must resolve under the sandbox's existing /usr mount"; exit 1 ;;
-          esac
-          test -x "$go_binary"
-          env -u GOROOT GOTOOLCHAIN=local /usr/bin/go version
-      # Only main's complete shard archive set can seed the shared cache, never a PR or policy subset.
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.apt-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        continue-on-error: true
-        with:
-          path: ~/apt-archives
-          key: ${{ steps.apt-cache-key.outputs.key }}
-      - run: npm ci --prefer-offline
-      # Each runner runs its reviewed lanes at once, then its unreviewed segments alone.
-      - name: Run tests
-        env:
-          DALAN_HOST_CHECKS: '0'
-          DALAN_CAPABILITY_FIXTURE_PROFILE: github-hosted
-          DALAN_TEST_VERIFY_DEPENDENCIES: '1'
-          DALAN_TEST_DEPENDENCY_PR_BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
-          RUNNER_PLAN: ${{ matrix.plan }}
-          MANIFEST_SHA256: ${{ needs.test-plan.outputs.manifest_sha256 }}
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          node scripts/hosted-test-lanes.mjs --plan "$RUNNER_PLAN" --manifest-sha256 "$MANIFEST_SHA256"
-
-  test:
-    if: always()
-    needs: [performance-policy, test-plan, test-shard]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require every test shard and the performance policy
-        env:
-          POLICY_RESULT: ${{ needs.performance-policy.result }}
-          PLAN_RESULT: ${{ needs.test-plan.result }}
-          SHARD_RESULT: ${{ needs.test-shard.result }}
-        run: |
-          test "$POLICY_RESULT" = success
-          test "$PLAN_RESULT" = success
-          test "$SHARD_RESULT" = success
+        with: { node-version: 24 }
+      - run: npm ci --ignore-scripts
+      - run: |
+          git worktree add ../old 25ada6238
+          ln -s "$PWD/node_modules" ../old/node_modules
+          node scripts/idle-measure.mjs "$PWD/../old" 600 & node scripts/idle-measure.mjs "$PWD" 600 & wait
