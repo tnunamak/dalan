@@ -299,8 +299,8 @@ test('a warning that dalan submit gives is printed as words', async t => {
   // A job that only reads, a review, and a change sent with another setting are told nothing about none.
   for (const [execution, scope, ...more] of [['none', 'read-only'], ['none', 'implementation', '--review'], ['worker', 'implementation']]) {
     const other = `req_warn_${randomUUID().slice(0, 8)}`, job = path.join(w.home, `${other}.json`);
-    fs.writeFileSync(job, JSON.stringify({ schema_version: 1, request_id: other, brief: 'mode:answer', expected_output: 'A result.', execution_scope: scope, scope_paths: ['src'], inputs: [{ github_repo: 'ex/repo', base_sha: w.sha }] }));
-    const said = await promisify(execFile)(node, [bin, 'submit', '--worker', 'w1', '--execution', execution, '--deliver', 'none', '--file', job, '--dry-run', ...more], { env: { ...w.env, HOME: w.home }, encoding: 'utf8' });
+    fs.writeFileSync(job, JSON.stringify({ schema_version: 1, request_id: other, brief: 'mode:answer', expected_output: 'A result.', execution_scope: scope, scope_paths: ['.'], inputs: [{ github_repo: 'ex/repo', base_sha: w.sha }] }));
+    const said = await promisify(execFile)(node, [bin, 'submit', '--worker', 'w1', '--execution', execution, '--deliver', 'none', '--file', job, '--exclude-sensitive', '--dry-run', ...more], { env: { ...w.env, HOME: w.home }, encoding: 'utf8' });
     assert.doesNotMatch(said.stderr, /execution none:/, `${execution} ${scope} ${more}`);
   }
 });
