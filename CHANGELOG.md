@@ -6,6 +6,13 @@
 - **One pull request that GitHub cannot read no longer holds back the other reviews.** The worker takes the next jobs first and tries that one again later.
 - **A public trial that fails says why first,** and then what could not be cleaned up.
 - **On a Mac, moving a worker's service refuses a service file that starts another program,** as on Linux. Before, it could say that all was well while the old program kept running.
+- **Dalan leaves the disk alone when nothing happens.** With no job open it saved its clock and a receipt every five seconds; it now does so every ten minutes. While a job is open the clock is saved as often as before.
+- **A delivery that was given up no longer costs a save at every look.** Dalan still looks for a late proof as often as before.
+- **The sign that Dalan is watching its workers is saved every third minute instead of every minute.**
+- **The hourly and per-minute looks no longer slow down as fast as your history grows.** The looks for results without a decision, for results that expire soon and for repeated wake-ups take a fraction of the time, and the comparison of a worker's results no longer makes anybody wait.
+- **No false backup warning after a restart.** When a restart stopped a backup check, Dalan said for six hours that it had no backup it can restore. It now says that the check was interrupted and when the next one comes, which is within 15 minutes.
+- **In a trial, an agent cannot pass as Muse or Claude with a name that only looks alike.**
+- **Someone who comes back to an old trial whose only place is still taken reads how to get a worker again.**
 
 ## 0.9.129
 

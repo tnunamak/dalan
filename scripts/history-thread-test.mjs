@@ -12,7 +12,8 @@ import { buildStatusCostFixture, LIVE_SHAPE } from './lib/status-cost-fixture.mj
 import { dataDir, diskHome, prepareHome, startStatusBridge } from './lib/status-server.mjs';
 
 const pass = message => console.log(`PASS ${message}`);
-const MIN = 60000, STATUS_READS = Object.keys(HISTORY_READS).filter(name => name !== 'forecast');
+const MIN = 60000, COUNTS = Object.keys(HISTORY_READS).filter(name => name !== 'forecast');
+const STATUS_READS = COUNTS.filter(name => name !== 'worker_results'); // that one is read by an alert, not by /status
 const plain = value => JSON.parse(JSON.stringify(value));
 const home = diskHome('dalan-history-thread-');
 prepareHome(home);
@@ -27,7 +28,7 @@ const own = name => HISTORY_READS[name](store.db, now, { staleDays: store.decisi
 const ROUNDS = 200, seen = new Set();
 for (let seed = 1; seed <= ROUNDS; seed++) {
   fillRandomHistory(store.db, { random: seeded(seed), now });
-  for (const name of STATUS_READS) {
+  for (const name of COUNTS) {
     const read = await thread.read(name, now, { staleDays: store.decisionStaleDays });
     assert.equal(read.at, now);
     assert.deepEqual(plain(read.value), plain(own(name)), `${name}, history ${seed}`);

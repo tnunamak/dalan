@@ -28,6 +28,8 @@ export const W4_CLOCK_MAX_GROWTH_MS = 60_000;
 // A broken relation is trusted again only after wall and elapsed time agree for this long (catches an NTP step that
 // lands seconds after boot or resume).
 export const W4_CLOCK_REQUALIFY_MS = 60_000;
+// How often a drain that finds nothing to do still saves its clock and its receipt.
+export const W4_QUIET_SAVE_MS = 10 * 60_000;
 // The old reference is gone or too old, but nothing shows that the wall clock is wrong: a steady window ends the stop.
 const SELF_RECOVERING = new Set(['boot_changed', 'wall_ahead_elapsed', 'elapsed_uncertainty_exceeded', 'anchor_missing']);
 // The attest command refuses these too: a reading or the stored high-water must be repaired first.
@@ -198,7 +200,19 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
   const susp = s => Number.isFinite(s.susp) ? s.susp : null;
   const monitors = (s,r) => elapsedWitness && !!s.boot && r.opened_boot === s.boot &&
     Number.isFinite(r.opened_mono_ms) && Number.isFinite(s.mono) && s.mono >= r.opened_mono_ms;
-  const get = () => db.prepare('SELECT * FROM settlement_clock WHERE id=1').get();
+  const stored = () => db.prepare('SELECT * FROM settlement_clock WHERE id=1').get();
+  // The high-water that quiet rounds moved in memory only (see advanceInTransaction). Every reader sees the later of the two.
+  let heldHighWater = -Infinity, savedAt = -Infinity;
+  const get = () => {
+    const row = stored();
+    if (row && heldHighWater > row.high_water_ms) row.high_water_ms = heldHighWater;
+    return row;
+  };
+  // Call in the transaction that records a new obligation, before it: from then on a reboot must find the exact high-water.
+  function saveHighWaterInTransaction() {
+    if (heldHighWater > (stored()?.high_water_ms ?? Infinity))
+      db.prepare('UPDATE settlement_clock SET high_water_ms=? WHERE id=1').run(heldHighWater);
+  }
   const profile = () => db.prepare('SELECT * FROM settlement_profile WHERE id=1').get();
   const early = { count: 0, last: null };
 
@@ -228,9 +242,9 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
       const incident = row.incident_id ?? `inc_${randomUUID()}`;
       db.prepare(`INSERT OR IGNORE INTO settlement_incidents(incident_id,kind,detail,opened_at)
         VALUES(?,'clock','clock_sample_unreadable',?)`).run(incident,at);
-      db.prepare(`UPDATE settlement_clock SET state='unverified',reason='clock_sample_unreadable',since=?,
+      db.prepare(`UPDATE settlement_clock SET state='unverified',reason='clock_sample_unreadable',since=?,high_water_ms=?,
         steady_boot=NULL,steady_wall_ms=NULL,steady_mono_ms=NULL,restored_cutoff_ms=NULL,incident_id=? WHERE id=1`)
-        .run(row.state === 'unverified' ? row.since : at,incident);
+        .run(row.state === 'unverified' ? row.since : at,row.high_water_ms,incident);
     }
   }
 
@@ -264,7 +278,10 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
   }
 
   // Once per drain round, inside its transaction: record transitions, advance the high-water, return the interval.
-  function advanceInTransaction() {
+  // `quiet`: nothing is open that a deadline could end. Then a round that only moves the high-water keeps it in memory and saves
+  // it every W4_QUIET_SAVE_MS. In the same boot a restart finds the time again from the anchor; after a reboot the saved
+  // high-water may be that much older, and there is no obligation that an earlier time could extend.
+  function advanceInTransaction({ quiet = false } = {}) {
     let row = get();
     const s = sample(), v = evaluateClock(row, s, k);
     if (row && v.reason === 'clock_sample_unreadable') unreadablePending = true;
@@ -283,6 +300,11 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
     if (v.status === 'verified') {
       // A rollback below the high-water that has caught up again: the anchor still fits, drain before reopening.
       const state = row.state === 'unverified' ? 'draining' : row.state;
+      if (quiet && state === 'verified' && row.reason === null && s.mono - savedAt >= 0 && s.mono - savedAt < W4_QUIET_SAVE_MS) {
+        heldHighWater = hw;
+        return { ...v, L: hw };
+      }
+      savedAt = s.mono;
       db.prepare(`UPDATE settlement_clock SET state=?,reason=?,since=?,high_water_ms=?,
         steady_boot=NULL,steady_wall_ms=NULL,steady_mono_ms=NULL,restored_cutoff_ms=? WHERE id=1`)
         .run(state, state === 'verified' ? null : row.reason, state === row.state ? row.since : now, hw,
@@ -323,9 +345,9 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
       const L = reanchorInTransaction(row, s, `automatic:${reason}`, incident);
       return { status: 'draining', reason: 'overdue_draining', L, U: s.wall + uncertaintyMs };
     }
-    db.prepare(`UPDATE settlement_clock SET state='unverified',reason=?,since=?,
+    db.prepare(`UPDATE settlement_clock SET state='unverified',reason=?,since=?,high_water_ms=?,
       steady_boot=?,steady_wall_ms=?,steady_mono_ms=?,restored_cutoff_ms=NULL,incident_id=? WHERE id=1`)
-      .run(reason, row.state === 'unverified' ? row.since : now, steady.boot, steady.wall, steady.mono, incident);
+      .run(reason, row.state === 'unverified' ? row.since : now, row.high_water_ms, steady.boot, steady.wall, steady.mono, incident);
     return { status: 'unverified', reason, L: v.L, U: Infinity };
   }
 
@@ -383,7 +405,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
   }
 
   return {
-    read, advanceInTransaction, afterRoundInTransaction, assertGrant, admissionTime, admissionWall: admissionTime,
+    read, advanceInTransaction, saveHighWaterInTransaction, afterRoundInTransaction, assertGrant, admissionTime, admissionWall: admissionTime,
     holdMissingAnchor(highWater) {
       store.transaction(() => {
         if (get()) return;

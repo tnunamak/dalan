@@ -31,6 +31,7 @@ import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
 import {workerPushDecision,parseWorkerPublished,WORKER_PUBLISHED_LABEL} from './worker-self-push.mjs';
 import {ensureWorkerModeTable,readOnlyWorkerMode,refreshWorkerMode} from './worker-mode.mjs';
+import {workerResultRows} from './worker-results.mjs';
 import {ensureWorkerPausesTable,pruneWorkerPauses,recordPause} from './worker-rhythm.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
@@ -418,13 +419,14 @@ export const HISTORY_READS=Object.freeze({
   unconsumed_results:(db,at)=>unreadStatus(db,at),
   result_decisions:(db,at,{staleDays})=>decisionCounts(db,staleDays,at),
   [OWNER_UNSEEN_SLOW_CACHE_KEY]:(db,at)=>unseenCounts(db,at,SLOW_KINDS),
+  worker_results:db=>workerResultRows(db),
   // The figures of one forecast. Their methods need the database and the time, nothing else of a Store.
   forecast:(db,at,{worker,kind})=>{
     const view=Object.assign(Object.create(Store.prototype),{db,nowMs:()=>at});
     return Object.fromEntries(Object.entries(FORECAST_READS).map(([name,method])=>[name,view[method](worker,kind)]));
   },
 });
-const STATUS_HISTORY_READS=Object.keys(HISTORY_READS).filter(name=>name!=='forecast');
+const STATUS_HISTORY_READS=Object.keys(HISTORY_READS).filter(name=>!['forecast','worker_results'].includes(name));
 // Forecast figure -> the method that reads it. admissionTimes leaves the leases of running jobs to the Store itself.
 const FORECAST_READS=Object.freeze({trackRecord:'trackRecord',admissionEvidence:'admissionTimes',queueWaitEvidence:'queueWaitEvidence'});
 // In a busy week the figures of a forecast are kept: made again after one minute, and never used when older than two.
@@ -868,6 +870,7 @@ export class Store {
     this.repositoryOfferReady=options.repositoryOfferReady??this.repositoryReady;
     this.copyRepositoryPin=options.copyRepositoryPin??null;
     this.unclaimedPassAt=-Infinity;
+    this.repeatedLooks=new Map(); // notification id -> time of a look at a given-up delivery that found nothing new
     this.copyRests=new Map();
     this.batchWorkerWakes=options.batchWorkerWakes===true;
     this.stamp=()=>new Date(this.nowMs()).toISOString();
@@ -5528,10 +5531,11 @@ export class Store {
     const summary=this.db.prepare(`SELECT count(*) subscriptions_with_intent,coalesce(sum(r.count),0) generations_for_retained_jobs,
       max(r.last_announced_at) last_intent_at
       FROM assignment_reannouncements r CROSS JOIN assignments a ON a.request_id=r.request_id WHERE a.target_worker='dot' AND a.caller_waiting=1`).get();
+    // The repeated wake_kind term lets SQLite use notifications_wake_latest and read only the last day (see RECENT_NAMED_WAKES_SQL).
     const rows=this.db.prepare(`SELECT n.state,count(*) n FROM assignment_reannouncements r
       CROSS JOIN notifications n ON n.request_id=r.request_id AND n.subscription_id=r.subscription_id
       CROSS JOIN assignments a ON a.request_id=r.request_id
-      WHERE a.target_worker='dot' AND a.caller_waiting=1 AND n.wake_kind='rewake' AND n.created_at>=? GROUP BY n.state`).all(recent);
+      WHERE a.target_worker='dot' AND a.caller_waiting=1 AND n.wake_kind='rewake' AND n.wake_kind IN ('submit','rewake') AND n.created_at>=? GROUP BY n.state`).all(recent);
     // Delay includes delivered re-wakes for all workers and does not filter caller_waiting.
     // Correlate by request before examining claim rows. Unary + keeps the type/at index out of this lookup.
     const hops=this.db.prepare(`SELECT created_at,claim_at FROM (
@@ -5539,7 +5543,7 @@ export class Store {
         WHERE l.request_id=n.request_id AND +l.type='claimed' AND l.source='live' AND l.at>=n.created_at) claim_at
       FROM assignment_reannouncements r
       CROSS JOIN notifications n ON n.request_id=r.request_id AND n.subscription_id=r.subscription_id
-      WHERE n.wake_kind='rewake' AND n.created_at>=? AND n.state='delivered') WHERE claim_at IS NOT NULL`).all(recent);
+      WHERE n.wake_kind='rewake' AND n.wake_kind IN ('submit','rewake') AND n.created_at>=? AND n.state='delivered') WHERE claim_at IS NOT NULL`).all(recent);
     const delays=hops.map(r=>Date.parse(r.claim_at)-Date.parse(r.created_at)).sort((a,b)=>a-b);
     return {...summary,wake_states_24h:Object.fromEntries(rows.map(r=>[r.state,r.n])),
       claim_delay_24h:{basis:'same_request_after_callback_intent',causal:false,observed:delays.length,p50_ms:delays.length?delays[Math.ceil(delays.length/2)-1]:null}};
@@ -10799,8 +10803,9 @@ export class Store {
   // records at most `limit` per call, oldest first, so a first run on an old database stays small.
   // How many days a result may wait for a decision before the sweep files it as stale.
   get decisionStaleDays() { const days=Number(readEnv('DALAN_DECISION_STALE_DAYS')); return Number.isFinite(days)&&days>0?days:7; }
+  // CROSS JOIN: nearly every report has a decision, and that is seen from two indexes. Starting from the finished jobs reads each one.
   sweepStaleDecisions(days,{limit=500,now=Date.now()}={}) { return this.transaction(() => {
-    const ids=this.db.prepare(`SELECT r.request_id FROM reports r JOIN assignments a USING(request_id) WHERE a.status='finished' AND r.created_at<? AND r.created_at>=?
+    const ids=this.db.prepare(`SELECT r.request_id FROM reports r CROSS JOIN assignments a USING(request_id) WHERE a.status='finished' AND r.created_at<? AND r.created_at>=?
       AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=r.request_id) AND NOT ${correctedSql('r.request_id')}
       AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=r.request_id AND (e.type='accepted' OR e.type='consumed' AND e.reason LIKE 'rejected%'))
       ORDER BY r.created_at LIMIT ?`).all(new Date(now-days*86400000).toISOString(),new Date(now-90*86400000).toISOString(),limit).map(r=>r.request_id);
@@ -10903,13 +10908,19 @@ export class Store {
       .iterate(Date.now()).filter(row=>this.workerWakeSourceReady(row,blocked)).take(10).toArray();
   }
   uncertain(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND (? IS NULL OR request_id=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC").all(id??null,id??null); }
-  uncertainOne(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND request_id=? ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC LIMIT 1").get(id)??null; }
+  uncertainOne(id) {
+    const row=this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND request_id=? ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC LIMIT 1").get(id)??null;
+    return row&&this.repeatedLooks.has(row.id)?{...row,last_reconciled_at:this.repeatedLooks.get(row.id)}:row;
+  }
   uncertainDue(now=this.nowMs()) { return this.uncertainBatch(now,1)[0]??null; }
   uncertainBatch(now=this.nowMs(),limit=25,{excludeFixtureT3=false}={}) {
     if(!Number.isFinite(now)||!Number.isInteger(now)||!Number.isFinite(new Date(now-60000).getTime())) return [];
     if(!Number.isInteger(limit)||limit<1||limit>25) throw new Error('invalid reconciliation batch limit');
     const liveOnly=excludeFixtureT3?` AND NOT (${T3_OWNER_NOTICE})`: '';
-    return this.db.prepare(`SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','event') AND next_at<=? AND (last_reconciled_at IS NULL OR last_reconciled_at<=?) AND NOT EXISTS(SELECT 1 FROM job_deletions WHERE request_id=notifications.request_id)${liveOnly} ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC,id ASC LIMIT ?`).all(now,iso(now-60000),limit);
+    const due=this.db.prepare(`SELECT id,last_reconciled_at FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','event') AND next_at<=? AND (last_reconciled_at IS NULL OR last_reconciled_at<=?) AND NOT EXISTS(SELECT 1 FROM job_deletions WHERE request_id=notifications.request_id)${liveOnly} ORDER BY created_at ASC,id ASC`).all(now,iso(now-60000));
+    const lookedAt=row=>this.repeatedLooks.get(row.id)??row.last_reconciled_at??'';
+    const one=this.db.prepare('SELECT * FROM notifications WHERE id=?');
+    return due.filter(row=>lookedAt(row)<=iso(now-60000)).sort((a,b)=>lookedAt(a)<lookedAt(b)?-1:lookedAt(a)>lookedAt(b)?1:0).slice(0,limit).map(row=>one.get(row.id));
   }
   fixtureT3AckBatch(after=null,now=this.nowMs()) {
     if(!Number.isFinite(now)||!Number.isInteger(now)||!Number.isFinite(new Date(now-60000).getTime())) return [];
@@ -10928,6 +10939,13 @@ export class Store {
     if(JSON.stringify(report)!==reportSnapshot) return false;
     // Missing proof cannot turn an aged unknown into a fresh retry cycle.
     if(row.state==='uncertain_terminal'&&state==='uncertain') state='uncertain_terminal';
+    // The same answer again for a delivery that is already given up: only the time of the look is new. It stays in memory and
+    // orders the next looks; after a restart these rows are looked at once more.
+    if(state==='uncertain_terminal'&&row.last_reconciled_at&&row.uncertain_reason===reason&&row.last_error===reason) {
+      this.repeatedLooks.set(id,this.stamp());
+      return true;
+    }
+    this.repeatedLooks.delete(id);
     const changed=this.db.prepare("UPDATE notifications SET state=?,last_reconciled_at=?,uncertain_reason=?,last_error=?,next_at=? WHERE id=? AND state IN ('uncertain','uncertain_terminal') AND attempt_id IS ? AND attempt_started_at IS ? AND body IS ? AND argv IS ?").run(state,this.stamp(),['uncertain','uncertain_terminal'].includes(state)?reason:null,reason,this.nowMs()+60000,id,attemptId,attemptStartedAt,body,argv).changes;
     if(changed&&state==='delivered'&&row.request_id&&!['break','event'].includes(row.kind)) this.lifecycle(row.request_id,'reconciled','system',row.kind);
     return changed===1;
