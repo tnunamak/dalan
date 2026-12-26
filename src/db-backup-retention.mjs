@@ -6,6 +6,7 @@ import {homeIdOf,witnessedBackupCopies} from './restore-witness.mjs';
 import {acquirePrivateLock} from './service-update-lock.mjs';
 import {validBackupMigration} from './service-update-gate.mjs';
 
+// In all: made by hand, by the service's own check, or after an update.
 export const DEFAULT_BACKUP_KEEP = 2;
 export function backupKeep(value=DEFAULT_BACKUP_KEEP) {
   if(!/^[1-9][0-9]*$/.test(String(value))||!Number.isSafeInteger(Number(value))||Number(value)>1000)
@@ -20,7 +21,7 @@ const safeStamp=created=>typeof created==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:
 /** Does `name` have the form of a backup that Dalan itself writes beside the database file `base`? The form alone proves nothing about the content. */
 export const isBackupName=(base,name)=>name.startsWith(base)&&fileMatch.test(name.slice(base.length));
 const fileIdentity=st=>[st.dev,st.ino,st.size,st.mtimeMs,st.ctimeMs].join(':');
-// `managed` also asks that rotation may delete the file: the copies that the service's own backup check and a start before an upgrade make do not say so.
+// `managed` also asks that rotation may delete the file: a start before an upgrade does not say so, nor did the service's own backup check before 0.9.132.
 function ownCopy(file,match,proof,key,{managed=true}={}) {
   const stat=fs.lstatSync(file,{throwIfNoEntry:false});
   if(!ownRegular(stat)||!proof)return null;
@@ -35,8 +36,8 @@ function ownCopy(file,match,proof,key,{managed=true}={}) {
       !/^[a-f0-9]{64}$/.test(header.history_digest)||safeStamp(header.created_at)!==match[3]||
       header.kind!==proof.kind||header.kind!==(pre?'pre-upgrade':'backup')||
       (pre&&header.schema!==Number(match[2]))||
-      (managed&&(match[1]==='backup'?header.managed_manual!==true:header.managed_update!==true)))return null;
-  return stat;
+      (managed&&(match[1]==='backup'?header.managed_manual!==true&&header.managed_check!==true:header.managed_update!==true)))return null;
+  return Object.assign(stat,{madeByCheck:header.managed_check===true});
 }
 function requireOwnDirectory(dir) {
   const info=fs.lstatSync(dir);
@@ -181,7 +182,7 @@ export function makeManagedBackup(dbFile,{out,witnessRoot,configRoot,managedHome
     let key;
     try{
       key=snapshotKey(readOwnerKey(dbFile));
-      const {copies,refusals}=inventory(dbFile,witnessRoot,['backup'],key);
+      const {copies,refusals}=inventory(dbFile,witnessRoot,['backup','update-backup'],key);
       // --out rotates nothing, so it reports the count without rotation warnings.
       if(out)return {...copy,backup_retention:{...none(),...keptSummary(copies,[])}};
       const fresh=copies.find(row=>row.file===copy.path&&row.proof.witness_generation===copy.witness_generation);
@@ -209,7 +210,8 @@ export function retainVerifiedUpdateBackup(dbFile,{commit,migration,witnessRoot,
     key=snapshotKey(readOwnerKey(dbFile));
     const matchingPre=copies=>copies.filter(row=>row.kind==='update-pre'&&
       row.match[5]===migration.update_id&&Number(row.match[2])===migration.schema_from);
-    const kinds=['update-backup','update-pre'];
+    // A copy that the owner made by hand stays: `--keep` belongs to the owner's own command.
+    const kinds=['update-backup','update-pre','backup'], byHand=row=>row.kind==='backup'&&!row.stat.madeByCheck;
     const migrated=migration.schema_to>migration.schema_from;
     if(migrated&&matchingPre(inventory(dbFile,witnessRoot,kinds,key).copies).length!==1)throw missingPre();
     const copy=backupDatabase(dbFile,{witnessRoot,configRoot,managedUpdate:true});
@@ -218,9 +220,11 @@ export function retainVerifiedUpdateBackup(dbFile,{commit,migration,witnessRoot,
     if(!fresh||fresh.proof.schema!==migration.schema_to)throw new Error('The new post-update copy was not verified; older copies were left alone');
     const pre=migrated?matchingPre(copies):[];
     if(migrated&&pre.length!==1)throw missingPre();
+    // Newest first. The new copy and the one from before a migration count toward the number that stays.
+    const older=copies.filter(row=>row!==fresh&&!pre.includes(row)).slice(DEFAULT_BACKUP_KEEP-1-pre.length);
     return {kept:[copy.path,...pre.map(row=>row.file)],
       ...(() => {
-        const rotation=disclose(pruneAfterProof(dbFile,copy,copies.filter(row=>row!==fresh&&!pre.includes(row)),key,{witnessRoot,configRoot}),refusals);
+        const rotation=disclose(pruneAfterProof(dbFile,copy,older.filter(row=>!byHand(row)),key,{witnessRoot,configRoot}),refusals);
         return copy.warnings?.length?{...rotation,warnings:[...copy.warnings,...(rotation.warnings??[])]}:rotation;
       })()};
   }finally{key?.fill(0);release();}

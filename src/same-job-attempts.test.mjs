@@ -29,7 +29,7 @@ const tmp=fs.mkdtempSync(path.join(process.env.HOME,'.tmp','same-job-attempts-')
 test.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
 // Checkouts live under this root, which the workspace module reads when it loads.
 process.env.DALAN_WORKSPACE_ROOT=path.join(tmp,'work');
-const {Workspace}=await import('./workspace.mjs'), {prepareGithubRepo,copyPinnedSource,pinnedMirrorReady}=await import('./projects.mjs');
+const {Workspace,savedWorkspaceMirror}=await import('./workspace.mjs'), {prepareGithubRepo,copyPinnedSource,pinnedMirrorReady}=await import('./projects.mjs');
 
 const refusal=(fn,code)=>assert.throws(fn,e=>{
   const body=(()=>{try{return JSON.parse(e.message);}catch{return {};}})();
@@ -1675,6 +1675,52 @@ test('what an ended attempt changed never reaches the next worker, however and w
   }
 });
 
+// Backlog 374. A worker's own finish hands in what it changed, and a cancel gives it up. When Dalan ends a job, nobody did either.
+test('what a worker changed is still readable after Dalan ended its job, and nothing else is said to be its change',async t=>{
+  const base=fixtureRepo(), source=process.env.DALAN_GITHUB_REPO_URL_ACME_SAPP;
+  const git=(...args)=>execFileSync('git',['-C',source,'-c','user.name=fixture','-c','user.email=fixture@example.invalid',...args],{encoding:'utf8'}).trim();
+  fs.writeFileSync(path.join(source,'pull.txt'),'the pull request\n'); git('add','.'); git('commit','-qm','head');
+  const head=git('rev-parse','HEAD'), pin={github_repo:repo,base_sha:base}, sent=newFile('sent.txt','from the sender');
+  // The commit holds the sender's change already; among equal lines Git would add it a second time too.
+  fs.writeFileSync(path.join(source,'same.txt'),'top\nsame\nsame\nsame\nsame\n'); git('add','.'); git('commit','-qm','same');
+  const holds=git('rev-parse','HEAD'), same='diff --git a/same.txt b/same.txt\n--- a/same.txt\n+++ b/same.txt\n@@ -2,3 +2,4 @@ top\n same\n same\n same\n+same\n';
+  const edit=newFile('left.txt','never handed in'), code='implementation';
+  const cases={
+    hand_backs:{input:pin,scope:code,edit,kept:/never handed in/},
+    expired:{input:pin,scope:code,edit,kept:/never handed in/,end:'expired'},
+    cancel:{input:pin,scope:code,edit,end:'cancel'},
+    review:{input:{...pin,head_sha:head},scope:'read-only'},
+    sent_only:{input:{...pin,input_patch:sent},scope:code},
+    sent_already:{input:{...pin,base_sha:holds,input_patch:same},scope:code},
+    sent_and_removed:{input:{...pin,input_patch:sent},scope:code,edit:sent.replace('new file','deleted file').replace('--- /dev/null\n+++ b/sent.txt','--- a/sent.txt\n+++ /dev/null').replace('@@ -0,0 +1 @@\n+','@@ -1 +0,0 @@\n-'),kept:/deleted file mode[\s\S]*-from the sender/},
+    sent_and_edit:{input:{...pin,input_patch:sent},scope:code,edit,kept:/never handed in/},
+  };
+  for(const [name,{input,scope,edit:change,kept,end='hand-backs'}] of Object.entries(cases)) {
+    const f=bridge(t,{names:['lark'],worker:{lark:{workspaceAllowed:true}},copyRepositoryPin:copyPinnedSource});
+    prepareGithubRepo(input,{worker:'lark'});
+    const space=new Workspace(f.store,false), id=`job_ended_${name}`, dir=path.join(tmp,'work/worktrees',id);
+    f.submit(id,{inputs:[input],execution_scope:scope});
+    let claim=f.claim('lark',id);
+    if(change) space.apply(id,claim.claim_id,subject,change,'lark'); else space.read(id,claim.claim_id,subject,'allowed.txt',1,5,'lark');
+    if(end==='cancel') f.store.cancel(id,'not needed');
+    else for(let run=1;run<=10;run++) {
+      f.release('lark',claim,'out of time');
+      if(end==='expired') { f.store.db.prepare("UPDATE assignments SET valid_until=?,valid_until_source='owner' WHERE request_id=?").run(new Date(start).toISOString(),id); f.tick(60_000); assert.deepEqual([...f.store.sweepExpired()],[id]); }
+      if(f.job(id).status!=='queued') break;
+      claim=f.claim('lark',id);
+    }
+    assert.equal(f.job(id).status,end==='hand-backs'?'finished':'cancelled',name);
+    assert.equal(await space.removeTerminalWorkspace(id),'removed',name);
+    assert.equal(fs.existsSync(dir),false,name);
+    const aside=f.store.db.prepare("SELECT id FROM artifacts WHERE request_id=? AND kind='set-aside-patch'").all(id), shown=formatGetSummary(f.job(id),{id,cli:'dalan'});
+    assert.equal(aside.length,kept?1:0,name);
+    if(!kept) { assert.doesNotMatch(shown,/Set aside/,name); continue; }
+    const patch=String(space.artifact(aside[0].id,id).bytes);
+    assert.match(patch,kept,name); assert.doesNotMatch(patch,/\+from the sender/,name);
+    assert.ok(shown.includes(`Set aside: what lark changed before Dalan ended the job is not part of it. Read it with: dalan artifact ${aside[0].id} --output`),`${name}: ${shown}`);
+  }
+});
+
 // `dalan worker run` makes its change in a new folder of its own; every other worker edits in Dalan's copy and goes on there.
 test('a runner that takes its job again starts from a clean copy, and any other worker finds its edits',t=>{
   const base=fixtureRepo(), inputs=[{github_repo:repo,base_sha:base}];
@@ -1708,7 +1754,7 @@ test('a runner that takes its job again starts from a clean copy, and any other 
   }
 });
 
-test('a token or a left-out file in what an ended attempt changed keeps its folder, and the sender is told why',t=>{
+test('a token or a left-out file in what an ended attempt changed keeps its folder, and the sender is told why',async t=>{
   const base=fixtureRepo(), inputs=[{github_repo:repo,base_sha:base}], token=['gh','p_'].join('')+'a1B2'.repeat(9);
   const cases={
     text:[dir=>fs.writeFileSync(path.join(dir,'notes.txt'),`token=${token}\n`),/Its files are in (\S+)\. Dalan does not hand out a patch of them, because it holds something that looks like a password or token\./,'notes.txt'],
@@ -1736,6 +1782,17 @@ test('a token or a left-out file in what an ended attempt changed keeps its fold
     // The next worker is told that something was set aside, and nothing of what or where.
     assert.doesNotMatch(JSON.stringify(f.store.forNextWorker(f.job(id)).progress),new RegExp(`${name.replace('.','\\.')}|Its files are in`),kind);
     assert.equal(space.result(id,next.claim_id,subject,'heron').diff_bytes,0,kind);
+    // The next checkout can still be removed, and the kept folder goes after the time that the note names.
+    f.store.cancel(id,'not needed');
+    assert.equal(await space.removeTerminalWorkspace(id),'removed',kind);
+    // As long as the folder is kept, Git can show what changed in it: the repository copy that it reads from stays.
+    const used=path.join(savedWorkspaceMirror(kept,path.basename(fs.readFileSync(path.join(kept,'.git'),'utf8').trim())),'dot-last-used');
+    fs.writeFileSync(used,''); fs.utimesSync(used,1,1); await space.sweepMirrors(false,1);
+    assert.match(execFileSync('git',['-C',kept,'status','--porcelain'],{encoding:'utf8'}),/left\.txt/,`${kind}: git still works in the kept folder`);
+    const failures=[], sweep=()=>space.sweepSetAside((entry,error)=>failures.push(error.message));
+    f.tick(Date.now()-f.clock()[0]+13*86_400_000); await sweep(); assert.ok(fs.existsSync(kept),kind);
+    f.tick(2*86_400_000); await sweep(); assert.equal(fs.existsSync(kept),false,kind);
+    assert.deepEqual(failures,[],kind);
   }
 });
 
@@ -1764,11 +1821,11 @@ const EVERY_ATTEMPT={
     ['service-recovery-custody','SELECT path,size,sha256,sealed FROM artifacts'],['workspace-reclaim','SELECT 1 FROM job_input_bindings'],
     ['workspace-reclaim','SELECT 1 FROM w2_return_terminal'],['workspace-reclaim','SELECT path,claim_id FROM workspaces'],
     ['workspace','SELECT count(*) count,total(bytes) bytes',2],['workspace','SELECT request_id,path FROM workspaces'],['workspace','SELECT 1 FROM workspaces WHERE request_id=?',2],
-    ['workspace','SELECT path FROM workspaces'],['workspace','SELECT id FROM artifacts WHERE retention_until'],['workspace','SELECT 1 FROM artifacts WHERE id=? OR path=?'],
+    ['workspace','SELECT id FROM artifacts WHERE retention_until'],['workspace','SELECT 1 FROM artifacts WHERE id=? OR path=?'],
     ['workspace','SELECT w.request_id,w.path,a.payload']],
   'the job has one checkout; an ended attempt\'s is set aside before the next claim':[
     ['owner-use','SELECT fetched_at FROM workspaces'],['owner-use','SELECT count(*) finished'],['workspace','SELECT claim_id,base_sha,path,initial_patch_applied'],
-    ['workspace','SELECT claim_id,path FROM workspaces'],['workspace','SELECT * FROM workspaces WHERE request_id=?',2],['workspace','SELECT * FROM workspaces WHERE path=?'],
+    ['workspace','SELECT claim_id,path FROM workspaces'],['workspace','SELECT * FROM workspaces WHERE request_id=?',3],['workspace','SELECT * FROM workspaces WHERE path=?'],
     ['workspace','SELECT path,base_sha FROM workspaces'],['workspace','SELECT r.claim_id,r.workspace_evidence,rr.body']],
   'reads only the named worker\'s or epoch\'s own rows; no worker has two attempts of a job':[
     ['store','SELECT 1 FROM progress WHERE request_id=? AND worker=?'],['store','SELECT 1 FROM work_checkpoints'],['store','SELECT accepted_at FROM work_checkpoints'],['w2-question-park','SELECT seq,intent FROM work_checkpoints'],
@@ -1778,7 +1835,7 @@ const EVERY_ATTEMPT={
     ['lifecycle','SELECT request_id,note,created_at FROM progress'],['lifecycle','SELECT j.*,r.phase'],['owner-report-artifact','SELECT id,typeof(note)'],
     ['owner-unseen','SELECT p.request_id,p.note'],
     // What Dalan told the sender about the last failed command. It is read from that failure on, and a later run or a move ends it.
-    ['same-job-attempts','SELECT note FROM progress WHERE request_id=? AND created_at>=?'],['same-job-attempts','SELECT note FROM progress',3],['server','SELECT note FROM progress'],
+    ['same-job-attempts','SELECT note FROM progress WHERE request_id=? AND created_at>=?'],['same-job-attempts','SELECT note FROM progress',4],['server','SELECT note FROM progress'],
     ['store','SELECT count(*) n FROM check_runs'],['store','SELECT id,note text FROM progress'],['store','SELECT count(*) n FROM progress'],
     ['store','SELECT note,created_at FROM progress'],['w2-owner-inbox','SELECT request_id,at,open_q,rn']],
   'the next worker\'s copy is marked where the rows become notes':[['store','SELECT CAST(p.id AS TEXT) AS cursor']],

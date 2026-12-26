@@ -105,6 +105,7 @@ try {
       activeChecks: new Set(),
       freeBytes: async () => 100 * 2 ** 30,
       ignoredWrittenFile: () => path.join(home, 'ignored.json'),
+      sweepSetAside: async () => 0,
       sweepOrphanCaches: async () => 0,
       sweepSharedCaches: async () => 0,
       sweepMirrors: async () => 0,

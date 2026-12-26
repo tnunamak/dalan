@@ -5,10 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {wakeIsOn,wakeShimPreflight} from '../src/w2-wake-shim-preflight.mjs';
-import {MASTER_ROUTE} from '../src/w2-wake-service.mjs';
-import {defaultPath} from '../src/paths.mjs';
-import {DatabaseSync} from 'node:sqlite';
+import {allowlistFor,wakeShimPreflight} from '../src/w2-wake-shim-preflight.mjs';
 import {ALLOWLIST_PATH,readAllowlist,verifiedLogic} from '../src/w2-wake-runner-shim.mjs';
 
 const SHIM=fileURLToPath(new URL('../src/w2-wake-runner-shim.mjs',import.meta.url));
@@ -23,9 +20,9 @@ function fixture(t) {
   fs.mkdirSync(installedDir);
   const installedShim=path.join(installedDir,'w2-wake-runner.mjs');
   const allowlistPath=path.join(installedDir,'allowlist.json');
-  const prints=[],pages=[];
+  const prints=[];
   const args={home,releaseShim:SHIM,releaseLogic:logic,installedShim,allowlistPath,
-    print:line=>prints.push(line),page:note=>pages.push(note),isOn:()=>true};
+    print:line=>prints.push(line)};
   const writeAllowlist=(target=logic,hashes=[sha256(fs.readFileSync(logic))])=>
     fs.writeFileSync(allowlistPath,JSON.stringify({interface:1,logic:target,sha256:hashes}),{mode:0o644});
   const lstat=fs.lstatSync;
@@ -34,7 +31,7 @@ function fixture(t) {
     if(file===allowlistPath) Object.defineProperty(real,'uid',{value:0});
     return real;
   });
-  return {logic,installedShim,allowlistPath,args,prints,pages,writeAllowlist};
+  return {logic,installedShim,allowlistPath,args,prints,writeAllowlist};
 }
 
 test('compiled reader ignores environment path and expected ownership',t=>{
@@ -60,17 +57,14 @@ test('compiled reader ignores environment path and expected ownership',t=>{
   assert.deepEqual(verifiedLogic({...allowlist,sha256:['0'.repeat(64)]}),{ok:false,reason:'logic_hash_not_allowlisted'});
 });
 
-test('changed shim stages both installs once per pending identity',t=>{
+test('changed shim stages both installs in one command',t=>{
   const f=fixture(t);
   fs.writeFileSync(f.installedShim,'// old shim\n');
   const first=wakeShimPreflight(f.args);
   assert.equal(first.status,'differs');
-  assert.equal(first.paged,true);
   assert.match(first.sudo_command,/^sudo install .* && sudo install /);
-  assert.equal(f.pages[0].sudo_command,first.sudo_command);
   assert.deepEqual(JSON.parse(fs.readFileSync(first.staged_allowlist,'utf8')).sha256,[sha256(fs.readFileSync(f.logic))]);
-  assert.equal(wakeShimPreflight(f.args).paged,false);
-  assert.equal(f.pages.length,1);
+  assert.ok(f.prints[0].includes(first.sudo_command));
 });
 
 test('matching shim still stages an allowlist for missing, moved, or changed logic and surfaces one owner step',t=>{
@@ -81,46 +75,47 @@ test('matching shim still stages an allowlist for missing, moved, or changed log
   assert.match(missing.sudo_command,/^sudo install /);
   assert.ok(!missing.sudo_command.includes('&&'));
   assert.ok(f.prints[0].includes(missing.sudo_command));
-  assert.equal(f.pages.length,1);
   f.writeAllowlist(path.join(path.dirname(f.logic),'old-logic.mjs'));
   assert.equal(wakeShimPreflight(f.args).status,'allowlist_update_required');
-  assert.equal(f.pages.length,1);
   f.writeAllowlist();
   assert.equal(wakeShimPreflight(f.args).status,'match');
   fs.writeFileSync(f.logic,'// new inert release bytes\n');
   const fresh=wakeShimPreflight(f.args);
   assert.equal(fresh.status,'allowlist_update_required');
-  assert.equal(f.pages.length,2);
   assert.notEqual(fresh.staged_allowlist,missing.staged_allowlist);
   assert.notDeepEqual(JSON.parse(fs.readFileSync(fresh.staged_allowlist)),JSON.parse(fs.readFileSync(missing.staged_allowlist)));
   f.writeAllowlist();
   assert.equal(wakeShimPreflight(f.args).status,'match');
 });
 
-test('an update asks for no administrator command while waking a session is off',t=>{
-  const f=fixture(t);
-  fs.writeFileSync(f.installedShim,'// old shim\n');
-  const {isOn,...args}=f.args;
-  const file=defaultPath(f.args.home,'.local/share/dot-bridge/bridge.db');
-  fs.mkdirSync(path.dirname(file),{recursive:true});
-  const db=new DatabaseSync(file);
-  db.exec("CREATE TABLE w2_bindings(kind TEXT,route TEXT,enabled INTEGER)");
-  db.prepare("INSERT INTO w2_bindings VALUES('continue',?,0),('continue','t3:thread',1)").run(MASTER_ROUTE);
-  assert.deepEqual(wakeShimPreflight(args),{status:'wake_off'});
-  assert.deepEqual([f.prints,f.pages],[[],[]]);
-  assert.deepEqual(fs.readdirSync(f.args.home).filter(name=>name.startsWith('wake-')),[]);
-  db.prepare('UPDATE w2_bindings SET enabled=1').run(); db.close();
-  assert.equal(wakeShimPreflight(args).status,'differs');
-  fs.rmSync(file); // a switch that cannot be read never hides the step
-  assert.equal(wakeIsOn(f.args.home),true);
+test('the list that root installs stays right when an update brings the same program',t=>{
+  const f=fixture(t), service=path.join(path.dirname(f.logic),'service');
+  fs.copyFileSync(SHIM,f.installedShim);
+  const release=(version,bytes)=>{
+    const root=path.join(service,'versions',version,'node_modules/@tnunamak/dalan'), logic=path.join(root,'src/w2-wake-runner.mjs');
+    fs.mkdirSync(path.dirname(logic),{recursive:true}); fs.writeFileSync(logic,bytes);
+    fs.rmSync(path.join(service,'current'),{force:true}); fs.symlinkSync(root,path.join(service,'current'));
+    return logic;
+  };
+  const check=logic=>wakeShimPreflight({...f.args,releaseLogic:logic});
+  const asked=check(release('1.0.0','// one\n'));
+  assert.equal(asked.status,'allowlist_update_required');
+  fs.copyFileSync(asked.staged_allowlist,f.allowlistPath);
+  const next=release('1.0.1','// one\n');
+  assert.equal(check(next).status,'match');
+  assert.equal(f.prints.length,1);
+  assert.equal(verifiedLogic(allowlistFor(next)).ok,true,'the shim reads the program through the link');
+  const changed=release('1.0.2','// two\n');
+  assert.deepEqual(verifiedLogic(JSON.parse(fs.readFileSync(f.allowlistPath,'utf8'))),{ok:false,reason:'logic_hash_not_allowlisted'});
+  assert.equal(check(changed).status,'allowlist_update_required');
 });
 
-test('an unavailable page cannot hide the owner install step',t=>{
-  const f=fixture(t);
-  fs.copyFileSync(SHIM,f.installedShim);
-  const r=wakeShimPreflight({...f.args,page:()=>{throw new Error('fixture page failed');}});
-  assert.equal(r.status,'allowlist_update_required');
-  assert.equal(r.page_failed,true);
-  assert.ok(f.prints[0].includes(r.sudo_command));
-  assert.ok(fs.existsSync(r.staged_allowlist));
+// A changed byte in either file makes each owner who uses waking run an administrator command again. When that is meant, put the
+// new hash here and say so in CHANGELOG.md.
+test('the two programs behind the administrator command change only on purpose',()=>{
+  const seen=Object.fromEntries(['w2-wake-runner-shim.mjs','w2-wake-runner.mjs'].map(name=>[name,sha256(fs.readFileSync(new URL(`../src/${name}`,import.meta.url)))]));
+  assert.deepEqual(seen,{
+    'w2-wake-runner-shim.mjs':'6ffeba29ce4f4cae1e5f17cf367f1de3bfbf794d86ee72c7769d7212da6c792e',
+    'w2-wake-runner.mjs':'4b5dec6cbe179ed007e2c9a25d5209dbaee2f7107843d04fc9059b9e46c9e42c',
+  });
 });

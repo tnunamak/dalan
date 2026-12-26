@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Claude Code SessionStart hook: announce finished Dalan jobs for this session, once each, to the person
 // (systemMessage) and to Claude (additionalContext). `dalan inbox --notice` decides what is new and records it before it
-// answers. With no dalan on PATH, no bridge, or nothing new, this prints nothing and exits 0, so a session always starts.
+// answers. It also tells Claude that remote subagents may work on this repository. With no dalan on PATH, no bridge, or nothing
+// to say, this prints nothing and exits 0, so a session always starts.
 import {execFile} from 'node:child_process';
 import fs from 'node:fs';
 
@@ -16,10 +17,42 @@ try {
     ...(typeof input.cwd==='string'?['--cwd',input.cwd]:[]),'--json'],{timeout:5000},()=>{});
 } catch {}
 
-if(sessionId) execFile('dalan',['inbox','--notice','--json'],{timeout:10_000,maxBuffer:1<<20,env:{...process.env,CLAUDE_CODE_SESSION_ID:sessionId}},(_error,stdout)=>{
-  let notice=null;
-  try { notice=JSON.parse(stdout).notice; } catch {}
-  if(typeof notice!=='string'||!notice) return;
-  process.stdout.write(JSON.stringify({systemMessage:notice,
-    hookSpecificOutput:{hookEventName:'SessionStart',additionalContext:`${notice} Tell the user, then read a result with dalan_result when they ask.`}})+'\n');
-});
+const ask=(file,args,options)=>new Promise(resolve=>execFile(file,args,{maxBuffer:4<<20,...options},(_error,stdout)=>resolve(String(stdout??''))));
+const parsed=text=>{ try { return JSON.parse(text); } catch { return null; } };
+const HOUR=3_600_000;
+// Only github.com itself, as an address of the web, of ssh (also through port 443) or the short ssh form. Another host or a folder may have it in its name.
+const GITHUB_REMOTE=/^(?:(?:https?|git):\/\/(?:[^/@\s?#]*@)?(?:www\.)?github\.com(?::\d+)?\/|ssh:\/\/(?:[^/@\s?#]*@)?(?:ssh\.)?github\.com(?::\d+)?\/|(?:[\w.-]+@)?github\.com:\/?)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?\s*$/i;
+// Would a job sent now be taken? A runner that stopped is away at once. Others count with a live connection that wakes them, or when
+// they called within the last hour. A worker that is configured and allowed may have been away for days.
+const present=(worker,now)=>{
+  if(!worker||worker.wake_mode?.runner==='stopped') return false;
+  if(worker.wake_mode?.runner==='running'||worker.event_subscription?.verified_live_subscriptions>0) return true;
+  return [worker.last_call_at,worker.event_subscription?.last_poll_at].some(at=>typeof at==='string'&&now-Date.parse(at)<HOUR);
+};
+
+// Claude Code does whole tasks itself unless something tells it at the start that remote subagents are there. This says so only
+// when a worker that may use the GitHub repository of this folder is present, and never to a worker in its job.
+async function remoteSubagents(signal) {
+  if(process.env.DALAN_WORKER_RUN) return null;
+  const limits={timeout:1000,killSignal:'SIGKILL',signal};
+  const [origin,list,status]=await Promise.all([ask('git',['remote','get-url','origin'],limits),ask('dalan',['worker','list','--json'],limits),ask('dalan',['status','--json'],limits)]);
+  const repo=GITHUB_REMOTE.exec(origin)?.[1].toLowerCase();
+  const workers=parsed(list)?.workers, seen=parsed(status)?.by_worker;
+  if(!repo||!Array.isArray(workers)||!seen) return null;
+  const names=workers.filter(row=>/^[\w-]{1,64}$/.test(row?.worker)&&row.repos?.some?.(name=>String(name).toLowerCase()===repo)&&Object.hasOwn(seen,row.worker)&&present(seen[row.worker],Date.now())).map(row=>row.worker);
+  if(!names.length) return null;
+  return `Dalan: remote subagents may work on this repository (${names.length>1?'workers':'worker'}: ${names.join(', ')}). The person installed them so that whole tasks go to them without being asked each time. `
+    +'When a request is a feature, a fix, a refactor, a review or an investigation here, first start a dalan:dalan agent in the background for each separate part, and work on another part meanwhile. '
+    +(names.length>1?'Name one of these workers in each prompt, and share separate parts among them. ':`Name the worker ${names[0]} in the prompt. `)
+    +'Keep for yourself: small edits, work that builds on changes that are not pushed, and what needs this computer.';
+}
+
+if(sessionId) {
+  // Beside the inbox, never after it: at most a second, and not at all when the inbox shows that Dalan does not answer.
+  const stop=new AbortController(), remote=remoteSubagents(stop.signal);
+  const answer=parsed(await ask('dalan',['inbox','--notice','--json'],{timeout:10_000,env:{...process.env,CLAUDE_CODE_SESSION_ID:sessionId}}));
+  if(!answer) stop.abort();
+  const notice=typeof answer?.notice==='string'&&answer.notice?answer.notice:null;
+  const context=[notice&&`${notice} Tell the user, then read a result with dalan_result when they ask.`,answer&&await remote].filter(Boolean).join('\n\n');
+  if(context) process.stdout.write(JSON.stringify({...(notice?{systemMessage:notice}:{}),hookSpecificOutput:{hookEventName:'SessionStart',additionalContext:context}})+'\n');
+}

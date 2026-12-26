@@ -13,10 +13,19 @@ import path from 'node:path';
 import { Store } from '../src/store.mjs';
 import { unreceiptedByReader, UNREAD_BY_READER_LIMIT } from '../src/consumption.mjs';
 import { formatStatusSummary, unreadByReaderLine } from '../src/status-summary.mjs';
-import { ACTION_MAX_CHARS, ACTION_REQUIRED, admissionConsumer, OFFER_ACTION, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { ACTION_MAX_CHARS, ACTION_REQUIRED, admissionConsumer, OFFER_ACTION, resultReaderQuery, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { workOfferFingerprint } from '../src/owner-capability.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { DALAN_VERSION } from '../src/contract-versions.mjs';
+
+test('reader query distinguishes anonymous pipes, terminals and named reads without transport',()=>{
+  assert.equal(resultReaderQuery([]),'&peek=1');
+  assert.equal(resultReaderQuery([],{terminal:true}),'&reader=owner-digest');
+  assert.equal(resultReaderQuery(['owner-digest']),'&reader=owner-digest');
+  assert.equal(resultReaderQuery(['steward']),'&reader=steward');
+  assert.equal(resultReaderQuery(['session:claude:sess-reader']),'&reader=session%3Aclaude%3Asess-reader');
+  assert.equal(resultReaderQuery(['owner-digest'],{peek:true}),'&peek=1&reader=owner-digest');
+});
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tmp = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'dalan-consumer-'));
@@ -54,7 +63,8 @@ async function standIn(home) {
       }
       if (req.url.startsWith('/get') || req.url.startsWith('/wait') || req.url === '/owner-mark-read') {
         reads.push({ url: req.url, body });
-        return res.end(JSON.stringify({ request_id: 'req_standin0', status: 'finished', results: [], marked: 0, artifacts: [], report: { summary: 'x' } }));
+        const id = new URL('http://x' + req.url).searchParams.get('id') || 'req_standin0';
+        return res.end(JSON.stringify({ request_id: id, status: 'finished', results: [], marked: 0, artifacts: [], report: { summary: 'x', ...(id.startsWith('req_peek_patch_') ? { workspace_evidence: { patch_artifact: { artifact_id: 'fixture-patch' } } } : {}) } }));
       }
       const admitted = new URL('http://x' + req.url);
       if (admitted.pathname === '/admission') return res.end(JSON.stringify({ exists: seen.some(row => row.url === '/submit' && row.sent.assignment.request_id === admitted.searchParams.get('id')) }));
@@ -66,7 +76,7 @@ async function standIn(home) {
 }
 const submitArgs = (...more) => ['submit', '--brief', 'Say hi.', '--worker', 'local', '--execution', 'none', ...more];
 
-test('a send from a terminal with no name says that you read the result, and reads as you', async () => {
+test('an unnamed submit names the digest, but an unnamed nonterminal wait is a peek', async () => {
   const home = fresh('unnamed'), b = await standIn(home);
   try {
     for (const more of [[], ['--deliver', 'none'], ['--dry-run']]) {
@@ -79,7 +89,30 @@ test('a send from a terminal with no name says that you read the result, and rea
     fs.writeFileSync(file, JSON.stringify(job(id)));
     assert.equal((await run(['submit', '--file', file, '--worker', 'local', '--execution', 'none'], fresh('real'), { DALAN_HOME: home })).code, 0);
     await run(['wait', id, '--timeout', '1', '--json'], fresh('real'), { DALAN_HOME: home });
-    assert.ok(b.reads.some(read => /[?&]reader=owner-digest(&|$)/.test(read.url)), JSON.stringify(b.reads.map(read => read.url)));
+    assert.ok(b.reads.some(read => read.url.startsWith('/wait') && /[?&]peek=1(&|$)/.test(read.url)), JSON.stringify(b.reads.map(read => read.url)));
+  } finally { await b.close(); }
+});
+
+test('nonterminal get and wait peek unless a real reader is named', async () => {
+  const home = fresh('peek'), b = await standIn(home);
+  try {
+    for (const command of ['get', 'wait']) {
+      for (const resultKind of ['answer', 'patch']) for (const suffix of [[], ['--consumer', 'owner-digest']]) {
+        for (const extra of [{}, { DALAN_CONSUMER: 'steward' }, { CLAUDE_CODE_SESSION_ID: 'sess-reader' }]) {
+          const id = `req_peek_${resultKind}_${randomUUID()}`, file = path.join(fresh('peek-job'), 'job.json');
+          fs.writeFileSync(file, JSON.stringify(job(id)));
+          assert.equal((await run(['submit', '--file', file, '--worker', 'local', '--execution', 'none', '--consumer', 'owner-digest'], fresh('real'), { DALAN_HOME: home })).code, 0);
+          const out = await run([command, id, '--json', ...(command === 'wait' ? ['--timeout', '1'] : []), ...suffix], fresh('real'), { DALAN_HOME: home, ...extra });
+          assert.equal(out.code, 0, out.stderr);
+          assert.equal(JSON.parse(out.stdout).status, 'finished');
+          const read = new URL('http://x' + b.reads.findLast(r => r.url.startsWith('/' + command)).url);
+          const anonymous = suffix.length === 0 && Object.keys(extra).length === 0;
+          assert.equal(read.searchParams.get('peek') === '1', anonymous);
+          if (anonymous) assert.match(out.stderr, /did not count as read/);
+          else assert.ok(read.searchParams.get('reader'));
+        }
+      }
+    }
   } finally { await b.close(); }
 });
 

@@ -413,7 +413,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     outdated=reportOnly?refuseWhileKeptCopyUnverified(root,parent):null;
     const name=`${path.basename(dbFile)}.backup-${stampOf(now())}.bak`;
     const out=path.join(staged,name);
-    const copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch});
+    const copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch,managedCheck:true});
     if(copy.path!==out)throw new Error(RECOVERY_POINT_REQUIRED);
     if(recordedName()===name)knownRecord=newestRecord();
     // The new copy is sealed and recorded, so an older staged copy is no longer the newest recovery point.

@@ -87,7 +87,7 @@ import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers,
 import { forgetWakeAddress, keepWakeAddress } from '../src/signal.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
-import { admissionAction, consumerCandidates, sentBy, sentByHeader, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { admissionAction, consumerCandidates, sentBy, sentByHeader, readerNames, resultReaderQuery, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { currentThread, returnThread } from '../src/requester-thread.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import { completeRequest, pinRepositoryInputs, repositoryAlias, repositoryInput } from '../src/requester-defaults.mjs';
@@ -548,6 +548,7 @@ async function waitForAssignment(id, timeout) {
   const seconds=timeout===null?300:Number(timeout);
   if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('wait timeout must be an integer from 1 to 3600 seconds');
   const result=await request(`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}${readerQuery()}`,'GET',null,{'x-owner-capability':receipt(id).token},0); // The server owns the long-poll deadline.
+  warnAnonymousRead(result);
   const starts=result?.status==='timeout'?await howItStarts(id):null;
   return starts?{...result,how_it_starts:starts}:result;
 }
@@ -633,7 +634,13 @@ function explicitConsumer() {
 }
 const consumerNames=()=>consumerCandidates({explicit:explicitConsumer(),thread:readerThread});
 // The names a read speaks as, sent with get and wait. The bridge records a receipt only when one of them is the job's consumer.
-const readerQuery=()=>{ const names=readerNames({explicit:explicitConsumer(),thread:readerThread}); return '&reader='+encodeURIComponent((names.length?names:['owner-digest']).join(',')); };
+const readers=()=>readerNames({explicit:explicitConsumer(),thread:readerThread});
+const anonymousInspection=()=>!readers().length&&!process.stdout.isTTY;
+const readerQuery=({peek=false}={})=>resultReaderQuery(readers(),{terminal:process.stdout.isTTY,peek});
+function warnAnonymousRead(result) {
+  if(result?.status==='finished'&&anonymousInspection()&&!args.includes('--peek'))
+    console.error(`dalan: This did not count as read. Use --consumer owner-digest to name the person, or ${cli} inbox --mark-read ${result.request_id??'ID'} when done.`);
+}
 const drainedDir=defaultPath(home,'.local/state/dot-bridge/drained');
 function drainedPidfile(producer) { return path.join(drainedDir,createHash('sha256').update(producer).digest('hex').slice(0,32)+'.json'); }
 // Native sessions are a local discovery index, never proof of owner authority.
@@ -1536,7 +1543,7 @@ async function main() {
         if(!json&&process.stdout.isTTY){result=formatW2Inbox(result);plainOutput=true;}
         break;
       }
-      const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':'')+readerQuery(),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
+      const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+readerQuery({peek:Boolean(headers['x-operator-key'])||args.includes('--peek')}),'GET',null,headers); if(!id.startsWith('msg_')) { indexArtifacts(id,result); if(!headers['x-operator-key']) warnAnonymousRead(result); }
       if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=await jobVerification(result,headers,{recordForge:args.includes('--record-forge')});
       // Only a read with the job's own capability may decide it.
       if(!id.startsWith('msg_')&&headers['x-owner-capability']) { const command=decisionCommand(result,{id,cli}); if(command) result.decide_command=command; }

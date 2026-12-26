@@ -1,14 +1,10 @@
-// `dalan service update` preflight for the wake runner shim (docs/operations.md,
-// "Wake runner shim"). The shim installed root-owned at /opt/dalan-wake/w2-wake-runner.mjs
-// rarely changes, but release logic needs a matching root-owned allowlist entry.
-// Preflight stages what changed and tells the owner what to install.
+// Names the administrator command that the wake runner needs (docs/operations.md, "Wake runner shim"), when the owner sets up
+// waking: `dalan wake pair` and `dalan wake on`. An update does not ask. Every new version ends the qualification of waking, so
+// the feature stands still after an update until the owner sets it up again, and that is when the command is of use.
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {DatabaseSync} from 'node:sqlite';
-import {defaultPath} from './paths.mjs';
-import {MASTER_ROUTE} from './w2-wake-service.mjs';
 import {ALLOWLIST_PATH,INSTALLED_SHIM,SHIM_INTERFACE,parseAllowlist} from './w2-wake-runner-shim.mjs';
 
 const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -16,9 +12,13 @@ const beside=name=>fileURLToPath(new URL(name,import.meta.url)); // this release
 const readOrNull=file=>{ try { return fs.readFileSync(file); } catch { return null; } };
 const shellQuote=value=>`'${String(value).replaceAll("'","'\\''")}'`;
 
+// Named through the service's `current` link, so the list stays right for each later version with the same bytes. Where the file
+// lies carries no trust: the shim hashes the bytes that it reads and runs exactly those.
+const throughCurrent=file=>path.resolve(file).replace(/\/versions\/[^/]+\/node_modules\/@tnunamak\/dalan\//,'/current/');
+
 /** Allowlist content for a release logic file, staged user-side for the sudo install. */
 export function allowlistFor(logicFile) {
-  return {interface:SHIM_INTERFACE,logic:path.resolve(logicFile),sha256:[sha256(fs.readFileSync(logicFile))]};
+  return {interface:SHIM_INTERFACE,logic:throughCurrent(logicFile),sha256:[sha256(fs.readFileSync(logicFile))]};
 }
 
 function installedAllowlistMatches(file, wanted) {
@@ -30,24 +30,13 @@ function installedAllowlistMatches(file, wanted) {
   } catch { return false; }
 }
 
-/** Whether a finished job may start a session here (`dalan wake on`). Only a readable "off" counts as off. */
-export function wakeIsOn(home) {
-  try {
-    const db=new DatabaseSync(defaultPath(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
-    try { return Boolean(db.prepare("SELECT 1 FROM w2_bindings WHERE kind='continue' AND route=? AND enabled=1").get(MASTER_ROUTE)); }
-    finally { db.close(); }
-  } catch { return true; }
-}
-
 /** Stage a stale shim and/or allowlist, but never install either privileged file. */
 export function wakeShimPreflight({home,releaseShim=beside('./w2-wake-runner-shim.mjs'),releaseLogic=beside('./w2-wake-runner.mjs'),installedShim=INSTALLED_SHIM,
-  allowlistPath=ALLOWLIST_PATH,print=line=>console.error(line),page=null,isOn=wakeIsOn}={}) {
+  allowlistPath=ALLOWLIST_PATH,print=line=>console.error(line)}={}) {
   const release=readOrNull(releaseShim);
   if(!release) return {status:'no_release_shim'};
   const installed=readOrNull(installedShim);
   if(!installed&&!fs.existsSync(path.dirname(installedShim))) return {status:'not_installed'};
-  // Nothing uses the runner while waking is off; `dalan wake on` asks again and names the command then.
-  if(!isOn(home)) return {status:'wake_off'};
   const shimHash=sha256(release);
   const shimMatches=Boolean(installed&&sha256(installed)===shimHash);
   const wanted=allowlistFor(releaseLogic);
@@ -60,18 +49,8 @@ export function wakeShimPreflight({home,releaseShim=beside('./w2-wake-runner-shi
   const allowlistInstall=`sudo install -o root -g root -m 0644 ${shellQuote(stagedAllowlist)} ${shellQuote(allowlistPath)}`;
   const sudoCommand=shimMatches?allowlistInstall:
     `sudo install -o root -g root -m 0644 ${shellQuote(path.resolve(releaseShim))} ${shellQuote(installedShim)} && ${allowlistInstall}`;
-  const marker=path.join(home,`wake-shim-paged-${identity.slice(0,16)}`);
   const reason=shimMatches?'the installed wake runner allowlist does not match this release':
     'the installed wake runner shim does not match this release';
   print(`dalan: ${reason}; wake records cannot be written until the owner installs the release configuration. Run exactly:\n${sudoCommand}`);
-  let paged=false, pageFailed=false;
-  if(page&&!fs.existsSync(marker)) {
-    try {
-      page({title:'Wake runner needs an owner install',sudo_command:sudoCommand,shim_sha256:shimHash});
-      fs.writeFileSync(marker,identity+'\n',{mode:0o600});
-      paged=true;
-    } catch { pageFailed=true; }
-  }
-  return {status,shim_sha256:shimHash,sudo_command:sudoCommand,staged_allowlist:stagedAllowlist,paged,
-    ...(pageFailed?{page_failed:true}:{})};
+  return {status,shim_sha256:shimHash,sudo_command:sudoCommand,staged_allowlist:stagedAllowlist};
 }
