@@ -1828,8 +1828,8 @@ export class Store {
       // sealed pre-upgrade copy and witness checkpoint first.
       migrateDeletedCandidateCleanup(this.db); // Includes the additive path index for existing schema 90.
       if(version<90) this.db.exec('PRAGMA user_version=90;');
-      // Derived from current claims only; neither index nor scan state is a restore fact.
-      this.db.exec("CREATE INDEX IF NOT EXISTS claims_active_sweep_order ON claims(COALESCE(last_claim_activity_at,claimed_at),claim_id) WHERE state='active'");
+      // No query uses this index any more, and every call of a worker had to keep it up to date. An older binary makes it again.
+      this.db.exec('DROP INDEX IF EXISTS claims_active_sweep_order');
       // Additive columns are ignored by an older binary. The typed predecessor
       // still classifies structured reports; binaries before it fall back to the stored prose.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('reports') WHERE name='failure_type'").get())
