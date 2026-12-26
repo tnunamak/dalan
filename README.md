@@ -105,6 +105,7 @@ Then say:
 <br>
 
 - **The folder.** The first line of step 1 names the trial's folder. If it is not `~/.local/share/dalan-trial`, use yours in the commands.
+- **The tests pass before the fix.** The example is from an earlier trial. Remove that trial as described above, and start again.
 - **The first terminal shows a line for Claude Code.** It did not find opencode yet. Use the lines of step 2.
 - **The installation stops with `EEXIST`.** You have opencode 1. Remove it with `npm uninstall -g opencode-ai` and run the line again. Or keep it, and run only the second line, without `--standalone`.
 - **The free model has reached its limit.** Everyone behind the same internet address shares it. The second terminal says so, and shows the line that lets another agent do the job. After you run that line, tell Claude Code: "The runner is back. Wait for the job again." If the job had already come back as blocked, ask for the fix again.
