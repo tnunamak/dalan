@@ -54,7 +54,11 @@ export function measureFolders({ folders, parts = [], database }) {
 // Free space on the disk with the job folders now, and the point below which the sweep removes unused copies early (workspace.mjs).
 // Null when the disk gives no answer: then the status says nothing about it.
 export function diskRoom(folder, { statfs = fs.statfsSync, floor = workspaceDiskFloor() } = {}) {
-  try { const disk = statfs(folder); return { free_bytes: disk.bavail * disk.bsize, low_below_bytes: floor }; } catch { return null; }
+  // A new home has no job folder yet; it will be made on the disk of the nearest folder above.
+  for (let at = path.resolve(folder); ; at = path.dirname(at)) {
+    try { const disk = statfs(at); return { free_bytes: disk.bavail * disk.bsize, low_below_bytes: floor }; }
+    catch (error) { if (error.code !== 'ENOENT' || at === path.dirname(at)) return null; }
+  }
 }
 
 const spawnThread = input => new Worker(new URL(import.meta.url), { workerData: { role: 'dalan-home-size', input }, execArgv: [] });
