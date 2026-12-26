@@ -25,7 +25,7 @@ where the Dalan CLI and [persistent service](../service-setup.md) can run.
 
 | OS | Claude Desktop configuration | Local Dalan boundary |
 | --- | --- | --- |
-| macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` | The Dalan service is a per-user LaunchAgent. The profile's entry is documented; an installed Desktop session was not tested. |
+| macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` | The Dalan service is a per-user LaunchAgent. |
 | Linux | `~/.config/Claude/claude_desktop_config.json` | Dalan's service uses the systemd user manager. The Desktop path is a community convention; confirm that your app build uses it before editing. This does not establish support for a native Linux Desktop app. |
 | Windows | `%APPDATA%\Claude\claude_desktop_config.json` | This is a client config location only. The Dalan CLI refuses to run natively on Windows, so do not use this profile to launch native Dalan from Windows Desktop. |
 

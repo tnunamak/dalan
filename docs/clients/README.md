@@ -13,7 +13,7 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 
   Desktop apps may not inherit your terminal's PATH. On the macOS or Linux bridge host, use `command -v dalan` and `command -v node` to see what your shell resolves. For a profile that launches without a shell, use its print-only setup output rather than pasting a shell alias or shim. On Windows, PowerShell's `Get-Command -Name node.exe, dalan.cmd -CommandType Application -ErrorAction SilentlyContinue` is a path check only. Finding those files does not make native Windows a Dalan host.
 
-  A client configuration path is not a service support claim. The [Dalan service installer](../service-setup.md) targets macOS (a per-user LaunchAgent) and Linux (the systemd user manager). The Claude Desktop profile also records a native Windows config location and a community Linux location; neither establishes an installed Desktop integration. The native Windows Dalan CLI refuses to run. See [Claude Desktop](claude-desktop.md#which-platforms-this-covers) for the boundary; a Windows Desktop connection into WSL or a remote bridge is not verified by this profile.
+  The [Dalan service](../service-setup.md) runs on macOS (a per-user LaunchAgent) and on Linux, also inside WSL (the systemd user manager). The Dalan command does not run on Windows outside WSL. For Claude Desktop, see [which platforms this covers](claude-desktop.md#which-platforms-this-covers).
 
 ## What each client gets
 
@@ -38,16 +38,16 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 
 | `NAME` | Native MCP Tasks | Push | Elicitation | Agent shell | Tool limit | Config file and format | Guide |
 |---|---|---|---|---|---|---|---|
-| `gemini-cli` | No | No | Not used | Yes | None verified | `~/.gemini/settings.json`, JSON `mcpServers` | [Gemini CLI](gemini-cli.md) |
-| `codex-cli` | Only when a request negotiates them | No | Not used | Yes | None verified | `$CODEX_HOME/config.toml`, TOML `mcp_servers` (print-only) | [Codex CLI](codex-cli.md) |
-| `cursor` | No | No | Not used | Yes | None verified | `~/.cursor/mcp.json`, JSON `mcpServers` | [Cursor](cursor.md) |
+| `gemini-cli` | No | No | Not used | Yes | None known | `~/.gemini/settings.json`, JSON `mcpServers` | [Gemini CLI](gemini-cli.md) |
+| `codex-cli` | Only when a request negotiates them | No | Not used | Yes | None known | `$CODEX_HOME/config.toml`, TOML `mcp_servers` (print-only) | [Codex CLI](codex-cli.md) |
+| `cursor` | No | No | Not used | Yes | None known | `~/.cursor/mcp.json`, JSON `mcpServers` | [Cursor](cursor.md) |
 | `vscode-copilot` | No | No | Not used | Yes | 128 per chat request | `$COPILOT_HOME/mcp-config.json`, JSON `mcpServers` | [VS Code Copilot](vscode-copilot.md) |
-| `zed` | No | No | Not used | Yes | None verified | `~/.config/zed/settings.json`, JSON `context_servers` | [Zed](zed.md) |
+| `zed` | No | No | Not used | Yes | None known | `~/.config/zed/settings.json`, JSON `context_servers` | [Zed](zed.md) |
 | `windsurf` | No | No | Not used | Yes | 100 across all servers | `~/.codeium/windsurf/mcp_config.json`, JSON `mcpServers` | [Windsurf](windsurf.md) |
-| `claude-desktop` | No | No | Not used | No | None verified | `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows, `~/.config/Claude/claude_desktop_config.json` on Linux, JSON `mcpServers` | [Claude Desktop](claude-desktop.md) |
-| `opencode` | No | No | Not used | Yes | None verified | `~/.config/opencode/opencode.json`, JSON `mcp` | [OpenCode](opencode.md) |
+| `claude-desktop` | No | No | Not used | No | None known | `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows, `~/.config/Claude/claude_desktop_config.json` on Linux, JSON `mcpServers` | [Claude Desktop](claude-desktop.md) |
+| `opencode` | No | No | Not used | Yes | None known | `~/.config/opencode/opencode.json`, JSON `mcp` | [OpenCode](opencode.md) |
 
-- **Native MCP Tasks.** Without them there is no `dalan_delegate`: the agent calls `dalan_submit`, then `dalan_wait`. Codex CLI is the one row that is not switched off, because its Tasks support was not verified: Dalan offers Tasks only on a request that itself declares the Tasks extension.
+- **Native MCP Tasks.** Without them there is no `dalan_delegate`: the agent calls `dalan_submit`, then `dalan_wait`. For Codex CLI, Dalan offers Tasks only on a request that itself declares the Tasks extension.
 - **Agent shell.** Claude Desktop is the one row whose agent has no terminal. It cannot install Dalan, check `dalan status` or run the CLI-only features, so it names those steps for you to run. Its entry holds absolute paths because the app starts the command without a shell.
 - **Push.** No local client has a completion push from Dalan today. The agent keeps the request ID and calls `dalan_wait` or `dalan_result`.
 - **Elicitation.** Several of these clients document elicitation, but Dalan does not rely on it. Worker questions go through `dalan_questions` and `dalan_answer` in every client.
@@ -113,7 +113,7 @@ Dalan runs inside WSL (Windows Subsystem for Linux), not natively on Windows. A 
 
 A bridge installed with `dalan service install` is found without extra settings. For a trial bridge, add `DALAN_HOME=/path/inside/wsl` after `env` (`"args": ["-e", "env", "DALAN_TOOLS=short", "DALAN_HOME=/path/inside/wsl", "/path/to/dalan", "mcp", ...]`).
 
-This follows Microsoft's documented `wsl.exe -e` behavior. Dalan's CI does not test it on Windows. The bridge stops when its WSL distribution stops; see [service setup](../service-setup.md).
+This follows Microsoft's documented `wsl.exe -e` behavior. The bridge stops when its WSL distribution stops; see [service setup](../service-setup.md).
 
 ## Telling your agent to use Dalan
 

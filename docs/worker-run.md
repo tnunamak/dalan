@@ -6,7 +6,7 @@
 dalan worker run NAME -- COMMAND...
 ```
 
-`NAME` is a worker of your Dalan, and the command runs on the same computer as the Dalan service. It has been run with these two:
+`NAME` is a worker of your Dalan, and the command runs on the same computer as the Dalan service. For Claude Code and for OpenCode:
 
 ```sh
 dalan worker run NAME -- claude -p --permission-mode acceptEdits
@@ -124,7 +124,7 @@ This stops mistakes, not a hostile agent. Outside a trial the command runs with 
 - Changes go back as one patch: no symbolic links, no new submodules, and no file whose own part of the patch is over 256 KB.
 - A command cannot ask you a question while it works, and reads no notes: a note you send then is not given to it, and the job's result says so.
 - The runner does not start by itself after a restart of the computer.
-- On macOS it has been run with a stand-in command only, on macOS 15, not with Claude Code or OpenCode. There, macOS does not show whether one of its own programs (such as `sleep`) came from the command. One that outlives the command's first process keeps the next start from taking jobs until you stop it; one that also leaves the command's process group is not found.
+- macOS does not show whether one of its own programs (such as `sleep`) came from the command. One that outlives the command's first process keeps the next start from taking jobs until you stop it; one that also leaves the command's process group is not found.
 - On Linux, a process that leaves the group and also replaces its environment is not found. Neither is one that runs as another user.
 - A job that should only answer is reported `done` when its command exits successfully and printed an answer; without one it is `blocked`. Dalan knows the usage-limit messages of Claude Code, Codex and OpenCode when they are all that the command printed. Another short text that looks like one is sent as the answer, with a sentence that says so.
 

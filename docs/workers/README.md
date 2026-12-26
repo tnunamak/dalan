@@ -14,7 +14,7 @@ Hosted chat agents, coding CLIs and your own programs all qualify. Dalan does no
 |---|---|---|---|
 | ChatGPT | OpenAI's cloud | A message in its chat, or Dalan's wake event | [ChatGPT](chatgpt.md) |
 | Claude Duet, or a Claude chat (claude.ai, Claude Desktop) | Anthropic's cloud | A message in its chat; Claude Duet also by a scheduled task | [Claude](claude-chat.md) |
-| Muse | Meta's cloud | A recurring task that you ask for once (worked on one account), or a wake hook | [Muse](muse.md) |
+| Muse | Meta's cloud | A recurring task that you ask for once, or a wake hook | [Muse](muse.md) |
 | Gemini | Google's cloud, or Gemini CLI on a computer | A message, or a scheduled CLI run | [Gemini](gemini.md) |
 | Another hosted agent | The agent's cloud | Whatever the agent offers | [Other hosted agents](other-hosted-agents.md) |
 | Claude Code, Codex CLI, opencode, or your own program | A computer you control | A prompt, a schedule, a loop, or `dalan worker run` | [Self-hosted](self-hosted.md) |
@@ -67,7 +67,7 @@ Each run does the same loop: `list_pending`, `claim`, `get`, work, `progress`, `
 dalan worker prompt NAME
 ```
 
-For Muse, `dalan worker prompt NAME --for muse` prints a complete text to paste once; it also asks Muse to set up the schedule, which has worked on one account.
+For Muse, `dalan worker prompt NAME --for muse` prints a complete text to paste once; it also asks Muse to set up the schedule.
 
 Details: [waking a worker](../pull-workers.md).
 

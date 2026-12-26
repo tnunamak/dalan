@@ -500,7 +500,7 @@ test('dalan mcp --client starts each profile and refuses an unknown one without 
 const read = file => fs.readFileSync(path.join(repo, file), 'utf8');
 const shellCell = row => (row.shell ? 'Yes' : 'No');
 const taskCell = row => (row.tasks === 'off' ? 'No' : 'Only when a request negotiates them');
-const limitCell = row => (row.toolLimit ? `${row.toolLimit.max} ${row.toolLimit.scope === 'per chat request' ? 'per chat request' : 'across all servers'}` : 'None verified');
+const limitCell = row => (row.toolLimit ? `${row.toolLimit.max} ${row.toolLimit.scope === 'per chat request' ? 'per chat request' : 'across all servers'}` : 'None known');
 
 test('the client matrix page matches the capability table row for row', () => {
   const page = read('docs/clients/README.md');

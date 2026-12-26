@@ -1,5 +1,7 @@
 # Dalan operations
 
+How hosted workers behaved on one busy bridge, for sizing: [field notes](worker-field-notes.md).
+
 ## Wake runner shim
 
 The isolated wake runner is split in two. A small, stable shim (`src/w2-wake-runner-shim.mjs`) is installed root-owned at `/opt/dalan-wake/w2-wake-runner.mjs` and runs as the `dalan-wake` account; it changes only when its own interface changes (the allowlist format, the installed paths, or the runner argv and JSON-lines contract). The runner logic (`src/w2-wake-runner.mjs`) is release-owned and may change every release: the shim starts it only after its sha256 matches `/opt/dalan-wake/allowlist.json`, a root-written, user-readable file naming the logic path (through the service's `current` link) and its allowed hashes. The shim refuses code whose hash is not on the allowlist, and runs exactly the bytes it hashed. Ordinary releases therefore need no sudo step for wake records to keep being written.
