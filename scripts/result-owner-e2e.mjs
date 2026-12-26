@@ -9,6 +9,7 @@ import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import readline from 'node:readline';
+import {adminSocketPath} from '../src/admin-socket.mjs';
 import {portFromListeningBanner} from '../src/test-support/port.mjs';
 
 const HAND_ON_MS=1500, repo=resolve(import.meta.dirname,'..'), home=mkdtempSync(join(tmpdir(),'dalan-owner-'));
@@ -16,7 +17,7 @@ const env={...process.env,HOME:home,DALAN_LEGACY_PROFILE:'1',DOT_BRIDGE_ALLOW_IN
 for(const name of Object.keys(env)) if(/^(CLAUDE_CODE_SESSION_ID|CODEX_THREAD_ID|DALAN_HOME|DALAN_CONSUMER|T3CODE_)/.test(name)) delete env[name];
 const config=join(home,'.config','dot-bridge');
 mkdirSync(config,{recursive:true}); mkdirSync(join(home,'bin'));
-writeFileSync(join(config,'limits.json'),JSON.stringify({max_claimed_outer_assignments:20}),{mode:0o600});
+writeFileSync(join(config,'limits.json'),JSON.stringify({max_claimed_outer_assignments:8}),{mode:0o600});
 writeFileSync(join(home,'bin','dalan'),`#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(repo,'bin/dalan.mjs'))} "$@"\n`,{mode:0o755});
 
 let bridge, rpc;
@@ -59,7 +60,7 @@ const person=async()=>{ const seen=await cli({},'status','--json'); assert.equal
 const beforePerson=async id=>assert.ok((await person()).includes(id),'it does not stand on the person\'s list');
 const notBeforePerson=async id=>assert.ok(!(await person()).includes(id),'it stands on the person\'s list too early, or after it was read');
 const passes=()=>new Promise(done=>setTimeout(done,HAND_ON_MS+100)); // the time after which the next one in the line hears of it
-const ask=async(id,purpose)=>{ const {claim_id,epoch}=await rpc('claim',{request_id:id,claimant:'fixture'}); await rpc('ask_question',{request_id:id,claim_id,epoch,question_id:'Q1',text:'Which one?',...(purpose?{purpose}:{})}); return id; };
+const ask=async(id,purpose)=>{ const {claim_id,epoch}=await rpc('claim',{request_id:id,claimant:'fixture'}); await rpc('call_tool_write',{tool:'ask_question',idempotency_key:id,arguments:{request_id:id,claim_id,question_id:'Q1',text:'Which one?',...(purpose?{purpose}:{})},schema_hash:(await rpc('list_tools',{})).tools.find(tool=>tool.name==='ask_question').schema_hash}); return id; };
 const read=async(as,id)=>{ const got=await cli(as,'get',id,'--json'); assert.equal(got.code,0,got.err); return JSON.parse(got.out); };
 
 const scenarios={
@@ -83,7 +84,7 @@ const scenarios={
 };
 /** As the `dalan` helper of Claude Code does it: over the MCP server of the session that the helper works for. */
 async function offer(as,brief) {
-  const mcp=spawn(process.execPath,['bin/dalan.mjs','mcp'],{cwd:repo,env:{...env,...as},stdio:['pipe','pipe','ignore']}), open=new Map(); let n=0;
+  const mcp=spawn(process.execPath,['bin/dalan.mjs','mcp'],{cwd:repo,env:{...env,...as,DOT_ACP_SOCKET:adminSocketPath(join(home,'.local','share','dot-bridge')),DOT_ACP_SECRET_FILE:join(config,'acp-secret')},stdio:['pipe','pipe','ignore']}), open=new Map(); let n=0;
   readline.createInterface({input:mcp.stdout}).on('line',line=>{ const frame=JSON.parse(line); open.get(frame.id)?.(frame); });
   const ask=(method,params)=>new Promise((done,no)=>{ const id=++n; setTimeout(()=>no(new Error(`no answer to ${method}`)),30_000).unref(); open.set(id,done); mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n'); });
   try {
