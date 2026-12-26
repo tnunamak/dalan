@@ -75,7 +75,7 @@ const scenarios={
   // Each of these happened.
   async 'a helper ended its turn, and the agent that started it hears of the result'() { const parent=session(), id=await finish(await offer(parent,'sent by a helper')); passes(id); await told(parent,id); await notBeforePerson(id); },
   async 'the session that waited has ended, and the result stands before the person'() { const id=await finish(await submit(session(),'its session ends')); await notBeforePerson(id); passes(id); await beforePerson(id);
-    const words=await cli({},'status'); assert.match(words.out,new RegExp(`No agent took: .*${id}`)); await read({},id); await notBeforePerson(id); },
+    const words=await cli({},'status'); assert.match(words.out,new RegExp(`No agent took: .*${id}`)); await read({},id); await beforePerson(id); await read({DALAN_CONSUMER:'owner-digest'},id); await notBeforePerson(id); },
   async 'the sender named another reader, and hears of it all the same'() { const me=session(), id=await finish(await submit(me,'for the digest','--consumer','owner-digest','--action','Read it.')); await told(me,id); await read(me,id); await silent(me,id); },
   async 'nobody knows who sent it'() { const id=await finish(await submit({},'from a terminal','--consumer','owner-digest','--action','Read it.')); await beforePerson(id); },
   async 'the sender works on, and each turn says what waits until it is read'() { const me=session(randomUUID()), id=await finish(await submit(me,'works on')); await told(me,id); await told(me,id); await read(me,id); await silent(me,id); passes(id); passes(id); await notBeforePerson(id); },
