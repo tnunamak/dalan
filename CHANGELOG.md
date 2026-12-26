@@ -4,6 +4,7 @@
 
 - **On a Mac, a job is not done twice at the same time after a crash.** When `dalan worker run` was cut off, it could start the job again while a program of the first run was still working. It now names that program and waits with the job until you start it again after the program has ended.
 - **A turn of Claude Code never waits more than about a second for Dalan.** The line about waiting results could hold the start of a turn for up to four seconds when Dalan did not answer. Now the line is left out, and comes at the next turn.
+- **Work that nobody handed in is kept when Dalan ends a job.** When Dalan gave a job up after too many tries, it deleted the folder with what the last worker had changed. It now keeps those changes first, as a patch or as the files themselves, and a note in the job says how to read them.
 
 ## 0.9.131
 
@@ -441,7 +442,6 @@ A change that comes back is now tested on your Linux computer once you allowed t
 - **A worker is reminded of jobs it forgot.** When it opens a job, the reply names its other jobs that nobody touched for 5 minutes, so that it goes on with them or gives them back. You waited up to half an hour for such a job before.
 - **You decide how many questions a worker may ask.** A job and its follow-ups share two questions. `question_limit` in `limits.json` changes that.
 - **Fewer pauses on an installation with a long history.** Dalan counted all old results again every minute and answered nobody meanwhile, for more than a second with 49,000 jobs. A slow count is now kept longer: 500 times as long as it took, between 1 and 15 minutes.
-- **An update no longer asks for an administrator command that nothing uses.** The command serves one feature, a finished job that resumes your Claude Code session. Dalan now names it only while that is on, and when you turn it on.
 - **`dalan service workspace on` returns when Dalan answers again.** The next command could fail with "no bridge is running".
 - **`dalan jobs` says when no Dalan was set up yet,** and names the next command. It showed a database error.
 

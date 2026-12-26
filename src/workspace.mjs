@@ -1466,6 +1466,8 @@ export class Workspace {
     if(row&&pathExistsOrThrow(dir)) this.setAsideChanges(requestId,row,dir);
     this.discardCheckout(requestId,row,dir,mirror);
   }
+  // A worker's own finish hands its changes in, and a person who cancels gives them up. When Dalan ends a job, nobody did either.
+  endedByDalan(requestId) { return !!this.store.db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='completed' AND actor='system' LIMIT 1").get(requestId); }
   // The changes become a file the owner can read; a tree whose changes cannot all be written that way is kept as it is.
   setAsideChanges(requestId,row,dir) {
     // Saved already, when a stop came before the tree was removed: a second copy would be of a tree half gone.
@@ -1486,7 +1488,7 @@ export class Workspace {
     const why=withheld?'. Dalan does not hand out a patch of them, because it holds something that looks like a password or token.'
       :left?`. Dalan made no patch of them, because it would leave out: ${left}.`:'';
     const where=whole?`Read it with: dalan artifact ${id} --output ${requestId}-set-aside.patch`:`Its files are in ${kept}${why}`;
-    const when=attemptWork(this.store.db,requestId).has(row.claim_id)?'it started this job again':'the job moved';
+    const when=this.endedByDalan(requestId)?'Dalan ended the job':attemptWork(this.store.db,requestId).has(row.claim_id)?'it started this job again':'the job moved';
     const rollback=[];
     try {
       this.store.inTransaction(()=>{
@@ -1886,7 +1888,7 @@ export class Workspace {
       AND report_id=(SELECT receipt_id FROM reports WHERE request_id=?)`).get(requestId))) return null;
     if(!cacheOnly) this.cleanupInFlight.add(requestId);
     try {
-      const row=this.store.db.prepare('SELECT path FROM workspaces WHERE request_id=?').get(requestId);
+      const row=this.store.db.prepare('SELECT path,claim_id,base_sha FROM workspaces WHERE request_id=?').get(requestId);
       // Candidate cleanup has its own identity and does not require the worktree or mirror row.
       const candidate=!cacheOnly?readPrivateMaterializedCandidate(this.store.db,requestId):null;
       if(candidate&&!removeDelegatedCandidate(materializedCandidates,candidate))
@@ -1905,6 +1907,8 @@ export class Workspace {
       if(cacheOnly) return null;
       if(row.path!==expectedPath) throw Object.assign(new Error('workspace cleanup path mismatch'),{request_id:requestId,cleanup_integrity:true});
       if(treeAbsent&&(pathExistsOrThrow(row.path)||fs.lstatSync(worktrees,{throwIfNoEntry:false})?.isDirectory()!==true)) return null;
+      // When this throws, the tree stays, and the hourly sweep tries again.
+      if(!treeAbsent&&pathExistsOrThrow(row.path)&&this.endedByDalan(requestId)) this.setAsideChanges(requestId,row,row.path);
       if(!treeAbsent&&pathExistsOrThrow(row.path)) await gitAsync(['-C',mirror,'worktree','remove','--force',row.path]);
       this.forgetCheckout(requestId);
       return 'removed';

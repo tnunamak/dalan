@@ -1675,6 +1675,30 @@ test('what an ended attempt changed never reaches the next worker, however and w
   }
 });
 
+// Backlog 374. A worker's own finish hands in what it changed, and a cancel gives it up. Here nobody did either.
+test('what a worker changed is still readable after Dalan ended its job',async t=>{
+  const base=fixtureRepo(), inputs=[{github_repo:repo,base_sha:base}];
+  for(const how of ['hand-backs','cancel']) {
+    const f=bridge(t,{names:['lark'],worker:{lark:{workspaceAllowed:true}},copyRepositoryPin:copyPinnedSource});
+    prepareGithubRepo(inputs[0],{worker:'lark'});
+    const space=new Workspace(f.store,false), id=`job_ended_${how}`, dir=path.join(tmp,'work/worktrees',id);
+    f.submit(id,{inputs,execution_scope:'implementation'});
+    let claim=f.claim('lark',id);
+    space.apply(id,claim.claim_id,subject,newFile('left.txt','never handed in'),'lark');
+    if(how==='cancel') f.store.cancel(id,'not needed');
+    else for(let run=1;run<=10;run++) { f.release('lark',claim,'out of time'); if(f.job(id).status!=='queued') break; claim=f.claim('lark',id); }
+    assert.equal(f.job(id).status,how==='cancel'?'cancelled':'finished');
+    assert.equal(fs.existsSync(dir),true,'the server removes the checkout afterwards');
+    assert.equal(await space.removeTerminalWorkspace(id),'removed');
+    assert.equal(fs.existsSync(dir),false);
+    const aside=f.store.db.prepare("SELECT id FROM artifacts WHERE request_id=? AND kind='set-aside-patch'").all(id);
+    assert.equal(aside.length,how==='cancel'?0:1,how);
+    if(how==='cancel') continue;
+    assert.match(String(space.artifact(aside[0].id,id).bytes),/never handed in/);
+    assert.ok(f.store.db.prepare('SELECT note FROM progress WHERE request_id=? AND note LIKE ?').get(id,'[bridge] Set aside: what lark changed before Dalan ended the job is not part of it.%'));
+  }
+});
+
 // `dalan worker run` makes its change in a new folder of its own; every other worker edits in Dalan's copy and goes on there.
 test('a runner that takes its job again starts from a clean copy, and any other worker finds its edits',t=>{
   const base=fixtureRepo(), inputs=[{github_repo:repo,base_sha:base}];
