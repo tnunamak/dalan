@@ -68,3 +68,24 @@ test('an answer does not lift the deadline while another question waits', async 
   await sleep(due - Date.now() + 1500);
   assert.ok(!JSON.stringify(await b.rpc('list_pending')).includes('req_h1_second'), 'a job with an unanswered question past its deadline is offered');
 });
+
+test('a queued job whose worker waits for an answer says so in the lists, and when it is cancelled', async t => {
+  const b = await bridge(t, { worker: { unmediated_effects: true } });
+  await b.submit('req_h1_asked'); await b.submit('req_h1_plain');
+  const c = await b.rpc('claim', { request_id: 'req_h1_asked', claimant: 'run-a', acquisition_id: 'a1' }); assert.ok(c.claim_id, short(c));
+  await ask(b, 'req_h1_asked', c.claim_id);
+  await b.rpc('release', { request_id: 'req_h1_asked', claim_id: c.claim_id, epoch: c.epoch });
+  for (const words of [['jobs'], ['recent-jobs']]) {
+    const { jobs } = await b.ok(words), job = id => jobs.find(row => row.request_id === id);
+    assert.equal(job('req_h1_asked').status, 'queued');
+    assert.equal(job('req_h1_asked').waiting_on_answer?.question_id, 'q1', words[0]);
+    assert.ok(Date.parse(job('req_h1_asked').waiting_on_answer.since), words[0]);
+    assert.ok(!('waiting_on_answer' in job('req_h1_plain')), 'a job without a question says nothing');
+  }
+  const cancelled = await b.cli(['cancel', 'req_h1_asked']);
+  assert.equal(cancelled.status, 0, short(cancelled));
+  assert.match(JSON.stringify(cancelled), /This job had started: its worker was waiting on your answer since .* \(question q1\)\. Read the question with dalan questions req_h1_asked/);
+  assert.ok(JSON.stringify(await b.ok(['questions', 'req_h1_asked'])).includes('q1'), 'the question can still be read');
+  assert.doesNotMatch(JSON.stringify(await b.cli(['cancel', 'req_h1_plain'])), /unanswered_question|This job had started/);
+  assert.ok(!('waiting_on_answer' in (await b.ok(['jobs'])).jobs.find(row => row.request_id === 'req_h1_asked')), 'a cancelled job waits for nothing');
+});
