@@ -136,9 +136,12 @@ test('a verified update with no writable replacement copy leaves prior managed c
   for(const persisted of first.kept)assert.ok(fs.existsSync(persisted));
 });
 
+// A copy as the automatic check makes it, named after its own time.
+const checkCopy=({root,file,witnessRoot,configRoot},time,marked=true)=>backupDatabase(file,{configRoot,witnessRoot,now:time,managedCheck:marked,
+  out:path.join(root,`bridge.db.backup-${new Date(time).toISOString().replace(/[-:]/g,'').replace(/\.\d+Z$/,'Z')}.bak`)}).path;
 test('the copies of an update and of the automatic check count too, and an update leaves a copy made by hand',t=>{
   const {root,file,witnessRoot,configRoot}=fixture(t), manual=keep=>makeManagedBackup(file,{configRoot,witnessRoot,keep});
-  const checked=(time,marked=true)=>backupDatabase(file,{configRoot,witnessRoot,now:time,managedCheck:marked,out:path.join(root,`bridge.db.backup-${new Date(time).toISOString().replace(/[-:]/g,'').replace(/\.\d+Z$/,'Z')}.bak`)}).path;
+  const checked=(time,marked)=>checkCopy({root,file,witnessRoot,configRoot},time,marked);
   const update=()=>retainVerifiedUpdateBackup(file,{configRoot,commit,migration:migration('a',false),witnessRoot});
   const unmarked=checked(oldTime,false), first=checked(oldTime+1000), second=checked(oldTime+2000), byHand=manual(9).path;
   const after=update(), left=file=>fs.existsSync(file);
@@ -149,6 +152,14 @@ test('the copies of an update and of the automatic check count too, and an updat
   assert.equal(next.backup_retention.deleted.length,1);
   assert.ok(left(next.path)&&left(unmarked),'a copy without a mark is only named');
   assert.deepEqual(next.backup_retention.refusals.map(x=>x.path),[unmarked]);
+});
+
+test('an update leaves the newest copy from before it, so two stay in all',t=>{
+  const f=fixture(t), {file,witnessRoot,configRoot}=f;
+  const [first,second,third]=[1,2,3].map(n=>checkCopy(f,oldTime+n*1000));
+  const after=retainVerifiedUpdateBackup(file,{configRoot,commit,migration:migration('a',false),witnessRoot});
+  assert.deepEqual(after.deleted.map(x=>x.path).sort(),[first,second]);
+  assert.ok(fs.existsSync(third)&&fs.existsSync(after.kept[0]));
 });
 
 test('the public manual command rotates a newly written standard backup',t=>{
