@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write how-light.svg and how-dark.svg, the README's "How it works" picture. Run: python3 .github/readme/how.py"""
+"""Write how-light.svg and how-dark.svg, the README's "How it works" picture, and how-phone-*.svg, the same from top to bottom. Run: python3 .github/readme/how.py"""
 import pathlib
 HERE = pathlib.Path(__file__).parent
 THEMES = {
@@ -20,6 +20,25 @@ def arrow(x1, x2, y, label, c, above=True):
     return (f'<path d="M{x1} {y}H{x2 - 9 * d}" stroke="{c["arrow"]}" stroke-width="2.5"/>'
             f'<path d="M{x2} {y}l{-12 * d} -7v14z" fill="{c["arrow"]}"/>'
             f'<text x="{(x1 + x2) / 2}" y="{y - 12 if above else y + 28}" font-size="17" fill="{c["text"]}" text-anchor="middle">{label}</text>')
+
+def row(y, title, line, c, mid=False):
+    fill, edge = (c['mid'], c['edge']) if mid else (c['card'], c['line'])
+    return (f'<rect x="35" y="{y}" width="320" height="78" rx="12" fill="{fill}" stroke="{edge}" stroke-width="1.5"/>'
+            f'<text x="195" y="{y + 33}" font-size="19" font-weight="600" fill="{c["text"]}" text-anchor="middle">{title}</text>'
+            f'<text x="195" y="{y + 58}" font-size="15" fill="{c["soft"]}" text-anchor="middle">{line}</text>')
+
+def post(x, y1, y2, label, c):
+    d = 1 if y2 > y1 else -1
+    side, at = ('end', x - 12) if d > 0 else ('start', x + 12)
+    return (f'<path d="M{x} {y1}V{y2 - 9 * d}" stroke="{c["arrow"]}" stroke-width="2"/><path d="M{x} {y2}l-6 {-10 * d}h12z" fill="{c["arrow"]}"/>'
+            f'<text x="{at}" y="{(y1 + y2) / 2 + 5}" font-size="15" fill="{c["text"]}" text-anchor="{side}">{label}</text>')
+
+SAYS = 'role="img" aria-label="Claude Code sends a job to Dalan on your computer; Muse or ChatGPT takes it and sends the result back"'
+for name, c in THEMES.items():
+    tall = [row(2, 'Claude Code', 'or Codex, Cursor, a terminal ...', c), post(170, 84, 130, 'a job', c), post(220, 130, 84, 'the result', c),
+            row(134, 'Dalan', 'on your computer', c, True), post(170, 262, 216, 'takes the job', c).replace('text-anchor="start"', 'text-anchor="end"').replace('x="182"', 'x="158"'), post(220, 262, 216, 'sends it back', c),
+            row(266, 'Muse or ChatGPT', 'on their own computers, with your plan', c)]
+    (HERE / f'how-phone-{name}.svg').write_text(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 346" {FONT} {SAYS}>\n' + '\n'.join(tall) + '\n</svg>\n')
 
 for name, c in THEMES.items():
     body = [box(4, 260, 'Claude Code', ['or Codex, Cursor,', 'a terminal ...'], c),

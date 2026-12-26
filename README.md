@@ -2,18 +2,6 @@
 
 **Let Claude Code hand work to Muse or ChatGPT, and get the result back in your terminal.**
 
-Claude Code is stuck on a bug, or you want a second opinion before you merge. Say "Have Muse fix it with Dalan," and tell [Muse](https://muse.ai), Meta's AI agent, to take the job. Claude Code sends your request and the files it needs, gets the fix back, puts it in and runs the tests.
-
-Dalan is an open-source program on your computer that carries the job there and the answer back. Muse and ChatGPT work under the accounts that you already have with them. You need no API key, and you copy nothing between windows.
-
-**Try it on your own computer first.** You don't need Muse or ChatGPT for that, only Claude Code, Git and [Node.js](https://nodejs.org) 24 or newer, on macOS, Linux or WSL:
-
-```sh
-npx @tnunamak/dalan try --local
-```
-
-[**The next two steps**](#quickstart) · [Connect Muse or ChatGPT](#connect-your-own-worker)
-
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/muse-phone-dark.png">
   <source media="(prefers-reduced-motion: reduce) and (max-width: 600px)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/muse-phone.png">
@@ -26,6 +14,18 @@ npx @tnunamak/dalan try --local
 </picture>
 
 <sub>A real run on a small example project, without the waiting. <a href="docs/demo.md">How it was recorded</a></sub>
+
+Claude Code is stuck on a bug, or you want a second opinion before you merge. Say "Have Muse fix it with Dalan," and tell [Muse](https://muse.ai), Meta's AI agent, to take the job. Claude Code sends your request and the files it needs, gets the fix back, puts it in and runs the tests.
+
+Dalan is an open-source program on your computer that carries the job there and the answer back. Muse and ChatGPT work under the accounts that you already have with them. You need no API key, and you copy nothing between windows.
+
+**Try it on your own computer first.** You don't need Muse or ChatGPT for that, only Claude Code, Git and [Node.js](https://nodejs.org) 24 or newer, on macOS, Linux or WSL:
+
+```sh
+npx @tnunamak/dalan try --local
+```
+
+[**The next two steps**](#quickstart) · [Connect Muse or ChatGPT](#connect-your-own-worker)
 
 ## When it helps
 
@@ -158,6 +158,8 @@ We work this way every day, but with a Dalan that has been installed for longer.
 ## Where your code goes
 
 <picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/how-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/how-phone-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/how-dark.svg">
   <img src="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/how-light.svg" width="100%" alt="Claude Code sends a job to Dalan on your computer. Muse or ChatGPT takes the job from Dalan and sends the result back to it. Claude Code collects the result, and you decide whether to use it.">
 </picture>
