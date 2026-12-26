@@ -31,6 +31,7 @@ import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
 import {workerPushDecision,parseWorkerPublished,WORKER_PUBLISHED_LABEL} from './worker-self-push.mjs';
 import {ensureWorkerModeTable,readOnlyWorkerMode,refreshWorkerMode} from './worker-mode.mjs';
+import {workerResultRows} from './worker-results.mjs';
 import {ensureWorkerPausesTable,pruneWorkerPauses,recordPause} from './worker-rhythm.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
@@ -418,13 +419,14 @@ export const HISTORY_READS=Object.freeze({
   unconsumed_results:(db,at)=>unreadStatus(db,at),
   result_decisions:(db,at,{staleDays})=>decisionCounts(db,staleDays,at),
   [OWNER_UNSEEN_SLOW_CACHE_KEY]:(db,at)=>unseenCounts(db,at,SLOW_KINDS),
+  worker_results:db=>workerResultRows(db),
   // The figures of one forecast. Their methods need the database and the time, nothing else of a Store.
   forecast:(db,at,{worker,kind})=>{
     const view=Object.assign(Object.create(Store.prototype),{db,nowMs:()=>at});
     return Object.fromEntries(Object.entries(FORECAST_READS).map(([name,method])=>[name,view[method](worker,kind)]));
   },
 });
-const STATUS_HISTORY_READS=Object.keys(HISTORY_READS).filter(name=>name!=='forecast');
+const STATUS_HISTORY_READS=Object.keys(HISTORY_READS).filter(name=>!['forecast','worker_results'].includes(name));
 // Forecast figure -> the method that reads it. admissionTimes leaves the leases of running jobs to the Store itself.
 const FORECAST_READS=Object.freeze({trackRecord:'trackRecord',admissionEvidence:'admissionTimes',queueWaitEvidence:'queueWaitEvidence'});
 // In a busy week the figures of a forecast are kept: made again after one minute, and never used when older than two.

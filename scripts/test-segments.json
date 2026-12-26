@@ -983,6 +983,8 @@
   "node --test src/lent-run-manifest.test.mjs",
   "node --test src/lent-time-normalize.test.mjs",
   "node --test src/stale-sweep-bounded.test.mjs",
+  "node --test src/quiet-when-idle.test.mjs",
+  "node --test src/timed-looks-bounded.test.mjs",
   "node --test src/reserve-idle-first-event.test.mjs",
   "node --test src/status-assignment-counts.test.mjs",
   "node --test scripts/prepared-pnpm-linked-inputs-test.mjs scripts/delegated-pnpm-cache-proof-test.mjs",

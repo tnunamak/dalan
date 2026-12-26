@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.130
+
+- **Dalan leaves the disk alone when nothing happens.** With no job open it saved its clock and a receipt every five seconds; it now does so every ten minutes. While a job is open the clock is saved as often as before.
+- **A delivery that was given up no longer costs a save at every look.** Dalan still looks for a late proof as often as before.
+- **The sign that Dalan is watching its workers is saved every third minute instead of every minute.**
+- **The hourly and per-minute looks no longer slow down as fast as your history grows.** The looks for results without a decision, for results that expire soon and for repeated wake-ups take a fraction of the time, and the comparison of a worker's results no longer makes anybody wait.
+
 ## 0.9.129
 
 Dalan keeps answering when many jobs wait. Harmless text no longer looks like a secret so often, and when Dalan does hold something back, it says where and what to do.
