@@ -462,9 +462,13 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
     transport_failing:{active:classes.transport_failing>0,message:()=>`transport_failing: ${classes.transport_failing} queued assignments never had an event accepted (oldest unclaimed age ${minutes(live.oldest_queue_age_ms??0)} min).`}
   };
   // While a check runs, for example after a restart, nothing is known yet: an open episode stays open.
-  if(['held','verified','not_required'].includes(recoveryPoint?.state)) conditions.backup_unproved={active:recoveryPoint.state==='held',
-    message:()=>recoveryPoint.interrupted?`backup_unproved: Dalan has not checked its backup since it was restarted. Next check at ${recoveryPoint.next_check_at}.`:
-      `backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};
+  // A check that a restart ended has its own condition: a check that really fails after it is then still told.
+  if(['held','verified','not_required'].includes(recoveryPoint?.state)) {
+    conditions.backup_check_interrupted={active:recoveryPoint.state==='held'&&recoveryPoint.interrupted===true,
+      message:()=>'backup_check_interrupted: Dalan has not finished a backup check since it was restarted. It tries again by itself; dalan status says when.'};
+    if(!recoveryPoint.interrupted) conditions.backup_unproved={active:recoveryPoint.state==='held',
+      message:()=>`backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};
+  }
   Object.assign(conditions,workerPushMissingConditions(store,status),workerSilentConditions(store,status),workerCannotWorkConditions(store,status),deliveryBlocksJobConditions(store));
   for(const [name,{active,message,delayMs=ALERT_ATTENTION_DELAY_MS,hold=false,unsaid=false,routine=false}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);

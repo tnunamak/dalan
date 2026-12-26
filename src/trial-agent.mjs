@@ -20,15 +20,18 @@ const bare = name => String(name).normalize('NFKD').toLowerCase().replace(/[^\p{
 // Letters and digits that a reader takes for one another, written as one: "Mu5e", "rnuse" and "C1aude" read like the names they copy.
 const LOOKS = { 0: 'o', 1: 'l', i: 'l', 3: 'e', 4: 'a', 5: 's', 7: 't' };
 const looks = letters => letters.replace(/[01i3457]/g, sign => LOOKS[sign]).replace(/rn/g, 'm').replace(/vv/g, 'w');
+// Signs that a reader takes for a letter, as in "Mu$e". They are also read as plain signs, because "Claude!" is a name with a sign.
+const SIGNS = { $: 's', '|': 'l', '!': 'l', '@': 'a', '(': 'c' };
+const readings = name => [name, String(name).normalize('NFKD').replace(/[$|!@(]/g, sign => SIGNS[sign])].map(text => looks(bare(text)));
 const APPS = bundledCatalog.clients.filter(app => app.verifiedRedirectOrigins.length).map(app => ({ name: app.name, spellings: [bare(app.name), bare(app.id)].map(looks) }));
 // A sign that is no letter, digit, punctuation or emoji can stand for a letter, as in "Mus\u212e". `bare` would drop it unseen.
-const ODD_SIGN = /[^\p{ASCII}\p{L}\p{N}\p{M}\p{P}\p{Z}\p{Extended_Pictographic}\u{FE0F}]/u;
+const ODD_SIGN = /[^\p{ASCII}\p{L}\p{N}\p{M}\p{P}\p{Z}\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\u{2190}-\u{21FF}\u{FE0F}\u{200D}]/u;
 // Why a name from an unknown address does not count, or null when it does. "Muse Agent" and "M.u.s.e" are refused like "Muse".
 // Letters outside a-z are refused because some look like others: a sender could copy such a name from the status.
 // A program on this computer may carry more than the bare name: "Claude Code" always signs in from here.
 function notItsName(claimed, uri) {
-  const letters = bare(claimed), seen = looks(letters), here = isLoopback(uri);
-  const app = APPS.find(({ spellings }) => spellings.some(own => here ? seen === own : seen.includes(own)));
+  const letters = bare(claimed), here = isLoopback(uri);
+  const app = APPS.find(({ spellings }) => spellings.some(own => readings(claimed).some(seen => here ? seen === own : seen.includes(own))));
   if (app) return `which is not the known address of ${app.name}`;
   return /^[a-z0-9]*$/u.test(letters) && !ODD_SIGN.test(claimed) ? null : 'with a name that Dalan cannot tell from a look-alike';
 }

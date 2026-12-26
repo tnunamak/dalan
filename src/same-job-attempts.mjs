@@ -813,8 +813,9 @@ function commandFailed(store,old,said) {
   const other=!free?'':free.length?` Allowed and free now: ${free.join(', ')}. To use one, run dalan cancel ${id} and send the job again with dalan submit --worker NAME${sendWith(store,id)}.`
     :' No other worker you allowed is free now.';
   const limit=said.startsWith(COMMAND_AT_LIMIT)||said.startsWith(COMMAND_MET_LIMIT);
-  // The agent that sent the job often offers to do the work itself here; the way on is in a terminal that it cannot see.
-  const goOn=limit?` Tell the user: the terminal where ${old.worker}'s runner ran says how to go on, with a ready command when that computer has another agent. Once a runner is started there, wait for this job again; do not send it a second time.`:'';
+  // The agent that sent the job often offers to do the work itself here; the way on is in a terminal that it cannot see. With
+  // another worker free, the message already names the way on.
+  const goOn=limit&&!free?.length?` Tell the user to look at the terminal where ${old.worker}'s runner ran: it says how to go on. Once a runner is started there, wait for this job again; do not send it a second time.`:'';
   // Named by the run's epoch, so that each run is told once.
   tellOnce(store,old,`not_started_${old.epoch}`,`${old.worker}'s command ${said.startsWith(COMMAND_AT_LIMIT)?'printed only a usage-limit message':said.startsWith(COMMAND_MET_LIMIT)?'met its usage limit':'ended at once with an error'}${words?`: ${quoted(words)}`:''}, so the job was not done. Dalan does not pass it on by itself: it waits for ${old.worker}, which takes it as usual once its runner is started again.${goOn}${other}`);
 }
