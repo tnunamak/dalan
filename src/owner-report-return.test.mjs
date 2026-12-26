@@ -66,7 +66,7 @@ test('archive exemption binds owner-generated artifact to the authoritative requ
   assert.equal(isExactOwnerArtifact(row,report,Buffer.alloc(bytes.length)),false);
 });
 
-import {createRequesterWorkRoute,TOOLS} from './mcp-stdio.mjs';
+import {createRequesterWorkRoute} from './mcp-stdio.mjs';
 import {Store} from './store.mjs';
 test('owner MCP recovery keeps the stored receipt and exact inert text in both scopes',async()=>{
   const owner='paired-test-owner',handle='sg_'+'P'.repeat(26);
@@ -183,207 +183,119 @@ test('multi-result re-cut needs a patch even when dispositions come first',()=>{
   assert.equal(implementationCompletionWarning(assignment.execution_scope,'blocked',null),null);
 });
 
-// v3 Amendment 12 (worker self-publication). A job gets push guidance only when the worker setting is on, the job asked, its
-// repository is on that worker's allowlist and, for a requester who is not the owner, the owner's grant covers it.
-import {parseWorkerPushAsk,checkWorkerPushAsk, previewWorkerPushAsk,workerPushAsker,workerPushBranch,parseWorkerPublished,RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
+// v3 Amendment 12. A job is told to push and open the draft only when the owner's setting asks for its draft and trusts its worker.
+import {workerPushBranch,parseWorkerPublished,RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
 import {IMPLEMENTATION_NO_PUSH_GUIDANCE} from './implementation-patch-guidance.mjs';
 import {formatGetSummary} from './get-summary.mjs';
-import {setWorkerSelfPush,loadWorkers} from './workers.mjs';
 import {ownerIssuerFingerprint} from './w1-retirement.mjs';
-import {spawnSync,execFile,spawn} from 'node:child_process';
-import {fileURLToPath} from 'node:url';
-import {withConsumer} from './test-support/fixture-consumer.mjs';
-import {resolveRequesterRoute} from './requester-route.mjs';
-import {readOrCreateSecret} from './owner-capability.mjs';
-import http from 'node:http';
-import readline from 'node:readline';
-
-test('A12-1 worker push setting: off by default, boolean only, written by the owner beside the allowlist',()=>{
-  const make=push=>parseWorkers({workers:{helper:{repos:['owner/example'],...(push===undefined?{}:{worker_push:push})}}},{builtin:true});
-  assert.equal(make().workers.get('helper').workerSelfPush,false,'default off');
-  assert.equal(make(false).workers.get('helper').workerSelfPush,false);
-  assert.equal(make(true).workers.get('helper').workerSelfPush,true);
-  for(const bad of ['yes',1,null,'true']) assert.throws(()=>make(bad),/helper\.worker_push must be boolean/);
-  const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','a12-setting-'));
-  try {
-    const file=path.join(dir,'workers.json');
-    fs.writeFileSync(file,JSON.stringify({workers:{helper:{repos:['owner/example'],connections:[{issuer:'https://i.invalid',subject:'s',client_id:'c'}]}}}),{mode:0o600});
-    assert.deepEqual(setWorkerSelfPush(file,'helper',true),{worker:'helper',worker_push:true,changed:true});
-    const raw=JSON.parse(fs.readFileSync(file,'utf8'));
-    assert.equal(raw.workers.helper.worker_push,true);
-    assert.deepEqual(raw.workers.helper.repos,['owner/example'],'the allowlist is untouched');
-    assert.equal(fs.statSync(file).mode&0o777,0o600);
-    assert.equal(setWorkerSelfPush(file,'helper',true).changed,false);
-    assert.throws(()=>setWorkerSelfPush(file,'nobody',true),/unknown worker/);
-    assert.throws(()=>setWorkerSelfPush(file,'helper','on'),/on or off/);
-    fs.chmodSync(file,0o644);
-    assert.throws(()=>setWorkerSelfPush(file,'helper',false),/0600/,'a file others can write is refused');
-  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
-});
-
-test('A12-1 the ask for worker push is refused at submit unless the job\'s own asker names it',()=>{
-  assert.equal(parseWorkerPushAsk(undefined),undefined);
-  assert.equal(parseWorkerPushAsk(true),true);
-  for(const bad of ['true',1,null,{}]) assert.throws(()=>parseWorkerPushAsk(bad),{code:'worker_push_invalid'});
-  assert.equal(workerPushAsker(true),'owner');
-  assert.equal(workerPushAsker(false),'requester');
-  const check=o=>checkWorkerPushAsk({asker:'requester',stored:null,assignment:{},...o});
-  assert.deepEqual(check({wanted:true}),{asked_by:'requester'},'a requester asks on its own job');
-  assert.deepEqual(check({wanted:true,asker:'owner'}),{asked_by:'owner'},'the owner asks on an owner job');
-  assert.equal(check({wanted:undefined}),null);
-  assert.equal(check({wanted:false}),null,'false asks for nothing');
-  assert.throws(()=>check({wanted:true,existing:true,stored:{asked_by:'owner'}}),{code:'worker_push_not_owner'},'a requester cannot set it on an owner job');
-  assert.throws(()=>check({wanted:true,asker:'owner',existing:true,stored:{asked_by:'requester'}}),{code:'worker_push_not_requester'},'the owner cannot set it on a requester\'s job');
-  assert.throws(()=>check({wanted:true,existing:true,stored:null}),{code:'worker_push_changed'},'a retry cannot add the ask');
-  assert.throws(()=>check({wanted:false,existing:true,stored:{asked_by:'requester'}}),{code:'worker_push_changed'},'a retry cannot drop the ask');
-  assert.deepEqual(check({wanted:true,existing:true,stored:{asked_by:'requester'}}),{asked_by:'requester'},'an exact retry is accepted');
-  assert.throws(()=>check({wanted:true,routed:true}),{code:'worker_push_route_unsupported'});
-  assert.throws(()=>check({wanted:undefined,assignment:{worker_push:true}}),{code:'worker_push_misplaced'},'the field is not part of the assignment text');
-});
 
 // A job in each state the rule names. Store-level, so the guidance is the one a claim would carry.
-// grant: the relationship's worker-push grant; publishGrant: its separate W3 publication grant (M-144).
-function pushFixture(t,{setting=true,ask='requester',grant=['repo:owner/example'],publishGrant=null,repo='owner/example',allow=['owner/example'],id='a12_push_job_0001'}={}) {
-  const workers=parseWorkers({workers:{helper:{repos:allow,...(setting===null?{}:{worker_push:setting})}}},{builtin:true});
-  const store=new Store(':memory:',{workers,ownerIssuer:ownerIssuerFingerprint('a12-fixture-operator-key')});
+// trusted: the owner's auto_draft.trusted_workers for the repository; grant: the relationship's publish grant.
+function pushFixture(t,{trusted=['helper'],branches=['main'],grant=['repo:owner/example'],publication,baseRef,id='a12_push_job_0001',now}={}) {
+  const workers=parseWorkers({workers:{helper:{repos:['owner/example'],unmediated_effects:false}}},{builtin:true});
+  const setting={branches,max_open:5,...(trusted?{trusted_workers:trusted}:{})};
+  const store=new Store(':memory:',{workers,ownerIssuer:ownerIssuerFingerprint('a12-fixture-operator-key'),publicationBar:()=>null,readAutoDraft:()=>setting,stewardOn:()=>true,...(now?{now}:{})});
   t.after(()=>store.db.close());
   store.db.prepare("INSERT OR IGNORE INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('rel_a12','[\"requester\"]','helper','outbound_only','unknown','none',?)").run(store.stamp());
-  if(grant) store.setWorkerPushGrant('rel_a12',grant);
-  if(publishGrant) store.setPublishGrant('rel_a12',publishGrant);
-  const assignment={schema_version:1,request_id:id,brief:'Change it.',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}],expected_output:'patch',execution_scope:'implementation'};
-  // The repository allowlist is checked at submit by the server; the Store fixture submits the job directly.
+  if(grant) store.setPublishGrant('rel_a12',grant);
+  const assignment={schema_version:1,request_id:id,brief:'Change it.',inputs:[{github_repo:'owner/example',base_sha:'a'.repeat(40),...(baseRef?{base_ref:baseRef}:{})}],expected_output:'patch',execution_scope:'implementation',...(publication?{publication}:{})};
   store.submit(assignment,{mode:'none'},null,'owner',false,undefined,'normal',{},undefined,null,'helper');
-  if(ask) store.recordWorkerPushAsk(id,ask);
   const stored=JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
   // Push guidance goes only to the identified live claim, so the fixture holds one claim on the job and asks for the text with it.
   let held=null;
   const guidance=()=>store.guidanceFor('helper',stored,(held??=store.claim(id,'helper','local-principal',2,null,'helper','acq-'+id)).claim_id);
-  return {store,id,guidance,mark:()=>store.workerPushAsk(id)};
+  return {store,id,setting,stored,guidance,mark:()=>store.workerPushRow(id)};
 }
-const pushes=text=>/push a new branch named/.test(text);
+const pushes=text=>/to a new branch named/.test(text);
 
-test('a stored job previews a different push preference without changing its retry contract',t=>{
-  const {store,id,mark}=pushFixture(t,{ask:null});
-  const options={wanted:true,asker:'requester',stored:mark(),assignment:{},existing:store.hasAssignment(id)};
-  assert.equal(options.existing,true);
-  assert.deepEqual(previewWorkerPushAsk(options),{requested:true,saved:false,new_request_required:true});
-  assert.equal(mark(),null,'the stored job still carries no push request');
-  assert.throws(()=>checkWorkerPushAsk(options),{code:'worker_push_changed'});
-  assert.equal(previewWorkerPushAsk({...options,wanted:false}),null);
-});
-
-test('A12-2 push guidance names a branch outside the publisher namespace and still asks for the sealed patch',t=>{
-  const {guidance,id,mark}=pushFixture(t,{ask:'owner',grant:null});
+test('A12-2 a trusted worker is told to push a new branch and open the draft, and nothing in the text says the opposite',t=>{
+  const {store,guidance,id,mark}=pushFixture(t);
+  assert.match(store.automaticDraft(id).note,/the worker opens a public draft pull request against main\. If it opens none, Dalan opens it/);
   const text=guidance();
-  assert.equal(pushes(text),true,'an owner job that asked, on an allowed repository, with the setting on');
-  assert.ok(text.includes(`named worker/helper/${id} `));
-  assert.match(text,/You still return the sealed patch/);
-  // R-154: a job that names no base branch opens the pull request against the default branch only when its pinned base commit is on it.
-  assert.match(text,/only if the pinned base commit is an ancestor of the current tip of the repository's default branch/,'the PR base is pinned, not chosen by the brief');
-  assert.match(text,/open no pull request, push the branch alone/);
-  // A job whose input names the branch it was made on opens the pull request against that branch, whatever the brief says.
-  const onRelease=implementationGuidance('x',{execution_scope:'implementation',inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40),base_ref:'release/1.2'}]},{workerPush:{branch:'worker/helper/z'}});
-  assert.match(onRelease,/only if the pinned base commit is an ancestor of the current tip of the branch release\/1\.2 .*open a draft pull request against that branch/);
-  assert.doesNotMatch(onRelease,/default branch/);
-  assert.doesNotMatch(text,/base branch the brief names/);
-  assert.match(text,/sealed patch is required/);
+  assert.equal(pushes(text),true);
+  assert.ok(text.includes(`named worker/helper/${id},`));
+  assert.match(text,/open a draft pull request against the branch main\./);
+  assert.match(text,/has approved both steps for this job/);
+  assert.match(text,/finish completed all the same .*Dalan then opens the draft from your patch/,'a worker that cannot still delivers');
+  assert.match(text,/a sealed patch is required/);
+  assert.match(text,/never force-push, and never merge/);
+  assert.doesNotMatch(text,/grants no permission|do not push a branch|owner publishes it/,'no sentence takes the instruction back');
+  assert.deepEqual(store.get(id).worker_push,{branch:`worker/helper/${id}`},'the owner sees the branch that the worker was told');
+  assert.equal(mark().guided_branch,`worker/helper/${id}`,'the guidance and the mark are written together');
+  // The target is the branch that the job named, when the owner allows drafts against it.
+  assert.match(pushFixture(t,{branches:['main','release/1.2'],baseRef:'release/1.2'}).guidance(),/against the branch release\/1\.2\./);
+  // Each later run of a job gets a branch of its own, always outside the namespace of Dalan's own publications.
   assert.equal(workerPushBranch('helper',id),`worker/helper/${id}`);
+  assert.equal(workerPushBranch('helper',id,3),`worker/helper/${id}-run3`);
   assert.equal(`refs/heads/${workerPushBranch('helper',id)}`.startsWith(RESERVED_PUBLISHER_NAMESPACE),false);
-  assert.equal(mark().guided_branch,`worker/helper/${id}`,'the guidance and the outside-effects mark are written together');
-  // A reserved branch is never accepted, whoever supplies it.
-  assert.equal(pushes(implementationGuidance('x',{execution_scope:'implementation'},{workerPush:{branch:'dalan/v1/anything'}})),false);
+  for(const bad of [{branch:'dalan/v1/anything',target:'main'},{branch:'worker/helper/x'},{target:'main'}])
+    assert.equal(pushes(implementationGuidance('x',{execution_scope:'implementation'},{workerPush:bad})),false,JSON.stringify(bad));
 });
 
-test('R-25 worker push turned on through the CLI takes effect on the running bridge without a restart',t=>{
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'r25-push-'));
-  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  const file=path.join(dir,'workers.json');
-  fs.writeFileSync(file,JSON.stringify({workers:{helper:{repos:['owner/example']}}})+'\n',{mode:0o600});
-  // The running bridge as server.mjs wires it: the startup profile is read once, and the
-  // destinationProfile resolver re-reads workers.json (the reload allow/deny already use).
-  const store=new Store(':memory:',{workers:loadWorkers(file,{builtin:true}),ownerIssuer:ownerIssuerFingerprint('r25-fixture-operator-key'),
-    destinationProfile:()=>loadWorkers(file,{builtin:true})});
-  t.after(()=>store.db.close());
-  const dalan=(...args)=>spawnSync(process.execPath,
-    [fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),...args],
-    {encoding:'utf8',env:{...process.env,HOME:dir,DALAN_HOME:dir,
-      XDG_CONFIG_HOME:path.join(dir,'.config'),DALAN_WORKERS_FILE:file}});
-  const job=id=>{
-    const assignment={schema_version:1,request_id:id,brief:'Change it.',
-      inputs:[{github_repo:'owner/example',base_sha:'a'.repeat(40)}],
-      expected_output:'patch',execution_scope:'implementation'};
-    store.submit(...withConsumer(Store,[assignment,{mode:'none'},null,'owner',false,undefined,'normal',{},undefined,null,'helper'],'owner-digest'));
-    store.recordWorkerPushAsk(id,'owner');
-    return JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
-  };
-  // Push guidance goes only to the identified live claim, so each job is claimed and the guidance is read with that claim.
-  const claimOf=assignment=>store.claim(assignment.request_id,'helper','local-principal',2,null,'helper','acq-'+assignment.request_id).claim_id;
-  const first=job('r25_push_job_0001'),firstClaim=claimOf(first);
-  assert.equal(pushes(store.guidanceFor('helper',first,firstClaim)),false,'push is off at bridge start');
-  let run=dalan('worker','push','helper','on','--json');
-  assert.equal(run.status,0,run.stderr);
-  // No bridge answers this CLI call, so the reply does not claim "no restart needed"; it says the bridge did not confirm.
-  const reply=JSON.parse(run.stdout);
-  assert.deepEqual({worker:reply.worker,worker_push:reply.worker_push,changed:reply.changed,restart_required:reply.restart_required,bridge_confirmed:reply.bridge_confirmed},
-    {worker:'helper',worker_push:true,changed:true,restart_required:null,bridge_confirmed:false},
-    'the CLI reply does not say no restart is needed when no bridge confirmed the setting');
-  const text=store.guidanceFor('helper',first,firstClaim);
-  assert.equal(pushes(text),true,'the running bridge gives push guidance after the CLI change, with no restart');
-  assert.ok(text.includes('named worker/helper/r25_push_job_0001 '));
-  run=dalan('worker','push','helper','off');
-  assert.equal(run.status,0,run.stderr);
-  assert.match(run.stdout,/has not confirmed it/i,'the plain reply also says the bridge did not confirm, instead of claiming no restart is needed');
-  const second=job('r25_push_job_0002'),secondClaim=claimOf(second);
-  assert.equal(pushes(store.guidanceFor('helper',second,secondClaim)),false,'turning push off also takes effect without a restart');
-  run=dalan('help','worker');
-  assert.equal(run.status,0,run.stderr);
-  assert.match(run.stdout,/push NAME on\|off[^\n]*no restart/i,'the help names that no restart is needed');
-});
-
-test('A12-2 every job that is not eligible is told to return the sealed patch and not push, and is not marked',t=>{
+test('A12-2 every other job is told to return the sealed patch and not push, and is not marked',t=>{
   const denied={
-    'setting off':{setting:false},
-    'setting absent':{setting:null},
-    'setting on but the job did not ask':{ask:null},
-    'repository not on the worker allowlist':{allow:['owner/other']},
-    'requester ask with no owner grant':{grant:null},
-    'requester ask with a grant for another repository':{grant:['repo:owner/other']},
+    'nobody is trusted':{trusted:null},
+    'another worker is trusted':{trusted:['other']},
+    'the requester keeps it a patch':{publication:'patch_only'},
+    'the target is not a branch for drafts':{baseRef:'release/1.2'},
+    'no publication grant':{grant:null},
+    'a publication grant for another repository':{grant:['repo:owner/other']},
   };
   for(const [name,options] of Object.entries(denied)) {
     const {guidance,mark}=pushFixture(t,options);
     const text=guidance();
     assert.equal(pushes(text),false,name);
     assert.ok(text.endsWith(IMPLEMENTATION_NO_PUSH_GUIDANCE),`${name}: sealed patch, no push`);
-    assert.equal(mark()?.guided_at??null,null,`${name}: no outside-effects mark`);
+    assert.equal(mark(),null,`${name}: no mark`);
   }
-  const eligible=pushFixture(t,{});
-  assert.equal(pushes(eligible.guidance()),true,'a requester ask with the owner grant is given the guidance');
-  // The withdrawn grant is read at each claim, so it stops guidance for the next claim.
-  eligible.store.setWorkerPushGrant('rel_a12',null);
-  assert.equal(pushes(eligible.guidance()),false);
-  const restricted=pushFixture(t,{ask:'owner',grant:null});
-  restricted.store.publicationAuthority=()=>({publish_restriction:'attachment_lineage_unverified'});
-  assert.equal(pushes(restricted.guidance()),false,'a restricted job is patch only whoever asked');
-  const readonly=implementationGuidance('Observe.',{execution_scope:'read-only',inputs:[]},{workerPush:{branch:'worker/helper/x'}});
+  // What the owner takes back is read at each claim.
+  for(const [name,takeBack] of Object.entries({
+    'taken off the list':f=>{f.setting.trusted_workers=['other'];},
+    'the branch taken out':f=>{f.setting.branches=['next'];},
+    'the grant withdrawn':f=>f.store.setPublishGrant('rel_a12',null),
+    'the file cannot be read':f=>{f.store.readAutoDraft=()=>{throw new Error('unreadable');};},
+    'local content attached':f=>{f.store.publicationAuthority=()=>({publish_restriction:'attachment_lineage_unverified'});},
+  })) {
+    const f=pushFixture(t); takeBack(f);
+    assert.equal(pushes(f.guidance()),false,name);
+  }
+  const readonly=implementationGuidance('Observe.',{execution_scope:'read-only',inputs:[]},{workerPush:{branch:'worker/helper/x',target:'main'}});
   assert.equal(pushes(readonly),false);
 });
 
+test('A12-4 a run that was told to push and went silent frees its place with the residual, and the next run gets a branch of its own',t=>{
+  const clock={now:Date.parse('2026-12-15T00:00:00.000Z')};
+  const {store,id,guidance,stored}=pushFixture(t,{now:()=>clock.now});
+  store.startedMs=clock.now-3_600_000;
+  assert.equal(pushes(guidance()),true);
+  clock.now+=4*3_600_000;
+  const swept=store.sweepStaleLeases();
+  assert.deepEqual([[...swept],swept.held],[[id],[]],'the job is offered again; its lane is not held');
+  assert.deepEqual({...store.db.prepare('SELECT resolution,residual FROM stop_unproved_holds WHERE request_id=?').get(id)},
+    {resolution:'epoch_fenced_no_outside_effect',residual:'worker_unmediated_effects_possible'},'the record says that the earlier run may still have acted');
+  const next=store.claim(id,'helper','local-principal',2,null,'helper','acq-second');
+  const text=store.guidanceFor('helper',stored,next.claim_id), branch=`worker/helper/${id}-run${next.epoch}`;
+  assert.ok(next.epoch>1&&text.includes(`named ${branch},`),text);
+  store.finish(id,next.claim_id,'completed','Done.',`Branch: ${branch}\nDone.`,'local-principal',null,'helper');
+  assert.deepEqual(store.get(id).worker_published.map(item=>item.ref),[branch]);
+});
+
 test('A12-3 an ordinary result is never read as a push report: an unguided job is not refused or labelled, and a guided job\'s non-report line ends the report',t=>{
-  for(const [name,options] of Object.entries({'setting off':{setting:false},'job did not ask':{ask:null}})) {
+  for(const [name,options] of Object.entries({'not trusted':{trusted:null},'patch only':{publication:'patch_only'}})) {
     const {store,id}=pushFixture(t,{...options,id:'a12_plain_'+name.replace(/\W/g,'_')});
     const claim=store.claim(id,'helper','local-principal',2,null,'helper','acq-plain');
     store.finish(id,claim.claim_id,'completed','Patch sealed.','Branch: fix login redirect\nBranch: dalan/v1/'+id+'\nPR: #123 fixes it\nPatch sealed.','local-principal',null,'helper');
     assert.equal(store.get(id).status,'finished',name);
     assert.deepEqual(store.get(id).worker_published,[],name+': nothing is recorded as pushed');
   }
-  const {store,id}=pushFixture(t,{ask:'owner',grant:null,id:'a12_guided_loose_01'});
+  const {store,id}=pushFixture(t,{id:'a12_guided_loose_01'});
   const claim=store.claim(id,'helper','local-principal',2,null,'helper','acq-loose');
   store.finish(id,claim.claim_id,'completed','Patch sealed.','Branch: worker/helper/'+id+'\nBranch: foo (pushed)\nPR: not-a-url\nPatch sealed.','local-principal',null,'helper');
   assert.deepEqual(store.get(id).worker_published.map(item=>item.ref),['worker/helper/'+id],'the report ends at the first line that is not one');
 });
 
 test('A12-3 what a worker reports it pushed is recorded as worker_published, never verified, never in the ledger, and a reserved ref is refused',t=>{
-  const {store,id}=pushFixture(t,{ask:'owner',grant:null});
+  const {store,id}=pushFixture(t);
   const claim=store.claim(id,'helper','local-principal',2,null,'helper','acq-a12');
   const finish=result=>store.finish(id,claim.claim_id,'completed','Patch sealed.',result,'local-principal',null,'helper');
   // A branch in the publisher namespace is refused, whatever its spelling, and the finish stores nothing.
@@ -400,7 +312,7 @@ test('A12-3 what a worker reports it pushed is recorded as worker_published, nev
     assert.equal(item.source,'worker_reported');assert.equal(item.w3_verified,false);assert.equal(item.counts_toward_w3,false);
     assert.match(item.label,/^worker_published: .*not a W3-verified publication.*never merges it$/);
   }
-  assert.deepEqual(view.worker_push,{asked_by:'owner',guidance_let_worker_push:true,branch},'the owner view shows the ask and that the claim carried push guidance');
+  assert.deepEqual(view.worker_push,{branch},'the owner view shows the branch that the worker was told to push');
   assert.match(formatGetSummary(view,{id,cli:'dalan'}),/worker_published \(worker_reported, not a W3-verified publication, never merged by Dalan\): PR https:\/\/github\.com\/owner\/example\/pull\/12/);
   // It never enters the publication ledger and nothing that qualifies a route reads it.
   assert.equal(store.db.prepare('SELECT count(*) n FROM publication_operations').get().n,0);
@@ -416,101 +328,18 @@ test('A12-3 what a worker reports it pushed is recorded as worker_published, nev
   assert.deepEqual(readOnly.get('a12_readonly_01').worker_published,[]);
 });
 
-// A fake bridge on the admin socket of a temporary bridge home: it records what `dalan submit` and `dalan mcp` send, and
-// answers a submit as admitted. The home secret file lets the CLI sign its entry header, as on the owner's machine.
-async function fakeBridge(t) {
-  fs.mkdirSync(path.join(os.homedir(),'.tmp'),{recursive:true});
-  const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','a12-bridge-'));
-  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  fs.mkdirSync(path.join(dir,'.local/share/dalan'),{recursive:true,mode:0o700});
-  const secretFile=path.join(dir,'acp-secret'), secret=readOrCreateSecret(secretFile), seen=[];
-  fs.mkdirSync(path.join(dir,'.config/dalan'),{recursive:true,mode:0o700});
-  fs.writeFileSync(path.join(dir,'.config/dalan/operator.key'),'a12-operator-key-fixture\n',{mode:0o600});
-  const server=http.createServer((req,res)=>{let text='';req.on('data',d=>text+=d);req.on('end',()=>{
-    const body=text?JSON.parse(text):null;
-    seen.push({path:req.url,headers:req.headers,body});
-    res.setHeader('content-type','application/json');
-    res.end(JSON.stringify(req.url==='/submit'?{request_id:body.assignment.request_id,verdict:'admissible',stored:true}:req.url.startsWith('/relationships/')?{relationship:{relationship_id:body.relationship_id}}:{}));
-  });});
-  await new Promise(resolve=>server.listen(path.join(dir,'.local/share/dalan/admin.sock'),resolve));
-  t.after(()=>server.close());
-  const env={PATH:process.env.PATH,HOME:dir,DALAN_HOME:dir,XDG_CONFIG_HOME:path.join(dir,'.config'),DOT_ACP_SECRET_FILE:secretFile};
-  const dalan=args=>new Promise(resolve=>execFile(process.execPath,[fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),...args],{env,encoding:'utf8'},
-    (error,stdout,stderr)=>resolve({status:error?error.code:0,stdout,stderr})));
-  return {dir,env,secret,seen,dalan,submits:()=>seen.filter(s=>s.path==='/submit')};
-}
-
-test('M-090 A12-3a the owner asks for worker push from dalan submit and dalan_submit, and the home-owner proof makes it an owner job',async t=>{
-  const bridge=await fakeBridge(t);
-  let run=await bridge.dalan(['submit','--brief','Change it.','--worker-push','--consumer','owner-digest','--json']);
-  assert.equal(run.status,0,run.stderr);
-  const [asked]=bridge.submits();
-  assert.equal(asked.body.worker_push,true,'--worker-push sends the per-job field');
-  assert.equal(Object.hasOwn(asked.body.assignment,'worker_push'),false,'the field is not part of the assignment text');
-  // The bridge reads the owner from the proof the CLI already sends: a header signed with this home's secret.
-  assert.equal(resolveRequesterRoute({headers:asked.headers,body:asked.body,secret:bridge.secret}),'cli');
-  assert.equal(workerPushAsker(false,true),'owner','a submit with the home-owner proof and no operator key is the owner asking');
-  assert.equal(workerPushAsker(false,false),'requester');
-  assert.equal(workerPushAsker(true,false),'owner');
-  run=await bridge.dalan(['submit','--brief','Change it.','--consumer','owner-digest','--json']);
-  assert.equal(run.status,0,run.stderr);
-  assert.equal(Object.hasOwn(bridge.submits()[1].body,'worker_push'),false,'without the flag the job does not ask');
-  // The MCP tool takes the same field and passes it to dalan submit.
-  const schema=TOOLS.find(tool=>tool.name==='dalan_submit').inputSchema.properties.worker_push;
-  assert.equal(schema?.type,'boolean');
-  const mcp=spawn(process.execPath,[fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),'mcp'],{env:bridge.env,stdio:['pipe','pipe','pipe']});
-  t.after(()=>mcp.kill());
-  const replies=new Map();
-  readline.createInterface({input:mcp.stdout}).on('line',line=>{const frame=JSON.parse(line);replies.get(frame.id)?.(frame);});
-  let next=1;
-  const rpc=(method,params)=>new Promise(resolve=>{const id=next++;replies.set(id,resolve);mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');});
-  await rpc('initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'test',version:'0'}});
-  mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
-  const reply=await rpc('tools/call',{name:'dalan_submit',arguments:{brief:'Change it.',worker_push:true,consumer:'owner-digest'}});
-  assert.notEqual(reply.result?.isError,true,JSON.stringify(reply));
-  const viaMcp=bridge.submits()[2];
-  assert.equal(viaMcp.body.worker_push,true,'dalan_submit worker_push reaches the bridge');
-  assert.equal(resolveRequesterRoute({headers:viaMcp.headers,body:viaMcp.body,secret:bridge.secret}),'mcp_stdio');
-  // The bridge classifies the asker with that proof, not only the operator key.
-  const server=fs.readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
-  assert.match(server,/workerPushAsker\(operatorPresented,homeOwnerPresented\)/);
-  assert.match(server,/const homeOwnerPresented=resolveRequesterRoute\(\{headers:req\.headers,body,secret:readOwnerSecret\(store\.ownerSecretFile\)\}\)!==ROUTE_UNLABELLED\|\|store\.homeOwnerSubmitting\(/);
-});
-
-test('M-144 A12-2 a requester job gets push guidance only from the relationship worker-push grant, not the W3 publish grant',async t=>{
-  const publishOnly=pushFixture(t,{grant:null,publishGrant:['repo:owner/example']});
-  assert.equal(pushes(publishOnly.guidance()),false,'a W3 publish grant does not let a requester\'s job tell the worker to push');
-  assert.equal(publishOnly.mark()?.guided_at??null,null);
-  const both=pushFixture(t,{grant:['org:owner'],publishGrant:null,id:'a12_push_job_0002'});
-  assert.equal(pushes(both.guidance()),true,'the worker-push grant covers the repository');
-  assert.equal(both.store.db.prepare("SELECT publish_grant FROM relationships WHERE relationship_id='rel_a12'").get().publish_grant,null,'the two grants are separate');
-  assert.throws(()=>both.store.setWorkerPushGrant('rel_missing',['org:owner']),/relationship/);
-  // The owner sets and withdraws it from the CLI, as with the publish grant.
-  const bridge=await fakeBridge(t);
-  let run=await bridge.dalan(['relationships','worker-push','rel_a12','--grant','repo:owner/example','--json']);
-  assert.equal(run.status,0,run.stderr);
-  run=await bridge.dalan(['relationships','worker-push','rel_a12','--revoke','--json']);
-  assert.equal(run.status,0,run.stderr);
-  const granted=bridge.seen.filter(s=>s.path==='/relationships/worker-push');
-  assert.ok(granted.every(s=>s.headers['x-operator-key']==='a12-operator-key-fixture'),'an operator command');
-  assert.deepEqual(granted.map(s=>s.body),
-    [{relationship_id:'rel_a12',grant:['repo:owner/example']},{relationship_id:'rel_a12',grant:null}]);
-});
-
 test('M-145 A12 falsifier: a reported ref in Dalan\'s own branch namespace is refused whatever its case, including legacy dalan/<id> names',()=>{
   for(const ref of ['dalan/V1/abc','Dalan/v1/abc','refs/heads/DALAN/v1/abc','refs/heads/dalan/V1','dalan/req_12345678','refs/heads/dalan/req_12345678','DALAN/REQ_12345678','dalan/v1/'+'a'.repeat(40)])
     assert.throws(()=>parseWorkerPublished(`Branch: ${ref}\nPatch sealed.`),{code:'worker_published_reserved_ref'},ref);
   for(const ref of ['worker/helper/req_12345678','dalan-fix','fix/dalan/req_12345678','dalan/short'])
-    assert.deepEqual(parseWorkerPublished(`Branch: ${ref}\nPatch sealed.`,{repo:'owner/example',branch:ref}),[{kind:'branch',ref,url:null}],ref);
+    assert.deepEqual(parseWorkerPublished(`Branch: ${ref}\nPatch sealed.`,'owner/example'),[{kind:'branch',ref,url:null}],ref);
 });
 
-test('M-377 a worker may only report the repo and branch this job was told to push',()=>{
-  const allowed={repo:'owner/example',branch:'worker/helper/req_12345678'};
-  assert.equal(parseWorkerPublished('PR: https://github.com/Owner/Example/pull/3\nBranch: refs/heads/worker/helper/req_12345678\nDone.',allowed).length,2);
-  for(const report of ['Branch: worker/helper/other\nDone.','Branch: main\nDone.','PR: https://github.com/evil/example/pull/3\nDone.','PR: https://github.com/owner/other/pull/3\nDone.'])
-    assert.throws(()=>parseWorkerPublished(report,allowed),{code:'worker_published_invalid'},report);
-  assert.throws(()=>parseWorkerPublished('Branch: worker/helper/req_12345678\nDone.'),{code:'worker_published_invalid'});
-  assert.throws(()=>parseWorkerPublished('PR: https://github.com/owner/example/pull/3\nDone.',null),{code:'worker_published_invalid'});
+test('M-377 a report keeps the branch name that the worker used, and a pull request of another repository is not recorded',()=>{
+  const read=report=>parseWorkerPublished(report,'owner/example').map(item=>item.url??item.ref);
+  assert.deepEqual(read('PR: https://github.com/Owner/Example/pull/3\nBranch: refs/heads/fix/gate-close\nDone.'),['https://github.com/Owner/Example/pull/3','refs/heads/fix/gate-close'],'a name of its own does not cost the worker its result');
+  for(const report of ['PR: https://github.com/evil/example/pull/3\nDone.','PR: https://github.com/owner/other/pull/3\nDone.']) assert.deepEqual(read(report),[],report);
+  assert.deepEqual(parseWorkerPublished('PR: https://github.com/owner/example/pull/3\nDone.',null),[],'a job without a repository has no pull request');
 });
 
 function reportFinishFixture(t,id) {

@@ -705,7 +705,7 @@ test('a published copy that fails the post-publish recheck is kept with a record
   assert.equal(listCopies(h.dbFile,supported).length,1,'repeated checks do not accumulate copies');
 });
 
-test('report-only settings change at published recheck retries sooner but keeps the published-copy guard',t=>{
+test('after a settings change at the published recheck the next check makes one new copy in place of its own',t=>{
   const h=setup(t),root=path.join(h.data,'.service-recovery-work');
   let at=Date.now(),previews=0;
   assert.throws(()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>at,
@@ -718,11 +718,26 @@ test('report-only settings change at published recheck retries sooner but keeps 
   const kept=listCopies(h.dbFile,supported);
   assert.equal(kept.length,1);
   at+=10*60_000;
+  const other=path.join(h.data,'a-copy-of-the-owner.bak');
+  fs.copyFileSync(kept[0].path,other);
+  // The settings change once more: still one copy, and another try after ten minutes.
+  let staged=false;
   assert.throws(()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>at,
-    backup:()=>assert.fail('no second copy while published copy is kept unverified'),
-  }),e=>e.reportRetryMs===undefined&&/will not make another copy/.test(e.message));
-  assert.equal(listCopies(h.dbFile,supported).length,1);
-  assert.equal(fs.readFileSync(path.join(root,'report-check-at'),'utf8'),`${at}\n`);
+    preview(db,file,options){
+      if(file.includes('candidate'))staged=true;
+      else if(staged)fs.writeFileSync(path.join(h.configRoot,'service-install.json'),'{"fixture":true,"changed":2}',{mode:0o600});
+      return restoreDatabase(db,file,options);
+    },
+  }),e=>e.reportRetryMs===10*60_000&&/published and kept/.test(e.message));
+  const second=listCopies(h.dbFile,supported);
+  assert.equal(second.length,1,'copies do not add up');
+  assert.notEqual(second[0].path,kept[0].path);
+  at+=10*60_000;
+  const proof=verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>at});
+  assert.deepEqual(listCopies(h.dbFile,supported).map(copy=>copy.path),[proof.file]);
+  assert.notEqual(proof.file,second[0].path);
+  assert.equal(fs.existsSync(other),true,'nothing but its own copy is removed');
+  assert.equal(fs.existsSync(path.join(root,'report-check-at')),false,'verified: nothing waits any more');
 });
 
 test('report-only never makes another copy while an earlier published copy is kept unverified', t=>{

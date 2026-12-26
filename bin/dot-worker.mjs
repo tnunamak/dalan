@@ -53,7 +53,7 @@ import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
 import { applyLocalAttachmentResult } from '../src/local-attachment-result-apply.mjs';
 import { readLines } from '../src/request-log.mjs';
 import { lintChecksFile, formatChecksReport } from '../src/check-lint.mjs';
-import { parseExecution, parseRequiredCapabilities, hostReadiness, hostBackend } from '../src/execution.mjs';
+import { parseExecution, parseRequiredCapabilities, hostReadiness, hostBackend, NONE_FOR_A_CHANGE } from '../src/execution.mjs';
 import { sandboxRefusal } from '../src/host-sandbox-probe.mjs';
 import { RESOURCE_LIMITS_UNAVAILABLE } from '../src/host-execution-policy.mjs';
 import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
@@ -83,11 +83,11 @@ import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publicatio
 import {REFUSED_BEFORE_WRITE, appliedBefore, applyConflict, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs'; import { warnLater } from '../src/runs-later.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, lenderNames, ownWorkers } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, lenderNames, ownWorkers } from '../src/workers.mjs';
 import { forgetWakeAddress, keepWakeAddress } from '../src/signal.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
-import { admissionAction, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { admissionAction, consumerCandidates, sentBy, sentByHeader, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { currentThread, returnThread } from '../src/requester-thread.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import { completeRequest, pinRepositoryInputs, repositoryAlias, repositoryInput } from '../src/requester-defaults.mjs';
@@ -448,12 +448,12 @@ function acpReceipt(id) {
   const secret=acpOwnerSecret();
   return secret?{request_id:id,token:acpOwnerToken(secret,id),acp:true}:null;
 }
-function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false,w2Submission=null,wakeIntent=null,workerPush=false) {
+function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false,w2Submission=null,wakeIntent=null) {
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
   const file=receiptPath(id);
   try {
     const fd=fs.openSync(file,'wx',0o600);
-    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(wakeIntent?{wake_intent:wakeIntent}:{}),...(w2Submission?{w2_submission:w2Submission}:{}),...(workerPush?{worker_push:true}:{})})+'\n'); fs.fsyncSync(fd); }
+    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(wakeIntent?{wake_intent:wakeIntent}:{}),...(w2Submission?{w2_submission:w2Submission}:{})})+'\n'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
   } catch(e) { if(e.code!=='EEXIST') throw e; }
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
@@ -760,12 +760,23 @@ async function readRecentWindow(cutoff, deadline = null, consumer = null, offset
   }
   return {ids:new Set(got.ids),receipts:receiptsFor,more:got.more===true,next_cursor:got.next_cursor};
 }
+// What the agent that runs this command has not taken yet (src/work-owner.mjs), or null. Best effort, and never a reason to fail.
+async function waitingLine({reply=false,all=false}={}) {
+  const {session,thread}=sentBy(), who=new URLSearchParams({...(session?{consumer:session}:{}),...(thread?{thread}:{}),...(reply?{reply:'1'}:{}),...(all?{all:'1'}:{})});
+  if(!session&&!thread) return null;
+  try { return (await request('/owner-inbox/turn?'+who,'GET',null,{'x-operator-key':operator()},3000,true)).line; } catch { return null; }
+}
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
 // With --mark-read it records the owner read, without fetching results, for the listed ids or for items older than --before.
 async function inbox() {
   if(parsedArgs.has('--notice')) {
     if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
     return inboxNotice();
+  }
+  // What the agent whose turn begins has not read yet. Like --notice it never fails, so a turn always begins.
+  if(parsedArgs.has('--turn')) {
+    if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--turn','--all','--json'].includes(a))) throw new Error('usage: dalan inbox --turn [--all] [--json]');
+    return {notice:await waitingLine({all:parsedArgs.has('--all')})};
   }
   if(parsedArgs.has('--repository')) {
     const repository=option('--repository');
@@ -797,9 +808,7 @@ async function inbox() {
   const recent=!markRead&&scopeAll&&cutoff!==null?await readRecentWindow(cutoff):null;
   const receiptsInScope=recent?recent.receipts.filter(r=>r.local):producerReceipts(receipts,producer);
   if(markRead&&ids.length) {
-    const byId=new Map(receiptsInScope.map(r=>[r.id,r])), missing=ids.filter(x=>!byId.has(x));
-    if(missing.length) throw new Error(`no receipt on this host for ${missing.join(', ')}`);
-    return markInboxRead(ids.map(x=>byId.get(x)));
+    return markInboxRead(ids.map(id=>({id,token:receipt(id).token}))); // the same proof as `dalan get`
   }
   if(!markRead) {
     const owned=new Map(nativeInboxReceipts(producer).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
@@ -959,7 +968,7 @@ async function main() {
       const [action,relationshipId,...extra]=args.filter(a=>a!=='--json');
       const headers={'x-operator-key':operator()};
       if(action==='list'&&!relationshipId&&!extra.length) result=await request('/relationships','GET',null,headers);
-      else if((action==='publish'||action==='worker-push')&&relationshipId&&(extra.length===1&&extra[0]==='--revoke'||extra.length>=1&&extra.length%2===0&&extra.every((a,i)=>i%2?true:a==='--grant'))) {
+      else if(action==='publish'&&relationshipId&&(extra.length===1&&extra[0]==='--revoke'||extra.length>=1&&extra.length%2===0&&extra.every((a,i)=>i%2?true:a==='--grant'))) {
         // A grant names an organization or one repository; a typo is refused here, before it reaches the bridge (R-223).
         const grants=extra[0]==='--revoke'?[]:extra.filter((_,i)=>i%2);
         const validOwner=name=>name.length<=39&&/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$(?![\s\S])/.test(name);
@@ -974,7 +983,7 @@ async function main() {
         if(repeated!==undefined) throw Object.assign(new Error(`the grant ${repeated} is given more than once`),{fix:['name each grant once, then run the command again']});
         result=await request(`/relationships/${action}`,'POST',{relationship_id:relationshipId,grant:extra[0]==='--revoke'?null:grants},headers);
       } else if(action==='end'&&relationshipId&&!extra.length) { result=await request('/relationships/end','POST',{relationship_id:relationshipId},headers); if(!json) { result=`ended ${relationshipId}: ${result.cancelled} queued job(s) cancelled, ${result.fenced} claimed job(s) fenced`+(result.held?.length?`; ${result.held.length} job(s) could not be stopped yet and stay pending:\n${result.held.map(h=>`  ${h.request_id} (${h.reason})`).join('\n')}\nThe owner was alerted. Settle them, then run dalan relationships end ${relationshipId} again.`:''); plainOutput=true; } }
-      else throw new Error('usage: dalan relationships list | end RELATIONSHIP_ID | publish|worker-push RELATIONSHIP_ID (--grant org:NAME|repo:OWNER/NAME)... | publish|worker-push RELATIONSHIP_ID --revoke [--json]');
+      else throw new Error('usage: dalan relationships list | end RELATIONSHIP_ID | publish RELATIONSHIP_ID (--grant org:NAME|repo:OWNER/NAME)... | publish RELATIONSHIP_ID --revoke [--json]');
       break;
     }
     case 'approve': {
@@ -1005,7 +1014,7 @@ async function main() {
     }
     case 'worker': {
       const [action,name,repo,...extra]=args.filter(a=>a!=='--json');
-      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json] | worker list [NAME] [--json] | worker prompt NAME [--for muse|chatgpt] [--json]');
+      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker prompt NAME [--for muse|chatgpt] [--json]');
       const file=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
       if(action==='prompt') {
         // --for APP prints what to paste into that app once, so that it checks for jobs by itself.
@@ -1045,7 +1054,7 @@ async function main() {
           const policy=profile.repoPolicy(worker);
           const changes=history.events.filter(event=>event.worker===worker),changeCount=history.complete?changes.length:null;
           const unaudited=unauditedGrants.find(item=>item.worker===worker)?.repos;
-          return {worker,...policy,worker_push:profile.workers.get(worker).workerSelfPush===true,wake_mode:modeOf(worker),...(unaudited?{unaudited_grants:unaudited}:{}),...(integrityNote?{audit_integrity_error:integrityNote}:{}),changes:changes.slice(-20),change_count:changeCount,changes_truncated:!history.complete||changes.length>20,
+          return {worker,...policy,wake_mode:modeOf(worker),...(unaudited?{unaudited_grants:unaudited}:{}),...(integrityNote?{audit_integrity_error:integrityNote}:{}),changes:changes.slice(-20),change_count:changeCount,changes_truncated:!history.complete||changes.length>20,
             ...(history.error?{changes_error:history.error}:{}),...(!fs.existsSync(file)?{warning:missingProfileWarning(worker,policy)}:{})};
         });
         if(!json) { result=policies.map(policy=>`${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}; wake ${policy.wake_mode.evidenced_mode}${policy.wake_mode.declared_mode?` (declared ${policy.wake_mode.declared_mode})`:''}${policy.wake_mode.unattended?'':', not unattended'}${policy.warning?` WARNING: ${policy.warning}`:''}${policy.changes.map(event=>`\n  ${event.at} uid=${event.actor.host_uid}${event.source?.startsWith('worker-')?` ${event.source}`:''}: ${event.before.repos?.join(', ')||'(none)'} -> ${event.after.repos?.join(', ')||'(none)'}`).join('')}${policy.changes_truncated?`\n  showing ${policy.changes.length} retained changes; ${policy.change_count===null?'older history count unknown':`${policy.change_count} recorded changes in total`}`:''}${policy.changes_error?`\n  WARNING: ${policy.changes_error}`:''}${policy.audit_integrity_error?`\n  WARNING: ${policy.audit_integrity_error}`:''}`).join('\n')||'No workers configured.'; plainOutput=true; }
@@ -1058,26 +1067,7 @@ async function main() {
         if(json) result=summary; else { result=text; plainOutput=true; }
         break;
       }
-      if(action==='push') {
-        // v3 Amendment 12: the owner's per-worker setting, next to the repository allowlist. Off by default.
-        if(!name||!['on','off'].includes(repo)||extra.length) throw new Error('usage: dalan worker push NAME on|off [--json]');
-        const set=setWorkerSelfPush(file,name,repo==='on');
-        // R-25c: a current bridge re-reads workers.json for the push decision, but that reload
-        // fails closed and an older bridge never does it. Say "no restart needed" only when the
-        // running bridge reports, from that same reload, the setting just written.
-        let confirmed=false,unconfirmed=null;
-        try {
-          const live=await request(`/workers/push?worker=${encodeURIComponent(name)}`,'GET',null,{'x-operator-key':operator()},2500,true);
-          confirmed=live?.loaded===true&&live.known===true&&live.worker_push===(repo==='on');
-          if(!confirmed) unconfirmed=live?.loaded===false?`it could not reload workers.json${live.error?`: ${String(live.error).slice(0,120)}`:''}`:'it does not yet read the new setting';
-        } catch(error) {
-          unconfirmed=error?.http_status===404?'it is older and does not reload this setting':`bridge not reachable: ${String(error?.message??error).slice(0,120)}`;
-        }
-        if(json) result={...set,restart_required:confirmed?false:null,bridge_confirmed:confirmed,...(unconfirmed?{bridge_unconfirmed:unconfirmed}:{})};
-        else { result=`${name}: worker push ${repo==='on'?'on (a job gets push guidance only when it asks, for an allowed repository)':'off'}${set.changed?'':' (already so)'}; ${confirmed?'the running bridge has loaded it, no restart needed':`the running bridge has not confirmed it (${unconfirmed}); restart the Dalan service if it does not take effect`}`; plainOutput=true; }
-        break;
-      }
-      if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json]');
+      if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json]');
       // Enroll first: a database failure must not leave newly granted repository authority without a relationship.
       const workerDb=path.join(root,'bridge.db'); if(!fs.existsSync(file)&&!hasInstallation(home)) throw notInstalled();
       if(action==='allow') {
@@ -1363,7 +1353,7 @@ async function main() {
         }
       }
       const token=randomBytes(32).toString('hex');
-      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2,wakeIntent,parsedArgs.has('--worker-push'));
+      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2,wakeIntent);
       let saved, previewHasReceipt=false;
       if(dryRun) {
         try {
@@ -1384,7 +1374,7 @@ async function main() {
       // Receipts written by earlier releases may carry the old spelling of a source; compare the normalized form.
       const savedMeta=()=>{ try { return normalizeMeta(saved.meta); } catch { return {}; } };
       const conflicts=()=>{ const savedDelivery=saved.delivery ?? (saved.thread ? `t3:${saved.thread}` : null);
-        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven||!dryRun&&parsedArgs.has('--worker-push')&&saved.worker_push!==true; };
+        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven; };
       const conflict=()=>Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
       // A refused submit stores no assignment, so its receipt guards nothing. Replace it instead of refusing a corrected retry.
       if(((dryRun&&previewHasReceipt)||(!dryRun&&activeW2))&&conflicts()) throw conflict();
@@ -1399,7 +1389,6 @@ async function main() {
       const revisesId=revisesGiven??saved.revises??null;
       const followsId=followsGiven??saved.follows??null;
       // The saved receipt keeps the push request, so a replay without the flag still sends it (R-199).
-      const workerPush=saved.worker_push===true||parsedArgs.has('--worker-push');
       // --tool FILE (repeatable): command tools the worker may call for this job. Reading and parsing happen here; the bridge validates.
       const toolFiles=parsedArgs.values('--tool');
       if(parsedArgs.has('--tool')&&toolFiles.some(f=>!f||f.startsWith('--'))) throw new Error('--tool requires the path of a tool definition file');
@@ -1408,7 +1397,7 @@ async function main() {
       if(parsedArgs.has('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
       if((attachTools.length||useTools.length)&&!worker) throw jobFix(`${attachTools.length?'--tool':'--use-tool'} needs --worker NAME: attached tools belong to one worker`,'add --worker NAME (the worker that should run the job)');
       const resultThread=dryRun?null:returnThread({consumer,delivery,optedOut:option('--deliver')==='none'}); // the T3 thread to tell when the result is ready
-      const sendOnce=(timeoutMs=30000)=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(minutes===undefined?{}:{minutes}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(resultThread?{requester_thread:resultThread}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(parsedArgs.has('--wait')||parsedArgs.has('--consumer-waits')?{consumer_waits:true}:{}), ...(parsedArgs.has('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(parsedArgs.has('--pass-result')?{pass_result:true}:{}),...(parsedArgs.has('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(parsedArgs.has('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(parsedArgs.has('--allow-main')?{allow_main:true}:{}), ...(parsedArgs.has('--exclude-sensitive')||excludeSensitive?{exclude_sensitive:true}:{}), ...(workerPush?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(parsedArgs.has('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(parsedArgs.has('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})},timeoutMs);
+      const sendOnce=(timeoutMs=30000)=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(minutes===undefined?{}:{minutes}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(resultThread?{requester_thread:resultThread}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(parsedArgs.has('--wait')||parsedArgs.has('--consumer-waits')?{consumer_waits:true}:{}), ...(parsedArgs.has('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(parsedArgs.has('--pass-result')?{pass_result:true}:{}),...(parsedArgs.has('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(parsedArgs.has('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(parsedArgs.has('--allow-main')?{allow_main:true}:{}), ...(parsedArgs.has('--exclude-sensitive')||excludeSensitive?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(parsedArgs.has('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...sentByHeader(),...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(parsedArgs.has('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})},timeoutMs);
       // No clear answer to a send: ask the bridge whether the job is there. When it is, the same request again returns the reply
       // that was lost; a request ID never makes a second job.
       const send=async()=>{
@@ -1478,10 +1467,10 @@ async function main() {
       }
       for(const line of shared) process.stderr.write(line);
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w?.message??w}`);
+      if(execution==='none'&&body.execution_scope==='implementation'&&!review) console.error(`dalan: ${NONE_FOR_A_CHANGE}`);
       if(result?.worker_record?.note) console.error(`dalan: ${result.worker_record.note}`);
       if(result?.hand_over?.note) console.error(`dalan: ${result.hand_over.note}`);
       if(result?.automatic_draft?.note) console.error(`dalan: ${result.automatic_draft.note}`);
-      if(result?.job_length_note) console.error(`dalan: ${result.job_length_note}`);
       if(result?.open_results?.note) console.error(`dalan: ${result.open_results.note}`);
       if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id,{typed:true})}; else console.error(`dalan: ${alreadySentNote(id,{typed:true})}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
@@ -1602,7 +1591,7 @@ async function main() {
     }
     case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
     case 'delete': { const id=refuseUnknownOptions('delete',{flags:['--json'],requestId:true,multipleIds:true}); if(!id) throw new Error('delete requires request id'); if(args.filter(positionalRequestId).length>1) throw new Error(`delete takes one request ID, so nothing was deleted. Run it once for each job, for example: dalan delete ${id}`); result=await request('/delete','POST',{id},{'x-owner-capability':receipt(id).token}); if(!json&&result?.deleted) console.error('Deleted the stored result and notices; result files may remain if cleanup is pending. The original job text remains in the database and may remain in backups or requester receipts. To remove the service data, run dalan service uninstall and inspect and remove the folder it names. The worker’s provider may keep its own copy.'); break; }
-    case 'cancel': { const {id,reason}=localCancelArguments(args); result=await request('/cancel','POST',{id,reason},{'x-owner-capability':receipt(id).token}); break; }
+    case 'cancel': { const {id,reason}=localCancelArguments(args); result=await request('/cancel','POST',{id,reason},{'x-owner-capability':receipt(id).token}); if(result?.unanswered_question?.note) console.error(`dalan: ${result.unanswered_question.note}`); break; }
     case 'status': {
       if(supportMode) {
         if(!json||args.length!==2) throw new Error('usage: dalan status --support --json');
@@ -1695,7 +1684,7 @@ async function main() {
       result=items.length?await request('/owner-recent-jobs','POST',{...options,items}):{jobs:[]};
       if(partial) result={...result,partial:true,warning};
       if(!json&&process.stdout.isTTY) {
-        result=(result.jobs.map(job=>[job.request_id,job.status,job.worker??'-',job.created_at,`target: ${recentJobTargetText(job)}`,job.summary??''].join('  ')).join('\n')||'No matching jobs with a recent receipt in this home.')+(partial?`\nWarning: ${warning}`:'');
+        result=(result.jobs.map(job=>[job.request_id,job.waiting_on_answer?`${job.status}, ${job.waiting_on_answer.message}`:job.status,job.worker??'-',job.created_at,`target: ${recentJobTargetText(job)}`,job.summary??''].join('  ')).join('\n')||'No matching jobs with a recent receipt in this home.')+(partial?`\nWarning: ${warning}`:'');
         plainOutput=true;
       }
       break;
@@ -2501,6 +2490,8 @@ async function main() {
     }
     default: throw new Error(`unknown command "${command}"`);
   }
+  // An agent in a long turn hears here of what waits, and so does one without a hook. Before the result: many read only its last line.
+  if(['get','wait','status','jobs','recent-jobs','submit','questions','answer','decide','cancel'].includes(command)) { const waits=await waitingLine({reply:true}); if(waits) console.error(waits); }
   // JSON and piped output keep a worker's words as sent, so stderr says what they are, before them. A terminal's own views mark them.
   if(['get','wait','questions','inbox','submit'].includes(command)&&(!plainOutput||!process.stdout.isTTY)&&(workerWords||holdsWorkerWords(result))) console.error(REPORT_NOTICE_LINE);
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));

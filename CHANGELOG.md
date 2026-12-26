@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.131
+
+Finished changes of the workers you trust can become draft pull requests by themselves, and no result is forgotten when the agent that asked for it stops.
+
+- **You can name workers you trust.** In `steward.json`, `trusted_workers` in `auto_draft` names them for one repository. Their finished changes become draft pull requests without a test by Dalan and without an agent asking. The draft says that Dalan did not test it, and lists what the worker says it ran, as the worker's own word. A failed test still means no draft from Dalan. It is off until you write it. Take it out before you go back to an older Dalan.
+- **No second pull request for the same change.** Dalan opens no draft of this kind when the target branch or an open pull request already holds the change.
+- **A worker you trust opens the pull request itself,** as an agent on your own computer does. Its job now says so plainly: push a new branch, open the draft. If it cannot, Dalan opens the draft from its patch. When the worker did open one, Dalan opens none.
+- **One switch for it instead of four.** `trusted_workers` replaces `dalan worker push`, `dalan submit --worker-push`, the `worker_push` field of `dalan_submit` and `dalan relationships worker-push`. These four are gone; an old `worker_push` in `workers.json` does nothing. If you used them, name the worker in `trusted_workers`.
+- **A worker that may push no longer keeps its place when it goes silent.** Its place is free again as for any other job, and the job notes that the earlier run may still have acted. Each later run pushes to a branch of its own.
+- **A pull request that a worker opened is checked.** `dalan get` says whether it holds exactly this result, against the right branch, and then shows its checks. If not, it says what is wrong.
+- **A job sent as a patch only no longer waits for good.** When the worker also had no permission for the repository, each look at the finished jobs named it as waiting. It now ends at once.
+- **`dalan steward tick --dry-run` says why.** It names the rule that keeps a job a patch, instead of "would publish" for each job.
+- **A change to an `action.yml` is never published on its own,** like a change under `.github`.
+- **An agent that gets a code job is told where to do it.** With `--execution none` many agents ran no tests even on their own computers, and some gave a job back as "read-only" without trying to write a file. The job now says that the agent may clone the repository, change files and run tests on a computer of its own, that it should do the job itself and not pass it to a helper that cannot write, and that it should give the job back at once when it really cannot write and the job needs its tests.
+- **`dalan submit --execution none` says in one line what `none` means for a change:** Dalan runs nothing on your computer. To forbid commands altogether, say so in the brief. The guide for a first change no longer uses the option.
+- **A job that waits for your answer no longer looks like one that nobody took.** While its worker waits, a job is `queued` again, and people cancelled such jobs as never started. `dalan jobs --json` and `dalan recent-jobs` now say that the job waits for an answer. When you cancel one, `dalan cancel` says that its worker had asked something and how to read the question.
+- **A result or a question is no longer forgotten when the agent that sent the job stops.** An agent hears at each of its turns what waits for it, until it has read or decided it. After 30 minutes the agent that started it as a helper hears of it too, and after an hour `dalan status` lists it for you. A question that only you may decide stands there at once. After the update the list begins with what nobody read in the last seven days. Close something without reading it: `dalan inbox --mark-read ID`.
+- **Dalan no longer advises against giving Muse a long job.** The reply to a job without a stated time said that Muse hands long jobs back unfinished more often. The records do not support that, so the sentence is gone.
+- **What an agent says when it gives a job back too late is kept.** Its run had already ended, so its last words were lost. They now stand in the notes of the job for whoever takes it next.
+- **The backup check gets going again after you change a setting.** It could stop at an older copy that no longer fitted the settings, until you removed that file by hand. It now makes one new copy that takes its place.
+- **A binary file whose name is not plain text is left out of a patch and named,** because nobody could check what it holds.
+- **A program that only inherited a mark from your login session no longer holds a job** as if its command were still running.
+
 ## 0.9.130
 
 Dalan is quieter and quicker when it runs for weeks, and your last note reaches the agent before its result counts.

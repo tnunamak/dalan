@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { statSync } from 'node:fs';
 import * as unseen from '../../src/owner-unseen.mjs';
 import * as chooser from '../../src/w1-chooser.mjs';
+import { OPEN_SQL } from '../../src/work-owner.mjs';
 import { KNOWN_READS } from './status-known-reads.mjs';
 
 // Every table in the bridge schema is a history table unless BOUNDED_TABLES names it with a reason: a table nobody listed is
@@ -126,6 +127,11 @@ export const ALLOWED = [
   // (DALAN_W1_LIVE=1), so the entry exists only then; otherwise the unused-entry check would refuse it.
   ...(chooser.w1Live?.() ? [{ table: 'stop_unproved_holds', sql: 'SELECT request_id,subject FROM stop_unproved_holds WHERE worker=? AND resolved_at IS NULL',
     cache: null, reason: 'open stop-unproved holds per pool (W1-46): the partial index stop_unproved_holds_open holds only unresolved holds; each keeps one seat charged, so a worker has at most its pool cap K of them' }] : []),
+  // What no agent took (src/work-owner.mjs): 20 ms for all of them on live 2026-12-25, with 1,467 reports in a day and 113 open results.
+  { table: 'reports', cache: null, sql: exact(OPEN_SQL.reports), reason: 'results that are open: the reports of the last day by the index recent_owner_reports; only the first look after a start goes further back' },
+  { table: 'assignments', cache: null, sql: exact(OPEN_SQL.ended), reason: 'jobs that ended without a worker: the cancellations of the last day by the index recent_owner_cancellations' },
+  { table: 'assignments', cache: null, sql: exact(OPEN_SQL.uncorrected), reason: 'originals whose correction was cancelled: the cancellations of the last day by the index recent_owner_cancellations' },
+  ...['reports', 'uncorrected', 'known'].map(name => ({ table: 'job_revisions', cache: null, sql: exact(OPEN_SQL[name]), reason: 'an open result leaves out a corrected one: the revisions of one job by the index job_revisions_prior' })),
   ...UNSEEN,
   ...UNSEEN_SCOPES,
   ...KNOWN_READS,

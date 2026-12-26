@@ -25,7 +25,7 @@ test('fresh CLI forecast uses preview, reports refusal and saves no local job', 
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null;
-    paths.push({url:req.url,method:req.method,id:body?.assignment?.request_id,dryRun:body?.dry_run,...(body?.worker_push?{workerPush:true}:{})});
+    paths.push({url:req.url,method:req.method,id:body?.assignment?.request_id,dryRun:body?.dry_run});
     const preview = req.url === '/submit-preview' && req.method === 'POST';
     const ownerStates = req.url === '/owner-states' && req.method === 'POST';
     if (ownerStates) {
@@ -75,17 +75,17 @@ test('fresh CLI forecast uses preview, reports refusal and saves no local job', 
     assert.equal(inbox.stderr, '');
     assert.equal(paths.filter(x=>x.url==='/owner-states' && x.method==='POST').length, 1);
     assert.ok(!inbox.stdout.includes(id) && !inbox.stdout.includes(deniedId));
-    // The preview may try a different push preference without changing the saved request.
+    // A preview of a saved request does not change it.
     await write(id);
     const receipts = join(data,'receipts');
     await mkdir(receipts,{recursive:true,mode:0o700});
     const savedPath = ownerReceiptFile(receipts,id);
     const saved = JSON.stringify({request_id:id,body:await readFile(file,'utf8'),delivery:'none',token:'fixture-only'});
     await writeFile(savedPath,saved,{mode:0o600});
-    const replay = await cli('submit','--dry-run','--worker-push','--worker','muse','--execution','worker','--deliver','none','--file',file);
+    const replay = await cli('submit','--dry-run','--worker','muse','--execution','worker','--deliver','none','--file',file);
     assert.equal(replay.stdout,JSON.stringify(accepted)+'\n');
     assert.equal(replay.stderr,'');
-    assert.deepEqual(paths.at(-1),{url:'/submit-preview',method:'POST',id,dryRun:true,workerPush:true});
+    assert.deepEqual(paths.at(-1),{url:'/submit-preview',method:'POST',id,dryRun:true});
     assert.equal(await readFile(savedPath,'utf8'),saved);
     assert.ok(!paths.some(x=>x.url==='/submit'));
   } finally {

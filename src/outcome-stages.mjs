@@ -17,10 +17,10 @@ const observed = evidence => ({ value:true, evidence });
 const unobserved = reason => ({ value:false, reason });
 const hex = (value,n) => typeof value === 'string' && new RegExp('^[a-f0-9]{'+n+'}$').test(value);
 
-export function outcomeStages(db,{id,report,consumer,delivery,deliveryTerminalReason,digest}) {
+export function outcomeStages(db,{id,report,consumer,delivery,deliveryTerminalReason,digest,readDigest=null}) {
   if(!report) return null;
   const rid=report.receipt_id;
-  const read=db.prepare('SELECT at,path FROM consumption_receipts WHERE request_id=? AND consumer=? AND result_digest=?').get(id,consumer,digest);
+  const read=db.prepare('SELECT at,path FROM consumption_receipts WHERE request_id=? AND consumer=? AND result_digest=?').get(id,consumer,digest??readDigest);
   const use=db.prepare('SELECT revision,use_reference,at FROM outcome_owner_use WHERE report_receipt_id=? AND request_id=? AND result_digest=?').get(rid,id,digest);
   const result=report.delegated_result, candidate=result?.candidate, plan=result?.requirements?.plan;
   const check=result?.verification;

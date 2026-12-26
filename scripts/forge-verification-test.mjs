@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { FORGE_START_GRACE_MS, NOT_RUN_REASONS_WITH_FIXES, forgeVerdict, notRunFix, readForgeChecks, readJobVerification,
+import { FORGE_START_GRACE_MS, NOT_RUN_REASONS_WITH_FIXES, checkWorkerPull, forgeVerdict, notRunFix, readForgeChecks, readJobVerification,
   readPublication, recordPublication, verificationEvidence, verificationLines } from '../src/forge-verification.mjs';
 import { VERIFICATION_NOT_RUN_REASONS } from '../src/delegated-result-fields.mjs';
 import { typedReasons } from '../src/delegated-verification-followup.mjs';
@@ -361,4 +361,32 @@ test('complete mixed forge pages ignore foreign rows and never borrow their resu
   assert.equal(score({...mixed,checkRuns:{total_count:1,check_runs:[run(OLD,'only-foreign','success')]}}).reason,'forge_ci_unreadable');
   assert.equal(score({...mixed,status:{sha:NEW,total_count:1,statuses:[{sha:OLD,context:'only-foreign',state:'success'}]}}).reason,'forge_ci_unreadable');
   assert.equal(score({...mixed,checkRuns:{total_count:2,check_runs:[run(NEW,'pending',null,'queued'),run(OLD,'foreign','success')]},status:{sha:NEW,total_count:0,statuses:[]}}).entry.state,'pending');
+});
+
+test('a pull request that the worker opened counts for a result only when it holds exactly that result', () => {
+  const BASE = 'e'.repeat(40), TREE = 'f'.repeat(40), BRANCH = `worker/helper/${ID}`, url = `https://github.com/${REPO}/pull/9`;
+  const done = (change = {}) => { const row = job({ worker_push: { branch: BRANCH }, worker_published: [{ kind: 'pull_request', url }] });
+    row.report.delegated_result.candidate = { git_tree: TREE }; row.report.delegated_result.requirements = { pr_base: 'main' }; return { ...row, ...change }; };
+  const pull = { number: 9, state: 'open', draft: true, merged: false, created_at: '2026-12-14T10:00:00Z', head: { sha: NEW, ref: BRANCH, repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO, default_branch: 'main' } } };
+  const compare = { merge_base_commit: { sha: BASE }, commits: [{ sha: OLD, commit: { tree: { sha: OLD } } }, { sha: NEW, commit: { tree: { sha: TREE } } }] };
+  const look = (pr = pull, compared = compare, row = done()) => checkWorkerPull(row, { readPull: () => pr, readCompare: asked => { assert.deepEqual(asked, { repo: REPO, base: BASE, head: NEW }); return compared; } });
+  const good = look(); assert.equal(good.state, 'matches'); assert.equal(good.publication.head_sha, NEW); assert.equal(good.pull, 'draft');
+  assert.equal(look({ ...pull, head: { ...pull.head, ref: 'fix/own-name' } }).state, 'matches', 'the name of the branch does not decide');
+  for (const [what, pr, compared, detail] of [
+    ['a fork', { ...pull, head: { ...pull.head, repo: { full_name: 'someone/example-repo' } } }, compare, /another repository/], ['another target', { ...pull, base: { ...pull.base, ref: 'release' } }, compare, /against release, not main/],
+    ['another base', pull, { ...compare, merge_base_commit: { sha: OLD } }, /commit this job started from/],
+    ['more changes', pull, { ...compare, commits: [{ sha: NEW, commit: { tree: { sha: OLD } } }] }, /exactly the change/], ['no commit', pull, { ...compare, commits: [] }, /exactly the change/],
+  ]) { const seen = look(pr, compared); assert.equal(seen.state, 'differs', what); assert.match(seen.detail, detail, what); assert.equal(seen.publication, undefined, what); }
+  assert.equal(look({ ...pull, number: 8 }).state, 'unknown');
+  assert.equal(checkWorkerPull(done({ worker_published: [{ kind: 'pull_request', url: 'https://github.com/other/repo/pull/9' }] })).state, 'differs');
+  assert.equal(checkWorkerPull(done({ worker_published: [{ kind: 'branch', ref: BRANCH, url: null }] })), null);
+  assert.equal(checkWorkerPull(done(), { readPull: () => { throw new Error('HTTP 401'); } }).state, 'unknown');
+
+  // The answer a reader gets: the checks of the matching pull request, or the reason not to take the link.
+  const options = { grantFile: null, read: ({ headSha }) => forgeReply(headSha, [run(headSha, 'tests', 'success')]), readHead: () => NEW, now: NOW, readCompare: () => compare };
+  const shown = readJobVerification(done(), { ...options, readPull: () => pull });
+  assert.equal(shown.label, 'forge_ci'); assert.equal(shown.state, 'passed'); assert.equal(shown.published_head.state, 'current');
+  assert.match(verificationLines(shown).join('\n'), /opened by the worker \(draft\): \S+\/pull\/9; it holds exactly this result/); assert.equal(shown.worker_pull_request.publication, undefined);
+  const wrong = readJobVerification(done(), { ...options, read: () => assert.fail('no checks are read for another change'), readPull: () => ({ ...pull, base: { ...pull.base, ref: 'release' } }) });
+  assert.equal(wrong.label, 'not_run'); assert.match(verificationLines(wrong).join('\n'), /do not take it as this result: it is against release/);
 });

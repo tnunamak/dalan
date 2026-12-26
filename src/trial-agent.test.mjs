@@ -43,7 +43,8 @@ test('at an unknown address no spelling of a known agent counts', () => {
   for (const name of ['muse', 'M.u.s.e', 'M\u00fcse', 'Muse Agent', 'ChatGPT', 'chat-gpt', 'Chat GPT 5', 'Claude', 'Claude Code', 'Cursor', '\u041cuse', '\uff2d\uff35\uff33\uff25'])
     refusal(name, at('https://agent.example.com/cb', name));
   // Names that only look like one: other signs, digits for letters, and "rn" for "m".
-  for (const name of ['Mus\u212e', 'M\u222ase', 'Mu5e', 'rnuse', 'C1aude', 'CIaude', 'Curs0r', 'Ch4tGPT', 'Mu$e', 'C|aude', 'Cl@ude', '(laude', 'Muse!']) {
+  for (const name of ['Mus\u212e', 'M\u222ase', 'Mu5e', 'rnuse', 'C1aude', 'CIaude', 'Curs0r', 'Ch4tGPT', 'Mu$e', 'C|aude', 'Cl@ude', '(laude', 'Muse!',
+    '\u{1F1F2}\u{1F1FA}\u{1F1F8}\u{1F1EA}', '\u{1F172}\u{1F17B}\u{1F170}\u{1F184}\u{1F173}\u{1F174}', '\u{1F15C}\u{1F164}\u{1F162}\u{1F154}', '\u{1F13C}\u{1F144}\u{1F142}\u{1F134}', 'Mus\u{1F1EA}']) {
     refusal(name, at('https://agent.example.com/cb', name));
     refusal(name, at('http://localhost:43111/callback', name));
   }

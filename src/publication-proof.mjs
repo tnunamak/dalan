@@ -1,8 +1,9 @@
 // Amendment 15 (v3): the Store is the only issuer of the proof that one finished job may be published. The answer rests on the Store's own
 // records and the owner's two files, read at the moment it is asked. A caller names a job and an effect; nothing it sends can turn a no
 // into a yes. The answer is never stored and never reused for another write.
-import { checkReceiptProblem } from './owner-check-receipt.mjs';
-import { OWNER_SETTING, bringsOneGithubInput } from './delegated-frozen-requirements.mjs';
+import { checkReceiptProblem, untestedResultProblem } from './owner-check-receipt.mjs';
+import { OWNER_SETTING, bringsOneGithubInput, trustsWorker } from './delegated-frozen-requirements.mjs';
+import { openedByWorker } from './worker-self-push.mjs';
 import { workGrantProblem } from './publication-authority.mjs';
 import { readPublicationSealedPatch } from './publication-operations.mjs';
 import { localAttachmentPublicationRestriction } from './local-attachment-result.mjs';
@@ -26,6 +27,7 @@ const no = code => ({ code });
  * `got` is the Store's own current row for the job (Store.get), `bar` the shared rule of permission and route (publicationBar) with the
  * owner's files read now, `write` what a reserve or check wants to send. Returns {proof} or {code}.
  * `autoDraft` reads the owner's auto_draft setting now. A job that asked for nothing is published only while that setting names its branch.
+ * A result of a worker that this setting trusts needs no passed check; the proof then says `untested`, and nothing else can make it say so.
  * `decision` is the latest decision on the result, read in the same transaction. Nothing is published on its own after the requester dealt
  * with the result: not at the start, not when a stopped publication resumes, not between the branch and the draft. `automatic` is how the
  * steward says that no person asked for this write; it can only add this refusal, and is needed for a job of the owner's setting. A person (or their agent) who names the job in
@@ -44,19 +46,22 @@ export function issuePublicationProof({ db, got, effect, bar, write = null, auto
   // Only the steward acts on the owner's setting and counts its drafts; for anyone else the job asked for nothing. The rule
   // is kept here, as every rule that must hold for each caller.
   if (result.requirements.publication_by !== undefined && !automatic) return no('publication_intent_not_declared');
-  // The worker of a job that was asked to push opens the change itself; a second one would only repeat it.
-  if (result.requirements.publication_by !== undefined && (result.requirements.publication_by !== OWNER_SETTING || got.worker_push ||
-      !autoDraft?.(input?.github_repo, id)?.branches.includes(source.base_ref))) return no('automatic_draft_off');
+  // A second pull request would only repeat the one the worker opened. That it was asked to open one is no reason: it may have opened none.
+  const setting = result.requirements.publication_by === OWNER_SETTING ? autoDraft?.(input?.github_repo, id) : null;
+  if (result.requirements.publication_by !== undefined && (openedByWorker(got) || !setting?.branches.includes(source.base_ref))) return no('automatic_draft_off');
   if (dealtWith(decision) && automatic) return no('result_already_decided');
   if (foreignContent(db, id, assignment)) return no('content_origin_not_public');
   const sealed = readPublicationSealedPatch(db, id);
-  if (!sealed || !/^[a-f0-9]{40}$/.test(input.base_sha) || checkReceiptProblem(got, { id, sha256: sealed.patch_sha256, baseSha: input.base_sha })) return no('check_receipt_absent');
+  if (!sealed || !/^[a-f0-9]{40}$/.test(input.base_sha)) return no('check_receipt_absent');
+  const pin = { id, sha256: sealed.patch_sha256, baseSha: input.base_sha }, untested = checkReceiptProblem(got, pin) !== null;
+  // The worker that filed this report, not the one the job was first sent to.
+  if (untested && (!trustsWorker(setting, got.report.worker) || untestedResultProblem(got, pin))) return no('check_receipt_absent');
   const repo = input.github_repo.toLowerCase();
   if (write) {
     const [, , owner, name, , , ref, base] = write.fields ?? [], outgoing = write.binding?.outgoing;
     if (write.repo?.toLowerCase() !== repo || owner + '/' + name !== repo || ref !== 'refs/heads/' + source.base_ref || base !== input.base_sha)
       return no('destination_not_input');
-    // The commit that is sent holds exactly the tree that the owner's check ran on.
+    // The commit that is sent holds exactly the tree that the owner's check ran on, or would have run on.
     if (outgoing?.tree !== result.candidate.git_tree || outgoing.parent !== input.base_sha) return no('check_receipt_absent');
   }
   const barred = bar(input.github_repo, effect);
@@ -65,6 +70,6 @@ export function issuePublicationProof({ db, got, effect, bar, write = null, auto
   if (work) return no(work);
   return { proof: Object.freeze({ work: id, repo, source: input.base_sha, report: got.report.receipt_id,
     relationship: got.publication_authority.relationship_id, execution: got.execution, delivery: source.delivery_adapter,
-    operation: declared, source_sha256: source.source_sha256, effect, bound_to_write: write !== null,
+    operation: declared, source_sha256: source.source_sha256, effect, bound_to_write: write !== null, untested,
     execution_qualified: true, delivery_qualified: true, publication_qualified: true }) };
 }

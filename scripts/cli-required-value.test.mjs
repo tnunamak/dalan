@@ -18,7 +18,7 @@ test('a required option at the end produces a typed local usage error', () => {
 
 test('well-formed preview, submission and flag-looking values keep their modes', () => {
   for (const [argv,preview] of [
-    [['--objective-key=--worker-push','--dry-run'],true],
+    [['--objective-key=--queue-anyway','--dry-run'],true],
     [['--objective-key','fixture','--json'],false],
     [['--objective-key','-1','--dry-run'],true],
     [['--objective-key','fixture','--dry-run','--json'],true],
@@ -27,7 +27,7 @@ test('well-formed preview, submission and flag-looking values keep their modes',
     assert.doesNotThrow(()=>parsed.assertRequiredValues?.());
     assert.equal(parsed.has('--dry-run'),preview);
     if(!argv[0].includes('=')) assert.equal(parsed.value(argv[0]),argv[1]);
-    else assert.equal(parsed.value('--objective-key'),'--worker-push');
+    else assert.equal(parsed.value('--objective-key'),'--queue-anyway');
   }
   const wake=parsedCommandOptions('wake',['w24','record','installation','--evidence=--clarify','--json']);
   assert.doesNotThrow(()=>wake.assertRequiredValues?.());
@@ -38,7 +38,7 @@ test('well-formed preview, submission and flag-looking values keep their modes',
 
 test('recognized options never become implicit values across command families', () => {
   for(const [command,argv,option,next] of [
-    ['submit',['--objective-key','--worker-push'],'--objective-key','--worker-push'],
+    ['submit',['--objective-key','--queue-anyway'],'--objective-key','--queue-anyway'],
     ['submit',['--objective-key','--timeout=3'],'--objective-key','--timeout'],
     ['wake',['on','--harness','--clarify'],'--harness','--clarify'],
     ['inbox',['--consumer','--all'],'--consumer','--all'],

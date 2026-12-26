@@ -8,12 +8,12 @@ const assert=(v,m)=>{if(!v)throw new Error(m);};
 const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
 const home=fs.mkdtempSync(path.join(scratch,'dalan-bridge-wsdisk-')),root=path.join(home,'work'),config=path.join(home,'.config/dot-bridge'),data=path.join(home,'.local/share/dot-bridge');
 process.env.HOME=home;process.env.DOT_BRIDGE_WORKSPACE_ROOT=root;
-const {Store}=await import('../src/store.mjs'),{Workspace}=await import('../src/workspace.mjs'),{mirrorPath}=await import('../src/projects.mjs'),{parseWorkers}=await import('../src/workers.mjs');
+const {Store}=await import('../src/store.mjs'),{Workspace}=await import('../src/workspace.mjs'),{mirrorPath}=await import('../src/projects.mjs'),{writeOwnerHostChecks}=await import('./lib/owner-host-checks.mjs'),{parseWorkers}=await import('../src/workers.mjs');
 const run=(cmd,args,cwd)=>{const r=spawnSync(cmd,args,{cwd,encoding:'utf8'});if(r.status!==0)throw new Error(`${cmd} ${args.join(' ')}: ${r.stderr}`);return r.stdout.trim();};
 const HOUR=3600000,GIB=2**30,sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let service;
 try {
-  fs.mkdirSync(config,{recursive:true});fs.mkdirSync(data,{recursive:true});
+  for(const dir of [config,data]) { fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.chmodSync(dir,0o700); }
   const repos={};
   for(const [name,envName] of [['fixture','FIXTURE'],['other','OTHER'],['stale','STALE']]) {
     const dir=path.join(home,`repo-${name}`);fs.mkdirSync(dir);run('git',['init','-q'],dir);run('git',['config','user.email','t@example.com'],dir);run('git',['config','user.name','T'],dir);
@@ -21,7 +21,7 @@ try {
     repos[name]={full:`example-owner/${name}`,base:run('git',['rev-parse','HEAD'],dir)};process.env[`DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_S${envName}`]=dir;
   }
   const workers=parseWorkers({workers:{dot:{capabilities:[]},lark:{capabilities:[]}},default_execution:'host'},{builtin:true});
-  const store=new Store(path.join(data,'bridge.db'),{workers}),db=store.db;
+  const store=new Store(path.join(data,'bridge.db'),{workers,allowDefaultHomeMigration:true}),db=store.db;
   let free=100*GIB;process.env.DOT_BRIDGE_MIN_FREE_BYTES=String(30*GIB);
   const ws=new Workspace(store,true,{freeBytes:async()=>free});
   const caches=path.join(root,'caches'),shared=path.join(caches,'shared/npm'),exists=p=>fs.existsSync(p);
@@ -44,28 +44,26 @@ try {
   const alive=id=>exists(path.join(root,'worktrees',id))||!!db.prepare('SELECT 1 FROM workspaces WHERE request_id=?').get(id);
   const gone=id=>!exists(path.join(root,'worktrees',id))&&!db.prepare('SELECT 1 FROM workspaces WHERE request_id=?').get(id)&&!exists(path.join(caches,id));
 
-  // 1. The writable npm content store is shared only by the same worker and exact repository identity.
+  // 1. What a check writes to /cache stays in that check: no other job sees it, and nothing reaches the host's cache folders.
   {
     const [a1,a2,a3,b1]=[await make('fixture'),await make('fixture',{targetWorker:'lark'}),await make('fixture'),await make('other')];
     for(const id of [a1,a2,a3,b1]) {
-      const w=path.join(root,'worktrees',id);
-      const peerGuard=id===a2?`if(fs.existsSync('/cache/npm/_cacache/mark-${a1}'))process.exit(41);`:id===a3?`if(!fs.existsSync('/cache/npm/_cacache/mark-${a1}'))process.exit(43);`:'';
-      const code=`const fs=require('node:fs');${peerGuard}fs.mkdirSync('/cache/npm/_cacache',{recursive:true});fs.writeFileSync('/cache/npm/_cacache/mark-${id}','1');fs.mkdirSync('/cache/npm/_npx',{recursive:true});fs.writeFileSync('/cache/npm/_npx/npx-${id}','1');fs.writeFileSync('/cache/xdg-${id}','1')`;
-      fs.writeFileSync(path.join(w,'.dot-bridge.json'),JSON.stringify({checks:{default:{install_argv:['/runtime/node','-e',code],argv:['/runtime/node','-e','0'],timeout_ms:10000,output_bytes:4096}}}));
-      // The shared content store is writable in the install phase only (the check phase mounts it read-only).
-      const r=await ws.check(id,claims[id],'subject','default',targets[id]);assert(r.exit_code===0,`worker cache check failed for ${id}: exit=${r.exit_code}`);
+      // Exit 41: an earlier job's file is visible. Exit 42: the check does not see what its own install step wrote.
+      const install=`const fs=require('node:fs');if(fs.existsSync('/cache/npm/_cacache')||fs.existsSync('/cache/npm/_npx')||fs.existsSync('/cache/xdg-mark'))process.exit(41);for(const d of ['_cacache','_npx']){fs.mkdirSync('/cache/npm/'+d,{recursive:true});fs.writeFileSync('/cache/npm/'+d+'/mark-${id}','1');}fs.writeFileSync('/cache/xdg-mark','1')`;
+      const check=`if(!require('node:fs').existsSync('/cache/npm/_cacache/mark-${id}'))process.exit(42)`;
+      // The commands are the owner's: a repository file cannot supply one.
+      writeOwnerHostChecks(home,repos[id===b1?'other':'fixture'].full,{default:{install_argv:['/runtime/node','-e',install],argv:['/runtime/node','-e',check],timeout_ms:10000,output_bytes:4096}});
+      const r=await ws.check(id,claims[id],'subject','default',targets[id]);assert(r.exit_code===0,`private cache check failed for ${id}: ${JSON.stringify(r)}`);
     }
+    assert(!exists(shared),'a check wrote to the shared host cache');
+    const written=fs.readdirSync(caches,{recursive:true}).filter(f=>/(^|\/)(mark-req_|xdg-mark)/.test(String(f)));
+    assert(written.length===0,`a check wrote to a host cache folder: ${written}`);
+    console.log('PASS a check cache is private to its check and never reaches the host');
+
+    // Older versions kept one npm store per worker and repository on the host. Cleanup still removes those folders.
     const key=(worker,repo)=>`w-${createHash('sha256').update(worker).digest('hex')}-r-${createHash('sha256').update(repo).digest('hex')}`;
     const dotFixture=path.join(shared,key('dot',repos.fixture.full)),larkFixture=path.join(shared,key('lark',repos.fixture.full)),dotOther=path.join(shared,key('dot',repos.other.full));
-    assert(exists(path.join(dotFixture,`mark-${a1}`))&&exists(path.join(dotFixture,`mark-${a3}`)),'same-worker checks may reuse the repository content store');
-    assert(exists(path.join(larkFixture,`mark-${a2}`))&&!exists(path.join(larkFixture,`mark-${a1}`)),'another worker cannot read the first worker\'s cache bytes');
-    assert(exists(path.join(dotOther,`mark-${b1}`))&&!exists(path.join(dotOther,`mark-${a1}`))&&!exists(path.join(dotFixture,`mark-${b1}`)),'different repository identities use different stores');
-    for(const id of [a1,a2,a3,b1]) {
-      assert(exists(path.join(caches,id,'npm/_npx',`npx-${id}`)),'_npx must be private');
-      assert(!fs.readdirSync(path.join(caches,id,'npm/_npx')).some(f=>f!==`npx-${id}`),'_npx holds another assignment\'s files');
-      assert(!exists(path.join(caches,id,'xdg-'+(id===a1?a2:id===a2?a1:id===a3?b1:a3))),'private XDG cache crossed assignments');
-    }
-    console.log('PASS npm cache bytes stay within a worker and exact repository; same-worker reuse remains');
+    for(const dir of [dotFixture,larkFixture,dotOther]) { fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,'old'),'1'); }
 
     // Pressure cleanup preserves the active worker/repository cache and removes idle worker/repository stores.
     for(const id of [a1,a2,a3,b1]) db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=? WHERE request_id=?").run(new Date().toISOString(),id);
@@ -78,27 +76,6 @@ try {
     console.log('PASS pressure drops idle worker caches and spares an active check');
     for(const id of [a1,a2,a3,b1]) db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=? WHERE request_id=?").run(new Date(Date.now()-7*HOUR).toISOString(),id);
     await ws.sweepExpired(()=>{});assert([a1,a2,a3,b1].every(gone),'retention eviction after 6 h');
-  }
-
-  // These distinct repository strings collided under slash-to-double-underscore encoding.
-  {
-    process.env.DALAN_GITHUB_REPO_URL_A_U_UB_SC=path.join(home,'repo-fixture');
-    process.env.DALAN_GITHUB_REPO_URL_A_SB_U_UC=path.join(home,'repo-fixture');
-    async function makeInput(full) {
-      const id=`req_${randomUUID()}`,payload={schema_version:1,request_id:id,brief:'cache key collision',inputs:[{github_repo:full,base_sha:repos.fixture.base}],expected_output:'patch',execution_scope:'implementation'};
-      store.submit(payload,'thread','env','owner',false,null,'normal',null,payload,null,'dot');targets[id]='dot';claims[id]=store.claim(id,'dot','subject',99,null,'dot').claim_id;ws.ensure(id,claims[id],'subject',false,'dot');return id;
-    }
-    const [collisionA,collisionB]=[await makeInput('a__b/c'),await makeInput('a/b__c')];
-    const collisionAPath=path.join(root,'worktrees',collisionA),collisionBPath=path.join(root,'worktrees',collisionB);
-    for(const [id,dir,peer] of [[collisionA,collisionAPath,null],[collisionB,collisionBPath,collisionA]]) {
-      const guard=peer?`if(fs.existsSync('/cache/npm/_cacache/collision-marker'))process.exit(42);`:'';
-      const code=`const fs=require('node:fs');${guard}fs.mkdirSync('/cache/npm/_cacache',{recursive:true});fs.writeFileSync('/cache/npm/_cacache/collision-marker','1')`;
-      fs.writeFileSync(path.join(dir,'.dot-bridge.json'),JSON.stringify({checks:{default:{install_argv:['/runtime/node','-e',code],argv:['/runtime/node','-e','0'],timeout_ms:10000,output_bytes:4096}}}));
-      const r=await ws.check(id,claims[id],'subject','default','dot');assert(r.exit_code===0,`repository key collision check failed for ${id}: exit=${r.exit_code}`);
-    }
-    const cacheFor=repo=>path.join(shared,`w-${createHash('sha256').update('dot').digest('hex')}-r-${createHash('sha256').update(repo).digest('hex')}`);
-    assert(exists(path.join(cacheFor('a__b/c'),'collision-marker'))&&exists(path.join(cacheFor('a/b__c'),'collision-marker'))&&cacheFor('a__b/c')!==cacheFor('a/b__c'),'exact repository strings have distinct mounted cache sources');
-    console.log('PASS exact repository identities have collision-free cache isolation');
   }
 
   // 2. Fetch-based eviction at the store level: peek counts for eviction but is not a 'consumed' event.

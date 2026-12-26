@@ -106,7 +106,7 @@ test('legacy protocol wait keeps the fixed typed token in error text without bac
   const { ownerActionProblem }=await import('../src/owner-http-problems.mjs');
   const server=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
   const start=server.indexOf('    const ownerAction=req.method');
-  const end=server.indexOf("    if(!rejected&&typeof e.code",start);
+  const end=server.indexOf('    // A pin the worker mirror',start);
   const project=new Function('req','res','ownerActionPath','e','mutationMayHaveCommitted','ownerActionProblem','adviceFor','json',server.slice(start,end));
   const reply=project({method:'POST'},null,'/protocol/wait',{code:'revision_conflict',message:marker},false,ownerActionProblem,()=>null,(_,status,value)=>({status,value}));
   assert.equal(reply.status,409);
