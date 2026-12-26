@@ -281,11 +281,11 @@ test('CLI relationships refuses malformed and duplicate grants before the bridge
   for (const grant of ['repo:owner/.', 'repo:owner/..', 'repo:owner/app.GIT', 'org:foo-', 'org:foo--bar', 'repo:foo--bar/app']) {
     await assert.rejects(run('publish', '--grant', grant), /is not a grant/);
   }
-  await assert.rejects(run('worker-push', '--grant', 'repo:Owner/App', '--grant', 'repo:owner/app'), /more than once/);
+  await assert.rejects(run('publish', '--grant', 'repo:Owner/App', '--grant', 'repo:owner/app'), /more than once/);
   assert.deepEqual(calls, []);
   await run('publish', '--grant', 'org:foo-bar', '--grant', 'repo:Owner/.config');
   assert.deepEqual(calls[0][2].grant, ['org:foo-bar', 'repo:Owner/.config']);
-  await run('worker-push', '--revoke');
+  await run('publish', '--revoke');
   assert.equal(calls[1][2].grant, null);
 });
 

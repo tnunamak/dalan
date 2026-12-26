@@ -150,7 +150,7 @@ test('the log line about a message of unknown arrival names neither its job nor 
     uncertainDeliveryLogged(){},
     settlement:{unalertedFaults:()=>[],pendingIncidentNotices:()=>[]},
     pruneWorkerCalls(){},inferBreak(){},hasQueuedFor:()=>false,breakAlertsDue:()=>[],sweepDispatchDeadlines(){},
-    unalertedStopUnprovedHolds:()=>[],deleteStaleStrandedRetryRows(){},strandedLegacyJobs:()=>[],pendingWorkerPushHeldAlerts:()=>[],
+    unalertedStopUnprovedHolds:()=>[],deleteStaleStrandedRetryRows(){},strandedLegacyJobs:()=>[],
     status:()=>{throw new Error('stop after the uncertain deliveries');},
   };
   await checkAlerts(store,e=>logs.push(e)).catch(()=>{});

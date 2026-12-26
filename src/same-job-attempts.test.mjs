@@ -207,16 +207,20 @@ test('T4: a job never moves to a worker that is not allowed for its repository n
   assert.deepEqual(copies,[['job_copied','lark','heron']]);
 });
 
-test('T9: a job that can have effects outside Dalan by a granted write tool or a requested push is not moved',t=>{
+test('T9: a job that can have effects outside Dalan by a granted write tool is not moved',t=>{
   const f=bridge(t);
   f.submit('job_tool'); f.claim('lark','job_tool');
   f.store.outsideEffectTools=()=>['deploy']; f.quiet();
   assert.deepEqual([f.job('job_tool').target_worker,f.job('job_tool').attempts.list.length],['lark',1]);
-  const g=bridge(t);
-  g.submit('job_push'); const c=g.claim('lark','job_push');
-  g.store.workerPushAsk=()=>({request_id:'job_push'});
-  g.release('lark',c,'cannot',{end_kind:'tool_unavailable',detail:'required_tool_missing'});
-  assert.equal(g.job('job_push').target_worker,'lark');
+});
+
+test('a job whose worker was told to push its own branch moves like any other, and the record says that the first run may still have acted',t=>{
+  const f=bridge(t);
+  f.submit('job_push'); f.claim('lark','job_push');
+  f.store.db.prepare("INSERT INTO worker_push_jobs(request_id,asked_by,asked_at,guided_at,guided_worker,guided_branch) VALUES('job_push','owner',?,?,'lark','worker/lark/job_push')").run(f.store.stamp(),f.store.stamp());
+  f.quiet();
+  assert.equal(f.job('job_push').target_worker,'heron');
+  assert.equal(f.store.db.prepare("SELECT residual FROM stop_unproved_holds WHERE request_id='job_push'").get().residual,'worker_unmediated_effects_possible');
 });
 
 test('a job lent an outside tool stays with its worker also after its runs are proved stopped',t=>{
@@ -1462,7 +1466,6 @@ test('a cancelled run that asked a question keeps its place while something spea
       sql("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES('fixture_publish','t','{}','write','{\"kind\":\"command\"}',?,1,?)",'0'.repeat(64),f.store.stamp());
       sql("INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES('fixture_publish','lark',?,NULL,NULL)",f.store.stamp());
     },
-    'the worker may push':(f,sql)=>sql("INSERT INTO worker_push_jobs(request_id,asked_by,asked_at,guided_at) VALUES('job_dropped','owner',?,?)",f.store.stamp(),f.store.stamp()),
     'such a tool was shown to the run':(f,sql)=>sql("UPDATE claims SET effect_exposed_at=?,effect_exposed_basis='{\"edge\":\"call_tool_write\",\"tools\":[]}' WHERE request_id='job_dropped'",f.store.stamp()),
     'a native protocol job':f=>{f.store.isProtocolJob=()=>true;},
   };
@@ -1577,11 +1580,9 @@ test('a cancelled job held before a missing entry counted as true gets its slot 
 });
 
 test('a cancelled job keeps its slot after the lease when the run could still act through Dalan',t=>{
-  for(const act of [f=>{f.store.outsideEffectTools=()=>['deploy'];},f=>{f.store.workerPushGuided=()=>true;}]) {
-    const f=cancelledRun(t,{unmediated_effects:undefined},act);
-    f.quiet(7_200_000);
-    assert.throws(()=>f.claim('lark','job_next'),full);
-  }
+  const f=cancelledRun(t,{unmediated_effects:undefined},f=>{f.store.outsideEffectTools=()=>['deploy'];});
+  f.quiet(7_200_000);
+  assert.throws(()=>f.claim('lark','job_next'),full);
 });
 
 test('a job passes to at most two further workers, also when a fourth is allowed',t=>{
@@ -2105,8 +2106,8 @@ test('a job does not pass to a worker the owner has put on a break',t=>{
 
 test('the hint names only workers that a move from the chosen one would accept, and refusals never lead to it',t=>{
   const sender='session:claude:00000000-0000-4000-8000-000000000001', inputs=[{github_repo:repo,base_sha:'a'.repeat(40)}];
-  const relate=(f,name,push=null)=>f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,worker_push_grant) VALUES(?,'[]',?,'outbound_only','unknown','none',?,?)")
-    .run(`rel_${name}`,name,new Date(start).toISOString(),push);
+  const relate=(f,name,publish=null)=>f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,publish_grant) VALUES(?,'[]',?,'outbound_only','unknown','none',?,?)")
+    .run(`rel_${name}`,name,new Date(start).toISOString(),publish);
   // lark gives three jobs back, each with `summary`; then the sender names lark for one more.
   const record=(differ,summary='reason: tests_not_runnable no compiler',push=null,failure=undefined)=>{
     const f=bridge(t), send=id=>{ f.submit(id,{inputs,named:true}); f.store.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(sender,id); };
@@ -2119,7 +2120,7 @@ test('the hint names only workers that a move from the chosen one would accept, 
     return workerRecord(f.store,{worker:'lark',consumer:sender,named:true,payload:JSON.parse(f.store.db.prepare("SELECT payload FROM assignments WHERE request_id='job_next'").get().payload)});
   };
   for(const [label,differ] of Object.entries({
-    push:f=>relate(f,'heron',JSON.stringify({repos:[repo]})),
+    publish:f=>relate(f,'heron',JSON.stringify({repos:[repo]})),
     outside:f=>f.configure(c=>{c.heron.unmediated_effects=true;return c;}),
     repository:f=>f.configure(c=>{c.heron.repos=['acme/other'];return c;}),
     // No job passes from a computer approved from an app to another worker, nor while the record of them cannot be read.
@@ -2158,21 +2159,20 @@ test('a message about an earlier move is not sent any more once the job has move
 });
 
 test('a quiet job does not move to a free worker that may do more, and its sender reads which right; with equal rights it moves',t=>{
-  const relate=(f,name,grants={})=>f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,publish_grant,worker_push_grant) VALUES(?,'[]',?,'outbound_only','unknown','none',?,?,?)")
-    .run(`rel_${name}`,name,new Date(start).toISOString(),grants.publish??null,grants.push??null);
+  const relate=(f,name,grants={})=>f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,publish_grant) VALUES(?,'[]',?,'outbound_only','unknown','none',?,?)")
+    .run(`rel_${name}`,name,new Date(start).toISOString(),grants.publish??null);
   const some=JSON.stringify({repos:[repo]}), inputs=[{github_repo:repo,base_sha:'a'.repeat(40)}];
   // heron is free and listening in every case. What differs is what the owner lets it do, and in the last case nothing does.
   const cases={
     repository:[f=>f.configure(c=>{c.heron.repos=['acme/other','acme/more'];return c;}),`heron is not allowed for ${repo}`],
     publish:[f=>relate(f,'heron',{publish:some}),'what heron may publish is not the same as for lark'],
-    push:[f=>relate(f,'heron',{push:some}),'what heron may push is not the same as for lark'],
     outside:[f=>f.configure(c=>{c.heron.unmediated_effects=true;return c;}),'heron may change things outside Dalan, which lark may not'],
     equal:[()=>{},null],
   };
   for(const [name,[differ,why]] of Object.entries(cases)) {
     const f=bridge(t), id=`job_rights_${name}`;
     // The same rights on both, given before the job is admitted so that it is admitted under them.
-    if(!why) { relate(f,'lark',{publish:some,push:some}); relate(f,'heron',{publish:some,push:some}); }
+    if(!why) { relate(f,'lark',{publish:some}); relate(f,'heron',{publish:some}); }
     f.submit(id,{inputs}); f.claim('lark',id);
     differ(f);
     f.quiet();

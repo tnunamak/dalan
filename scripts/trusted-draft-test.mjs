@@ -85,18 +85,15 @@ try {
   assert.match(said(ticked(), onMain.request_id), /stays a patch: already_on_target/); count(3, 'on the target branch');
   console.log('PASS nothing is opened for a change that is there already');
 
-  // A worker that was asked to open the pull request itself and could not: Dalan opens it. One that did: nothing is opened twice.
-  const workers = JSON.parse(fs.readFileSync(path.join(config, 'workers.json'), 'utf8')); workers.workers.dot.worker_push = true; json('workers.json', workers);
-  const asks = async file => { const job = { ...task(), output_paths: [file] }; delete job.publication; const at = path.join(work, '..', 'job.json'); fs.writeFileSync(at, JSON.stringify(job));
-    const sent = dalan('submit', '--file', at, '--worker', 'dot', '--execution', 'worker', '--consumer', 'owner-digest', '--worker-push'); assert.equal(sent.code, 0, sent.err || sent.out); return JSON.parse(sent.out); };
-  const could = await asks('new/could'), couldNot = await asks('new/not');
-  assert.match(couldNot.automatic_draft?.note ?? '', /if the worker opened none itself/);
+  // Each worker here was told to open the pull request itself. One that could not: Dalan opens it. One that did: nothing is opened twice.
+  const could = await adds('new/could'), couldNot = await adds('new/not');
+  assert.match(couldNot.automatic_draft?.note ?? '', /If it opens none, Dalan opens it/);
   await add(could.request_id, 'new/could', 'new', { result: `PR: https://github.com/${REPO}/pull/9\nDone.` });
   await add(couldNot.request_id, 'new/not', 'new', { result: 'I may not push here. The patch is complete.' });
-  assert.equal(JSON.parse(dalan('get', couldNot.request_id).out).worker_push?.guidance_let_worker_push, true, 'the worker was told that it may push');
+  assert.equal(JSON.parse(dalan('get', couldNot.request_id).out).worker_push?.branch, `worker/dot/${couldNot.request_id}`, 'the worker was told to push');
   const asked = ticked('--dry-run'); assert.equal(said(asked, couldNot.request_id), 'would_publish', JSON.stringify(asked)); assert.equal(said(asked, could.request_id), 'would_not_publish: worker_opened_pull_request');
   assert.match(said(ticked(), couldNot.request_id), /published/); count(4, 'only the change without a pull request');
-  console.log('PASS a worker that was asked to push and could not still gets its draft');
+  console.log('PASS a worker that was told to push and could not still gets its draft');
 
   // Trust taken back while the pass runs, right before the first write; and before the pass.
   const late = await adds('new/late'); await add(late.request_id, 'new/late');

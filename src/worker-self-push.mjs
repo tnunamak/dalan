@@ -1,73 +1,32 @@
-// v3 Amendment 12: a worker may be told it can push a branch and open a draft pull request under its own access,
-// only when four things hold: the owner's per-worker setting "worker push" is on (default off), this job asked for it,
-// the repository is on that worker's allowlist, and, for a requester who is not the owner, the owner's relationship
-// grant covers it. Dalan cannot confine what a worker does with credentials it holds; this module decides only what
-// Dalan's instructions say and how Dalan labels what comes back. It never publishes anything itself.
+// v3 Amendment 12: a worker that the owner trusts pushes its branch and opens the draft pull request itself. There is one switch, the
+// one that already lets Dalan open drafts of that worker without a check: steward.json auto_draft.trusted_workers, per repository.
+// This module decides only what Dalan's instructions say and how Dalan labels what comes back. It never publishes anything itself.
 import {workGrantProblem} from './publication-authority.mjs';
 import {isDalanBranch} from './publication-ref.mjs';
+import {trustsWorker} from './delegated-frozen-requirements.mjs';
 
 // The reserved namespace W3 publication writes to. A worker's own branch is never named here, and a reported ref here is refused.
 export const RESERVED_PUBLISHER_NAMESPACE='refs/heads/dalan/v1/';
 
 const refuse=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
-export const WORKER_SELF_PUSH_CODES=Object.freeze(['worker_push_invalid','worker_push_not_requester','worker_push_not_owner','worker_push_changed','worker_push_misplaced','worker_push_route_unsupported','worker_published_reserved_ref','worker_published_invalid']);
 
-// The wire value: absent, or a boolean. Anything else is refused before the job is stored.
-export function parseWorkerPushAsk(value) {
-  if(value===undefined) return undefined;
-  if(typeof value!=='boolean') throw refuse('worker_push_invalid','worker_push must be true or false');
-  return value;
-}
-
-// Who is asking: the owner sets it on an owner job, proven by the operator key or by this home's owner proof (a signed entry
-// header from the CLI or MCP stdio, or an owner token derived from the home secret). Any other submitter is the requester.
-export const workerPushAsker=(operatorPresented,homeOwnerPresented=false)=>operatorPresented||homeOwnerPresented?'owner':'requester';
-
-// Submit-time refusal, before any guidance exists. stored is the ask already recorded for this request (null for a new one).
-// Only the job's own asker may name the field: a different asker, or a changed value, on an existing job is refused.
-export function checkWorkerPushAsk({wanted,asker,stored,assignment,routed=false,existing=false}) {
-  if(assignment&&typeof assignment==='object'&&Object.hasOwn(assignment,'worker_push'))
-    throw refuse('worker_push_misplaced','worker_push is a field of the submit request, not of the assignment text');
-  if(wanted===undefined) return null;
-  if(routed) throw refuse('worker_push_route_unsupported','a routed policy job has no requester of its own, so it cannot ask for worker push');
-  if(stored&&stored.asked_by!==asker)
-    throw refuse(stored.asked_by==='owner'?'worker_push_not_owner':'worker_push_not_requester',
-      stored.asked_by==='owner'?'only the owner can set worker_push on an owner job':'only the requester can set worker_push on its own job');
-  // A retry of an existing job cannot add, drop or flip the ask.
-  if(existing&&(wanted===true)!==Boolean(stored)) throw refuse('worker_push_changed','worker_push cannot be changed after the job was submitted');
-  return wanted===true?{asked_by:asker}:null;
-}
-
-// Previewing a changed preference is advisory, not a valid retry or proof of
-// push permission. Keep the role and request-shape checks on the hypothetical
-// ask. The caller must still verify the saved job identity and owner receipt.
-export function previewWorkerPushAsk(options) {
-  const {wanted,stored,existing}=options;
-  checkWorkerPushAsk({...options,existing:false});
-  if(!existing||wanted===undefined||wanted===Boolean(stored))return null;
-  return {requested:wanted,saved:Boolean(stored),new_request_required:true};
-}
-
-// The branch a worker is told to use. Outside the reserved publisher namespace by construction.
-export function workerPushBranch(worker,requestId) {
-  if(typeof worker!=='string'||!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||typeof requestId!=='string'||!/^[-\w]{8,128}$/.test(requestId)) return null;
-  const branch=`worker/${worker}/${requestId}`;
+// The branch a worker is told to use. Outside the reserved publisher namespace by construction. Each later run of the job gets its own
+// name, so a push of a run that Dalan has given up can only leave a branch of its own.
+export function workerPushBranch(worker,requestId,epoch=1) {
+  if(typeof worker!=='string'||!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||typeof requestId!=='string'||!/^[-\w]{8,128}$/.test(requestId)||
+    !Number.isSafeInteger(epoch)||epoch<1) return null;
+  const branch=`worker/${worker}/${requestId}${epoch>1?`-run${epoch}`:''}`;
   return `refs/heads/${branch}`.startsWith(RESERVED_PUBLISHER_NAMESPACE)?null:branch;
 }
 
-// Whether this job gets push guidance. Fails closed: any missing fact means a sealed patch and no push.
-// setting: the worker record's worker_push; ask: the job's recorded ask; allowed: repo is on this worker's allowlist;
-// authority: the job's relationship with its worker-push grant (store.workerPushAuthority).
-export function workerPushDecision({worker,assignment,setting,ask,allowed,authority}) {
-  if(assignment?.execution_scope!=='implementation'||setting!==true||!ask) return null;
-  const repos=Array.isArray(assignment.inputs)?assignment.inputs.filter(input=>input?.github_repo!==undefined).map(input=>input.github_repo):[];
-  if(repos.length!==1||typeof repos[0]!=='string'||new Set(repos.map(r=>r.toLowerCase())).size!==1||allowed!==true) return null;
-  if(authority?.publish_restriction!==undefined) return null;
-  // The owner asking for their own job needs no grant. Anyone else needs the relationship's worker-push grant to cover the
-  // repository. The W3 publish grant is a different authority (owner-mediated publication) and does not count here.
-  if(ask.asked_by!=='owner'&&workGrantProblem({...authority,publish_grant:authority?.worker_push_grant??null},repos[0])!==null) return null;
-  const branch=workerPushBranch(worker,assignment.request_id);
-  return branch?{branch,repo:repos[0]}:null;
+// Whether this run is told to push and open the draft. Any missing fact means a sealed patch and no push.
+// target: the branch that the job's draft goes to by the owner's setting, frozen at admission; null for any other job.
+// setting: the owner's auto_draft setting for the repository now. authority: the job's relationship now (store.publicationAuthority).
+export function workerPushDecision({worker,assignment,epoch,target,setting,authority}) {
+  const repo=assignment?.inputs?.[0]?.github_repo;
+  if(!target||!trustsWorker(setting,worker)||!setting.branches.includes(target)||workGrantProblem(authority,repo)!==null) return null;
+  const branch=workerPushBranch(worker,assignment.request_id,epoch);
+  return branch?{branch,target}:null;
 }
 
 // What a worker reports it published, read from the top of its report: one line per item, `Branch: <name>` or
@@ -75,8 +34,8 @@ export function workerPushDecision({worker,assignment,setting,ask,allowed,author
 // reserved publisher namespace, or any other branch name Dalan publishes under (isDalanBranch, including the legacy
 // dalan/<request id>), is refused in any letter case, so the worker must report again without it.
 export const WORKER_PUBLISHED_LABEL='worker_published: the worker pushed this under its own access; it is not a W3-verified publication, is not in the publication ledger, does not count toward route qualification, and Dalan never merges it';
-// Whether the finished report names a pull request. Only then may Dalan open none of its own: a worker that was asked to push and may not
-// on its side hands in the patch alone, and that patch still has to become the draft.
+// Whether the finished report names a pull request. Only then does Dalan open none of its own: a worker that was told to push and could
+// not hands in the patch alone, and that patch still has to become the draft.
 export const openedByWorker=job=>job?.worker_published?.some(item=>item.kind==='pull_request')===true;
 const PR_URL=/^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\/pull\/[1-9]\d{0,9}$/;
 // allowed is the ref this job was told to use ({repo,branch} from workerPushDecision, recorded when guidance was

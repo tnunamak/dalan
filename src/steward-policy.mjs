@@ -119,10 +119,12 @@ export const baseAdvanceOf = policy => repo => (policy ? repoPolicy(policy, repo
 // branch of its own is admitted only when the owner has bound one (v3:577, M-509). Publication still reads pr_base itself.
 export const prBaseOf = policy => repo => (policy ? repoPolicy(policy, repo)?.pr_base : undefined);
 // The branches for which the owner lets Dalan open a draft for a job that said nothing about publication, or null: none.
-// `trusted_workers`: whose results need no pass of the owner's check for it. Absent: nobody's.
+// `trusted_workers`: whose results need no pass of the owner's check for it, and who opens that draft itself. Absent: nobody.
 // Read at admission and again before every write, so taking the key out stops the next write (publication-proof.mjs).
 export const autoDraftOf = policy => (repo, requestId) => {
   const entry = policy ? repoPolicy(policy, repo) : null;
   if (!entry?.publish || !entry.auto_draft || excludeMatcher(entry.exclude)(requestId)) return null;
   return entry.auto_draft;
 };
+// Whether the owner trusts this worker in at least one repository: what the approval of its connection has to say.
+export const trustsWorkerAnywhere = (policy, worker) => Object.values(policy?.repos ?? {}).some(entry => entry.publish && entry.auto_draft?.trusted_workers?.includes(worker));

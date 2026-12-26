@@ -2534,7 +2534,7 @@ test('the setting taken out, a branch taken off the list, a result already dealt
   const other = publishingWorld(autoEntry()); other.addJob(silentJob('job-off-2', { pr_base: 'release' }));
   assert.equal(other.said(await other.pass(), 'job-off-2'), 'stays a patch: automatic_draft_off');
   const w = publishingWorld(autoEntry(5));
-  w.addJob({ ...silentJob('job-used-1'), decision: { decision: 'applied' } }); w.addJob({ ...silentJob('job-pushed-1'), worker_push: { asked_by: 'owner' } });
+  w.addJob({ ...silentJob('job-used-1'), decision: { decision: 'applied' } }); w.addJob({ ...silentJob('job-pushed-1'), worker_push: { branch: 'worker/w/job-pushed-1' } });
   w.addJob({ ...silentJob('job-accepted-1'), decision: { decision: 'accepted' } });
   await w.pass(); assert.deepEqual(w.sent.draft, ['job-accepted-1']);
   assert.equal(without.sent.branch.length + other.sent.branch.length, 0);

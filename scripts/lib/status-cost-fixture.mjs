@@ -67,16 +67,14 @@ export function buildStatusCostFixture(file, { shape = LIVE_SHAPE, now = Date.no
       }
       ins.decision.run(id, 'accepted', iso(at + 6000)); counts.decisions++;
     }
-    // R-20: one job cancelled while held with worker push, and one unverified check job, so the status
-    // guard tests run the cancelled-held branch of the lane-charges read and its per-id held-lane read.
-    const heldId = 'req_fixture_cancelled_held_push', heldClaim = 'claim_fixture_cancelled_held_push';
+    // R-20: one job cancelled while held, and one unverified check job, so the status guard tests run both branches of the
+    // lane-charges read.
+    const heldId = 'req_fixture_cancelled_held', heldClaim = 'claim_fixture_cancelled_held';
     ins.assignment.run(heldId, payload(heldId), 'sha256:held', 'thread', 'env', 'cancelled',
       iso(now - 7200000), iso(now - 3600000), 'dot', 'none', 'unnamed-legacy');
     ins.claim.run(heldId, 'dot', heldClaim, iso(now - 7200000), 'owner', 'dot', 'dot', 'worker', 'active');
     db.prepare(`INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,fence_refused,held_at)
-      VALUES(?,?,1,'dot','owner','lease_expired','worker_push_outside_effect',?)`).run(heldId, heldClaim, iso(now - 3600000));
-    db.prepare(`INSERT INTO worker_push_jobs(request_id,asked_by,asked_at,guided_at,guided_worker,guided_branch)
-      VALUES(?,'owner',?,?, 'dot','dalan/fixture')`).run(heldId, iso(now - 7200000), iso(now - 7200000));
+      VALUES(?,?,1,'dot','owner','lease_expired','outside_effect_tools: fixture',?)`).run(heldId, heldClaim, iso(now - 3600000));
     const checkId = 'req_fixture_unverified_check', checkClaim = 'claim_fixture_unverified_check';
     ins.assignment.run(checkId, payload(checkId), 'sha256:check', 'thread', 'env', 'claimed',
       iso(now - 7200000), null, 'dot', 'none', 'unnamed-legacy');

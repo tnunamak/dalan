@@ -1955,9 +1955,8 @@ export class Store {
       // alert_retry_after: a notice the owner channel did not take is retried after this time, so undeliverable rows never
       // hold the per-pass limit against later holds.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('stop_unproved_holds') WHERE name='alert_retry_after'").get()) this.db.exec('ALTER TABLE stop_unproved_holds ADD COLUMN alert_retry_after TEXT');
-      // v3 Amendment 12: the job's ask for worker push (who set it) and the mark written when push guidance was actually given
-      // to a worker. The mark is the job's outside-effects record (Amendment 6): it is set only for a job that asked AND whose
-      // guidance let the worker push. alerted_at: when the owner was told its lane stayed held past the cooling floor.
+      // v3 Amendment 12: the jobs whose worker was told to push, with the last such worker and its branch. asked_by, asked_at and alerted_at
+      // are from when each job had to ask; they decide nothing. The same holds for the column worker_push_grant of relationships.
       this.db.exec(`CREATE TABLE IF NOT EXISTS worker_push_jobs(request_id TEXT PRIMARY KEY, asked_by TEXT NOT NULL CHECK(asked_by IN ('owner','requester')),
         asked_at TEXT NOT NULL, guided_at TEXT, guided_worker TEXT, guided_branch TEXT, alerted_at TEXT);`);
       // v3 Amendment 12 item 2: what a worker says it published (a branch or a pull request) under its own access. Its own table:
@@ -2736,8 +2735,7 @@ export class Store {
   homeOwnerPresented(id, token) {
     return this.homeOwnerTokenMatches(id, token, undefined);
   }
-  // A submit has no stored row to probe: the owner's own session derives its token from its explicit handle, and that is the owner
-  // asking (for worker push), so the submit path accepts the handle derivation that the existence peek above refuses.
+  // A submit has no stored row to probe: the owner's own session derives its token from its explicit handle, so the submit path accepts the handle derivation that the existence peek above refuses.
   homeOwnerSubmitting(id, token, handle) {
     return this.homeOwnerTokenMatches(id, token, handle);
   }
@@ -3291,15 +3289,21 @@ export class Store {
       return workGrantProblem(authority,repo)?null:target;
     } catch { return null; }
   }
+  // The target branch of the draft that only the owner's setting asks for, frozen at admission, or null.
+  ownerSettingTarget(requestId) {
+    const frozen=readFrozenPublication(this.db,requestId);
+    return frozen?.publication_by===OWNER_SETTING?frozen.base_ref:null;
+  }
   // What the hand-over answer says about it, or null: which branch, what the draft shows, and how to refuse it.
   automaticDraft(requestId) {
-    const frozen=readFrozenPublication(this.db,requestId);
-    if(frozen?.publication_by!==OWNER_SETTING) return null;
+    const target=this.ownerSettingTarget(requestId);
+    if(target===null) return null;
     const row=this.db.prepare('SELECT target_worker,payload FROM assignments WHERE request_id=?').get(requestId);
     let trusted=false;
     try { trusted=trustsWorker(this.readAutoDraft(JSON.parse(row.payload).inputs[0].github_repo,requestId),row.target_worker); } catch { /* an unreadable setting trusts nobody */ }
-    const when=trusted?'when this job finishes, unless the owner\'s check fails':'when this job finishes and passes the owner\'s check', asked=this.workerPushAsk(requestId)!==null;
-    return {target_branch:frozen.base_ref,note:`By the owner's setting, Dalan opens a public draft pull request against ${frozen.base_ref} ${when}${asked?', if the worker opened none itself':''}. It shows the changed files${trusted?', the commands the worker says it ran':''} and nothing from this request. To keep a job a patch, send it with publication patch_only (CLI: --publication patch_only).`};
+    const opens=trusted?`By the owner's setting, the worker opens a public draft pull request against ${target}. If it opens none, Dalan opens it when this job finishes, unless the owner's check fails. The draft of Dalan`
+      :`By the owner's setting, Dalan opens a public draft pull request against ${target} when this job finishes and passes the owner's check. It`;
+    return {target_branch:target,note:`${opens} shows the changed files${trusted?', the commands the worker says it ran':''} and nothing from this request. To keep a job a patch, send it with publication patch_only (CLI: --publication patch_only).`};
   }
   // The target branch the requester selected for this job, frozen at admission (pr_base), or null when it named none.
   publicationTarget(requestId) {
@@ -4989,9 +4993,6 @@ export class Store {
       return 'legacy_held_claim';
     const tools=this.outsideEffectTools(c);
     if(tools.length) return `outside_effect_tools: ${tools.join(',')}`;
-    // v3 Amendment 12 item 3: a job that asked for worker push AND was given push guidance has outside effects. The mark is written
-    // only when the guidance went out (publicationGuidanceOptions), so a job that did not ask, or was denied the guidance, is not here.
-    if(this.workerPushGuided(c.request_id)) return 'worker_push_outside_effect';
     // W1-20 (v3 W1.2, agreed with the lease owner 12-15): a THIRD reason, added to the two above and never in place of them.
     // Effect-capable authority was disclosed to this epoch, and a grant that has since expired or been revoked does not take that
     // disclosure back. Read from the Store's own mark, never from the live grants.
@@ -5145,24 +5146,15 @@ export class Store {
     const releases=new Map(this.db.prepare(`SELECT worker,release_kind,count(*) n FROM voluntary_release_receipts
       WHERE released_at>=? AND release_kind IS NOT NULL GROUP BY worker,release_kind`).all(since)
       .map(r=>[JSON.stringify([r.worker,r.release_kind]),r.n]));
-    const allPushLanes=this.heldWorkerPushLanes({claimedOnly:true});
     return {by_worker:Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const declared=String(this.workerUnmediatedEffects(worker));
-      // Claimed held lanes, plus jobs cancelled while held: chargesWithoutStopProof names those (an open hold on a cancelled job
-      // keeps its lane charged), and each is then read by its request id.
-      const listed=new Set(allPushLanes.filter(lane=>lane.worker===worker).map(lane=>lane.request_id));
       const stops=stopsByWorker?.get(worker)??this.chargesWithoutStopProof(worker);
-      const cancelledHeld=[...new Set(stops.filter(row=>row.cancelled_held).map(row=>row.request_id))].filter(id=>!listed.has(id));
-      const pushLanes=[...allPushLanes.filter(lane=>lane.worker===worker),...cancelledHeld.flatMap(id=>this.heldWorkerPushLanes({requestId:id}))]
-        .filter(lane=>lane.worker===worker).sort((a,b)=>a.held_at.localeCompare(b.held_at)||a.request_id.localeCompare(b.request_id));
       return [worker,{unmediated_effects:declared,note:Store.UNMEDIATED_EFFECTS_TEXT[declared],held_stop_unproved:held.get(worker)??0,
         // Only a place that waits for stop proof needs its owner. The others come free by themselves.
         cancelled_places:this.cancelledRuns(worker,null,stops).map(claim=>{const taken=this.cancelledPlaceUntil(claim);
           return {request_id:claim.request_id,taken,freed_by:taken===STOP_UNPROVED_PLACE?'dalan retire list':null};}),
         handback_with_progress_7d:releases.get(JSON.stringify([worker,'handback_with_progress']))??0,
         handback_without_progress_7d:releases.get(JSON.stringify([worker,'handback_without_progress']))??0,
-        held_worker_push_lanes:pushLanes.map(({request_id,held_at,cooling_until,past_cooling})=>({request_id,held_at,cooling_until,alert:past_cooling?'worker_push_held_lane_past_cooling':null,
-          note:'the job asked for worker push and its guidance let the worker push, so the lane stays held until the host shows the run stopped or the owner retires the charge'})),
         fenced_claim_drops_7d:allDrops.get(worker)?.n??0,last_fenced_claim_drop_at:allDrops.get(worker)?.last??null,
         fenced_releases_with_residual_7d:counts.get(worker)?.n??0,last_fenced_release_with_residual_at:counts.get(worker)?.last??null}];
     }))};
@@ -5293,11 +5285,15 @@ export class Store {
     return this.db.prepare('UPDATE stop_unproved_holds SET resolved_at=?,resolution=?,resolved_by=? WHERE request_id=? AND claim_id=? AND resolved_at IS NULL')
       .run(this.stamp(),resolution,Store.clipBytes(String(by),512),id,claimId).changes>0;
   }
+  // What a release cannot rule out: a worker that declares unmediated effects, or a run that was told to push (Amendment 12), can still act
+  // outside Dalan. A late push reaches only a branch of its own run.
+  releaseResidual(claim) {
+    return this.workerUnmediatedEffects(claim.worker)===true||this.workerPushGuided(claim.request_id)?'worker_unmediated_effects_possible':null;
+  }
   // Records the basis of a recovery from an expired epoch: the fence (see fenceRefusal), never the expiry itself.
   // A stop_proved row already records its basis and is kept.
-  // A worker that declares unmediated effects can still act outside Dalan, so its release records that residual.
   recordFencedRecovery(old,reason,by) {
-    const residual=this.workerUnmediatedEffects(old.worker)===true?'worker_unmediated_effects_possible':null;
+    const residual=this.releaseResidual(old);
     this.db.prepare(`INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,held_at,residual) VALUES(?,?,?,?,?,?,?,?)
       ON CONFLICT(request_id,claim_id) DO UPDATE SET reason=excluded.reason,fence_refused=NULL,held_at=excluded.held_at,resolved_at=NULL,resolution=NULL,resolved_by=NULL,residual=excluded.residual,alerted_at=NULL,alert_retry_after=NULL
       WHERE stop_unproved_holds.resolution IS NULL OR stop_unproved_holds.resolution='holder_returned'`)
@@ -5903,10 +5899,10 @@ export class Store {
     const rows=claim?this.db.prepare('SELECT kind,ref,url,reported_at FROM worker_published WHERE request_id=? AND claim_id=? ORDER BY seq').all(id,claim):[];
     return {worker_published:rows.map(row=>({...row,source:'worker_reported',label:WORKER_PUBLISHED_LABEL,w3_verified:false,counts_toward_w3:false}))};
   }
-  // The ask and whether the guidance let the worker push; the owner's view only.
+  // The branch that the worker was told to push, for the job's last run that was told so; the owner's view only.
   workerPushView(id) {
-    const row=this.workerPushAsk(id);
-    return row?{worker_push:{asked_by:row.asked_by,guidance_let_worker_push:row.guided_at!==null,...(row.guided_branch?{branch:row.guided_branch}:{})}}:{};
+    const branch=this.workerPushRow(id)?.guided_branch;
+    return branch?{worker_push:{branch}}:{};
   }
   // Every row is the worker's statement. The final report's claim picks which run receipts count.
   workerRunsFor(id) {
@@ -5981,21 +5977,6 @@ export class Store {
     const changed=this.db.prepare('UPDATE relationships SET publish_grant=? WHERE relationship_id=?').run(grant===null?null:JSON.stringify(grant),relationshipId);
     if(!changed.changes) throw new Error(refusalText('relationship_not_found'));
     return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
-  }
-  // v3 Amendment 12 item 2: whether a requester's jobs may ask a worker to push under its own access. Same entry form as the
-  // publish grant, kept apart from it.
-  setWorkerPushGrant(relationshipId,grant) {
-    const changed=this.db.prepare('UPDATE relationships SET worker_push_grant=? WHERE relationship_id=?').run(grant===null?null:JSON.stringify(grant),relationshipId);
-    if(!changed.changes) throw new Error(refusalText('relationship_not_found'));
-    return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
-  }
-  // The job's relationship as worker push reads it, fresh at each claim: the publication restriction, if any, and the
-  // relationship's worker-push grant in place of its publish grant. null when the job has no relationship.
-  workerPushAuthority(id) {
-    const authority=this.publicationAuthority(id);
-    if(!authority?.relationship_id) return authority;
-    const grant=this.db.prepare('SELECT worker_push_grant FROM relationships WHERE relationship_id=?').get(authority.relationship_id)?.worker_push_grant??null;
-    return {relationship_id:authority.relationship_id,ended:authority.ended,worker_push_grant:grant===null?null:JSON.parse(grant)};
   }
   recordScopedInputChunk(id, {epoch,worker,sha256,metadata,chunk,chunkCount}) {
     // At most 29 chunks fit the scoped source limit. An OR makes repeat and out-of-order reads idempotent.
@@ -6688,77 +6669,35 @@ export class Store {
     const row=id?this.db.prepare('SELECT execution,review FROM assignments WHERE request_id=?').get(id):null;
     return row?{execution:row.execution,review:row.review===1}:{};
   }
-  // v3 Amendment 12 item 3a: push guidance only when the worker's setting is on, this job asked, its repository is on that
-  // worker's allowlist and (for a requester who is not the owner) the owner's relationship grant covers it. Every other job,
-  // including a job to a worker whose setting is on that did not ask, is told to return the sealed patch. A job that is given
-  // the guidance is marked here, before the text leaves, so the mark and the instruction cannot disagree.
-  workerPushAsk(id) {
+  // v3 Amendment 12: the runs that were told to push and open the draft. A run is marked before the text leaves, so the mark and the
+  // instruction cannot disagree. Every other job is told to return the sealed patch.
+  workerPushRow(id) {
     return this.db.prepare('SELECT * FROM worker_push_jobs WHERE request_id=?').get(id)??null;
   }
   workerPushGuided(id) {
     return this.db.prepare('SELECT 1 FROM worker_push_jobs WHERE request_id=? AND guided_at IS NOT NULL').get(id)!==undefined;
   }
-  // Held lanes of jobs whose guidance let the worker push (open holds only), each with whether the lane has been held past the
-  // W1 cooling floor of its pool. Ids and times only.
-  // claimedOnly (the /status read): start from claimed jobs, so the read walks open jobs, not the hold history; a held job stays
-  // claimed (no other run gets it). requestId: the open held push lanes of one job (status reads a job cancelled while held this
-  // way, from the lane charges). The alert timer reads every open hold.
-  heldWorkerPushLanes({claimedOnly=false,requestId=null}={}) {
-    const now=this.nowMs();
-    const rows=requestId!==null
-      ?this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.held_at,p.guided_branch branch,p.alerted_at
-        FROM stop_unproved_holds h JOIN worker_push_jobs p ON p.request_id=h.request_id
-        WHERE h.request_id=? AND h.resolved_at IS NULL AND p.guided_at IS NOT NULL AND h.reason<>? ORDER BY h.held_at`).all(requestId,PARK_HOLD_REASON)
-      :claimedOnly
-      ?this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.held_at,p.guided_branch branch,p.alerted_at
-        FROM assignments a CROSS JOIN stop_unproved_holds h ON h.request_id=a.request_id CROSS JOIN worker_push_jobs p ON p.request_id=a.request_id
-        WHERE a.status='claimed' AND h.resolved_at IS NULL AND p.guided_at IS NOT NULL AND h.reason<>? ORDER BY h.held_at,h.request_id`).all(PARK_HOLD_REASON)
-      :this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.held_at,p.guided_branch branch,p.alerted_at
-        FROM stop_unproved_holds h JOIN worker_push_jobs p ON p.request_id=h.request_id
-        WHERE h.resolved_at IS NULL AND p.guided_at IS NOT NULL AND h.reason<>? ORDER BY h.held_at,h.request_id`).all(PARK_HOLD_REASON);
-    return rows.map(row=>{
-      const coolingMs=retirementPolicy(this,row.worker).cooling_ms;
-      const until=Date.parse(row.held_at)+coolingMs;
-      return {...row,cooling_ms:coolingMs,cooling_until:new Date(until).toISOString(),past_cooling:now>=until,
-        alerted:row.alerted_at!==null&&row.alerted_at>=row.held_at};
-    });
-  }
-  pendingWorkerPushHeldAlerts() { return this.heldWorkerPushLanes().filter(lane=>lane.past_cooling&&!lane.alerted); }
-  markWorkerPushHeldAlerted(lane) {
-    this.db.prepare('UPDATE worker_push_jobs SET alerted_at=? WHERE request_id=?').run(this.stamp(),lane.request_id);
-  }
-  recordWorkerPushAsk(id,askedBy) {
-    this.db.prepare('INSERT OR IGNORE INTO worker_push_jobs(request_id,asked_by,asked_at) VALUES(?,?,?)').run(id,askedBy,this.stamp());
-  }
   publicationGuidanceOptions(worker,assignment,claimId=null) {
     const id=assignment?.request_id;
-    if(assignment?.execution_scope!=='implementation'||!id) return {};
+    if(assignment?.execution_scope!=='implementation'||!id||!claimId||!this.ownerIssuer) return {};
     try {
-      const ask=this.workerPushAsk(id);
-      const repo=assignment.inputs?.find?.(input=>typeof input?.github_repo==='string')?.github_repo;
-      // R-25: read the setting and allowlist from the same live reload that repository
-      // allow/deny already use (the server's destinationProfile re-reads workers.json),
-      // so `dalan worker push NAME on|off` takes effect on the running bridge instead
-      // of only at the next restart. Without a resolver (a Store built directly), the
-      // startup profile is the only profile there is. A reload that fails is caught
-      // below and means patch only, never push guidance on a stale setting.
-      const profile=typeof this.destinationProfile==='function'?this.destinationProfile():this.workers;
-      const setting=profile?.workers?.get(worker)?.workerSelfPush;
-      const allowed=typeof repo==='string'&&profile?.allowsRepo?.(worker,repo)===true;
-      const decision=workerPushDecision({worker,assignment,setting,ask,allowed,authority:this.workerPushAuthority(id)});
-      if(!this.ownerIssuer||!ask||!claimId)return {};
+      const target=this.ownerSettingTarget(id);
+      if(!target) return {};
+      // The owner's file is read now, so a worker taken off the list gets no push guidance for its next run. A file that cannot be
+      // read is caught below and means patch only.
+      const repo=assignment.inputs[0].github_repo, setting=this.readAutoDraft(repo,id);
       return this.inTransaction(()=>{
-        // Record effective, successfully loaded configuration even when a live toggle turns push off.
-        // Repository lists stay behind the keyed digest, and a failed reload never gets a generation.
-        const policy=profile?.repoPolicy?.(worker);
-        const config=this.w1ConfigWitness.observe('worker_push',worker,this.ownerIssuer,
-          [setting??null,policy?.mode??null,[...(policy?.repos??[])].sort()]);
-        if(!decision)return {};
+        // Record the setting that was read, also when it lets nobody push. The repository's name stays behind the keyed digest.
+        const config=this.w1ConfigWitness.observe('worker_push',worker,this.ownerIssuer,[repo.toLowerCase(),trustsWorker(setting,worker),[...(setting?.branches??[])].sort()]);
         const claim=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE request_id=? AND c.claim_id=? AND c.worker=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL").get(id,claimId,worker);
         if(!claim||this.leaseExpired(claim)||this.workerRunCapEnded(claim))return {};
+        const workerPush=workerPushDecision({worker,assignment,epoch:claim.epoch,target,setting,authority:this.publicationAuthority(id)});
+        if(!workerPush)return {};
         this.w1ConfigWitness.bind(config,id,claim.claim_id,'worker_push_guidance');
-        this.db.prepare('UPDATE worker_push_jobs SET guided_at=COALESCE(guided_at,?),guided_worker=?,guided_branch=? WHERE request_id=?').run(this.stamp(),worker,decision.branch,id);
-        return {workerPush:{branch:decision.branch}};
+        const now=this.stamp();
+        this.db.prepare(`INSERT INTO worker_push_jobs(request_id,asked_by,asked_at,guided_at,guided_worker,guided_branch) VALUES(?,'owner',?,?,?,?)
+          ON CONFLICT(request_id) DO UPDATE SET guided_at=COALESCE(guided_at,excluded.guided_at),guided_worker=excluded.guided_worker,guided_branch=excluded.guided_branch`).run(id,now,now,worker,workerPush.branch);
+        return {workerPush};
       });
     } catch { return {}; } // An unreadable fact means patch only.
   }
@@ -8804,11 +8743,10 @@ export class Store {
     // The same sparse persisted stop evidence applies to both existing caps.
     // CROSS JOIN keeps SQLite's join order (it is still an inner join): start from the few open holds, not from every cancelled job,
     // and read the claims of a job from its own key, not through the worker index (the open claims of one worker).
-    // cancelled_held marks the second branch: only those ids can be a held worker-push lane (leaseRecoveryStatus).
-    return this.db.prepare(`SELECT DISTINCT c.request_id,c.lane_scope,c.lane_key,0 cancelled_held FROM check_jobs j CROSS JOIN claims c
+    return this.db.prepare(`SELECT DISTINCT c.request_id,c.lane_scope,c.lane_key FROM check_jobs j CROSS JOIN claims c
       ON c.request_id=j.request_id AND c.claim_id=j.claim_id
       WHERE (j.status='running' OR j.stop_verified IS NOT 1) AND c.worker=?
-      UNION SELECT c.request_id,c.lane_scope,c.lane_key,1 cancelled_held FROM stop_unproved_holds h CROSS JOIN claims c
+      UNION SELECT c.request_id,c.lane_scope,c.lane_key FROM stop_unproved_holds h CROSS JOIN claims c
       ON c.request_id=h.request_id AND c.claim_id=h.claim_id CROSS JOIN assignments a ON a.request_id=h.request_id
       WHERE h.resolved_at IS NULL AND a.status='cancelled' AND c.worker=?`).all(worker,worker);
   }
@@ -9489,7 +9427,7 @@ export class Store {
     // any other result is ordinary text, never refused or labelled. A ref in the reserved publisher namespace refuses the finish
     // before anything is stored, so the worker reports again without it. A cancelled job's finish is late evidence and is kept as is.
     const workerPublished=a.status!=='cancelled'&&a.execution_scope==='implementation'&&this.workerPushGuided(id)
-      ?parseWorkerPublished(result,{branch:this.workerPushAsk(id)?.guided_branch??null,
+      ?parseWorkerPublished(result,{branch:this.workerPushRow(id)?.guided_branch??null,
         repo:JSON.parse(a.payload).inputs?.find?.(input=>typeof input?.github_repo==='string')?.github_repo??null}):[];
     if(a.status==='cancelled') {
       if(a.cancelled_reason!=='requester_authority_revoked')this.recordClaimDenials(id,`${summary}\n${result}`,worker);

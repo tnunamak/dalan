@@ -76,7 +76,9 @@ The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the
 
 ## A pull request that the worker opened
 
-A worker with its own access to the repository can open the draft itself: allow it with `dalan worker push NAME on`, and send the job with `--worker-push`. Many hosted agents may not push on their side, whatever Dalan allows. They hand in the patch, and Dalan opens the draft if you [trust that worker](steward.md#workers-you-trust).
+A worker that you [trust in a repository](steward.md#workers-you-trust) is told to push its branch and open the draft itself, with its own access to GitHub, as an agent on your own computer does. There is nothing to set for a single job. If the worker cannot do it, it hands in the patch and Dalan opens the draft.
+
+Some hosted agents keep a rule of their own, from you or from their provider, that they never push. Dalan cannot lift it. Tell the agent once, in its own app, that it may push new branches and open draft pull requests in your repositories, and ask it to remember that.
 
 The worker's link is only its word, so `dalan get REQUEST_ID` and `dalan_result` ask GitHub about it, with your `gh` login:
 

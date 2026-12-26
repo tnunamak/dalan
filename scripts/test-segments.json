@@ -911,7 +911,6 @@
   "node --test src/route-publication.test.mjs",
   "node --test scripts/w2-return-admission-test.mjs",
   "node --test src/t3-wait-transport.test.mjs",
-  "node --test scripts/worker-push-confirm-test.mjs",
   "node --test scripts/retirement-guidance-test.mjs",
   "node --test scripts/service-upgrade-preflight-test.mjs",
   "node --test scripts/w5-stuck-check-test.mjs",

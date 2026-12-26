@@ -397,7 +397,6 @@
   "node --test scripts/worker-instructions-write-test.mjs": 0.3,
   "node --test scripts/worker-push-alert-test.mjs": 2.0,
   "node --test scripts/worker-silent-alert.test.mjs": 2.0,
-  "node --test scripts/worker-push-confirm-test.mjs": 4.0,
   "node --test scripts/worker-readd-bridge.test.mjs": 6.8,
   "node --test scripts/worker-route-reference-test.mjs": 0.2,
   "node --test scripts/workspace-reclaim-wiring-test.mjs": 1.4,
