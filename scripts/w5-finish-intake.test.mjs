@@ -482,7 +482,7 @@ test('finish preserves a usable build and reads one typed line when the host did
   assert.equal(report.outcome,'completed');
   assert.ok(report.workspace_evidence.patch_artifact);
   const text=buildResultText(row,report.result,Buffer.from('a sealed candidate'));
-  assert.equal(text.split('\n').filter(line=>line.startsWith('Tests:')).join('\n'),'Tests: not run (host_busy).');
+  assert.equal(text.split('\n').filter(line=>line.startsWith('Tests:')).join('\n'),'Tests: not run by Dalan. Dalan\'s computer was busy with other checks (host_busy).');
   assert.doesNotMatch(text,/\bblocked\b/i);
 });
 
@@ -525,7 +525,7 @@ test('one exact owner-plan test receipt says ran and retains the completed repor
     assert.equal(row.report.receipt_id,reportId);
     assert.equal(row.report.result,'Exact fictional result');
     assert.equal(row.report.outcome,'completed');
-    assert.match(row.test_summary,pass?/^Tests: owner verification passed; changed-test reported 1 passed, 0 failed/:/^Tests: owner verification failed; changed-test reported 0 passed, 1 failed/);
+    assert.match(row.test_summary,pass?/^Tests: passed\. Dalan checked the finished change: changed-test reported 1 passed, 0 failed/:/^Tests: failed\. Dalan checked the finished change: changed-test reported 0 passed, 1 failed/);
     assert.match(row.test_summary,/art_fixture_run_output/);
     const read=buildResultText(row,row.report.result,Buffer.from('a sealed candidate'));
     assert.deepEqual(read.split('\n').filter(line=>line.startsWith('Tests: ')),[row.test_summary]);
@@ -1629,8 +1629,8 @@ test('exact stopped workspace observations distinguish a red and green test and 
 });
 test('wrong diff, setup and unproved stop do not become test results; zero tests is not a pass',()=>{
   for(const job of [workspaceSummaryFixture({phase:'install'}),workspaceSummaryFixture({hash:'c'.repeat(64)}),workspaceSummaryFixture({stop:null})])
-    assert.match(buildTestSummary(job),/^Tests: not run \([a-z_]+\)\.$/);
-  assert.equal(buildTestSummary(workspaceSummaryFixture({stop:false})), 'Tests: outcome unconfirmed (host_stop_unverified).');
+    assert.match(buildTestSummary(job),/^Tests: not run by Dalan\. [^()]+ \([a-z_]+\)\.$/);
+  assert.equal(buildTestSummary(workspaceSummaryFixture({stop:false})), 'Tests: no result from Dalan. It is not certain that the check stopped, so its result does not count (host_stop_unverified).');
   assert.match(buildTestSummary(workspaceSummaryFixture({tests:0})),/selected no tests \(no_tests_ran\)/);
 });
 test('pending verification gives no new summary, even if the display has a usable workspace observation',()=>{
@@ -1694,11 +1694,11 @@ test('a nominal owner plan without its exact E5 receipt is not established, not 
         selector:{check_id:'changed-test',plan},result:{exit_code:0},candidate:{tree_digest:'4'.repeat(64)},
         runner_reported_test_count:{tests:1,pass:1,fail:0,skipped:0}}]},
       receipts:{e5_check_runs:receipts}}}});
-  assert.match(buildTestSummary(jobWith([receipt])),/^Tests: owner verification passed; changed-test reported 1 passed.*art_fixture_run_output/);
+  assert.match(buildTestSummary(jobWith([receipt])),/^Tests: passed\. Dalan checked the finished change: changed-test reported 1 passed.*art_fixture_run_output/);
   for(const receipts of [[],[{...receipt,run_id:'run-elsewhere'}],[{...receipt,plan_version:2}],
       [{...receipt,report_id:'report_other'}],[{...receipt,candidate_tree_digest:'5'.repeat(64)}],
       [{...receipt,state:'failed',exit_code:1}],[receipt,{...receipt,state:'failed',exit_code:1}]])
-    assert.equal(buildTestSummary(jobWith(receipts)),'Tests: owner verification not established (check_receipt_absent).');
+    assert.equal(buildTestSummary(jobWith(receipts)),'Tests: no result from Dalan. The record of the check does not match this result (check_receipt_absent).');
 });
 
 test('SealGcPowerCut: nonfinal full-suffix recovery syncs the exact held file before extending the committed prefix',t=>{

@@ -2,6 +2,7 @@
 // owner checks the job will face, how they are prepared, and what is promised. It reads the
 // requirements admission froze, never the owner config again, so the receipt cannot name a
 // plan the frozen requirements do not hold. Pure; no ETA.
+import {UNTESTED_CAUSES} from './delegated-result-fields.mjs';
 import {matchesFrozenDefinition} from './delegated-frozen-requirements.mjs';
 
 const NOT_PROMISED = unknown => Object.freeze({
@@ -11,10 +12,11 @@ const NOT_PROMISED = unknown => Object.freeze({
 
 // Current v1 has no measured preparation adapter. Static facts may establish
 // ready-to-attempt for the pinned, qualified plan; they never attest execution.
-export function checkPreparation({payload,execution,requirements=null,observation,preparedDefinitions}={}) {
+export function checkPreparation({payload,execution,requirements=null,observation,preparedDefinitions,untestedCause=null}={}) {
   if(payload?.execution_scope!=='implementation') return null;
   const result=reason=>Object.freeze({state:'not_preparable',reason,test_result:'not_run',verification:'unverified'});
-  if(execution!=='host') return result('host_execution_not_selected');
+  if(execution!=='host') return Object.freeze({...result('host_execution_not_selected'),
+    ...(UNTESTED_CAUSES.includes(untestedCause)?{cause:untestedCause}:{})});
   if(!requirements?.plan) return result(requirements?.plan_unavailable??'owner_plan_not_recorded');
   if(Object.values(requirements.plan.min_evidence??{}).includes('observed_cases')) return result('required_evidence_unavailable');
   if(requirements.setup_checks?.length) return result('owner_setup_not_prepared');
@@ -46,9 +48,9 @@ export function w5AdmissionContribution(requirements, { unknown = false } = {}) 
   });
 }
 
-export function admittedW5(requirements,payload,execution,observation,preparedDefinitions) {
+export function admittedW5(requirements,payload,execution,observation,preparedDefinitions,untestedCause) {
   const contribution=w5AdmissionContribution(requirements);
-  const preparation=checkPreparation({payload,execution,requirements,observation,preparedDefinitions});
+  const preparation=checkPreparation({payload,execution,requirements,observation,preparedDefinitions,untestedCause});
   const readiness=preparation?.reason==='preparation_not_observed'?'unknown':contribution.readiness;
   return preparation?Object.freeze({...contribution,readiness,preparation}):contribution;
 }

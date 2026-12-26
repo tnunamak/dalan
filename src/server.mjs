@@ -134,7 +134,7 @@ import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldOwnerState, he
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
-import { admitImplementation, unfinishedLook, untestedCheckNote } from './check-readiness.mjs';
+import { admitImplementation, unfinishedLook, untestedCause, untestedCheckNote } from './check-readiness.mjs';
 import { publicationBar, readMaterializeGrant } from './publication-permission.mjs';
 import { hostReadiness, admissionExecution, mayFillInWorker, mayObserveImplicitHost, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead, hostCheckAuthorization } from './host-execution-policy.mjs';
@@ -4134,9 +4134,10 @@ const adminServer=http.createServer(async(req,res)=>{
       // Baseline admission has already validated the route without host checks and sealed the
       // requested repository scope. A positive host observation may improve
       // only that ordinary job, never replace a required disclosure or approval.
-      let untestedBecause=null,untestedNote=null;
+      let untestedBecause=null,untestedNote=null,notTested=null;
+      const noTest=look=>{untestedBecause=unfinishedLook(look);notTested=untestedCause(payload);untestedNote=untestedCheckNote(payload,notTested);return null;};
       const chooseImplicitHost=()=>{
-        untestedBecause=null;untestedNote=null;
+        untestedBecause=null;untestedNote=null;notTested=body.execution===undefined?null:'sent_without_tests';
         if(!order||order.blocking||!['admissible','defer'].includes(order.verdict))return null;
         if(!mayObserveImplicitHost({requested:body.execution,admitted:admittedExecution,
           profileDefault:workers.defaultExecution,assignment:payload,isNew:isNew&&!store.hasAssignment(payload.request_id),
@@ -4154,10 +4155,10 @@ const adminServer=http.createServer(async(req,res)=>{
           const ready=checked?.host_check_observation?.checks?.some(check=>
             check.status==='prerequisites_observed'&&!check.check_id.startsWith('named/')&&
             !hostCheckAuthorization(repo,check.check_id).refusal);
-          if(!ready||!definitions.size){untestedBecause=unfinishedLook({observation:checked?.host_check_observation});untestedNote=untestedCheckNote(payload);return null;}
+          if(!ready||!definitions.size)return noTest({observation:checked?.host_check_observation});
           admitWholeRoute(payload,{execution:'host',requirements:store.verificationRequirements(payload,'host',{warn:false})});
           return {checked,definitions};
-        }catch(error){untestedBecause=unfinishedLook({error});untestedNote=untestedCheckNote(payload);return null;}
+        }catch(error){return noTest({error});}
       };
       const baselineReadiness=order?.check_readiness??null;
       const baselineDefinitions=new Map(preparedCheckDefinitions);
@@ -4269,14 +4270,14 @@ const adminServer=http.createServer(async(req,res)=>{
             // Another agent may have been connected since the name was checked. Nothing waits between this and the storing.
             if(trialWorker&&!store.hasAssignment(payload.request_id)) { agent=trialAgent(); workerOfTrial(askedAgent,agent); }
             threadMessages.record(payload.request_id,requesterThread);
-            const submitOnce=()=>submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null,
+            const submitOnce=()=>submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions,untestedCause:notTested},order?.admission??null,
               // A job with attached tools stays with its worker: the tools were granted to that one.
               {named:!(unnamed||routed)||body.relationship_id!==undefined||attachPrepared!==null,minutes:statedMinutes});
             try {result=submitOnce();} catch(error) {
               // Local transactional insertion is the only fallback point. An
               // existing/uncertain row is never replaced or submitted again.
               if(!hostProposal||store.hasAssignment(payload.request_id))throw error;
-              applyImplicitHost(null);readiness=baselineReadiness;
+              applyImplicitHost(null);readiness=baselineReadiness;notTested='check_not_ready';
               result=submitOnce();
             }
       } catch(error) {

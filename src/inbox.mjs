@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { verificationSummary } from './forge-verification.mjs';
+import { whyNotTested } from './build-test-summary.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { isSessionNoticeConsumer } from './consumer.mjs';
 import { quoted, REPORT_NOTICE } from './owner-report-return.mjs';
@@ -241,7 +242,8 @@ export function formatInbox(inbox,own=text=>text) {
       i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':'';
     const verification=i.verification_evidence?` [${verificationSummary(i.verification_evidence)}]`:'';
     // Two facts that stay apart: what Dalan's own checks saw, and the worker's own word that it did not finish.
-    const tests=i.completion?.tests, checks=tests?` [Dalan's checks: ${tests==='none'?'none ran':tests}]`:'';
+    const tests=i.completion?.tests, untestedReason=i.completion?.untested_reason;
+    const checks=!tests?'':['passed','failed'].includes(tests)?` [Tests: ${tests}]`:` [Tests: ${tests==='none'?'not run by Dalan':'no result from Dalan'}${untestedReason?`. ${whyNotTested(untestedReason)}`:''}]`;
     const partial=i.completion?.partial?` [the worker's summary calls this partial: ${i.completion.partial}]`:'';
     const moved=i.moved_notice?` [${i.moved_notice}]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text_is&&!i.waiting_on_answer?quoted(i.text):i.text}`:i.group==='dot_pickup_stall'?

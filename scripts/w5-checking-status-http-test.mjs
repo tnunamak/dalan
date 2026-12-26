@@ -99,7 +99,7 @@ test('a finished job reads as checking, and its completion is held, until its ow
     const returned=(await call(`/get?id=${id}&peek=1`, 'GET', undefined, { 'x-owner-capability': owner })).body;
     assert.equal(returned.report.result,'exact result');
     assert.equal(returned.report.outcome,'completed');
-    assert.match(returned.test_summary,/^Tests: not run \([a-z_]+\)\.$/);
+    assert.match(returned.test_summary,/^Tests: not run by Dalan\. [^()]+ \([a-z_]+\)\.$/);
 
     const got=await read('&peek=1');
     const waited=await call(`/wait?id=${id}&timeout=1&peek=1`,'GET',undefined,credentials);

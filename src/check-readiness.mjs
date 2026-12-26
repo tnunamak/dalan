@@ -1,7 +1,7 @@
 import { gitEnv } from './git-env.mjs';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { assignmentInput, mirrorPath, checkSpecsAt, prepareGithubRepo, ownerCheck } from './projects.mjs';
+import { assignmentInput, mirrorPath, checkSpecsAt, prepareGithubRepo, ownerChecks } from './projects.mjs';
 import { hostCheckIds, hostCheckPairAllowed } from './host-check-allowlist.mjs';
 import { hostCheckAuthorization, hostCheckRefusal, narrowScope, ownerWidensBuildReads } from './host-execution-policy.mjs';
 
@@ -189,21 +189,36 @@ export function unfinishedLook({ observation, error } = {}) {
     ['prerequisite_not_observed', 'observation_unavailable'].includes(check.reason)) ? 'what the check needs could not be read' : null;
 }
 
-/** Why a code change that named no execution gets no run of the owner's enabled check, as one sentence for the requester. Null when the owner enabled none. */
-export function untestedCheckNote(assignment) {
+// A check that a job runs without naming it: the owner enabled it so, or its declared prerequisites can be looked up beforehand
+// (observeHostChecks decides that for each job).
+const startsByItself = spec => !(spec.readiness_argv || spec.install_argv || spec.first_party_build) &&
+  (spec.runs_by_default === true || !!spec.prerequisites && !spec.setup && !spec.companion);
+
+/** Why a code change that named no execution gets no run of an owner's check: one of UNTESTED_CAUSES. The first reason in the order
+ * in which the owner would meet them. Null when the owner's settings cannot be read. */
+export function untestedCause(assignment) {
   const repo = assignment?.inputs?.[0]?.github_repo;
   try {
-    const spec = hostCheckPairAllowed(repo, 'default') ? ownerCheck(repo, 'default') : null;
-    // Checks that a job must ask for by name do not make a job tested. Their names stay with the owner.
-    if (!spec) return hostCheckIds(repo).some(id => id !== 'default' && ownerCheck(repo, id))
-      ? `This job is untested: ${repo} has checks, but none that a job runs by itself. The owner can add one with \`dalan checks enable ${repo}\`. After that, a change sent under a new request ID can be tested.` : null;
-    const refusal = hostCheckRefusal();
-    const why = !spec.runs_by_default ? `the check for ${repo} was enabled before jobs ran checks by themselves. The owner can run \`dalan checks enable ${repo}\` again (with the same options) to turn that on`
-      : refusal ? `host checks do not work on the bridge computer now. The owner can run \`dalan doctor\` there`
-      : narrowScope(assignment) && !ownerWidensBuildReads(assignment) ? "scope_paths names only part of the repository, and a check reads all of it. Use scope_paths [\".\"]"
-      : null;
-    return why && `This job is untested: ${why}. For a tested change, send it under a new request ID, or ask for --execution host.`;
+    const defined = ownerChecks()?.[repo]?.checks ?? {};
+    const checks = hostCheckIds(repo).filter(id => Object.hasOwn(defined, id)).map(id => [id, defined[id]]);
+    if (!checks.length) return 'no_check';
+    if (!checks.some(([, spec]) => startsByItself(spec))) return checks.some(([id]) => id === 'default') ? 'default_check_not_automatic' : 'no_automatic_check';
+    if (hostCheckRefusal()) return 'host_checks_unavailable';
+    if (narrowScope(assignment) && !ownerWidensBuildReads(assignment)) return 'part_of_repository';
+    return assignment.scope_excluded?.length ? 'files_held_back' : 'check_not_ready';
   } catch { return null; }
+}
+
+/** The same as one sentence for the requester when the job is sent. Null when the owner set up no check, or when nothing the requester or the owner sets explains it. */
+export function untestedCheckNote(assignment, cause = untestedCause(assignment)) {
+  const repo = assignment?.inputs?.[0]?.github_repo;
+  // Checks that a job must ask for by name do not make a job tested. Their names stay with the owner.
+  if (cause === 'no_automatic_check') return `This job is untested: ${repo} has checks, but none that a job runs by itself. The owner can add one with \`dalan checks enable ${repo}\`. After that, a change sent under a new request ID can be tested.`;
+  const why = cause === 'default_check_not_automatic' ? `the check for ${repo} was enabled before jobs ran checks by themselves. The owner can run \`dalan checks enable ${repo}\` again (with the same options) to turn that on`
+    : cause === 'host_checks_unavailable' ? `host checks do not work on the bridge computer now. The owner can run \`dalan doctor\` there`
+    : cause === 'part_of_repository' ? "scope_paths names only part of the repository, and a check reads all of it. Use scope_paths [\".\"]"
+    : null;
+  return why && `This job is untested: ${why}. For a tested change, send it under a new request ID, or ask for --execution host.`;
 }
 
 function withBlockedObservation(message, assignment, options) {

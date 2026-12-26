@@ -82,6 +82,10 @@ export const VERIFICATION_NOT_RUN_REASONS = Object.freeze([
   'grant_ended_before_finish','dependency_preparation_timed_out','scope_paths_read_isolation_unavailable','credential_isolation_unavailable','no_check_for_changed_paths',
   'check_not_allowlisted','host_busy','check_still_running','inputs_withheld','host_execution_not_used','worker_started_check_only','owner_plan_not_recorded'
 ]);
+// Why Dalan will run no test for a code change that named no check, as known when the job is sent. The settings can change
+// before the job ends, so the reason is kept with the job and never worked out again from the settings of that later day.
+export const UNTESTED_CAUSES = Object.freeze(['sent_without_tests','no_check','no_automatic_check','default_check_not_automatic',
+  'host_checks_unavailable','part_of_repository','files_held_back','check_not_ready']);
 // The owner leg's reason when the candidate tree tracks hard-sensitive files or paths in the owner's sensitive-paths policy.
 // Owner verification runs without masks, so no read grant lets it run (v3 Amendment 3 item 4).
 export const OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT='owner_verification_sensitive_paths_present';
@@ -104,7 +108,7 @@ function classifiedBridgeEvent(event) {
 }
 
 /** Additive diagnostics for a newly stored unverified result, never a new plan. */
-export function explainUnrunVerification(verification,{execution,checks=[],skipped=[],workerCheck=false,lateFinish=false}={}) {
+export function explainUnrunVerification(verification,{execution,cause=null,checks=[],skipped=[],workerCheck=false,lateFinish=false}={}) {
   if(verification.state!=='not_run'||verification.reason!=='owner_plan_not_recorded') return verification;
   const all=new Set(),counted=new Map();
   const observe=(checkId,reason)=>{
@@ -129,7 +133,7 @@ export function explainUnrunVerification(verification,{execution,checks=[],skipp
   if(workerCheck&&!finishedCheck) all.add('worker_started_check_only');
   const reason=earliest(all);
   return reason==='owner_plan_not_recorded' ? verification : {...verification,reason,
-    checks:[...counted].map(([check_id,reasons])=>({check_id,state:'not_run',reason:earliest(reasons),
+    ...(cause&&reason==='host_execution_not_used'?{cause}:{}),checks:[...counted].map(([check_id,reasons])=>({check_id,state:'not_run',reason:earliest(reasons),
       check_run_id:null,receipt_ids:[]}))};
 }
 

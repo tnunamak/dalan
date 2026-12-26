@@ -123,6 +123,7 @@ async function withServer({ port, workersFile, hideBwrap, hostFixture, hostCheck
     const admin = (route, body) => new Promise((resolve, reject) => { const req = http.request({ socketPath: path.join(home, '.local/share/dot-bridge/admin.sock'), path: route, method: 'POST', headers: { 'content-type': 'application/json' } }, res => { let b = ''; res.on('data', s => b += s); res.on('end', () => resolve({ code: res.statusCode, body: JSON.parse(b) })); }); req.on('error', reject); req.end(JSON.stringify(withConsumer(route,body))); });
     const db = () => new DatabaseSync(path.join(home, '.local/share/dot-bridge/bridge.db'));
     const row = id => { const d = db(); try { return d.prepare('SELECT execution,required_capabilities,payload FROM assignments WHERE request_id=?').get(id); } finally { d.close(); } };
+    const untestedCause = id => { const d = db(); try { return JSON.parse(d.prepare('SELECT contribution FROM w5_admission WHERE request_id=?').get(id).contribution).preparation.cause; } finally { d.close(); } };
     const task = (extra = {}) => ({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: 'Fix the bug in src/a.js', inputs: [{ github_repo: 'test/fixture', base_sha: base }], expected_output: 'A patch', execution_scope: 'implementation', scope_paths: ['src/a.js'], ...extra });
     const submit = (assignment, extra = {}) => admin('/submit', { delivery: 'none', assignment, owner_token: 'exec-cap-owner', ...extra });
     // One tool call as a worker, over the public MCP route.
@@ -133,7 +134,7 @@ async function withServer({ port, workersFile, hideBwrap, hostFixture, hostCheck
       assert(!reply.result?.isError && !reply.error, `${name}: ${text}`);
       return JSON.parse(text);
     };
-    await fn({ submit, task, row, admin, home, work });
+    await fn({ submit, task, row, untestedCause, admin, home, work });
   } finally { if (service.exitCode === null) service.kill('SIGTERM'); await serviceExit; fs.rmSync(home, { recursive: true, force: true }); }
 }
 
@@ -411,7 +412,7 @@ if (hostPositive) {
     const run = spawnSync(process.execPath, ['bin/dalan.mjs', 'checks', 'enable', 'test/fixture', '--dir', fixture, '--yes', ...extra], { cwd: repo, env, encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr + run.stdout);
   };
-  await withServer({ port: 0, hostChecksOn: true, workersFile: profile, files, oauth, ownerSetup: enable() }, async ({ submit, task, row, work, home }) => {
+  await withServer({ port: 0, hostChecksOn: true, workersFile: profile, files, oauth, ownerSetup: enable() }, async ({ submit, task, row, untestedCause, work, home }) => {
     // The service has host checks on; the owner's shell does not set the variable. doctor reports the service.
     const doctor = JSON.parse(spawnSync(process.execPath, ['bin/dalan.mjs', 'doctor', '--json'], { cwd: repo, env: requesterEnv(home), encoding: 'utf8' }).stdout);
     assert.equal(doctor.host_executor.ready, true, JSON.stringify(doctor.host_executor));
@@ -419,6 +420,9 @@ if (hostPositive) {
     const narrow = await submit(task());
     assert.equal(narrow.body.execution, 'worker');
     assert.match(narrow.body.submission_warnings.join('\n'), /untested: scope_paths names only part/);
+    assert.equal(untestedCause(narrow.body.request_id), 'part_of_repository');
+    const without = await submit(task({ scope_paths: ['.'] }), { execution: 'none' });
+    assert.equal(untestedCause(without.body.request_id), 'sent_without_tests');
     const job = task({ scope_paths: ['.'] }), accepted = await submit(job);
     assert.equal(accepted.body.execution, 'host', JSON.stringify(accepted.body));
     const claim = (await work('claim', { request_id: job.request_id, claimant: 'fixture', acquisition_id: 'fixture-1' })).claim_id;
@@ -443,10 +447,11 @@ if (hostPositive) {
     fs.writeFileSync(path.join(config, 'checks.json'), JSON.stringify({ 'test/fixture': { checks: { default: { argv: ['sh', '-c', 'true'], host_budget: budget } }, verification_plan: { id: 'dalan-checks-enable', version: 1, checks: ['default'] } } }), { mode: 0o600 });
     fs.writeFileSync(path.join(config, 'host-check-allowlist.json'), JSON.stringify({ version: 1, checks: [{ repo: 'test/fixture', check_id: 'default' }] }), { mode: 0o600 });
   };
-  await withServer({ port: 0, hostChecksOn: true, workersFile: profile, files, ownerSetup: earlier }, async ({ submit, task, home }) => {
+  await withServer({ port: 0, hostChecksOn: true, workersFile: profile, files, ownerSetup: earlier }, async ({ submit, task, untestedCause, home }) => {
     const accepted = await submit(task({ scope_paths: ['.'] }));
     assert.equal(accepted.body.execution, 'worker');
     assert.match(accepted.body.submission_warnings.join('\n'), /untested.*dalan checks enable test\/fixture/s);
+    assert.equal(untestedCause(accepted.body.request_id), 'default_check_not_automatic');
     const listed = spawnSync(process.execPath, ['bin/dalan.mjs', 'checks', 'list'], { cwd: repo, env: requesterEnv(home), encoding: 'utf8' });
     assert.match(listed.stdout, /test\/fixture +default .*not run by itself.*dalan checks enable test\/fixture/s);
   });

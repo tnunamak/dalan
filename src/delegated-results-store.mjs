@@ -2,6 +2,7 @@ import { deriveResultFields, explainUnrunVerification, withCheckEvidence } from 
 import { readFrozenPlanUnavailable, readFrozenPublication, readFrozenRequirements } from './delegated-frozen-requirements.mjs';
 import { publicationRequestOf, PUBLICATION_RECONCILE_MS } from './publication-operations.mjs';
 import { workGrantProblem } from './publication-authority.mjs';
+import { readW5Admission } from './w5-admission-contribution.mjs';
 import { blockedReportReason } from './finish-result.mjs';
 
 // A finish names an unordered set of artifact IDs. The finalized patch digest
@@ -133,12 +134,13 @@ function bridgeVerificationFacts(db, requestId, receipt, finalDiff) {
   const identity=db.prepare(`SELECT r.claim_id,a.execution FROM reports r
     JOIN assignments a USING(request_id) WHERE r.receipt_id=? AND r.request_id=?`).get(receipt,requestId);
   if(!identity) return {};
+  const cause=identity.execution==='host'?null:readW5Admission(db,requestId).preparation?.cause??null;
   // A native run's final report after its fixed deadline: the bridge kept it but applied and checked nothing (Store.reviveHeldClaim).
   const lateFinish=!!db.prepare(`SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolution='holder_returned'
     AND substr(resolved_by,1,12)='late_finish:'`).get(requestId,identity.claim_id);
   // Older observations without an independently bound final diff cannot
   // explain this result. Preserve execution-mode facts, not a guess.
-  if(!/^[a-f0-9]{64}$/.test(finalDiff??'')) return {execution:identity.execution,lateFinish};
+  if(!/^[a-f0-9]{64}$/.test(finalDiff??'')) return {execution:identity.execution,cause,lateFinish};
   const attempts=db.prepare(`SELECT j.check_id,j.status,j.error,r.phase,r.timed_out,
     j.delegated_finish_facts IS NOT NULL finish_observation
     FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id AND r.request_id=j.request_id AND r.claim_id=j.claim_id
@@ -161,7 +163,7 @@ function bridgeVerificationFacts(db, requestId, receipt, finalDiff) {
   const skipped=[...skippedByCheck.values()];
   // Bare worker_runs do not bind an input diff; matching check_job rows
   // can still describe worker-only evidence without counting it as E5.
-  return {execution:identity.execution,checks:[...latest.values()],skipped,lateFinish};
+  return {execution:identity.execution,cause,checks:[...latest.values()],skipped,lateFinish};
 }
 
 // One mapping from a verification leg to its obligation state, for intake and for the owner check's follow-up. A busy or unavailable

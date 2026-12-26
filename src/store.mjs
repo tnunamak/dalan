@@ -3451,7 +3451,7 @@ export class Store {
       execution:execution??defaultExecution,delivery_mode:deliveryAdapter,disclosure:'not_qualified'}});
 
     // W5's part of the admission receipt (v3 line 612), from this same frozen snapshot.
-    recordW5AdmissionInTransaction(this.db,id,admittedW5(requirements,payload,execution??defaultExecution,checkPreparationEvidence?.observation,checkPreparationEvidence?.definitions));
+    recordW5AdmissionInTransaction(this.db,id,admittedW5(requirements,payload,execution??defaultExecution,checkPreparationEvidence?.observation,checkPreparationEvidence?.definitions,checkPreparationEvidence?.untestedCause));
     // consumer is written in the INSERT above (explicit legacy stamp pre-cutover), so the column default never applies.
     // Every admitted job gets a return record in this same transaction: inbox_only unless the MCP Tasks route marked it native.
     // The opt-in W2 submit keeps its own declared horizon. protocol-v0 jobs declare their own retention and terminal events.

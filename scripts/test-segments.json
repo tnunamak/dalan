@@ -964,6 +964,7 @@
   "node --test src/worker-handback.test.mjs",
   "node --test src/home-size.test.mjs",
   "node --test src/read-api-events.test.mjs",
+  "node --test src/test-verdict.test.mjs",
   "node --test src/untested-check-note.test.mjs",
   "node --test src/w1-head-of-line.test.mjs",
   "node --test scripts/job-delete-file-identity.test.mjs",

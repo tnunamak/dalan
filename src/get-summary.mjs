@@ -43,12 +43,14 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
     lines.push(`Wake cap charges for this job: ${turns.effects} continuation(s), ${turns.reserved_cost_units} reserved cost unit(s), ${notices.effects} notice(s). This is not a provider bill.`);
   }
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
+  // Above the worker's own words, which can be long and can speak of tests too.
+  if (tested) lines.push(job.test_summary);
   if (report?.refusal_notice) lines.push(report.refusal_notice);
   if (report?.summary || report?.result) lines.push(REPORT_NOTICE_LINE);
   if (job.published_draft?.url) lines.push(`Draft pull request: ${job.published_draft.url}`);
   if (report?.summary) lines.push('Summary:', workerLines(report.summary));
   if (report?.result) lines.push('', workerLines(report.result));
-  if (typeof job.test_summary === 'string') lines.push('', job.test_summary);
+  if (!tested && typeof job.test_summary === 'string') lines.push('', job.test_summary);
   const workerRuns = workerRunEvidenceLines(job);
   if (workerRuns.length) lines.push('', ...(platform === 'darwin' && job.worker_runs?.length ? ['The worker says it ran these commands:'] : []), ...workerRuns);
   const checked = verificationLines(job.verification_evidence).filter(line => !tested || line.startsWith('Published head:'));
@@ -185,6 +187,8 @@ export function formatWaitLine(result, { id, cli, seconds }) {
   if (result?.refusal_notice) return `Job ${id}: ${result.refusal_notice} Read the report with: ${cli} get ${id}${moved}`;
   if (state === 'cancelled' && result.dalan_notice) return `Job ${id}: cancelled. ${result.dalan_notice}${moved}`;
   const tail = state === 'cancelled' ? '' : `. Read it with: ${cli} get ${id}`;
+  if (state === 'finished' && typeof result?.test_summary === 'string' && result.test_summary.startsWith('Tests:'))
+    return `Job ${id}: ${state}${tail}\n${result.test_summary}${moved}`;
   const verified=result?.delegated_result?.verification;
   const settled=['passed','failed','not_run'].includes(verified?.state)&&verified.reason!=='verification_pending';
   const label=state==='finished'&&settled&&Object.hasOwn(EVIDENCE_WORDS,verified.evidence)
