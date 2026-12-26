@@ -66,7 +66,7 @@ claude plugin install dalan --marketplace tnunamak/dalan
 
 > Add CSV export and a dark theme, with tests.
 
-You don't have to mention Dalan. Claude Code hands out whole parts, does others itself, and tells you when the work is back. Meanwhile, `/tasks` lists what is out. Small edits stay with Claude Code.
+You don't have to mention Dalan. Claude Code hands out whole parts, does others itself, and tells you when the work is back. Meanwhile, the list under the prompt shows what is out. Small edits stay with Claude Code.
 
 <a id="other-agents"></a>
 
