@@ -467,7 +467,7 @@ This amendment reconciles the owner's December 5 design review with v2 §§3–7
 
 ### Decisions and falsifiers
 
-Baseline: main at 2b3fe96, prior reviewed changes in #472, #473 and #479, and the December 5 design evidence package. In the 120-call session sample, 39 needed local briefs or files only, two explicitly needed unpublished code, and 27 needed a live local dependency. The sample used one reader and included only three Codex calls. It prioritizes local text without qualifying either requester. Retained Muse runtime records identify a 10-minute limit for the observed execute-turn route. A detached keepalive also outlived a stopped run and renewed stale claims. An authenticated run-end observation and the granted bridge lease are separate clocks.
+Baseline: main at 2b3fe96, prior reviewed changes in #472, #473 and #479, and the December 5 design evidence package. In the 120-call session sample, 39 needed local briefs or files only, two explicitly needed unpublished code, and 27 needed a live local dependency. The sample used one reader and included only three Codex calls. It prioritizes local text without qualifying either requester. Retained Muse runtime records show runs of 10 minutes on the observed execute-turn route; later found to follow from this bridge's own instructions, not from Muse. A detached keepalive also outlived a stopped run and renewed stale claims. An authenticated run-end observation and the granted bridge lease are separate clocks.
 
 | Decision | Existing fit and change | Falsifier and evidence |
 |---|---|---|

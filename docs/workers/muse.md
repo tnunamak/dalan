@@ -32,7 +32,7 @@ What is proved: on 2026-10-23, on one account, a similar text made Muse check ev
 ## What to expect
 
 - For a shorter wait than 15 minutes, Muse needs a wake hook on its side that checks the worker's signal URL (`dalan connect signal-token --worker muse`) and starts a run when work is waiting. See [waking a worker](../pull-workers.md).
-- Prefer small jobs. A run that a wake hook starts ends at about 10 minutes. Meta does not document this limit; it was observed on one bridge from December 18 to 25, 2026: 26 runs were cut off after 600 to 603 seconds, and the longest run that ended by itself took 9 min 46 s. A longer job needs more than one run: from December 11 to 24, 154 of 3,626 finished jobs took longer than 10 minutes, and the longest took 65.
+- Muse has no known limit on how long a run may take, so give it whole jobs. From December 11 to 24, 2026, 154 of 3,626 finished jobs on one bridge took longer than 10 minutes, and the longest took 65. If your own instructions tell Muse to stop after some minutes, it hands longer jobs back unfinished: on that bridge, such a rule ended runs at 8 to 10 minutes.
 - If a run ends before its job is done, the job normally goes back to the queue, and a later run can continue from the progress saved in Dalan. If Dalan cannot tell whether the old run still acts, the job waits until that is settled. The earlier chat, and work that was not saved in Dalan, may be lost.
 
 ## Field notes from one bridge
@@ -47,14 +47,14 @@ unknown: repo grants, capabilities, other executor modes and vendor limits. Wake
 ### How a run starts
 A signal hook on Muse's side polls this worker's wake signal (`dalan connect signal-token --worker muse`) every 30 s and starts a Muse run when `work` is true. Muse has no Events subscription, so the bridge's webhook wake does not reach it.
 
-The poll interval is not the pickup delay. Until 2026-12-09 every wake started a full Muse run, and all wake runs waited in one serial lane: in the 12 h to 06:00Z, 437 wakes queued and waited about 60 min on average to start (worst 144 min); 412 found nothing to do and 24 were ended after 10 minutes, a limit that still holds (see [What to expect](#what-to-expect)). The real delay was between the wake and the run start, which the 30 s poll did not show.
+The poll interval is not the pickup delay. Until 2026-12-09 every wake started a full Muse run, and all wake runs waited in one serial lane: in the 12 h to 06:00Z, 437 wakes queued and waited about 60 min on average to start (worst 144 min); 412 found nothing to do and 24 were ended after 10 minutes. The real delay was between the wake and the run start, which the 30 s poll did not show.
 
 Since 2026-12-09 about 06:45Z the Muse side runs like this:
 - At most one wake waits in each of the two lanes, whose polls are offset by 15 s; a wake on lane 2 can still start before one on lane 1.
-- A wake run lists ready work about every 30 s and claims what is ready. The run is cut off at about 10 minutes, so its text on Muse's side should say: from 8 min 30 s on, hand back the jobs that are still open, with what is done so far, and end the run before 9 minutes.
+- A wake run lists ready work about every 30 s and claims what is ready. In December 2026 this bridge's own text told Muse to hand open jobs back after some minutes and to end the run before 9. That was the bridge's rule, not a limit of Muse; leave it out of yours.
 - Each claimed job runs in its own parallel Muse worker, which is a child of the wake run. Those workers do not reliably outlive the wake run.
 
-A job claimed late in a run has little time left and often comes back unfinished.
+With such a rule, a job claimed late in a run has little time left and often comes back unfinished.
 
 The per-run log and the rollbacks are on Muse's side; the account holder manages them.
 ### Measured limits

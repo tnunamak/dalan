@@ -33,7 +33,7 @@ To run Gemini CLI as a worker without a person, run it on a schedule with the st
 
 ## The Gemini app
 
-If your Gemini plan lets you add a custom MCP connector with OAuth sign-in, the [general steps](README.md#connect-any-worker) apply. A hosted chat acts only when you message it, as with [Claude](claude-chat.md). Dalan has not tested the Gemini app.
+In the web app, Gemini lets an adult in the US with a personal Google account add a custom app by its MCP server address, in English and with History on ([Google's help](https://support.google.com/gemini/answer/17209137?hl=en), read on December 25, 2026). The [general steps](README.md#connect-any-worker) then apply. A hosted chat acts only when you message it, as with [Claude](claude-chat.md). Dalan has not tested the Gemini app.
 
 ## Gemini as a requester
 

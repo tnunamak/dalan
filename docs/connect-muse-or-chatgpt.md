@@ -7,7 +7,7 @@ At the end of this page, Claude Code hands a failing test to Muse or ChatGPT, an
 You need:
 
 - Claude Code
-- Muse, which Meta doesn't offer everywhere yet, or a ChatGPT workspace where you may add custom MCP servers, which connect it to outside tools. OpenAI [names](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) Business, for owners and admins, and Enterprise and Edu, if your admin allows it.
+- Muse, which Meta doesn't offer everywhere yet, or a ChatGPT account where you can add a custom MCP server, which connects it to outside tools. It works with our personal plan. OpenAI's [help page](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) names only Business, for owners and admins, and Enterprise and Edu, if your admin allows it. So look first: if ChatGPT in your browser shows **Plugins → + → Add custom MCP server**, you can go on.
 
 The trial uses a free temporary web address from an outside service, and in most cases that service could read or change what passes through it. So send it only the example that Dalan brings along, or a project without secrets. Dalan names the service and says this before you agree.
 
