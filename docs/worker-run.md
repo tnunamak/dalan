@@ -49,7 +49,7 @@ In a folder that is kept, Git's settings and hooks get a new name with `.set-asi
 - Names. On a Mac it can see that a file exists, and its size and date, but not what is in it.
 - How much memory, processor time and disk it uses.
 - Printing the list of processes: `ps` does not run in there on a Mac, and `mktemp` needs a file name there, because macOS gives it a folder that is closed.
-- A fault in the system's own protection.
+- A fault in the system's own protection. On Linux, with bubblewrap 0.8 or newer, the agent can also make no user namespace of its own, which leaves it less of the system's kernel to try. A sandbox that the agent or a browser brings along then does not start in there.
 
 **When your computer cannot do it,** for example because bubblewrap is missing or AppArmor refuses it, Dalan starts nothing. It says that the agent could read and change all your files, says what to repair, and asks whether to go on without the protection. The default answer is no. `--unconfined` before the two dashes answers yes beforehand, also for an agent that needs your own settings or sign-in.
 

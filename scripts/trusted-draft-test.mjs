@@ -13,7 +13,7 @@ import { ownerSettingDraftTarget } from '../src/delegated-frozen-requirements.mj
 import { draftBridge, draftBridgeMissing, REPO } from './lib/draft-bridge-fixture.mjs';
 
 if (draftBridgeMissing) { console.log('SKIP trusted drafts: this computer cannot run the bridge of this test'); process.exit(0); }
-const { config, data, bare, work, base, git, json, moment, others, dalan, task, branches, drafts, deliver, stop, close } = await draftBridge();
+const { config, data, bare, work, base, git, json, moment, others, dalan, task, branches, drafts, deliver, publish, stop, close } = await draftBridge();
 try {
   const steward = auto => ({ schema_version: 1, publish_since: '2026-01-01T00:00:00Z', repos: { [REPO]: { clone: work, publish: true, auto_draft: { branches: ['main'], max_open: 50, ...auto } } } });
   const trust = (...names) => json('steward.json', steward(names.length ? { trusted_workers: names } : {}));
@@ -93,6 +93,12 @@ try {
   assert.ok(JSON.parse(dalan('get', couldNot.request_id).out).worker_push?.branch.endsWith(`/${couldNot.request_id}`), 'the worker was told to push');
   const asked = ticked('--dry-run'); assert.equal(said(asked, couldNot.request_id), 'would_publish', JSON.stringify(asked)); assert.equal(said(asked, could.request_id), '');
   assert.match(said(ticked(), couldNot.request_id), /published/); count(4, 'only the change without a pull request');
+  // Also when the sender asked for the draft by name and somebody publishes the result by hand.
+  const byName = await submit({ output_paths: ['new/named'], publication: 'draft' }), link = `https://github.com/${REPO}/pull/9`;
+  await add(byName.request_id, 'new/named', 'new', { result: `PR: ${link}\nDone.` });
+  const tool = await publish(byName.request_id); assert.equal(tool.reason, 'worker_opened_pull_request', JSON.stringify(tool)); assert.equal(tool.worker_pull_request, link);
+  const hand = dalan('materialize', byName.request_id, '--dir', work); assert.match(hand.out, /"refusal": ?"worker_opened_pull_request"/); assert.ok(hand.out.includes(link)); count(4, 'by hand');
+  assert.equal(said(ticked(), byName.request_id), ''); count(4, 'nor by the steward');
   console.log('PASS a worker that was told to push and could not still gets its draft');
 
   // Trust taken back while the pass runs, right before the first write; and before the pass.
@@ -115,8 +121,11 @@ try {
       ['another worker finished it', row => { row.report.worker = 'muse'; }], ['the check failed', verification(v => { v.state = 'failed'; })], ['one check failed', verification(v => { v.checks = [{ state: 'failed' }]; })],
       ['the check still runs', verification(v => { v.reason = 'verification_pending'; })], ['a pass without its receipt', verification(v => { v.state = 'passed'; })],
       ['another patch', row => { row.report.delegated_result.candidate.patch_sha256 = '0'.repeat(64); }], ['no candidate', row => { row.report.delegated_result.candidate.state = 'missing'; }],
-      ['a person asks', undefined, { automatic: false }, 'publication_intent_not_declared'], ['asked for by name', row => { delete row.report.delegated_result.requirements.publication_by; }],
-      ['the worker opened one', row => { row.worker_published = [{ kind: 'pull_request' }]; }, {}, 'automatic_draft_off'], ['decided', undefined, { decision: 'applied' }, 'result_already_decided'], ['corrected', row => { row.revised_by = 'other'; }, {}, 'result_not_current'],
+      ['a person asks', undefined, { automatic: false }, 'publication_intent_not_declared'], ['a person asks for an untested draft that the requester asked for too', row => { row.report.delegated_result.requirements.publication_asked = true; }, { automatic: false }], ['asked for by name', row => { delete row.report.delegated_result.requirements.publication_by; }],
+      ['the worker opened one', row => { row.worker_published = [{ kind: 'pull_request' }]; }, {}, 'worker_opened_pull_request'],
+      ['the worker opened one and a person asks for the draft that the requester asked for too', row => { row.worker_published = [{ kind: 'pull_request' }]; row.report.delegated_result.requirements.publication_asked = true; }, { automatic: false }, 'worker_opened_pull_request'],
+      ['the setting names another branch', undefined, { autoDraft: () => ({ ...setting, branches: ['next'] }) }, 'automatic_draft_off'],
+      ['the setting names another branch, and the requester asked too', row => { row.report.delegated_result.requirements.publication_asked = true; }, { autoDraft: () => ({ ...setting, branches: ['next'] }) }], ['decided', undefined, { decision: 'applied' }, 'result_already_decided'], ['corrected', row => { row.revised_by = 'other'; }, {}, 'result_not_current'],
       ['no grant', row => { row.publication_authority = null; }, {}, 'no_work_grant'],
     ]) assert.equal(ask(change, options).code, code, what);
     const tree = got.report.delegated_result.candidate.git_tree, write = outgoing => ask(undefined, { write: { repo: REPO, fields: ['', '', ...REPO.split('/'), '', '', 'refs/heads/main', base], binding: { outgoing } } });

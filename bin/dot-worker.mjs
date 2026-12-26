@@ -1823,12 +1823,12 @@ async function main() {
     case 'resume': result=await request('/resume','POST',{}, {'x-operator-key':operator()}); break;
     case 'quiesce': {
       const modes=args.filter(x=>x!=='--json'&&!x.startsWith('-')),mode=modes[0];
-      if(modes.length!==1||!['on','off','status','drain','seal'].includes(mode)||args.some(x=>x.startsWith('-')&&x!=='--json'))
-        throw new Error('quiesce takes on, off, status, drain or seal (optional --json)');
+      if(modes.length!==1||!['on','off','status','drain','seal'].includes(mode)||args.some(x=>x.startsWith('-')&&x!=='--json'&&!(x==='--stop-checks'&&mode==='drain')))
+        throw new Error('quiesce takes on, off, status, drain (optional --stop-checks) or seal (optional --json)');
       const phase=mode==='drain'?'draining':mode==='seal'?'sealed':null;
       const headers={'x-operator-key':operator()};
       result=mode==='status'?await request('/quiesce','GET',null,headers):
-        await request('/quiesce','POST',{on:mode!=='off',...(phase?{phase}:{})},headers);
+        await request('/quiesce','POST',{on:mode!=='off',...(phase?{phase}:{}),...(args.includes('--stop-checks')?{stop_checks:true}:{})},headers);
       break;
     }
     case 'pool': {
@@ -2016,8 +2016,7 @@ async function main() {
         const help=publicationReasonHelp(reason,id,parsed.get('--dir')||'DIR');
         const message=result.pr_url ? 'Draft pull request: '+result.pr_url
           : published ? 'Branch published, no pull request: '+result.branch+(result.draft_refused||result.decision.draft_refused?' ('+(result.draft_refused??result.decision.draft_refused)+')':'')+(result.stale?' (stale: base advanced, archive only)':'')+(result.owner_narrowing?' ('+result.owner_narrowing+')':'')
-          : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+reason+(result.decision.branch ? '; branch '+result.decision.branch : '')+(help?' ('+help+')':'')+
-            '';
+          : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+reason+(result.decision.branch ? '; branch '+result.decision.branch : '')+(help?' ('+help+')':'')+(result.worker_pull_request?' '+result.worker_pull_request:'');
         result=[result.repo+' at '+result.base_sha, message+(result.forge_observation?.observation_not_recorded?' (forge observation not recorded)':'')+(newOperationNoEffect?' ('+newOperationNoEffect+')':''), ...result.files.map(file=>'  '+file)].join('\n');
         plainOutput=true;
       }

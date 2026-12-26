@@ -186,6 +186,7 @@ test('multi-result re-cut needs a patch even when dispositions come first',()=>{
 // v3 Amendment 12. A job is told to push and open the draft only when the owner's setting asks for its draft and trusts its worker.
 import {workerPushBranch,parseWorkerPublished,RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
 import {IMPLEMENTATION_NO_PUSH_GUIDANCE} from './implementation-patch-guidance.mjs';
+import {readFrozenPublication} from './delegated-frozen-requirements.mjs';
 import {formatGetSummary} from './get-summary.mjs';
 import {ownerIssuerFingerprint} from './w1-retirement.mjs';
 
@@ -217,6 +218,7 @@ test('A12-2 a trusted worker is told to push a new branch and open the draft, an
   assert.match(text,/open a draft pull request against the branch main\./);
   assert.match(text,/has approved both steps for this job/);
   assert.match(text,/finish completed all the same .*Dalan then opens the draft from your patch/,'a worker that cannot still delivers');
+  assert.ok(text.startsWith('The owner wants you to push this change and to open its pull request yourself'),'the instruction comes first');
   assert.match(text,/a sealed patch is required/);
   assert.match(text,/never force-push, and never merge/);
   assert.doesNotMatch(text,/grants no permission|do not push a branch|owner publishes it/,'no sentence takes the instruction back');
@@ -230,6 +232,30 @@ test('A12-2 a trusted worker is told to push a new branch and open the draft, an
   assert.equal(`refs/heads/${workerPushBranch('helper',id)}`.startsWith(RESERVED_PUBLISHER_NAMESPACE),false);
   for(const bad of [{branch:'dalan/v1/anything',target:'main'},{branch:'worker/helper/x'},{target:'main'}])
     assert.equal(pushes(implementationGuidance('x',{execution_scope:'implementation'},{workerPush:bad})),false,JSON.stringify(bad));
+});
+
+test('A12-2 an explicit draft against a branch of the setting means the same as silence, for a trusted worker only',t=>{
+  const silent=pushFixture(t), asked=pushFixture(t,{publication:'draft',baseRef:'main'});
+  assert.equal(asked.guidance(),silent.guidance());
+  assert.deepEqual(asked.store.automaticDraft(asked.id),silent.store.automaticDraft(silent.id));
+  const frozen=f=>readFrozenPublication(f.store.db,f.id);
+  assert.deepEqual([frozen(asked).publication_by,frozen(asked).publication_asked],['owner_setting',true]);
+  assert.equal(frozen(silent).publication_asked,undefined);
+  // The worker is not trusted, or the target is outside the setting: the requested draft stays as strict as it was.
+  for(const options of [{trusted:['other']},{trusted:null},{branches:['next']}]) {
+    const other=pushFixture(t,{publication:'draft',baseRef:'main',...options}), text=other.guidance();
+    assert.equal(pushes(text),false); assert.ok(text.endsWith(IMPLEMENTATION_NO_PUSH_GUIDANCE));
+    assert.deepEqual([frozen(other).publication,frozen(other).base_ref,frozen(other).publication_by],['draft','main',undefined]);
+  }
+});
+
+test('A12-2 before the claim nothing is said about who pushes, and a review is told not to',t=>{
+  for(const options of [{},{trusted:null},{publication:'patch_only'}]) {
+    const {store,stored}=pushFixture(t,options), text=store.guidanceFor('helper',stored);
+    assert.equal(pushes(text),false); assert.doesNotMatch(text,/do not push|owner publishes/); assert.match(text,/a sealed patch is required/);
+  }
+  const review=pushFixture(t); review.store.db.prepare('UPDATE assignments SET review=1 WHERE request_id=?').run(review.id);
+  assert.ok(review.guidance().endsWith(IMPLEMENTATION_NO_PUSH_GUIDANCE)); assert.equal(review.mark(),null);
 });
 
 test('A12-2 every other job is told to return the sealed patch and not push, and is not marked',t=>{

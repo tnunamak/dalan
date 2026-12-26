@@ -101,3 +101,7 @@ export function publicationBase({prBase=null,frozen=null}={}) {
   const valid=value=>plainBranchName(value)?value:null;
   return prBase!==null?valid(prBase):valid(frozen?.pr_base)??valid(frozen?.owner_pr_base);
 }
+
+// Files under .github decide what runs on GitHub. A name in other letters is the same file on some computers, and a link named .github
+// can stand for the whole folder.
+export const changesGithubFiles = files => files.some(file => /^\.github(\/|$)|(^|\/)action\.ya?ml$/i.test(file));

@@ -103,6 +103,11 @@ export function socketFilter(arch = process.arch) {
   return bytes;
 }
 
+// A program that makes a user namespace of its own reaches more of the kernel. Only bubblewrap from 0.8 on can forbid that, so it is
+// asked once by doing it; an older one makes the same box as before.
+let forbids;
+const noNamespaces = () => (forbids ??= spawnSync(BWRAP, ['--unshare-user', '--disable-userns', '--ro-bind', '/', '/', '/bin/true'], { stdio: 'ignore', timeout: 10_000 }).status === 0) ? ['--disable-userns'] : [];
+
 function linuxBox({ cwd, home, shown, links, hidden, network }) {
   const system = LINUX_SYSTEM.filter(dir => fs.existsSync(dir));
   const visible = file => system.some(dir => inside(file, dir));
@@ -110,7 +115,7 @@ function linuxBox({ cwd, home, shown, links, hidden, network }) {
   const names = real('/etc/resolv.conf');
   const extra = [...shown, ...(names ? [names] : [])].filter(file => !visible(file));
   const seen = file => visible(file) || extra.some(root => inside(file, root));
-  return [BWRAP, '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts', ...(network ? [] : ['--unshare-net']), '--die-with-parent', '--seccomp', '3',
+  return [BWRAP, '--unshare-user', ...noNamespaces(), '--unshare-pid', '--unshare-ipc', '--unshare-uts', ...(network ? [] : ['--unshare-net']), '--die-with-parent', '--seccomp', '3',
     ...system.flatMap(dir => fs.lstatSync(dir).isSymbolicLink() ? ['--symlink', fs.readlinkSync(dir), dir] : ['--ro-bind', dir, dir]),
     '--proc', '/proc', '--dev', '/dev', '--bind', path.join(home, 'tmp'), '/tmp', '--symlink', '/tmp', '/var/tmp',
     ...extra.flatMap(file => ['--ro-bind', file, file]),

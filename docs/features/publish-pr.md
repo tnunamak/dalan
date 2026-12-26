@@ -114,6 +114,7 @@ Dalan stores none of this, never merges the pull request, and does not count it 
 | `report_not_completed` | The worker did not report a completed result. This holds with `--approve` too: no owner rule publishes any other outcome. Read it with `dalan result REQUEST_ID`. |
 | `check_receipt_absent`, `check_failed` | No passed owner host check is recorded for this result, or it failed. See *Checks before publishing*. |
 | `publication_intent_not_declared` | The requester did not say at submit what to do with the patch. See *The requester says what to publish*. Apply it yourself, or submit the work again with `--publication branch` or `--publication draft`. |
+| `worker_opened_pull_request` | The worker already opened a pull request for this change, so Dalan opens no second one. The answer carries its link. Review that one. |
 | `automatic_draft_off` | The requester asked for no publication, and the owner's `auto_draft` setting no longer opens a draft for this job. Apply it yourself with `dalan apply`. |
 | `result_already_decided` | The result was already applied, declined or filed as stale, so the steward does not publish it. To publish it all the same, run `dalan materialize REQUEST_ID --dir DIR` yourself. |
 | `already_on_target`, `already_in_pull_request` | The target branch, or an open pull request, already holds this change, so the steward opens no draft for it. |

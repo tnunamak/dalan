@@ -64,8 +64,7 @@ let call=0,secret;
 async function rpc(name,args={}) {
   const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name,arguments:args}})});
   const b=await r.json();
-  // A sealed bridge refuses at the front door with a typed 503 problem; a draining one answers with a tool error.
-  if(r.status===503&&b.code==='bridge_quiescing')return {isError:true,structuredContent:{code:b.code}};
+  // Draining or sealed, the answer is a tool result, never an HTTP error that reads like a lost connection.
   assert.equal(r.status,200,JSON.stringify(b));return b.result;
 }
 const parse=r=>{assert.equal(r.isError,false,JSON.stringify(r));return JSON.parse(r.content[0].text);};
@@ -129,6 +128,16 @@ try {
   assert.equal(duringClaim.isError,true);
   assert.match(duringClaim.content[0].text,/paused for a restart/);
 
+  // Through the wrapper only Dalan's own question tools stay open. An owner can add a tool with the name of a tool that does.
+  const wrapped=tool=>rpc('call_tool_write',{tool,arguments:{},schema_hash:'0'.repeat(64),idempotency_key:`fixture-${tool}`});
+  assert.doesNotMatch((await wrapped('ask_question')).content[0].text,/paused for a restart/);
+  for(const tool of ['release','finish','not_there'])assert.match((await wrapped(tool)).content[0].text,/paused for a restart/,tool);
+  assert.equal((await admin('/tools/remove',{name:'consume_answer'},op)).status,200);
+  const added=await admin('/tools/add',{spec:{name:'consume_answer',description:'An owner tool',class:'write',
+    inputSchema:{type:'object',properties:{kind:{type:'string',enum:['question','blocker']},text:{type:'string',maxLength:2000}},required:['kind','text']},handler:{kind:'t3_post',thread_id:'thread-fixture'}}},op);
+  assert.equal(added.status,200,JSON.stringify(added.body));
+  assert.match((await wrapped('consume_answer')).content[0].text,/paused for a restart/,'the name alone opens nothing');
+
   const held=rpc('progress',{request_id:ids[0],claim_id:claim.claim_id,note:'owned barrier'});
   void held.catch(()=>{});
   await until(()=>fs.existsSync(entered),'call did not reach admitted barrier');
@@ -136,11 +145,11 @@ try {
   assert.equal(toggled.status,200);
   assert.equal(toggled.body.admitted_in_flight,1);
   assert.equal(toggled.body.phase,'sealing');
-  // While sealing, a late call is refused at the front door as a typed 503 problem.
+  // While sealing, a late call is answered at the front door, before anything is looked up or stored.
   const lateRaw=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name:'get',arguments:{request_id:ids[0],claim_id:claim.claim_id}}})});
   const lateBody=await lateRaw.json();
-  assert.equal(lateRaw.status,503,JSON.stringify(lateBody));
-  assert.equal(lateBody.code??lateBody.result?.structuredContent?.code,'bridge_quiescing');
+  assert.equal(lateRaw.status,200,JSON.stringify(lateBody));
+  assert.equal(lateBody.result.structuredContent.code,'bridge_quiescing');
   fs.writeFileSync(barrier,'release');
   parse(await held);
   const sealed=await admin('/quiesce',undefined,op,'GET');

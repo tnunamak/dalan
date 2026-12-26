@@ -74,10 +74,11 @@ export function parseTestSummary(output) {
  * readTreeDigest: digest the materialized tree at its exact path -> digest
  * runCheck: exact bridge-owned {check_id,run_id,materialized_path} ->
  *   {state:'exited', exit_code:number}, or a non-exit state on infrastructure issues
+ * endedReceipts: receipts of an earlier attempt that a restart cut off; the checks they name are not run again
  * The injected runner must isolate source-derived outputs and return only after
  * the process has stopped. A pre/post digest does not replace workspace isolation.
  */
-export async function verifyMaterializedCandidate({frozen, candidate, stillPermitted, readTreeDigest, runCheck, reserveRunId = () => randomUUID()} = {}) {
+export async function verifyMaterializedCandidate({frozen, candidate, stillPermitted, readTreeDigest, runCheck, reserveRunId = () => randomUUID(), endedReceipts = []} = {}) {
   const { plan, acceptance } = frozen ?? {};
   const planInput = plan == null ? null : {
     id: plan.id,
@@ -121,7 +122,11 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
   }
 
   const routing=prioritizeMaterializedAreas(frozen,candidate,required);
-  const receipts = [];
+  // A check that ended before the restart keeps its result, a failure above all: a second run could hide it.
+  const receipts = endedReceipts.filter(receipt => required.includes(receipt.check_id) && receipt.request_id === seal.request_id &&
+    receipt.report_id === seal.report_id && receipt.candidate_tree_digest === seal.tree_digest &&
+    receipt.plan_id === planInput.id && receipt.plan_version === planInput.version);
+  const ended = new Set(receipts.map(receipt => receipt.check_id));
   const comments = new Map();
   let treeProblem = null;
   // Uncertainty fence (r091 W5): a check whose stop is not verified, or a runner lost mid-check, may
@@ -139,6 +144,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     : observed !== seal.tree_digest ? 'candidate_changed' : null;
 
   for (const check_id of routing?.order??required) {
+    if (ended.has(check_id)) continue;
     if (stopUncertainty) {
       comments.set(check_id, stopUncertainty);
       continue;
