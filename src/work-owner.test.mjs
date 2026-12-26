@@ -124,15 +124,20 @@ test('an original stands again when its correction is cancelled, also after days
 });
 
 test('what a look remembers is what a fresh look finds, after any steps',t=>{
-  const w=world(t), ids=[]; let seed=7; const pick=n=>{ seed=(seed*1103515245+12345)%2147483648; return seed%n; };
+  const w=world(t), ids=[], corrections=[], db=w.store.db; let seed=7;
+  w.store.w2CancellationActor=()=>'bridge';
+  const end=id=>db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='x' WHERE request_id=? AND status='queued'").run(w.store.stamp(),id); const pick=n=>{ seed=(seed*1103515245+12345)%2147483648; return seed%n; };
   const names=[S,T,`t3:${CHILD}`,`t3:${PARENT}`,'owner-digest'], seen=()=>JSON.stringify([w.owner.forPerson(),w.owner.turnLine(session(S),{all:true}),w.owner.turnLine(thread(CHILD),{all:true})]);
-  for(let step=0;step<150;step++) {
+  for(let step=0;step<240;step++) {
     const id=ids[pick(ids.length||1)];
-    switch(pick(6)) {
+    switch(pick(9)) {
       case 0: case 1: ids.push(w.finish(pick(2)?{session:S}:{consumer:`t3:${CHILD}`,thread:CHILD},pick(3)?null:patch)); break;
       case 2: if(id) w.read(id,names[pick(names.length)]); break;
       case 3: if(id&&!pick(3)) w.store.markInboxRead(id,'inbox-mark-read'); break;
       case 4: if(id&&!pick(3)) w.store.transaction(()=>w.store.recordDecision(id,'accepted',{actor:'owner',via:'fixture'})); break;
+      case 5: if(id) { const next=w.submit({session:S}); corrections.push(next); db.prepare('INSERT INTO job_revisions(request_id,prior_id,input_revision,at) VALUES(?,?,1,?)').run(next,id,w.store.stamp()); } break;
+      case 6: if(corrections.length) { w.at(2*DAY); seen(); end(corrections.pop()); } break; // the original is older than a look goes back
+      case 7: end(w.submit({session:S})); break;
       default: w.at([MIN,STEP,DAY/2,3*DAY][pick(4)]);
     }
     if(!pick(4)) { const kept=seen(); w.restart(); assert.equal(seen(),kept,`step ${step}`); }

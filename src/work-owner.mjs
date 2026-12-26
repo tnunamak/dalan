@@ -104,7 +104,7 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
     const questions=db.prepare(`SELECT DISTINCT ${FIELDS} FROM assignments a CROSS JOIN job_questions q USING(request_id) LEFT JOIN job_senders s USING(request_id)
       WHERE a.status IN ('queued','claimed') AND q.answered_at IS NULL`).all()
       .flatMap(row=>store.waitingOnOwnerAnswers(row.request_id).map(q=>({...row,read_at:null,question_id:q.question_id,human:q.human_only===true,at:q.since})));
-    return [...results(now),...questions].map(row=>placed(row,now)).sort((a,b)=>a.at<b.at?-1:a.at>b.at?1:0);
+    return [...results(now),...questions].map(row=>placed(row,now)).sort((a,b)=>{ const x=a.at+a.request_id, y=b.at+b.request_id; return x<y?-1:x>y?1:0; });
   }
   /** While Dalan still checks a result it is nobody's yet. This may write, so it is asked only about what is going to be said. */
   const ready=rows=>rows.filter(row=>row.question_id!==''||!store.verificationSettling(row.request_id));
