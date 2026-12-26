@@ -37,7 +37,7 @@ SAYS = 'role="img" aria-label="Your coding agent sends a job to Dalan on your co
 for name, c in THEMES.items():
     tall = [row(2, 'Your coding agent', 'the one you work in', c), post(170, 84, 130, 'a job', c), post(220, 130, 84, 'the result', c),
             row(134, 'Dalan', 'on your computer', c, True), post(170, 262, 216, 'takes the job', c).replace('text-anchor="start"', 'text-anchor="end"').replace('x="182"', 'x="158"'), post(220, 262, 216, 'sends it back', c),
-            row(266, 'Remote subagents', 'on their own machines, under your accounts', c)]
+            row(266, 'Remote subagents', 'on their own machines', c)]
     (HERE / f'how-phone-{name}.svg').write_text(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 346" {FONT} {SAYS}>\n' + '\n'.join(tall) + '\n</svg>\n')
 
 for name, c in THEMES.items():
