@@ -1,6 +1,6 @@
 # Connect Muse or ChatGPT to Dalan
 
-At the end of this page, Claude Code hands a failing test to Muse or ChatGPT, and the fix comes back into your terminal. If you have not tried Dalan yet, the [trial on your computer](../README.md#quickstart) is easier and needs no public address.
+At the end of this page, Claude Code hands a failing test to Muse or ChatGPT, and the fix comes back into your terminal. If you have not tried Dalan yet, the [trial on your computer](getting-started.md#try-the-example) is easier and needs no public address.
 
 You need:
 

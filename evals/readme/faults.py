@@ -7,14 +7,15 @@ import argparse, pathlib, re, subprocess, sys
 import run
 def sub(t, a, b, n=1):
     r, k = re.subn(a, lambda m: b, t, count=n, flags=re.S | re.M); assert k, f'not on the page: {a[:50]}'; return r
-OPEN = r'^\*\*Let Claude Code hand.*?from one window to the other\.'
+OPEN = r'^\*\*Remote subagents for your coding agent.*?\*\*$'
+TELL = r'^Ask your coding agent for a feature.*?by itself\.$'
 FAULTS = {  # name: (what is planted, views to read, questions that must notice, the change)
-  'jargon': ('an opening in internal words', 'first', ['what', 'who', 'when'], lambda t: sub(t, OPEN, '**A durable assignment broker for heterogeneous agent runtimes.**\n\nDalan, a small open-source program on your computer, mediates requester and worker principals over MCP with leases, fenced epochs and sealed results. Grants are owner-scoped, claims are idempotent, and every settlement is recorded in a local store.')),
-  'copies': ('Claude starting more Claude', 'first', ['what', 'who', 'when'], lambda t: sub(sub(t, OPEN, '**Let Claude Code start more Claude agents, and get their results back in your terminal.**\n\nOne Claude is not enough. Tell Claude Code to give parts of the work to other Claude agents, and they all work at the same time. Dalan, a small open-source program on your computer, starts them and collects the answers.'), r', then \[connect Muse or ChatGPT\]\([^)]*\)', '')),
-  'apikey': ('a false price', 'first', ['cost'], lambda t: sub(t, r'Each agent works under the account that you have with it, without an API key\.', 'You need a paid API key for each agent.')),
-  'silent': ('nothing about who reads the files', 'skim,full', ['reads', 'change', 'between'], lambda t: sub(sub(t, r'^## Where your code goes.*?(?=^## Good to know)', ''), r' An outside service provides it.*?before it opens the address\.', '')),
-  'limits': ('the limits are gone', 'skim,full', ['start_muse', 'lid'], lambda t: sub(sub(sub(t, r'^## Good to know.*?(?=^You can also ask)', ''), r'^Both do jobs every day.*?\n', ''), r' Otherwise you tell it: "Take the next Dalan job\."', '')),
-  'step': ('the command for the second terminal is missing', 'walk', [], lambda t: sub(t, r'^DALAN_HOME="\$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker run.*?\n', '')),
+  'jargon': ('an opening in internal words', 'first', ['what', 'when', 'hands'], lambda t: sub(sub(t, OPEN, '**A durable assignment broker for heterogeneous agent runtimes.**'), TELL, 'Dalan mediates requester and worker principals over MCP with leases, fenced epochs and sealed results. Grants are owner-scoped, claims are idempotent, and every settlement is recorded in a local store.')),
+  'rescue': ('an opening about failure', 'first', ['what', 'when', 'hands'], lambda t: sub(sub(t, OPEN, '**Get a second opinion when your coding agent is stuck.**'), TELL, 'Your agent has failed on a bug three times, or has reached its limit. Tell another agent to take the job, wait for its answer, and carry on.')),
+  'apikey': ('a false price', 'first', ['cost'], lambda t: sub(t, r'No API key\.', 'You need a paid API key for each agent.')),
+  'silent': ('nothing about who reads the code', 'skim,full', ['reads', 'change', 'between'], lambda t: sub(t, r'^## Where your code goes.*?(?=^---$)', '')),
+  'messenger': ('the person carries every job', 'skim,full', ['decides', 'say', 'itself'], lambda t: sub(sub(sub(t, r"^You don't have to mention Dalan\..*?$", 'Say "with Dalan" each time, and then tell the other agent to take the next job.'), r' Muse looks for jobs by itself[^\n]*', ''), r' It takes each job by itself\.', '')),
+  'step': ('the command that adds the plugin is missing', 'walk', [], lambda t: sub(t, r'^claude plugin install.*?\n', '')),
   'picture': ('a picture of something else', 'pic', ['pic_asks', 'pic_does', 'pic_flow', 'pic_end'], lambda t: t),
 }
 if __name__ == '__main__':

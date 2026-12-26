@@ -4,25 +4,25 @@ Claude Code gets every Dalan feature. It can delegate in the background and is t
 
 ## Connect
 
-Add Dalan's local MCP tools for every project:
+```sh
+claude plugin install dalan --marketplace tnunamak/dalan
+```
+
+Start a new session after it. The plugin finds the Dalan service you installed; you set nothing else. It brings Dalan's tools, a `dalan:dalan` subagent and a skill. When you open a repository that one of your workers may use, it tells Claude Code so, and Claude Code hands out whole tasks by itself. Small edits stay with Claude Code. It needs Claude Code 2.1.275 or newer. To take it out: `claude plugin uninstall dalan`.
+
+**Only the tools, without delegation by itself.** Add Dalan's local MCP server for every project:
 
 ```sh
 claude mcp add --scope user dalan -- "$(command -v dalan)" mcp
 ```
 
-This finds the Dalan service you installed; you set nothing else. For a `dalan try` bridge, add `--env DALAN_HOME=HOME_OF_THE_TRIAL` before `--`. Check it with `/mcp` in a Claude Code session.
-
-Optional: the Dalan plugin adds a `dalan:dalan` subagent and a skill that tells Claude when and how to delegate. It ships in the npm package. Try it for one session:
-
-```sh
-claude --plugin-dir "$(npm root -g)/@tnunamak/dalan/integrations/harnesses/claude"
-```
+For a `dalan try` bridge, add `--env DALAN_HOME=HOME_OF_THE_TRIAL` before `--`. Check it with `/mcp` in a Claude Code session. Do not keep both the plugin and this entry: Claude Code would see each tool twice.
 
 See the [plugin notes](../../integrations/harnesses/claude/README.md).
 
 ## Delegate and get the result
 
-Ask Claude in plain words, for example: "Use Dalan to have assistant review src/session.js for missed error paths, then show me its report."
+With the plugin, ask for what you want, for example: "Add CSV export and a dark theme, with tests." To choose the worker yourself, say so: "Use Dalan to have assistant review src/session.js for missed error paths, then show me its report."
 
 - **In the background (push).** On Claude Code 2.1.332 or newer, Claude uses `dalan_delegate`. [The short list](../local-agent-mcp.md#the-short-list) does not show that tool: use the plugin, or add `--env DALAN_TOOLS=full` before `--` in the command above. The job appears in `/tasks`, and Claude starts a turn with the result when it finishes. Press `x` on the task to cancel it.
 - **In the foreground (wait).** Claude uses `dalan_submit`, then `dalan_wait` until the job stops, then `dalan_result`.

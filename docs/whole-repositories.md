@@ -1,6 +1,6 @@
 # Use Dalan on whole repositories
 
-The trial with Muse or ChatGPT sends only the text that Claude Code puts in the job. Once installed, Dalan runs in the background, and the other agent can read the repositories you allow and send back a patch.
+Once installed, Dalan runs in the background. Your coding agent hands out whole tasks by itself, and an agent in the cloud reads the repositories you allow and sends back a patch.
 
 These steps are for Muse. For ChatGPT, type `chatgpt` wherever a command says `muse`. If the other agent runs on this computer, such as opencode, see [Getting started](getting-started.md#3-install-dalan-for-real-and-connect-a-worker): it needs no public address.
 
@@ -29,25 +29,29 @@ dalan connect pending
 dalan connect approve CODE --worker muse
 ```
 
+**Let it take jobs by itself.** The approval prints a text. Paste it into Muse once: from then on, Muse looks for jobs every 15 minutes. [More, and how to stop it](workers/muse.md#let-muse-check-by-itself). ChatGPT takes a job when you tell it: "Take the next Dalan job."
+
 **4. Allow a repository.** Write its name as on GitHub, for example `you/shop`. A fix starts from code that is on GitHub, so commit and push first. You need Git and Python 3.8 or newer. A private repository also needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
 
 ```sh
 dalan worker allow muse OWNER/REPO
 ```
 
-**5. Connect Claude Code,** for all your projects. If you did the trial and have not removed it yet, first [remove it](connect-muse-or-chatgpt.md#stop).
+**5. Add Dalan to Claude Code,** for all your projects. If you did the trial and have not removed it yet, first [remove it](connect-muse-or-chatgpt.md#stop).
 
 ```sh
-claude mcp add --scope user dalan -- "$(command -v dalan)" mcp
+claude plugin install dalan --marketplace tnunamak/dalan
 ```
 
-Now ask for a fix, and tell Muse to take the next Dalan job.
+Now open Claude Code in the repository and ask for a feature, as you always do. You don't have to mention Dalan or Muse. For another coding agent, see [its guide](clients/README.md).
+
+<a id="remove-dalan"></a>
 
 To remove Dalan, run these, and remove Dalan from Muse or ChatGPT. The first command asks whether to remove the public address; answer `y`. It also moves your jobs and private keys to a folder and prints its name. Delete that folder if you no longer want them.
 
 ```sh
 dalan service uninstall
-claude mcp remove --scope user dalan
+claude plugin uninstall dalan
 npm uninstall -g @tnunamak/dalan
 ```
 
@@ -63,7 +67,7 @@ This works with the installed version. Leave out `--change` to ask for an answer
 dalan submit --worker muse --repo you/shop --change --brief "Fix the failing cart test"
 ```
 
-Then tell Muse to take the next Dalan job. `dalan inbox` lists what came back, `dalan get ID` shows it, and `dalan apply ID` puts the patch into your copy of the repository.
+A worker that looks for jobs by itself takes it. If yours does not, tell it: "Take the next Dalan job." `dalan inbox` lists what came back, `dalan get ID` shows it, and `dalan apply ID` puts the patch into your copy of the repository.
 
 [Codex CLI, Cursor, Gemini CLI, VS Code, Zed and others](clients/README.md) work as well. To take a trial out of Codex CLI again, run `codex mcp remove dalan`.
 

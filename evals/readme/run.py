@@ -112,9 +112,9 @@ def grade(items, seed, effort='low'):
     for n, i in enumerate(order): res[i] = (g[f'A{n+1}'], why.get(f'A{n+1}', ''))
     return res, meta
 
-WALK = '''You follow a page exactly, as {who}. Your computer runs Ubuntu. Node.js 24, Git, bubblewrap and a signed-in Claude Code are on it, and nothing else. You do the first trial on the page, up to the point where the example project is repaired.
+WALK = '''You follow a page exactly, as {who}. Your computer runs Ubuntu. Node.js 24, Git, Python 3, opencode 2 and a signed-in Claude Code are on it, and nothing else. Your repository is you/shop, in ~/shop. You set the program up with an agent on this computer, up to the point where you ask for your first feature.
 Reply only with a JSON list of what you type, in order, with your answers to the questions that the programs ask: [{{"terminal": 1, "type": "..."}}, ...]. Use the exact text of the page.'''
-STEPS = [(1, r'^npx (-y |--yes )?@tnunamak/dalan try --local'), (2, r'npm (install|i) .*@opencode/cli|opencode.*install'), (2, r'dalan worker run local -- opencode run'), (1, r'^y'), (3, r'cd .*dalan-trial/example'), (3, r'claude mcp add dalan|dalan setup --client'), (3, r'^claude( |$)|^opencode$'), (3, r'(?i)npm test fails.*dalan')]
+STEPS = [(1, r'^npm (install|i) -g @tnunamak/dalan'), (1, r'^dalan service install --worker helper --local --enable-workspace'), (1, r'^y'), (0, r'^dalan worker run helper -- opencode run'), (0, r'^dalan worker allow helper you/shop'), (0, r'^claude plugin install dalan --marketplace tnunamak/dalan'), (0, r'^claude( |$)')]  # 0: any terminal
 def walk(page, reader, rep):
     out, meta = ask(READERS[reader][0], WALK.format(who=READERS[reader][1]), f'<page>\n{visible(page)}\n</page>')
     try: steps = [s for s in json.loads(re.search(r'\[.*\]', out, re.S).group(0)) for _ in [0]]
@@ -122,7 +122,7 @@ def walk(page, reader, rep):
     lines = [(s.get('terminal'), l.strip()) for s in steps for l in str(s.get('type', '')).split('\n') if l.strip()]
     pos, hit = 0, []
     for term, pat in STEPS:
-        i = next((i for i in range(pos, len(lines)) if lines[i][0] == term and re.search(pat, lines[i][1])), None)
+        i = next((i for i in range(pos, len(lines)) if term in (0, lines[i][0]) and re.search(pat, lines[i][1])), None)
         hit.append(i is not None); pos = pos if i is None else i + 1
     return dict(view='walk', reader=reader, rep=rep, lines=lines, hit=hit, **meta)
 

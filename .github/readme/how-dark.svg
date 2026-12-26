@@ -1,17 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" role="img" aria-label="Claude Code sends a job to Dalan on your computer; Muse or ChatGPT takes it and sends the result back">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" role="img" aria-label="Your coding agent sends a job to Dalan on your computer; a remote subagent takes it and sends the result back">
 <rect x="4" y="40" width="260" height="170" rx="12" fill="#151b23" stroke="#3d444d" stroke-width="2"/>
-<text x="134.0" y="82" font-size="24" font-weight="600" fill="#f0f6fc" text-anchor="middle">Claude Code</text>
-<text x="134.0" y="118" font-size="18" fill="#9198a1" text-anchor="middle">or Codex, Cursor,</text>
-<text x="134.0" y="146" font-size="18" fill="#9198a1" text-anchor="middle">a terminal ...</text>
+<text x="134.0" y="82" font-size="24" font-weight="600" fill="#f0f6fc" text-anchor="middle">Your coding agent</text>
+<text x="134.0" y="118" font-size="18" fill="#9198a1" text-anchor="middle">the one you work in,</text>
+<text x="134.0" y="146" font-size="18" fill="#9198a1" text-anchor="middle">or a terminal</text>
 <rect x="400" y="40" width="280" height="170" rx="12" fill="#2b2410" stroke="#d4a72c" stroke-width="2"/>
 <text x="540.0" y="82" font-size="24" font-weight="600" fill="#f0f6fc" text-anchor="middle">Dalan</text>
 <text x="540.0" y="118" font-size="18" fill="#9198a1" text-anchor="middle">on your computer</text>
 <text x="540.0" y="146" font-size="18" fill="#9198a1" text-anchor="middle">the list of jobs</text>
 <text x="540.0" y="174" font-size="18" fill="#9198a1" text-anchor="middle">what may be read</text>
 <rect x="816" y="40" width="260" height="170" rx="12" fill="#151b23" stroke="#3d444d" stroke-width="2"/>
-<text x="946.0" y="82" font-size="24" font-weight="600" fill="#f0f6fc" text-anchor="middle">Muse or ChatGPT</text>
-<text x="946.0" y="118" font-size="18" fill="#9198a1" text-anchor="middle">on their own computers</text>
-<text x="946.0" y="146" font-size="18" fill="#9198a1" text-anchor="middle">and your plan there</text>
+<text x="946.0" y="82" font-size="24" font-weight="600" fill="#f0f6fc" text-anchor="middle">Remote subagents</text>
+<text x="946.0" y="118" font-size="18" fill="#9198a1" text-anchor="middle">on their own machines</text>
+<text x="946.0" y="146" font-size="18" fill="#9198a1" text-anchor="middle">under your accounts</text>
 <path d="M270 105H385" stroke="#9198a1" stroke-width="2.5"/><path d="M394 105l-12 -7v14z" fill="#9198a1"/><text x="332.0" y="93" font-size="17" fill="#f0f6fc" text-anchor="middle">a job</text>
 <path d="M394 150H279" stroke="#9198a1" stroke-width="2.5"/><path d="M270 150l12 -7v14z" fill="#9198a1"/><text x="332.0" y="178" font-size="17" fill="#f0f6fc" text-anchor="middle">the result</text>
 <path d="M810 105H695" stroke="#9198a1" stroke-width="2.5"/><path d="M686 105l12 -7v14z" fill="#9198a1"/><text x="748.0" y="93" font-size="17" fill="#f0f6fc" text-anchor="middle">takes the job</text>
