@@ -126,11 +126,15 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
         const stoppedUnknown=receipts.filter(receipt=>receipt.host_stop==='unverified')
           .map(({request_id,report_id,check_id,run_id,candidate_tree_digest,reason,host_stop})=>
             ({request_id,report_id,check_id,run_id,candidate_tree_digest,state:'not_run',reason,host_stop}));
-        const leg={state:'not_run',reason:'host_stop_unverified',host_stop:'unverified'};
-        const settled=db.prepare(`UPDATE delegated_result_obligations SET state='indeterminate',receipt=?,updated_at=?
+        const failed=receipts.filter(receipt=>receipt.state==='failed'&&endedReceipts.some(previous=>
+          previous.run_id===receipt.run_id&&previous.state==='failed'));
+        const leg=failed.length?{...verification,state:'failed',reason:'required_check_failed',host_stop:'unverified'}:
+          {state:'not_run',reason:'host_stop_unverified',host_stop:'unverified'};
+        const preserved=[...failed,...stoppedUnknown];
+        const settled=db.prepare(`UPDATE delegated_result_obligations SET state=?,receipt=?,updated_at=?
           WHERE report_id=? AND request_id=? AND kind='verification' AND operation_id=? AND state='open'`)
-          .run(JSON.stringify({...leg,verification:leg,receipts:stoppedUnknown}),now(),reportId,requestId,operationId).changes;
-        return settled?{verification:leg,receipts:stoppedUnknown}:null;
+          .run(failed.length?'failed':'indeterminate',JSON.stringify({...leg,verification:leg,receipts:preserved}),now(),reportId,requestId,operationId).changes;
+        return settled?{verification:leg,receipts:preserved}:null;
       }
       // Stopped for a restart, with every stop proved: no verdict. The obligation stays open with this mark and the receipts of the
       // checks that ended, and Dalan runs only the others again (Workspace.resumeInterruptedChecks), under a new attempt.

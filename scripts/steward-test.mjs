@@ -2682,3 +2682,22 @@ test('the moves of a branch are read page by page until the published push, and 
   assert.deepEqual(await asked([{match:[route],stdout:page('later')}],'first'),{rows:['later'],routes:[route]});
   assert.equal((await asked([{match:[route+'&after=c1'],stdout:page('later','c1')},{match:[route],stdout:page('later','c1')}],'first')).routes.length,MAX_ACTIVITY_PAGES);
 });
+
+test('publication proof transport failures stay retryable, while definite client refusal stays a refusal',async()=>{
+  for(const error of [Object.assign(new Error('bridge restarting'),{http_status:503}),new Error('socket closed')]){
+    const id='job-proof-retry',job={request_id:id,status:'finished',report:{outcome:'failed',delegated_result:{requirements:{publication:'draft'}}}};
+    let calls=0;
+    const ops=createStewardOps({home:'/fixture',receipts:'/fixture',receiptFor:()=>({token:'fixture'}),request:async route=>{
+      if(route.startsWith('/get?')) return job;
+      assert.equal(route,'/publication/proof'); calls++; throw error;
+    }},{policy:{repos:{}}});
+    await assert.rejects(ops.materialize({id,clone:'/fixture',dryRun:true}),e=>e===error);
+    assert.equal(calls,1);
+  }
+  const id='job-proof-absent', job={request_id:id,status:'finished',report:{outcome:'failed',delegated_result:{requirements:{publication:'draft'}}}};
+  const ops=createStewardOps({home:'/fixture',receipts:'/fixture',receiptFor:()=>({token:'fixture'}),request:async route=>{
+    if(route.startsWith('/get?')) return job;
+    throw Object.assign(new Error('no proof'),{http_status:404});
+  }},{policy:{repos:{}}});
+  assert.equal((await ops.materialize({id,clone:'/fixture',dryRun:true})).reason,'report_not_completed');
+});

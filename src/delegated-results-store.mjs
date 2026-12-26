@@ -372,7 +372,14 @@ export function canAcceptBusyFinish(db,{requestId,claimId,checkRunId,diffSha}) {
 export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,disposition='failed') {
   if(!db.isTransaction||!['failed','unresolved'].includes(disposition))
     throw new Error('invalid verification settlement');
-  const details={state:'not_run',reason,...(reason==='verification_timed_out'?{stop_verified:null}:{})};
+  const saved=db.prepare(`SELECT receipt FROM delegated_result_obligations
+    WHERE request_id=? AND report_id=? AND kind='verification' AND state='open'`).get(requestId,reportId);
+  let ended=[];
+  try { const receipts=JSON.parse(saved?.receipt??'null')?.receipts; if(Array.isArray(receipts))ended=receipts; } catch {}
+  const failed=ended.filter(r=>r?.request_id===requestId&&r.report_id===reportId&&r.state==='failed'&&Number.isInteger(r.exit_code)&&r.exit_code>0);
+  const details={state:failed.length?'failed':'not_run',reason:failed.length?'required_check_failed':reason,
+    ...(failed.length?{interruption_reason:reason,receipts:failed}:{}),...(reason==='verification_timed_out'?{stop_verified:null}:{})};
+  if(failed.length)disposition='failed';
   const sameProcessInterruption=reason==='verification_interrupted';
   if(reason==='verification_timed_out'||reason==='verification_interrupted_unconfirmed'||sameProcessInterruption) {
     const hasFence=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_verification_attempt_runs'").get();
@@ -404,8 +411,8 @@ export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,dis
   // the obligation receipt above is the retained record.
   if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_verification_attempts'").get())
     db.prepare('DELETE FROM delegated_verification_attempts WHERE request_id=? AND report_id=?').run(requestId,reportId);
-  if(db.prepare(`UPDATE delegated_results SET fields=json_set(fields,'$.verification.state','not_run','$.verification.reason',?)
-    WHERE request_id=? AND report_id=?`).run(reason,requestId,reportId).changes!==1)
+  if(db.prepare(`UPDATE delegated_results SET fields=json_set(fields,'$.verification.state',?,'$.verification.reason',?)
+    WHERE request_id=? AND report_id=?`).run(details.state,details.reason,requestId,reportId).changes!==1)
     throw new Error('verification result missing from settlement');
   return true;
 }
