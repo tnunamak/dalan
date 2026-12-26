@@ -298,7 +298,9 @@ const POLICY_HOME_FILES = new Set([
   'service-migration.json', 'workers.json', 'workers.json.bak', 'workers-audit.jsonl', 'workers-audit-checkpoint.sqlite',
   'workers-audit-checkpoint.sqlite-wal', 'workers-audit-checkpoint.sqlite-shm', 'workers-repos.json', 'limits.json', 'operator.key',
 ]);
-const WORKSPACE_RUNTIME_DIRS = new Set(['artifacts', 'caches', 'host-receipts', 'mirrors', 'run', 'worktrees']);
+const WORKSPACE_RUNTIME_DIRS = new Set(['artifacts', 'caches', 'host-receipts', 'materialized-candidates', 'mirrors', 'run', 'set-aside', 'worktrees']);
+// A crash can leave the folder of one check there (src/workspace.mjs).
+const isWorkspaceRuntimeDir = name => WORKSPACE_RUNTIME_DIRS.has(name) || /^candidate-check-[A-Za-z0-9]{6}$/.test(name);
 const WORKSPACE_RUNTIME_FILES = new Map([['github-askpass', 0o700]]);
 
 function installReceipt(home, configDir, o, workers, previous = null) {
@@ -318,7 +320,7 @@ function validateWorkspaceRuntime(home) {
   const runtimeEntries = fs.readdirSync(runtime).sort();
   for (const name of runtimeEntries) {
     const entry = path.join(runtime, name);
-    if (!WORKSPACE_RUNTIME_DIRS.has(name) && !WORKSPACE_RUNTIME_FILES.has(name)) fail(`${runtime} contains an unknown Dalan workspace entry`);
+    if (!isWorkspaceRuntimeDir(name) && !WORKSPACE_RUNTIME_FILES.has(name)) fail(`${runtime} contains an unknown Dalan workspace entry`);
     const info = fs.lstatSync(entry);
     if (WORKSPACE_RUNTIME_FILES.has(name)) {
       const owned = typeof process.getuid !== 'function' || info.uid === process.getuid();

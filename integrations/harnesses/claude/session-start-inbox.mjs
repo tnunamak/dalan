@@ -20,6 +20,8 @@ try {
 const ask=(file,args,options)=>new Promise(resolve=>execFile(file,args,{maxBuffer:4<<20,...options},(_error,stdout)=>resolve(String(stdout??''))));
 const parsed=text=>{ try { return JSON.parse(text); } catch { return null; } };
 const HOUR=3_600_000;
+// Only github.com itself, as an address of the web, of ssh (also through port 443) or the short ssh form. Another host or a folder may have it in its name.
+const GITHUB_REMOTE=/^(?:(?:https?|git):\/\/(?:[^/@\s?#]*@)?(?:www\.)?github\.com(?::\d+)?\/|ssh:\/\/(?:[^/@\s?#]*@)?(?:ssh\.)?github\.com(?::\d+)?\/|(?:[\w.-]+@)?github\.com:\/?)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?\s*$/i;
 // Would a job sent now be taken? A runner that stopped is away at once. Others count with a live connection that wakes them, or when
 // they called within the last hour. A worker that is configured and allowed may have been away for days.
 const present=(worker,now)=>{
@@ -34,7 +36,7 @@ async function remoteSubagents(signal) {
   if(process.env.DALAN_WORKER_RUN) return null;
   const limits={timeout:1000,killSignal:'SIGKILL',signal};
   const [origin,list,status]=await Promise.all([ask('git',['remote','get-url','origin'],limits),ask('dalan',['worker','list','--json'],limits),ask('dalan',['status','--json'],limits)]);
-  const repo=/github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?\s*$/i.exec(origin)?.[1].toLowerCase();
+  const repo=GITHUB_REMOTE.exec(origin)?.[1].toLowerCase();
   const workers=parsed(list)?.workers, seen=parsed(status)?.by_worker;
   if(!repo||!Array.isArray(workers)||!seen) return null;
   const names=workers.filter(row=>/^[\w-]{1,64}$/.test(row?.worker)&&row.repos?.some?.(name=>String(name).toLowerCase()===repo)&&Object.hasOwn(seen,row.worker)&&present(seen[row.worker],Date.now())).map(row=>row.worker);
