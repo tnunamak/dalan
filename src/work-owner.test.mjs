@@ -116,6 +116,15 @@ test('a caller that names nobody closes nothing',t=>{
   const w=world(t), id=w.finish({session:S}); w.at(STEP); w.read(id); assert.equal(w.person(id),true);
 });
 
+test('an inspection leaves an answer and patch open; named read closes only the answer',t=>{
+  const w=world(t), answer=w.finish({consumer:'owner-digest'}), change=w.finish({consumer:'owner-digest'},patch);
+  w.store.get(answer); w.store.get(change); // the peek routes do not call consumeOnce
+  assert.equal(w.person(answer),true); assert.equal(w.person(change),true);
+  w.read(answer,'owner-digest'); w.read(change,'owner-digest');
+  assert.equal(w.person(answer),false);
+  assert.equal(w.owner.forPerson().undecided,1);
+});
+
 test('an original stands again when its correction is cancelled, also after days',t=>{
   const w=world(t), id=w.finish({session:S}), next=w.submit({session:S}), db=w.store.db;
   db.prepare('INSERT INTO job_revisions(request_id,prior_id,input_revision,at) VALUES(?,?,1,?)').run(next,id,w.store.stamp());
@@ -191,11 +200,24 @@ test('the line of words is short, names no word of a worker, and says how to end
   assert.equal(w.owner.replyLine(session(S)),null,'a reply waits ten minutes: the agent may be on its way'); w.at(10*MIN); assert.ok(w.owner.replyLine(session(S)));
 });
 
+test('person status gives only useful action instructions',()=>{
+  const q={request_id:'req_question123',question_id:'q',since:'2026-01-05T00:00:00Z'};
+  const r={request_id:'req_result123',outcome:'completed',since:q.since};
+  const onlyQuestions=noAgentTookLine({count:1,items:[q]});
+  assert.match(onlyQuestions,/dalan questions ID/); assert.doesNotMatch(onlyQuestions,/dalan get|--mark-read/);
+  const onlyResults=noAgentTookLine({count:1,items:[r]});
+  assert.match(onlyResults,/dalan get ID/); assert.match(onlyResults,/--mark-read/); assert.doesNotMatch(onlyResults,/dalan questions/);
+  const long=noAgentTookLine({count:6,items:Array.from({length:6},(_,i)=>({...q,request_id:'q'+i}))});
+  assert.doesNotMatch(long,/--mark-read|dalan get/); assert.match(long,/dalan questions ID/);
+  const truncated=noAgentTookLine({count:60,items:Array.from({length:50},(_,i)=>({...q,request_id:'q'+i}))});
+  assert.match(truncated,/--mark-read/);
+});
+
 test('a few are named, many are one line, and what only a person may decide keeps its name',async t=>{
   const w=world(t), first=w.finish({session:S}); w.at(STEP); assert.match(noAgentTookLine(w.owner.forPerson()),new RegExp(`^No agent took: ${first} \\(completed\\)`));
   for(let n=0;n<6;n++) w.finish({session:S}); w.at(STEP); const many=w.owner.forPerson(); assert.equal(many.count,7);
-  assert.equal(noAgentTookLine(many),'No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json. Done with one: dalan inbox --mark-read ID');
+  assert.equal(noAgentTookLine(many),'No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
   const mine={request_id:'fixture_question',question_id:'q',only_a_person:true,since:'2026-01-05T12:00:00.000Z'}, line=noAgentTookLine({count:8,items:[mine,...many.items]});
-  assert.equal(line,'Only you may decide: dalan questions fixture_question. No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json. Done with one: dalan inbox --mark-read ID');
+  assert.equal(line,'Only you may decide: dalan questions fixture_question. No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
   assert.equal(noAgentTookLine({count:0,items:[]}),null);
 });
