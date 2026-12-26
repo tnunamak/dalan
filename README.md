@@ -11,7 +11,7 @@
 
 Ask your coding agent for a feature, as you always do. It decides what to hand out, gives those parts to agents on other machines, and goes on working. The finished work comes back to it by itself.
 
-- **Whole features, on your own GitHub repositories.** A remote subagent reads the repository, makes the change and runs the tests on its own machine. You get a patch, or a [draft pull request](docs/features/steward.md#workers-you-trust) if you turn that on.
+- **Whole features, on your own GitHub repositories.** A remote subagent reads the repository, makes the change and can run the tests on its own machine. You get a patch, or a [draft pull request](docs/features/steward.md#workers-you-trust) if you turn that on.
 - **Several at once.** Connect more than one agent, and the parts of a big request run side by side.
 - **The accounts you already have.** Any agent that speaks MCP can be a subagent, from any provider. No API key.
 
@@ -35,17 +35,17 @@ npm install -g @tnunamak/dalan
 
 **2. Connect a subagent.** Choose where it runs:
 
-- **In the cloud:** [connect Muse, ChatGPT or another cloud agent](docs/whole-repositories.md), then go on with step 3. Muse looks for jobs by itself after you paste one text; ChatGPT takes one when you ask it to.
-- **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files. With [opencode](https://opencode.ai) 2:
+- **In the cloud:** [connect Muse, ChatGPT or another cloud agent](docs/whole-repositories.md), then go on with step 3. Muse looks for jobs by itself, every 15 minutes, after you paste one text; ChatGPT takes one when you ask it to.
+- **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files. With [opencode](https://opencode.ai) 2, once you have installed it:
 
   ```sh
   dalan service install --worker helper --local --enable-workspace
   dalan worker run helper -- opencode run --standalone --auto
   ```
 
-  The first command asks for a `y`, the second one for six characters that it shows. Leave the second one running. It takes each job by itself. [Other agents, and what they may do](docs/worker-run.md)
+  The first command asks you to accept that programs on this computer can use Dalan as you: type `y`. The second one asks for six characters that it shows, then says `Waiting for jobs`. Leave it running. It takes each job by itself. [Other agents, and what they may do](docs/worker-run.md)
 
-**3. Choose a repository,** and add Dalan to Claude Code. Use the name of your subagent in place of `helper`:
+**3. Choose a repository** that is on GitHub, and add Dalan to Claude Code. Use the name of your subagent in place of `helper`. A private repository also needs the [GitHub CLI](https://cli.github.com), signed in.
 
 ```sh
 dalan worker allow helper OWNER/REPO
@@ -56,7 +56,7 @@ claude plugin install dalan --marketplace tnunamak/dalan
 
 > Add CSV export and a dark theme, with tests.
 
-You don't have to mention Dalan. Claude Code hands out whole parts, does others itself, and tells you when the work is back. Small edits stay with Claude Code.
+You don't have to mention Dalan. Claude Code hands out whole parts, does others itself, and tells you when the work is back. Meanwhile, `/tasks` lists what is out. Small edits stay with Claude Code.
 
 <a id="other-agents"></a>
 
