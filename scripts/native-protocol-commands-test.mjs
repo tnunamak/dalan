@@ -53,6 +53,9 @@ try{
  const firstState=snapshot(p.request_id);
  assert.deepEqual(claim(p.request_id,'first',1),first);assert.equal(snapshot(p.request_id),firstState);
  assert.throws(()=>claim(p.request_id,'first',1,'different'),/command_conflict/);
+ // The granted length follows the owner's settings; the identity holds only what the worker asked for (100).
+ assert.deepEqual(store.claim(p.request_id,'fixture',subject,10,null,worker,'acquisition',5000,{key:'first',revision:1,requestedLeaseMs:100}),first);
+ assert.equal(snapshot(p.request_id),firstState);
  assert.throws(()=>claim(p.request_id,'first',1,'acquisition',100,'other'),/stale_authority/);
  assert.throws(()=>claim(p.request_id,'first',1,'acquisition',100,subject,'other'),/assignment not found/);
  assert.throws(()=>claim(p.request_id,'stale-busy',1,'different'),/revision_conflict/);
