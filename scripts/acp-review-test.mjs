@@ -1174,7 +1174,7 @@ registerCase(42, async () => fixture(async f => {
   assert.match(dirty.admission, new RegExp(`pushed commit ${sha}`));
   assert.match(dirty.admission, /packed text diff/i);
   assert.match(dirty.admission, /binary.*sensitive.*symlink.*unseen/i);
-  await writeFile(join(f.cwd, 'oversize.txt'), 'é'.repeat(15_000));
+  await writeFile(join(f.cwd, 'oversize.txt'), 'é'.repeat(40_000));
   const textOnly = await review('review_text_only_checkout', null);
   assert.match(textOnly.admission, /No repository input was submitted/);
   assert.match(textOnly.admission, new RegExp(`candidate pushed commit was ${sha}`));

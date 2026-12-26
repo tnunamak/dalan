@@ -3,7 +3,7 @@
 ## 0.9.134 (not released)
 
 - **A job is no longer refused because its text mentions an odd path.** A name such as `../README.md` in the brief now gives a warning and no access. The fields that decide what a worker may read, such as `scope_paths`, are as strict as before.
-- **A brief may be half as long again:** 24 KiB instead of 16, and 32 KiB with everything else the job says. That is as much as a worker has been seen to receive whole. A longer one is still refused, and the answer now says what to do with the long part.
+- **A brief may be four times as long:** 64 KiB instead of 16, and 72 KiB with everything else the job says. The longest text a worker has confirmed whole so far is 33 KB, so for a longer one, ask the worker to quote its last sentence. A brief over the limit is still refused, and the answer now says what to do with the long part.
 - **You see when a remote agent does not read your message.** `dalan status` names a message that is unread after 30 minutes although the agent asked for jobs or took one since. `dalan tell` says how many messages to that agent are still unread.
 - **Many files named in a brief give one warning** with their names. Before, each file had its own.
 

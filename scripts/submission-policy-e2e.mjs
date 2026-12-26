@@ -131,9 +131,9 @@ try {
   const legacyConflict=await submit({...legacy,brief:legacy.brief+'x'});assert.equal(legacyConflict.code,400);assert.match(legacyConflict.body.error,/conflict|different|immutable|request_id/i);
   const legacyDb=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));assert.equal(legacyDb.get(legacy.request_id).assignment.brief,legacy.brief);legacyDb.db.close();
   const legacyRead=await admin(`/get?id=${legacy.request_id}`,undefined,{'x-owner-capability':'policy-test-owner'});assert.equal(legacyRead.code,200);assert.equal(legacyRead.body.assignment.brief,legacy.brief);
-  await denied(assignment({brief:'é'.repeat(12289)}),/24578.*24576/);
-  await denied(assignment({brief:'x'.repeat(24000),expected_output:'é'.repeat(5000)}),/task instructions/);
-  assert.equal((await submit(assignment({brief:'é'.repeat(12288)}))).code,200);
+  await denied(assignment({brief:'é'.repeat(32769)}),/65538.*65536/);
+  await denied(assignment({brief:'x'.repeat(65000),expected_output:'é'.repeat(5000)}),/task instructions/);
+  assert.equal((await submit(assignment({brief:'é'.repeat(32768)}))).code,200);
   await denied(assignment({brief:'There are 6 slots available; do this.'}),/live-slot/);
   {const named=await submit(assignment({brief:'Inspect .env.fixture'}));assert.equal(named.code,200,JSON.stringify(named.body));assert.ok(named.body.submission_warnings.some(w=>w.includes('the brief names .env.fixture. Dalan keeps files with this name away')),JSON.stringify(named.body));}
   await denied(scoped({scope_paths:['.env.fixture']}),/hard sensitive/,{sensitive_scope_override:'forbidden-env'});

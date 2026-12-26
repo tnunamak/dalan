@@ -107,7 +107,7 @@ test('a prior result longer than the room is cut with a marker naming how to rea
     b.ok(b.submit('req_cut_next', ['--after', 'req_cut_prior', '--pass-result']));
     const read = b.get('req_cut_next');
     assert.equal(read.status, 'queued');
-    assert.ok(Buffer.byteLength(read.assignment.brief) <= 24576);
+    assert.ok(Buffer.byteLength(read.assignment.brief) <= 65536);
     assert.match(read.assignment.brief, /\[truncated; read the full text with: dalan get req_cut_prior\]/);
   } finally { await b.stop(); b.cleanup(); }
 });

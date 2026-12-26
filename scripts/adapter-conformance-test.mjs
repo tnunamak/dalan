@@ -113,7 +113,7 @@ try {
   // oversize brief: refused before anything is stored, with the exact byte count to cut
   {
     const s = (await a.newSession(join(work, 'w'))).sessionId;
-    const r = refusal(await a.prompt(s, `[dot-decision:dec_conf_big]\n${'x'.repeat(30000)}`));
+    const r = refusal(await a.prompt(s, `[dot-decision:dec_conf_big]\n${'x'.repeat(70000)}`));
     assert.equal(r.failure_type, 'admission_refused'); assert.match(r.message, /cut at least [\d,]+ bytes/); assert.equal(count('dec_conf_big%'), 0);
     record('oversize brief', { outcome: 'refused', failure_type: r.failure_type, stored: false });
   }

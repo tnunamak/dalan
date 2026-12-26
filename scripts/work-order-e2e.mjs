@@ -53,7 +53,7 @@ try {
     assert.equal(out.bytes.brief, Buffer.byteLength(a.brief));
     assert.ok(out.bytes.after_expansion.brief > out.bytes.brief, 'the scope allow-list is counted: ' + JSON.stringify(out.bytes));
     assert.ok(out.bytes.after_expansion.instructions > out.bytes.instructions);
-    assert.equal(out.bytes.limits.brief, 24576);
+    assert.equal(out.bytes.limits.brief, 65536);
     assert.deepEqual(out.normalized_scope.scope_paths, ['safe.txt']);
     assert.equal(hasRow(a.request_id), false); assert.deepEqual(rows(), before, 'dry run wrote rows'); assert.equal(receiptCount(), 0, 'dry run wrote a receipt');
     // The dedicated HTTP preview route returns the verdict and stores nothing.
@@ -113,13 +113,13 @@ try {
 
   // The repository scanner runs in a worker thread. Preserve expanded UTF-8 byte counts on refusal.
   {
-    const expanded = scoped({ request_id: 'req_multibyte_expansion', brief: 'é'.repeat(12276), output_paths: ['notes/new-file.txt'] });
+    const expanded = scoped({ request_id: 'req_multibyte_expansion', brief: 'é'.repeat(32756), output_paths: ['notes/new-file.txt'] });
     const body = { delivery: 'none', assignment: expanded, owner_token: 'byte-owner' };
     // Deliver the first byte of a multibyte character separately from its continuation.
     const splitAt = Buffer.from(JSON.stringify(body)).indexOf(Buffer.from('é')) + 1;
     const result = await admin('/submit-preview', body, {}, 'POST', splitAt);
     assert.equal(result.body.verdict, 'reject');
-    assert.equal(result.body.bytes.brief, 24552);
+    assert.equal(result.body.bytes.brief, 65512);
     assert.ok(result.body.bytes.after_expansion.brief > result.body.bytes.limits.brief, JSON.stringify(result.body.bytes));
     assert.ok(result.body.bytes.over_by.brief > 0, JSON.stringify(result.body.bytes));
     assert.match(result.body.reasons[0].message, /UTF-8 bytes/);
@@ -169,7 +169,7 @@ try {
     }
     const bad = await verdictOf({ ...assignment(), expected_output: undefined }); assert.equal(bad.code, 2); assert.equal(bad.out.reasons[0].code, 'invalid_schema',JSON.stringify(bad.out));
     // oversize: the fix says how many bytes to cut, and the accounting shows the overflow
-    const big = await verdictOf(assignment({ brief: 'x'.repeat(24576 + 700) })); assert.equal(big.code, 2);
+    const big = await verdictOf(assignment({ brief: 'x'.repeat(65536 + 700) })); assert.equal(big.code, 2);
     assert.equal(big.out.reasons[0].code, 'brief_too_large'); assert.match(big.out.reasons[0].fix, /cut at least 700 bytes, or put the long part in a file of the repository/); assert.equal(big.out.bytes.over_by.brief, 700);
   }
 
@@ -222,7 +222,7 @@ try {
   // 6. the request log types each refusal.
   {
     const sentinel='SYNTHETIC_PRIVATE_OBJECTIVE_SENTINEL';
-    const refusal=await admin('/submit',{delivery:'none',assignment:assignment({brief:'x'.repeat(25000)}),owner_token:'synthetic-metadata-owner',meta:{source:'agent',task_kind:'review',objective_key:'https://private.invalid/?key='+sentinel,revision:'https://private.invalid/?key='+sentinel}});
+    const refusal=await admin('/submit',{delivery:'none',assignment:assignment({brief:'x'.repeat(66000)}),owner_token:'synthetic-metadata-owner',meta:{source:'agent',task_kind:'review',objective_key:'https://private.invalid/?key='+sentinel,revision:'https://private.invalid/?key='+sentinel}});
     assert.equal(refusal.code,400);assert.ok(!JSON.stringify(refusal.body).includes(sentinel));
     assert.ok(!JSON.stringify(logLines()).includes(sentinel),'objective/revision metadata must not leak into logs');
     const refused = logLines().filter(l => l.kind === 'submit_rejected');

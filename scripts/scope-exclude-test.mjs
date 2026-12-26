@@ -421,9 +421,9 @@ assert.equal(validateSubmission(cleanOut, { scanInput: scan, excludeSensitive: t
 assert.match(out.brief, /Read allow-list \(scope_paths[^\n]*\n(?:[^\n]+\n)*[^\n]+$/, 'narrowed scope also listed');
 assert.ok(out.brief.indexOf('Bridge scope note') < out.brief.indexOf('Read allow-list (scope_paths'), 'note, then list');
 // a long list is cut to fit the brief limit and says the rest stays readable
-{ const many = Array.from({ length: 300 }, (_, i) => `docs/f${i}-${'x'.repeat(40)}.md`), big = task(['docs'], { brief: 'y'.repeat(6000) });
+{ const many = Array.from({ length: 300 }, (_, i) => `docs/f${i}-${'x'.repeat(120)}.md`), big = task(['docs'], { brief: 'y'.repeat(6000) });
   const r = validateSubmission({ ...big, scope_paths: many }, { scanInput: () => ({ files: many, diffFiles: [], diff: '', symlinks: [] }) });
-  assert.ok(Buffer.byteLength(r.brief) <= 24576 && /\n\.\.\.and \d+ more paths in scope_paths, all readable$/.test(r.brief), 'truncated allow-list'); }
+  assert.ok(Buffer.byteLength(r.brief) <= 65536 && /\n\.\.\.and \d+ more paths in scope_paths, all readable$/.test(r.brief), 'truncated allow-list'); }
 // an unnamed excluded file in the brief warns
 { const w = []; validateSubmission(task(['docs'], { brief: 'Review it. [excluded file] is excluded by policy.' }), { scanInput: scan, warnings: w });
   assert.ok(w.some(x => /excluded file without naming it/.test(x)), w.join('|')); }
@@ -558,9 +558,9 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
   assert.equal(withoutBridgeSuffix(badTrailer), badTrailer, 'mismatched trailer count is not stripped');
   // An allow-list longer than the brief limit the builder fits it into is not stripped,
   // so the brief cap still applies to the whole text.
-  const longAllow = `Do docs.\n\n${allowHeading}\n${Array.from({ length: 1000 }, (_, i) => `docs/f${i}-${'x'.repeat(20)}.md`).join('\n')}`;
+  const longAllow = `Do docs.\n\n${allowHeading}\n${Array.from({ length: 1000 }, (_, i) => `docs/f${i}-${'x'.repeat(80)}.md`).join('\n')}`;
   assert.equal(withoutBridgeSuffix(longAllow), longAllow, 'over-long allow-list is not stripped');
-  assert.throws(() => validateSubmission(task(['docs'], { brief: longAllow }), { scanInput: scan, excludeSensitive: true }), /brief: \d+ UTF-8 bytes exceeds 24576/, 'over-long allow-list still hits the brief cap');
+  assert.throws(() => validateSubmission(task(['docs'], { brief: longAllow }), { scanInput: scan, excludeSensitive: true }), /brief: \d+ UTF-8 bytes exceeds 65536/, 'over-long allow-list still hits the brief cap');
 }
 // R-14g/R-14h: a resubmit strips the bridge's own suffix exactly, also when a listed path holds a space,
 // colon or comma, or scope_paths lists a path twice. Requester lines under a heading are still kept.

@@ -652,7 +652,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.match(forgedPacked.error.message, /different brief/, 'packed presentation cannot stand in for requester identity');
   console.log('PASS dirty GitHub checkout packs pushed base plus text diff through real bridge admission; same brief re-attaches after scope narrowing');
 
-  await writeFile(join(work, 'huge.txt'), 'x'.repeat(30000));
+  await writeFile(join(work, 'huge.txt'), 'x'.repeat(70000));
   const oversizeSession = (await ig.newSession(work)).sessionId;
   const oversizeTurn = ig.prompt(oversizeSession, '[dot-decision:dec_oversize_1]\nreview a large local edit');
   await waitFor(() => status('dec_oversize_1') === 'queued', 'oversize fallback submit');
