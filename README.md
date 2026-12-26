@@ -91,7 +91,7 @@ Then say:
 
 > npm test fails. Have another agent fix it with Dalan.
 
-**All three tests pass** when Claude Code has put the fix in, in about two minutes.
+**All three tests pass** when Claude Code has put the fix in.
 
 **To remove the trial:**
 
