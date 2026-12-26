@@ -77,6 +77,7 @@ const ring = shown => {
   const screen = document.querySelector('.xterm-screen').getBoundingClientRect(), box = el.parentElement.getBoundingClientRect(), row = screen.height / term.rows;
   px(el, { left: size.pad / 2, width: size.win - size.pad - 2, top: screen.top - box.top + from * row - 5, height: (to - from + 1) * row + 8 });
 };
+window.failed = () => Array.from({ length: term.rows }, (_, i) => term.buffer.active.getLine(i)?.translateToString(true) ?? '').some(line => /\d+ failed/.test(line));
 // step 1 to 3; all: every step done
 window.state = (step, all) => {
   document.querySelectorAll('.s').forEach((el, i) => { el.className = 's ' + (all || i + 1 < step ? 'done' : i + 1 === step ? 'on' : ''); });

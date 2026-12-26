@@ -2,7 +2,7 @@
 
 **Your coding agent gets more done at once. It hands parts of your request to other AI agents in the cloud, and their finished work comes back to it.**
 
-You ask: "Add CSV export and a dark theme, with tests." Your coding agent builds the dark theme, while another agent in the cloud builds the export. The export comes back as a patch, and your agent adds it to your project, ready for you to look at.
+For example, you ask: "Add CSV export and a dark theme, with tests." Your coding agent builds the dark theme, while another agent in the cloud builds the export. The export comes back as a patch, and your agent adds it to your project, ready for you to look at.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/preview/readme-1225/.github/readme/feature-phone-dark.png">
@@ -15,7 +15,7 @@ You ask: "Add CSV export and a dark theme, with tests." Your coding agent builds
   <img src="https://raw.githubusercontent.com/tnunamak/dalan/preview/readme-1225/.github/readme/feature.gif" width="100%" alt="Three steps. 1. Claude Code is asked: Add two things to this library, with tests. 2. It hands one of them to an agent in the cloud and builds the other itself. Its list shows both at work, side by side: main and dalan:dalan. 3. Both are in the project, and all 129 tests pass.">
 </picture>
 
-<sub>A real run, played faster. <a href="docs/demo.md">How it was recorded</a></sub>
+<sub>A real run with two other features, played faster. <a href="docs/demo.md">How it was recorded</a></sub>
 
 Dalan is a small open-source program on your own computer. It works with your GitHub repositories and the accounts you already have. No API key.
 

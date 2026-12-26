@@ -35,4 +35,4 @@ Use up the results of earlier runs first (`dalan accept REQUEST_ID`), or Claude 
 | `cuts.py` | decides which waits play faster, and writes the facts |
 | `render.html`, `render.mjs` | draw the pictures with opencode |
 
-The pictures `muse*.gif` and `muse*.png` are from an older front page. The npm page of release 0.9.132 still loads them from the main branch, so delete them only after a newer release is out.
+`muse.gif` and `muse-phone.gif` are from an older front page. The npm page of release 0.9.132 still loads them from the main branch, so delete them only after a newer release is out.

@@ -13,7 +13,7 @@ This is the picture on the [front page](../README.md).
 - **Before the recording,** the agent in the cloud was connected to Dalan and was allowed to read this one library. Claude Code was allowed to run commands without asking, and started without the personal settings of this computer (`--setting-sources project`). The list of older results was switched off, so that no other work is on the screen.
 - **This is not the first try.** Two runs before it were not used: one was stopped before its result came, and in one Claude Code used the result of the stopped run and showed a private path.
 - **The tests at the end** were run in a plain terminal, in the same folder, after Claude Code had finished.
-- **What was changed for the picture:** the home folder and the folder for temporary files have neutral names. The frames, the three step texts and the green line around the list of agents were added. The run plays faster, most of all where Claude Code only waits.
+- **What was changed for the picture:** the home folder and the folder for temporary files have neutral names. The frames, the three step texts and the green line around the list of agents were added. The run plays faster, most of all where Claude Code only waits. Two moments are cut out in which Claude Code shows that one of its own file reads failed.
 
 ## Claude Code and opencode
 
