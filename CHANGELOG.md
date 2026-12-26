@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.133 (not released)
+
+- **In a trial on Linux, the coding agent reaches less of your system.** With bubblewrap 0.8 or newer it can no longer open a small Linux of its own inside the folder it is kept in. Nothing changes with an older one.
+
 ## 0.9.132
 
 Claude Code hands work to your remote agents by itself, and what a worker had changed is kept for 14 days when Dalan ends its job.
