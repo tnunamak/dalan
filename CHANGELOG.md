@@ -2,7 +2,7 @@
 
 ## 0.9.131
 
-Finished changes of the workers you trust can become draft pull requests by themselves.
+Finished changes of the workers you trust can become draft pull requests by themselves, and no result is forgotten when the agent that asked for it stops.
 
 - **You can name workers you trust.** In `steward.json`, `trusted_workers` in `auto_draft` names them for one repository. Their finished changes become draft pull requests without a test by Dalan and without an agent asking. The draft says that Dalan did not test it, and lists what the worker says it ran, as the worker's own word. A failed test still means no draft. It is off until you write it. Take it out before you go back to an older Dalan.
 - **No second pull request for the same change.** Dalan opens no draft of this kind when the target branch or an open pull request already holds the change.
@@ -18,6 +18,10 @@ Finished changes of the workers you trust can become draft pull requests by them
 - **A job that waits for your answer no longer looks like one that nobody took.** While its worker waits, a job is `queued` again, and people cancelled such jobs as never started. `dalan jobs --json` and `dalan recent-jobs` now say that the job waits for an answer. When you cancel one, `dalan cancel` says that its worker had asked something and how to read the question.
 - **A result or a question is no longer forgotten when the agent that sent the job stops.** An agent hears at each of its turns what waits for it, until it has read or decided it. After 30 minutes the agent that started it as a helper hears of it too, and after an hour `dalan status` lists it for you. A question that only you may decide stands there at once. After the update the list begins with what nobody read in the last seven days. Close something without reading it: `dalan inbox --mark-read ID`.
 - **Dalan no longer advises against giving Muse a long job.** The reply to a job without a stated time said that Muse hands long jobs back unfinished more often. The records do not support that, so the sentence is gone.
+- **What an agent says when it gives a job back too late is kept.** Its run had already ended, so its last words were lost. They now stand in the notes of the job for whoever takes it next.
+- **The backup check gets going again after you change a setting.** It could stop at an older copy that no longer fitted the settings, until you removed that file by hand. It now makes one new copy that takes its place.
+- **A binary file whose name is not plain text is left out of a patch and named,** because nobody could check what it holds.
+- **A program that only inherited a mark from your login session no longer holds a job** as if its command were still running.
 
 ## 0.9.130
 
