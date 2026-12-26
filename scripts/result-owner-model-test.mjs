@@ -21,13 +21,13 @@ function check({rules,events=[],kind='answer',address='agent',switches=0,promise
   const cfg=join(dir,`${count++}.cfg`);
   writeFileSync(cfg,`SPECIFICATION Spec\nCONSTANTS\n  Rules = ${set(rules)}\n  Events = ${set(events)}\n  Kind = "${kind}"\n  Address = "${address}"\n  MaxSwitches = ${switches}\n`+
     promises.map(rule=>`${invariants.includes(rule)?'INVARIANT':'PROPERTY'} ${rule}\n`).join('')+'CHECK_DEADLOCK FALSE\n');
-  return new Promise(done=>execFile(command,[...first,'-json','-workers','4','-config',cfg,spec],{cwd:dir,encoding:'utf8',timeout:240000,maxBuffer:1<<26},(error,stdout,stderr)=>{
+  return new Promise(done=>execFile(command,[...first,'-json','-workers','6','-config',cfg,spec],{cwd:dir,encoding:'utf8',timeout:240000,maxBuffer:1<<26},(error,stdout,stderr)=>{
     let result; try { result=JSON.parse(stdout.trim().split('\n').at(-1)); } catch { assert.fail(`no JSON from the checker: ${stdout}${stderr}`.slice(0,2000)); }
     done({code:error?.code??0,result});
   }));
 }
 const steps=result=>(result.trace??[]).map(step=>step.action).filter(Boolean).join(' > ');
-const holds=async options=>{ const {code,result}=await check(options); assert.equal(code,0,`${result.name}: ${steps(result)}`); };
+const holds=async options=>{ const {code,result}=await check(options); assert.equal(code,0,`${result.name??result.status}: ${steps(result)}`); };
 const breaks=async(options,rule)=>{ const {code,result}=await check({...options,promises:[rule]}); assert.ok(code===12||code===13,`exit ${code}, expected ${rule} to fail`); assert.equal(result.name,rule); };
 
 // What holds in 0.9.130, and what the design adds. first-word: a patch is applied behind a reservation (reserveApply in src/store.mjs).
@@ -56,6 +56,11 @@ test('a start whose answer was lost and that is sent anew starts two turns',()=>
 test('two versions with a record of their own start two turns after a downgrade',()=>breaks({events:['start','version'],switches:1,rules:all.filter(x=>x!=='one-record')},'StartedOnce'));
 test('two readers after a move both act when the first word does not count',()=>breaks({kind:'patch',events:['move'],rules:all.filter(x=>x!=='first-word')},'UsedOnce'));
 test('a sender and its parent both act after a hand-on when the first word does not count',()=>breaks({kind:'patch',rules:all.filter(x=>x!=='first-word')},'UsedOnce'));
-const everything=['new-session','compact','move','rest','wake','end','limit','start','answer-lost','cancel','version'];
-for(const kind of ['answer','patch','question']) for(const address of kind==='question'?['agent','nobody','person']:['agent','nobody'])
-  test(`every promise holds with everything at once, also an update and the way back: ${kind}, for ${address}`,()=>holds({kind,address,events:everything,rules:all,switches:2}));
+const without=['new-session','compact','move','rest','wake','end','cancel','version'], starts=['rest','end','move','limit','start','answer-lost'];
+for(const kind of ['answer','patch','question']) for(const address of kind==='question'?['agent','nobody','person']:['agent','nobody']) {
+  const all_at_once=`everything at once, also an update and the way back: ${kind}, for ${address}`;
+  test(`no start twice, no use twice and one owner, with ${all_at_once}`,()=>holds({kind,address,events:[...new Set([...without,...starts])],rules:all,switches:2,promises:invariants}));
+  // For what is lost, a start does what "an idle agent wakes" and "it is told" do. So these promises are checked without starts, and then with them and no version.
+  test(`nothing is lost, with ${all_at_once}`,()=>holds({kind,address,events:without,rules:all,switches:2}));
+  test(`nothing is lost, with starts and a full limit: ${kind}, for ${address}`,()=>holds({kind,address,events:starts,rules:all}));
+}
