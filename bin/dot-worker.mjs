@@ -1471,7 +1471,6 @@ async function main() {
       if(result?.worker_record?.note) console.error(`dalan: ${result.worker_record.note}`);
       if(result?.hand_over?.note) console.error(`dalan: ${result.hand_over.note}`);
       if(result?.automatic_draft?.note) console.error(`dalan: ${result.automatic_draft.note}`);
-      if(result?.job_length_note) console.error(`dalan: ${result.job_length_note}`);
       if(result?.open_results?.note) console.error(`dalan: ${result.open_results.note}`);
       if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id,{typed:true})}; else console.error(`dalan: ${alreadySentNote(id,{typed:true})}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }

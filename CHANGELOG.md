@@ -17,6 +17,7 @@ Finished changes of the workers you trust can become draft pull requests by them
 - **`dalan submit --execution none` says in one line what `none` means for a change:** Dalan runs nothing on your computer. To forbid commands altogether, say so in the brief. The guide for a first change no longer uses the option.
 - **A job that waits for your answer no longer looks like one that nobody took.** While its worker waits, a job is `queued` again, and people cancelled such jobs as never started. `dalan jobs --json` and `dalan recent-jobs` now say that the job waits for an answer. When you cancel one, `dalan cancel` says that its worker had asked something and how to read the question.
 - **A result or a question is no longer forgotten when the agent that sent the job stops.** An agent hears at each of its turns what waits for it, until it has read or decided it. After 30 minutes the agent that started it as a helper hears of it too, and after an hour `dalan status` lists it for you. A question that only you may decide stands there at once. After the update the list begins with what nobody read in the last seven days. Close something without reading it: `dalan inbox --mark-read ID`.
+- **Dalan no longer advises against giving Muse a long job.** The reply to a job without a stated time said that Muse hands long jobs back unfinished more often. The records do not support that, so the sentence is gone.
 
 ## 0.9.130
 
