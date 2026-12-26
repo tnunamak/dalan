@@ -20,6 +20,7 @@ import { scratchDir } from './test-support/scratch.mjs';
 import { childOutput, until } from './test-support/until.mjs';
 import { PATCHED, alive, bin, build, collected, jobFolders, pidOfCommand, runner, world } from './test-support/worker-run-world.mjs';
 import { patchPieces } from './worker-folder.mjs';
+import { NONE_FOR_A_CHANGE } from './execution.mjs';
 import { commandEnv, jobText, notFromThisRun, parseRunArgs, runWorker } from './worker-run.mjs';
 
 const node = process.execPath;
@@ -294,6 +295,14 @@ test('a warning that dalan submit gives is printed as words', async t => {
     { env: { ...w.env, HOME: w.home }, encoding: 'utf8' });
   assert.match(done.stderr, /^dalan: WARNING: 1 path\(s\) will be withheld/m);
   assert.doesNotMatch(done.stderr, /\[object Object\]/);
+  assert.equal(done.stderr.split(`dalan: ${NONE_FOR_A_CHANGE}\n`).length, 2, 'the sender of a change reads once what none means');
+  // A job that only reads, a review, and a change sent with another setting are told nothing about none.
+  for (const [execution, scope, ...more] of [['none', 'read-only'], ['none', 'implementation', '--review'], ['worker', 'implementation']]) {
+    const other = `req_warn_${randomUUID().slice(0, 8)}`, job = path.join(w.home, `${other}.json`);
+    fs.writeFileSync(job, JSON.stringify({ schema_version: 1, request_id: other, brief: 'mode:answer', expected_output: 'A result.', execution_scope: scope, scope_paths: ['src'], inputs: [{ github_repo: 'ex/repo', base_sha: w.sha }] }));
+    const said = await promisify(execFile)(node, [bin, 'submit', '--worker', 'w1', '--execution', execution, '--deliver', 'none', '--file', job, '--dry-run', ...more], { env: { ...w.env, HOME: w.home }, encoding: 'utf8' });
+    assert.doesNotMatch(said.stderr, /execution none:/, `${execution} ${scope} ${more}`);
+  }
 });
 
 test('inside a job the dalan command reads, and refuses what would send work or change a setting', async () => {

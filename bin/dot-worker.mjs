@@ -53,7 +53,7 @@ import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
 import { applyLocalAttachmentResult } from '../src/local-attachment-result-apply.mjs';
 import { readLines } from '../src/request-log.mjs';
 import { lintChecksFile, formatChecksReport } from '../src/check-lint.mjs';
-import { parseExecution, parseRequiredCapabilities, hostReadiness, hostBackend } from '../src/execution.mjs';
+import { parseExecution, parseRequiredCapabilities, hostReadiness, hostBackend, NONE_FOR_A_CHANGE } from '../src/execution.mjs';
 import { sandboxRefusal } from '../src/host-sandbox-probe.mjs';
 import { RESOURCE_LIMITS_UNAVAILABLE } from '../src/host-execution-policy.mjs';
 import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
@@ -1478,6 +1478,7 @@ async function main() {
       }
       for(const line of shared) process.stderr.write(line);
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w?.message??w}`);
+      if(execution==='none'&&body.execution_scope==='implementation'&&!review) console.error(`dalan: ${NONE_FOR_A_CHANGE}`);
       if(result?.worker_record?.note) console.error(`dalan: ${result.worker_record.note}`);
       if(result?.hand_over?.note) console.error(`dalan: ${result.hand_over.note}`);
       if(result?.automatic_draft?.note) console.error(`dalan: ${result.automatic_draft.note}`);
