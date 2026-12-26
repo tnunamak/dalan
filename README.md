@@ -174,7 +174,7 @@ We work this way every day, but with a Dalan that has been installed for longer.
 
 ## Good to know
 
-- **Leave your computer on and online** while Muse or ChatGPT works.
+- **Leave your computer on, awake and online** while Muse or ChatGPT works. Dalan runs on it, and they send the result there.
 - **Version 0.9, one maintainer.** On a Mac, the trial is tested with a script in the place of opencode, and not yet with real agents.
 - **Independent.** Muse belongs to Meta, ChatGPT to OpenAI and Claude to Anthropic. Dalan uses the custom connectors that they offer; we have not asked them about it, and their terms apply.
 
