@@ -4,7 +4,7 @@
 
 Claude Code is stuck on a bug, or you want another model to look at a change before you merge it. Tell Claude Code to give the job to [Muse](https://muse.ai), Meta's AI agent, or to ChatGPT. Dalan, a small open-source program on your computer, passes the job on and brings the answer back, so you don't copy files from one window to the other. Each agent works under the account that you have with it, without an API key.
 
-You need macOS or Linux, and [Node.js](https://nodejs.org) 24 or newer. [Try it without an account](#quickstart) first, then [connect Muse or ChatGPT](#connect-your-own-worker).
+You need macOS or Linux, [Node.js](https://nodejs.org) 24 or newer, and Git. On Linux, also install `bubblewrap`, which Dalan uses to keep an agent in its folder. [Try it without an account](#quickstart) first, then [connect Muse or ChatGPT](#connect-your-own-worker).
 
 <picture>
   <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/muse-phone.gif">
@@ -34,7 +34,7 @@ You need Claude Code, or opencode in its place. On Windows, use WSL.
 npx @tnunamak/dalan try --local
 ```
 
-**2. Let opencode do the jobs.** Run this in a second terminal. With `--auto`, opencode works without asking you, but Dalan keeps it in its job's folder: it cannot change your other files or read your home folder. If your computer can't do that, Dalan says so and asks you before anything runs. opencode can still use the network, and servers on this computer.
+**2. Let opencode do the jobs.** Run this in a second terminal. If the first terminal shows a line for Claude Code, it did not find opencode yet; use the lines below. With `--auto`, opencode works without asking you, but Dalan keeps it in its job's folder: it cannot change your other files or read your home folder. If your computer can't do that, Dalan says so and asks you before anything runs. opencode can still use the network, and servers on this computer.
 
 ```sh
 npm install -g --allow-scripts=@opencode/cli @opencode/cli
@@ -45,7 +45,7 @@ This installs opencode 2. `--allow-scripts` lets its package finish the installa
 
 If you already have opencode 1, the first line stops with `EEXIST`. Remove the old one with `npm uninstall -g opencode-ai` and run the line again. Or keep it, and use only the second line, without `--standalone`.
 
-Both terminals now show a code, so that you know who asks to be let in. If it is the same, type `y` in the first one. opencode does a small test job; type `y` again to accept its report. The free model has a usage limit, which everyone behind the same internet address shares. When it is reached, the second terminal says so. You can wait, or let another agent on your computer do the job: that terminal shows the line for it.
+Both terminals now show a code, so that you know who asks to be let in. If it is the same, type `y` in the first one. opencode does a small test job; type `y` again to accept its report. The free model has a usage limit, which everyone behind the same internet address shares. When it is reached, the second terminal says so. You can wait, or let another agent on your computer do the job: that terminal shows the line for it. If Claude Code had already asked for a fix by then (step 3), tell it after you run that line: "The runner is back. Wait for the job again."
 
 **3. Ask from Claude Code.** In a third terminal, go to the example project that Dalan has put on your computer. It is a small shop. In a new trial, two of its three tests fail.
 
@@ -78,7 +78,7 @@ To take Dalan out again, delete the `dalan` entry in `~/.config/opencode/opencod
 
 Once Muse or ChatGPT is connected, it takes the place of opencode here.
 
-**To remove the trial,** press Ctrl-C in the first two terminals. Run `claude mcp remove dalan --scope local` in the example's folder, then delete `~/.local/share/dalan-trial`.
+**To remove the trial,** press Ctrl-C in the first two terminals and close Claude Code, which could otherwise write its entry back. Run `claude mcp remove dalan --scope local` in the example's folder, then delete `~/.local/share/dalan-trial`.
 
 <a id="connect-your-own-worker"></a><a id="next-steps"></a>
 

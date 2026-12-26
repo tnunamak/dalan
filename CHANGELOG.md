@@ -18,6 +18,7 @@ Dalan is quieter and quicker when it runs for weeks, and your last note reaches 
 - **`dalan status` says when the disk is almost full,** how much is free, and that you have to free space. Until now only `dalan doctor` said it.
 - **A job that an agent handed back is offered again,** also when Dalan's first call about it did not get through.
 - **A review that had to leave out a file says so first when your brief named that file.**
+- **The trial says how to go on.** When an agent meets its usage limit, the agent that sent the job now tells you to look at the other terminal, which has the command to go on. The first terminal says when its command would use your own Claude plan. The page names Git and bubblewrap, and says to close Claude Code before you remove the trial.
 - **Automatic updates that are off stay off.** Switching them off no longer writes two unused files, and it also stops a timer whose files were deleted by hand.
 
 ## 0.9.129
