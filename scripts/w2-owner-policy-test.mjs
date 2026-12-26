@@ -112,6 +112,7 @@ test('the cap fields are added once to an older policy table, whose sealed rows 
   const columns=db.prepare("SELECT name FROM pragma_table_info('w2_owner_policy')").all().map(c=>c.name);
   assert.deepEqual(columns.filter(c=>c.startsWith('cap_')),['cap_chain','cap_binding_24h','cap_owner_24h']);
   assert.deepEqual(currentOwnerPolicy(db,'o').caps,{chain:null,binding24h:null,owner24h:null});
+  assert.deepEqual(currentOwnerPolicy(db,'o').attentionCaps,{binding24h:null,owner24h:null});
   const tx=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
   assert.deepEqual(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps:{chain:3,owner24h:20},now:2})),{ok:true,generation:2});
   assert.deepEqual(currentOwnerPolicy(db,'o').caps,{chain:3,binding24h:null,owner24h:20});

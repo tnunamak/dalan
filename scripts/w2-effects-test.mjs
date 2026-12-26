@@ -192,7 +192,44 @@ test('refused transitions throw; no edge leaves uncertain to a retry', t => {
   for(const [from,to] of Object.entries(ALLOWED_TRANSITIONS).flatMap(([f,ts])=>ts.map(x=>[f,x]))) assert.doesNotThrow(()=>effects.transition('none',from,to));
 });
 
-test('attention: 3rd in a chain, 7th per binding and 13th per owner are suppressed with typed reasons', t => {
+test('attention reserves forty routine places across threads and leaves ten for critical alerts', t => {
+  const {effects,tx}=ledger(t);
+  for(const route of ['t3:thread-a','t3:thread-b']) effects.bind({owner:'o',kind:'attention',route,enabled:true,maxUnitCost:0});
+  const alert=(n,route,routine)=>tx(()=>effects.reserve({owner:'o',requestId:'job-'+n,eventId:'alert-'+n,kind:'attention',route,caller:'receiver',bodyDigest:digest('x'),cost:0,routine}));
+  for(let i=0;i<40;i++) assert.equal(alert(i,i%2?'t3:thread-a':'t3:thread-b',true).state,'reserved');
+  assert.equal(alert(40,'t3:thread-a',true).reason,'suppressed:attention_cap_routine');
+  for(let i=41;i<=50;i++) assert.equal(alert(i,'t3:thread-b',false).state,'reserved');
+  assert.equal(alert(51,'t3:thread-a',false).reason,'suppressed:attention_cap_owner');
+});
+
+test('attention owner policy names binding and owner caps independently of continuation', t => {
+  const {db,effects,tx}=ledger(t);
+  migrateW2OwnerPolicy(db);
+  assert.equal(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps:{attentionBinding24h:7,attentionOwner24h:9},now:T0})).ok,true);
+  assert.equal(effects.status('o').attention.owner_24h.limit,9);
+  assert.equal(effects.status('o').attention.binding_limit_24h,7);
+  assert.equal(effects.status('o').continue.owner_24h.limit,W2_LIMITS.continue.owner24h);
+  assert.equal(effects.status('o').attention.caps_source.owner24h,'policy');
+});
+
+test('attention policy is immediate and persists across a new ledger on the same database', t => {
+  const {db,effects,tx}=ledger(t);
+  migrateW2OwnerPolicy(db);
+  assert.equal(effects.status('o').attention.owner_24h.limit,50);
+  assert.equal(effects.status('o').attention.caps_source.owner24h,'default');
+  assert.equal(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps:{attentionBinding24h:2,attentionOwner24h:3},now:T0})).ok,true);
+  for(const route of ['t3:thread-a','t3:thread-b']) effects.bind({owner:'o',kind:'attention',route,enabled:true,maxUnitCost:0});
+  const alert=(ledger,n,route,routine)=>tx(()=>ledger.reserve({owner:'o',requestId:'job-'+n,eventId:'alert-'+n,kind:'attention',route,caller:'receiver',bodyDigest:digest('x'),cost:0,routine}));
+  assert.equal(alert(effects,1,'t3:thread-a',true).state,'reserved');
+  assert.equal(alert(effects,2,'t3:thread-a',true).reason,'suppressed:attention_cap_routine');
+  const reopened=createW2Effects({db,clock:()=>T0,rootOf:id=>id,readyOf:()=>T0,gates:{check:()=>null}});
+  assert.equal(reopened.status('o').attention.owner_24h.limit,3);
+  assert.equal(alert(reopened,3,'t3:thread-a',false).state,'reserved');
+  assert.equal(alert(reopened,4,'t3:thread-b',false).state,'reserved');
+  assert.equal(alert(reopened,5,'t3:thread-b',false).reason,'suppressed:attention_cap_owner');
+});
+
+test('attention: 3rd in a chain, 51st per binding and 51st per owner are suppressed with typed reasons', t => {
   const {effects,state,tx}=ledger(t);
   effects.bind({owner:'o',kind:'attention',route:'t3:thread-a',enabled:true,maxUnitCost:0});
   effects.bind({owner:'o',kind:'attention',route:'t3:thread-b',enabled:true,maxUnitCost:0});
@@ -200,10 +237,9 @@ test('attention: 3rd in a chain, 7th per binding and 13th per owner are suppress
   const alert=(route,requestId)=>tx(()=>effects.reserve({owner:'o',requestId,eventId:`alert-${++n}`,kind:'attention',route,caller:'receiver',bodyDigest:digest('x'),cost:0}));
   assert.equal(alert('t3:thread-a','chain-1').state,'reserved'); assert.equal(alert('t3:thread-a','chain-1').state,'reserved');
   assert.equal(alert('t3:thread-a','chain-1').reason,'suppressed:attention_cap_chain');
-  for(let i=0;i<4;i++) assert.equal(alert('t3:thread-a',`chain-b${i}`).state,'reserved');
+  for(let i=0;i<48;i++) assert.equal(alert('t3:thread-a',`chain-b${i}`).state,'reserved');
   assert.equal(alert('t3:thread-a','chain-new').reason,'suppressed:attention_cap_binding');
-  for(let i=0;i<6;i++) assert.equal(alert('t3:thread-b',`chain-c${i}`).state,'reserved');
-  assert.equal(alert('t3:thread-b','chain-last').reason,'suppressed:attention_cap_binding');
+  assert.equal(alert('t3:thread-b','chain-last').reason,'suppressed:attention_cap_owner');
   effects.bind({owner:'o',kind:'attention',route:'t3:thread-c',enabled:true,maxUnitCost:0});
   assert.equal(alert('t3:thread-c','chain-owner').reason,'suppressed:attention_cap_owner');
   // job-less alerts root on the condition key and do not touch the continuation counters

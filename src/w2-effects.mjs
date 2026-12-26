@@ -11,8 +11,9 @@ import {inObligationTransaction,openW2EffectReconcile} from './w4-obligation-kin
  *  cap the policy does not name. */
 export const W2_LIMITS=Object.freeze({
   continue:Object.freeze({chain:2,binding24h:4,owner24h:8,windowMs:15*60*1000}),
-  // A routine alert may take a place only while fewer than routine24h are taken, so the others are kept for real faults.
-  attention:Object.freeze({chain24h:2,binding24h:6,routine24h:3,owner24h:12}),
+  // A routine alert may take a place only while fewer than four fifths are taken, so the others are kept for real faults.
+  // notes24h: the notes of a running job to the thread that asked for it.
+  attention:Object.freeze({chain24h:2,binding24h:50,routine24h:40,owner24h:50,notes24h:6}),
 });
 /** v3 "Finite autonomous cost" (~476) and W2.4 P1-4: the summed worst-case cost the ledger lets one chain, one binding and one owner
  *  reserve. v3 gives no number, so the named default is the count cap times the wake unit cost of 1: the ceilings only bite when a
@@ -31,6 +32,21 @@ export function continuationCaps(db,owner) {
     const own=Number.isSafeInteger(named[cap])&&named[cap]>=1;
     out[cap]=own?named[cap]:W2_LIMITS.continue[cap]; out.source[cap]=own?'policy':'default';
   }
+  return out;
+}
+/** The alert limits in force: the sealed policy's, else the defaults, and which of the two each one is. */
+export function attentionCaps(db,owner) {
+  let named={};
+  try { named=currentOwnerPolicy(db,owner)?.attentionCaps??{}; } catch { named={}; }
+  const out={...W2_LIMITS.attention,source:{}};
+  for(const cap of ['binding24h','owner24h']) {
+    const own=Number.isSafeInteger(named[cap])&&named[cap]>=1;
+    out[cap]=own?named[cap]:W2_LIMITS.attention[cap];
+    out.source[cap]=own?'policy':'default';
+  }
+  const fourFifths=n=>n-Math.ceil(n/5);
+  out.routine24h=fourFifths(out.binding24h);
+  out.routineOwner24h=fourFifths(out.owner24h);
   return out;
 }
 /** The bridge has one owner (v3 one-owner bridge); every ledger row names it. */
@@ -349,7 +365,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
   }
   /** The caps of v3:360/362, counted from the ledger. A typed reason, or null when there is room. */
   function capRefusal({owner,kind,binding,rootRef,now,cost=0,routine=false}) {
-    const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
+    const limits=kind==='continue'?continuationCaps(db,owner):attentionCaps(db,owner);
     const count=(where,args)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
       .get(owner,kind,...args).n;
     const since=now-DAY_MS;
@@ -367,9 +383,10 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       if(spent('reserved_ms>?',[since])+cost>ceilings.owner24h) return 'inbox_only:budget_exhausted:cost_owner';
     } else {
       if(count('root_ref=? AND reserved_ms>?',[rootRef,since])>=limits.chain24h) return 'suppressed:attention_cap_chain';
-      if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return 'suppressed:attention_cap_binding';
+      if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=(binding.route.startsWith('t3-notes:')?limits.notes24h:limits.binding24h)) return 'suppressed:attention_cap_binding';
       if(routine&&count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.routine24h) return 'suppressed:attention_cap_routine';
       if(count('reserved_ms>?',[since])>=limits.owner24h) return 'suppressed:attention_cap_owner';
+      if(routine&&count('reserved_ms>?',[since])>=limits.routineOwner24h) return 'suppressed:attention_cap_routine';
     }
     return null;
   }
@@ -646,17 +663,17 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     const since=now-DAY_MS;
     const out={};
     for(const kind of ['continue','attention']) {
-      const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
+      const limits=kind==='continue'?continuationCaps(db,owner):attentionCaps(db,owner);
       const used=db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).get(owner,kind,since).n;
       const ownerLimit=limits.owner24h, bindingLimit=limits.binding24h;
       const measured=kind==='attention'?attentionMeasured(owner,since):null;
       const bindings=db.prepare('SELECT * FROM w2_bindings WHERE owner_ref=? AND kind=? ORDER BY route').all(owner,kind).map(b=>{
         const n=db.prepare(`SELECT count(*) n FROM w2_effects WHERE binding_id=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).get(b.binding_id,since).n;
-        return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,bindingLimit-n),
+        return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,(kind==='attention'&&b.route.startsWith('t3-notes:')?limits.notes24h:bindingLimit)-n),
           ...(measured?(measured.byBinding.get(b.binding_id)??{accepted_alerts_24h:0,cap_suppressed_24h:0}):{})};
       });
       out[kind]={owner_24h:{used,limit:ownerLimit,remaining:Math.max(0,ownerLimit-used)},binding_limit_24h:bindingLimit,
-        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h,...measured.total}),bindings};
+        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h,caps_source:limits.source,routine_binding_limit_24h:limits.routine24h,routine_owner_limit_24h:limits.routineOwner24h,...measured.total}),bindings};
     }
     const hostRows=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='w2_host_receipts'").get();
     out.recent=db.prepare(`SELECT e.effect_key,e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e

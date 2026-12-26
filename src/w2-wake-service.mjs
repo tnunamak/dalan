@@ -3,7 +3,7 @@
 // stopped Claude Code session once, through the paired installation, under the effect ledger's caps and the owner's quiet hours.
 // Anything that is not proven live leaves the result in the inbox.
 import {createHash,randomUUID} from 'node:crypto';
-import {W2_OWNER,continuationCaps,t3RouteOf,w2EffectFence} from './w2-effects.mjs';
+import {W2_OWNER,continuationCaps,attentionCaps,t3RouteOf,w2EffectFence} from './w2-effects.mjs';
 import {deliverContinuation,readStopGeneration,reconcileAfterRestart,readBack,runnerCommand,talkToRunner,markContinuationUsed,W2_HOST_RECEIPT_PROTOCOL_VERSION}
   from './w2-host-receipt.mjs';
 import {AUTO_CONTINUATION_ENABLED,AUTO_CONTINUATION_REFUSAL,assertAutoContinuationEnabled} from './w2-auto-continuation.mjs';
@@ -330,12 +330,14 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   /** The continuation caps in force: the sealed policy's, else the v3:476 defaults; `source` names which, per cap. */
   const capsView=()=>{ const c=continuationCaps(db,W2_OWNER); return {per_chain:c.chain,per_binding_24h:c.binding24h,per_owner_24h:c.owner24h,source:c.source}; };
 
+  const attentionCapsView=()=>{ const c=attentionCaps(db,W2_OWNER); return {per_chain_24h:c.chain24h,per_binding_24h:c.binding24h,per_owner_24h:c.owner24h,routine_per_binding_24h:c.routine24h,routine_per_owner_24h:c.routineOwner24h,source:c.source}; };
+
   function status() {
     const inst=describeInstallation(db,{owner:W2_OWNER,harness:WAKE_HARNESS});
     const p=currentOwnerPolicy(db,W2_OWNER), l=live({readOnly:true});
     return {live:l.ok,...(l.ok?{}:{reason:l.reason,...(l.detail?{detail:l.detail}:{})}),on:enabled(MASTER_ROUTE),clarify:enabled(CLARIFY_ROUTE),installation:inst,
       ...(switchOn?{qualification:{master:qualification(MASTER_ROUTE,installation(),true),clarify:qualification(CLARIFY_ROUTE,installation(),true)}}:{}),
-      policy:p?{generation:p.generation,time_zone:p.timeZone,quiet:p.quiet,presence_required:p.presenceRequired,caps:capsView()}:null,
+      policy:p?{generation:p.generation,time_zone:p.timeZone,quiet:p.quiet,presence_required:p.presenceRequired,caps:capsView(),attention_caps:attentionCapsView()}:null,
       w24:w24Status(),ledger:effects.status(W2_OWNER)};
   }
 

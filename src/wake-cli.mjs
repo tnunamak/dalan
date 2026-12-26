@@ -35,8 +35,8 @@ const unavailable=(reason,fix,detail)=>Object.assign(new Error(reason===AUTO_CON
 const THREADS_USAGE='usage: dalan wake threads on [--questions] [--helpers] | off | status | limit --per-thread N --total N | never add|remove thread:ID|account:ID|model:NAME | only add|remove thread:ID';
 const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_hours --evidence REF [--clarify] | dalan wake w24 status';
 /** `dalan wake policy` cap flags and the policy cap each sets (src/w2-owner-policy.mjs POLICY_CAP_FIELDS). */
-const CAP_FLAGS=Object.freeze({'--max-per-chain':'chain','--max-per-binding-24h':'binding24h','--max-per-owner-24h':'owner24h'});
-const POLICY_USAGE='usage: dalan wake policy [--zone IANA_ZONE] [--quiet HH:MM-HH:MM[,...]] [--presence-required | --no-presence-required] [--max-per-chain N] [--max-per-binding-24h N] [--max-per-owner-24h N]';
+const CAP_FLAGS=Object.freeze({'--max-per-chain':'chain','--max-per-binding-24h':'binding24h','--max-per-owner-24h':'owner24h','--max-attention-per-binding-24h':'attentionBinding24h','--max-attention-per-owner-24h':'attentionOwner24h'});
+const POLICY_USAGE='usage: dalan wake policy [--zone IANA_ZONE] [--quiet HH:MM-HH:MM[,...]] [--presence-required | --no-presence-required] [--max-per-chain N] [--max-per-binding-24h N] [--max-per-owner-24h N] [--max-attention-per-binding-24h N] [--max-attention-per-owner-24h N]';
 function requireWakeChange(result, action) {
   if(result?.ok===true) return result;
   const code=typeof result?.reason==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(result.reason)

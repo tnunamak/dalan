@@ -19,6 +19,8 @@ export const presenceSourceQualified=policy=>policy?.presenceRequired!==true||QU
  *  binding (a session or a T3 thread) and per owner in a rolling 24 hours. A policy that names none of a cap gets the v3:476
  *  proposed ceiling default (W2_LIMITS.continue in src/w2-effects.mjs); a named cap is a positive integer. */
 export const POLICY_CAP_FIELDS=Object.freeze({chain:'cap_chain',binding24h:'cap_binding_24h',owner24h:'cap_owner_24h'});
+const ATTENTION_CAP_FIELDS=Object.freeze({attentionBinding24h:'attention_cap_binding_24h',attentionOwner24h:'attention_cap_owner_24h'});
+const ALL_CAP_FIELDS={...POLICY_CAP_FIELDS,...ATTENTION_CAP_FIELDS};
 const POSITIVE=value=>Number.isSafeInteger(value)&&value>=1;
 
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
@@ -40,7 +42,7 @@ export function migrateW2OwnerPolicy(db) {
   `);
   // Policies sealed before the cap fields existed name no cap (NULL): they keep the v3:476 defaults.
   const columns=new Set(db.prepare("SELECT name FROM pragma_table_info('w2_owner_policy')").all().map(c=>c.name));
-  for(const column of Object.values(POLICY_CAP_FIELDS))
+  for(const column of Object.values(ALL_CAP_FIELDS))
     if(!columns.has(column)) db.exec(`ALTER TABLE w2_owner_policy ADD COLUMN ${column} INTEGER CHECK(${column} IS NULL OR ${column}>=1)`);
 }
 
@@ -72,7 +74,8 @@ export function currentOwnerPolicy(db,owner) {
   let quiet=null; try { quiet=JSON.parse(row.quiet_json); } catch {}
   const caps=Object.fromEntries(Object.entries(POLICY_CAP_FIELDS).map(([cap,column])=>[cap,POSITIVE(row[column])?row[column]:null]));
   return {owner:row.owner_ref,generation:row.generation,timeZone:row.time_zone,quiet,
-    presenceRequired:row.presence_required===1,sealedAt:row.sealed_at_ms,caps};
+    presenceRequired:row.presence_required===1,sealedAt:row.sealed_at_ms,caps,
+    attentionCaps:{binding24h:POSITIVE(row.attention_cap_binding_24h)?row.attention_cap_binding_24h:null,owner24h:POSITIVE(row.attention_cap_owner_24h)?row.attention_cap_owner_24h:null}};
 }
 
 /** A reseal changes only named policy fields, including each cap (R-166). */
@@ -88,15 +91,16 @@ export function sealOwnerPolicy(db,{owner,timeZone,quiet,presenceRequired,caps={
   if(typeof presenceRequired!=='boolean') return {ok:false,reason:'invalid_presence_rule'};
   if(caps===null||typeof caps!=='object'||Array.isArray(caps)) return {ok:false,reason:'invalid_cap'};
   for(const [cap,value] of Object.entries(caps)) {
-    if(!Object.hasOwn(POLICY_CAP_FIELDS,cap)) return {ok:false,reason:'invalid_cap',cap};
+    if(!Object.hasOwn(ALL_CAP_FIELDS,cap)) return {ok:false,reason:'invalid_cap',cap};
     if(value!==undefined&&value!==null&&!POSITIVE(value)) return {ok:false,reason:'invalid_cap',cap};
   }
   const generation=(previous?.generation??0)+1;
   const stored=quiet.map(({start,end})=>({start,end}));
-  const cap=name=>POSITIVE(caps[name])?caps[name]:previous?.caps?.[name]??null;
-  db.prepare(`INSERT INTO w2_owner_policy(owner_ref,generation,time_zone,quiet_json,presence_required,sealed_at_ms,${Object.values(POLICY_CAP_FIELDS).join(',')})
-    VALUES(?,?,?,?,?,?,?,?,?)`).run(owner,generation,timeZone,JSON.stringify(stored),presenceRequired?1:0,now,
-    ...Object.keys(POLICY_CAP_FIELDS).map(cap));
+  const cap=name=>POSITIVE(caps[name])?caps[name]:Object.hasOwn(ATTENTION_CAP_FIELDS,name)
+    ?previous?.attentionCaps?.[name==='attentionBinding24h'?'binding24h':'owner24h']??null:previous?.caps?.[name]??null;
+  db.prepare(`INSERT INTO w2_owner_policy(owner_ref,generation,time_zone,quiet_json,presence_required,sealed_at_ms,${Object.values(ALL_CAP_FIELDS).join(',')})
+    VALUES(${Array(6+Object.keys(ALL_CAP_FIELDS).length).fill('?').join(',')})`).run(owner,generation,timeZone,JSON.stringify(stored),presenceRequired?1:0,now,
+    ...Object.keys(ALL_CAP_FIELDS).map(cap));
   return {ok:true,generation};
 }
 

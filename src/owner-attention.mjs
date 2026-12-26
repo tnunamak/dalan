@@ -132,6 +132,7 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
   const bindingKind=route=>route.startsWith('t3-notes:')?'worker_notes':route.startsWith('t3:')?'bridge_alerts':
     route===LEGACY_ATTENTION_ROUTE?'legacy':'other';
   const budget=raw?{owner_24h:raw.owner_24h,binding_limit_24h:raw.binding_limit_24h,chain_limit_24h:raw.chain_limit_24h,
+    caps_source:raw.caps_source,routine_binding_limit_24h:raw.routine_binding_limit_24h,routine_owner_limit_24h:raw.routine_owner_limit_24h,
     // Older effects producers used 'interrupts' for the same host-acceptance evidence.
     accepted_alerts_24h:raw.accepted_alerts_24h??raw.interrupts_24h??null,cap_suppressed_24h:raw.cap_suppressed_24h??null,
     bindings:raw.bindings.map(({route,accepted_alerts_24h,cap_suppressed_24h,...rest})=>({
