@@ -783,7 +783,8 @@ try {
     const storedFix = JSON.parse(await new Promise((done, fail) => { const q = http.request({ socketPath: adminSocketPath(root), path: `/get?id=${a.request_id}`, headers: { 'x-owner-capability': JSON.parse(fs.readFileSync(receiptFor(a.request_id), 'utf8')).token } }, res => { let t = ''; res.on('data', b => t += b); res.on('end', () => done(t)); }); q.on('error', fail); q.end(); }));
     assert.deepEqual(storedFix.assignment.scope_paths, ['docs/guide.md']);
     const b = impl({ brief: 'Edit docs/guide.md; also read web/app.js and docs/../web/app.js.' }), noSuggest = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(b));
-    assert.equal(noSuggest.code, 3); assert.doesNotMatch(noSuggest.out + noSuggest.err, /suggested_scope_paths|changed scope_paths/); assert.match(noSuggest.out + noSuggest.err, /undeclared instruction path/); }
+    assert.equal(noSuggest.code, 0, noSuggest.out + noSuggest.err); assert.doesNotMatch(noSuggest.out + noSuggest.err, /suggested_scope_paths|changed scope_paths/);
+    assert.ok(JSON.parse(noSuggest.out).submission_warnings.some(w => w.includes('docs/../web/app.js') && w.includes('gives no access')), noSuggest.out); }
   // An older bridge may still suggest a wider scope. The command never applies it, also with --allow-scope-prune.
   { const old = join(home, 'old'), data = join(old, '.local/share/dalan'), socket = adminSocketPath(data), sent = [];
     fs.mkdirSync(data, { recursive: true, mode: 0o700 }); fs.mkdirSync(join(old, '.config/dalan'), { recursive: true, mode: 0o700 });

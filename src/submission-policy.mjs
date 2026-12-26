@@ -946,7 +946,14 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     // submitter asked for them, each still passes inspectPath, and the workspace enforces the result. Implementation work,
     // structured briefs and explicit read lists keep the scope exactly as declared.
     const growable=!pagedReadPrior&&(rendered.execution_scope==='read-only'||review)&&rendered.objective===undefined&&rendered.read_paths===undefined&&rendered.read_list===undefined&&!scope.includes('.');
-    const added=[],undeclared=[];
+    const added=[];
+    // The text writes a name that is no repository path: a parent step (a/../b) or a segment such as $(id). It gives nothing, so it
+    // only warns. When the parent steps lead to a file that is protected, that file's refusal stands.
+    const warnNoPath=file=>{
+      const target=path.posix.normalize(file).replace(/^\/+/,'');
+      if(target!=='.'&&!target.startsWith('..')) inspectPath(target,{directory:isTreeDir(target)});
+      warn(`the brief names ${file}, which is not a path in the repository. ${namingGivesNoAccess}${treeFiles.has(target)?` For the file in the repository, write ${target}.`:''}`);
+    };
     // Review mode cannot write (apply_patch refuses review submissions), so growing a review assignment's scope adds read access only.
     const maxGrowth=200;
     const want=file=>{ if(within(file,scope)) return; if(growable) { if(added.length>=maxGrowth) throw new Error(`scope growth limit: the brief names more than ${maxGrowth} files outside scope_paths; list them in scope_paths`); scope.push(file);added.push(file); } else warn(`the brief names ${file}, outside scope_paths. ${namingGivesNoAccess} If the job needs the file, add it to scope_paths.`); };
@@ -1009,21 +1016,21 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       }
       // Not in the tree: an identifier, route or URL path (input.privateKey, secrets.API_TOKEN, /v1) names no file the worker could
       // read. A file-shaped secret name (.env, secrets.yaml), a host path and an absolute spelling of a repository path
-      // (/README.md never inherits scope) warn; parent traversal refuses.
+      // (/README.md never inherits scope) warn, and so does parent traversal.
       // A router group cannot hide a sensitive name: web/(x).env is checked as web/.env.
       if(fileShaped(file)&&hardSensitiveRepoPath(file)) { inspectMention(file);continue; }
       const rest=file.replace(/^\/+/,''),unrouted=file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'');
       // A relative path the tree lacks is usually abbreviated (bin/x.ts for packages/p/bin/x.ts) or not a path (a branch name):
-      // it resolves like a bare filename, by suffix, and otherwise warns. Invalid syntax, traversal and router segments the tree
-      // lacks (x/$(id)/y.ts) refuse. Leading-slash routes (/v1, /me) pass; a file extension makes it a host file (/y.ts), which warns.
+      // it resolves like a bare filename, by suffix, and otherwise warns, as do invalid syntax, traversal and router segments the
+      // tree lacks (x/$(id)/y.ts). Leading-slash routes (/v1, /me) pass; a file extension makes it a host file (/y.ts), which warns.
       // A bare host directory in prose ("use ~/.tmp, not /tmp") names no file: it warns.
       if(/^(?:\/(?:tmp|home|var|etc|usr|opt)|~|~\/\.?\w[\w-]*|\$HOME)\/?$/.test(file)) { warn(`the brief mentions host directory ${file}; the worker cannot read host paths`);continue; }
       const traversal=file.split('/').includes('..');
       if(hostPath.test(file)&&!traversal) { warnOutside(file);continue; }
-      if(hostPath.test(file)||hostPath.test(unrouted)) { undeclared.push(file);continue; }
+      if(hostPath.test(file)||hostPath.test(unrouted)) { warnNoPath(file);continue; }
       if(!file.startsWith('/')) {
         const invalid=hasRouterSyntax(file)||traversal||(()=>{try{paths([file],'mention');return false;}catch{return true;}})();
-        if(invalid) { undeclared.push(file);continue; }
+        if(invalid) { warnNoPath(file);continue; }
         const matches=suffixMatches.get(file)??[];
         if(matches.some(f=>within(f,scope))) continue;
         if(matches.length===1) { if(!inspectMention(matches[0],{directory:isTreeDir(matches[0])})) want(matches[0]);continue; }
@@ -1033,11 +1040,10 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       }
       // A leading-slash token with no file extension whose remainder is a tree directory (/showcase/docs) is a URL route.
       if(!traversal&&!/\.[^/]*$/.test(file)&&!treeFiles.has(rest)&&isTreeDir(rest)) { warn(`the brief mentions ${file}, read as a route; the worker cannot read it`);continue; }
-      if(traversal) undeclared.push(file);
+      if(traversal) warnNoPath(file);
       else if(sourceExtension.test(file)||treeFiles.has(rest)||isTreeDir(rest)) warnOutside(file,treeFiles.has(rest)?rest:null);
     }
     for(const file of scan.diffFiles) { inspectPath(file);if(!within(file,scope)) { if(growable&&input.head_sha) { scope.push(file);added.push(file); } else throw new Error(`diff outside scope_paths: ${file}`); } }
-    if(undeclared.length) throw new Error(`undeclared instruction path: ${[...new Set(undeclared)].join(', ')}`);
     if(added.length) { warn(`scope_paths grew by ${added.length} path(s) the brief names or the PR changes: ${added.slice(0,10).join(', ')}${added.length>10?', ...':''}`);rendered={...rendered,scope_paths:[...scope]}; }
     const taken=[];
     // Case-insensitive and Unicode-normalizing filesystems (macOS) hold one file under several spellings. An output path that matches

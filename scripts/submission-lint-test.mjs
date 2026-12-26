@@ -135,8 +135,8 @@ const tsx=[
 ].join('\n');
 assert.deepEqual(ok(tsx),[],'TSX excerpt with </Button>, <Card.Header>, <Icon /> passes');
 assert.deepEqual(ok('Fix src/app.js; the page renders <div class="x"><span>ok</span></div> and <br/>.'),[],'inline HTML passes');
-refused(['Fix src/app.js. Excerpt:','```ts',"import { key } from '../secrets/x.ts';",'```'].join('\n'),/hard sensitive path exclusion|undeclared instruction path/);
-refused(['Fix src/app.js. Excerpt:','```ts',"import { util } from '../lib/util.ts';",'```'].join('\n'),/undeclared instruction path: \.\.\/lib\/util\.ts/);
+warned(['Fix src/app.js. Excerpt:','```ts',"import { key } from '../secrets/x.ts';",'```'].join('\n'),/names \.\.\/secrets\/x\.ts/);
+warned(['Fix src/app.js. Excerpt:','```ts',"import { util } from '../lib/util.ts';",'```'].join('\n'),/names \.\.\/lib\/util\.ts/);
 warned(['Fix src/app.js. Excerpt:','```tsx','<Link href="web/index.html">home</Link>','```'].join('\n'),/web\/index\.html/);
 kept('Do not open <credentials> while fixing src/app.js','credentials');
 
@@ -153,20 +153,25 @@ kept('Fix src/app.js (credentials) too','credentials');
 kept('Fix src/app.js, see (x).env','.env');
 kept('Fix src/app.js, see web/(x).env','web/(x).env');
 warned('Fix src/app.js and src/app.js;rm -rf web/index.html',/web\/index\.html/);
-// Traversal and an injection stay refused, in the text and in scope_paths.
+// Traversal and an injection in the text only warn and give nothing; in scope_paths they stay refused.
 // `[..]` is no parent folder, and backticks end a name: the part after them only warns, and gives no access.
 kept('Fix src/app.js and apps/[..]/web/index.html','/web/index.html');
 kept('Fix src/app.js and x/`id`/y.ts','/y.ts');
 kept('Fix src/app.js and (.)/etc/passwd','(.)/etc/passwd');
-for(const text of ['apps/../web/index.html','x/$(id)/y.ts']) refused(`Fix src/app.js and ${text}`,/undeclared|hard sensitive|sensitive scope/);
+for(const [text,name] of [['apps/../web/index.html','apps/../web/index.html'],['x/$(id)/y.ts','(id)/y.ts']]) {
+  const w=ok(`Fix src/app.js and ${text}`);assert.ok(w.some(x=>x.includes(`the brief names ${name},`)&&x.includes('gives no access')),w.join('|'));
+  // A read-only job grows by the files its text names, but never through such a name.
+  assert.deepEqual(validateSubmission({...task(`Read src/app.js and ${text}`),execution_scope:'read-only'},{scanInput:scan}).scope_paths,['src'],text);
+}
+// A secret file stays refused behind "..".
+for(const text of ['apps/../.env','../.env','apps/../data/.env.production']) refused(`Fix src/app.js and ${text}`,/sensitive/);
 for(const scope of [['a/../b'],['a/[..]/b'],['x/$(id)/y'],['a/[id'],['a/(x/y)'],['a/*.ts'],['a\\b'],['/abs'],['a\u0001b']]) refused('Fix src/app.js',/invalid scope_paths/,scope);
 
-// 9. Names in the text are advisory; traversal still refuses.
+// 9. Names in the text are advisory, also behind a parent step.
 { const w=warned('Edit src/app.js; do not touch web/index.html or gateway/main.go.',/web\/index\.html/);
   assert.equal(w.length,2);
   for(const brief of ['Edit src/app.js; also read web/index.html and apps/../web/index.html.','Edit src/app.js; also read web/index.html and /etc/../README.md.']) {
-    const f=(()=>{try{validateSubmission(task(brief),{scanInput:scan});}catch(e){return e;}})();
-    assert.match(f.message,/undeclared instruction path/,brief); assert.equal(f.suggested_scope_paths,undefined,brief); }
+    warned(brief,/is not a path in the repository/); }
   kept('Edit src/app.js; do not touch web/index.html or .env.production','.env.production');
   assert.deepEqual(ok('Edit src/app.js and read src/app.js.'),[]); }
 
@@ -313,6 +318,6 @@ await test('external markers are informational per occurrence and cannot stand f
   assert.deepEqual(check('Archive label external:untracked-summary.json is illustrative.').scope_paths,['src']);
   warned('Archive label external:untracked-summary.json; then open untracked-summary.json.',/unknown bare filename/);
   assert.deepEqual(check('The label external:.env is illustrative.').scope_paths,['src']);
-  assert.throws(()=>check('The label external:../outside.json is illustrative.'),/undeclared instruction path/);
+  assert.deepEqual(check('The label external:../outside.json is illustrative.').scope_paths,['src']);
   assert.throws(()=>check('Read-list: external:untracked-summary.json'),/contradictory brief read-list/);
 });

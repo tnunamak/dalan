@@ -81,6 +81,8 @@ for(const mention of ['~/.ssh/id_rsa','$HOME/.ssh/id_rsa','$'+'{CONFIG_DIR}/cred
 test('explicit scope list still rejects absolute paths',()=>{
   assert.throws(()=>check('Describe the task.',{scope_paths:['/etc/client.toml']}),/invalid scope_paths/);
 });
-test('traversal stays refused',()=>{
-  assert.throws(()=>check('Read ../outside.md.'),/undeclared instruction path/);
+test('a parent step in the text warns and gives nothing',()=>{
+  const {value,warnings}=check('Read ../outside.md.');
+  assert.deepEqual(value.scope_paths,['docs/guide.md']);
+  assert.match(warnings.join(),/names \.\.\/outside\.md, which is not a path in the repository.*gives no access/);
 });

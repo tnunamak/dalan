@@ -330,7 +330,10 @@ try {
   const absoluteScan=()=>({files:['README.md'],diffFiles:[],diff:'',symlinks:[]});
   // An absolute path is no path of the repository, whatever the scope is.
   for(const scope_paths of [['README.md'],['.']]) onlyNamed('Inspect /README.md',absoluteScan,{scope_paths});
-  for(const reference of ['../README.md','./../README.md']) assert.throws(()=>validateSubmission(scoped({scope_paths:['.'],brief:`Inspect ${reference}`}),{scanInput:absoluteScan}),/undeclared/,'parent traversal never inherits repository scope');
+  for(const reference of ['../README.md','./../README.md']) {
+    const warnings=[],result=validateSubmission(scoped({scope_paths:['.'],brief:`Inspect ${reference}`}),{scanInput:absoluteScan,warnings});
+    assert.deepEqual(result.scope_paths,['.']);assert.match(warnings.join('|'),/is not a path in the repository.*gives no access/,'a parent step in the text only warns');
+  }
   for(const url of ['https://github.com/foo/bar','http://localhost/api','https://example.com/secrets']) assert.doesNotThrow(()=>validateSubmission(scoped({brief:`See ${url}`}),{scanInput:plainScan}),'HTTP URL is not absolute host path');
   for(const filename of ['_Makefile_','under_score.ts']) {
     const knownScan=()=>({files:['safe.txt',filename],diffFiles:[],diff:'',symlinks:[]});
