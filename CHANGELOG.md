@@ -3,6 +3,7 @@
 ## 0.9.132 (not released)
 
 - **On a Mac, a job is not done twice at the same time after a crash.** When `dalan worker run` was cut off, it could start the job again while a program of the first run was still working. It now names that program and waits with the job until you start it again after the program has ended.
+- **A turn of Claude Code never waits more than about a second for Dalan.** The line about waiting results could hold the start of a turn for up to four seconds when Dalan did not answer. Now the line is left out, and comes at the next turn.
 
 ## 0.9.131
 

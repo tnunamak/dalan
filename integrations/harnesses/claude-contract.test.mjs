@@ -53,7 +53,7 @@ test('each typed prompt records owner presence, and prints nothing but what wait
   assert.equal(hook.command,'node "${CLAUDE_PLUGIN_ROOT}/user-prompt-present.mjs"');
   const script=readFileSync(join(root,'claude','user-prompt-present.mjs'),'utf8');
   assert.match(script,/'wake','present','--json'/); assert.match(script,/detached:true/);
-  assert.match(script,/'inbox','--turn','--json'/); assert.match(script,/timeout:4000/);
+  assert.match(script,/'inbox','--turn','--json'/); assert.match(script,/timeout:1000/);
   const [printed,...more]=script.match(/.*(?:stdout\.write|console\.log).*/g); assert.deepEqual(more,[]); assert.match(printed,/typeof notice==='string'&&notice\).*hookEventName:'UserPromptSubmit',additionalContext:notice/);
 });
 test('a bounded wait does not imply cancellation or fallback',()=>{
