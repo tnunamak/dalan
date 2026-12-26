@@ -42,6 +42,12 @@ test('the address decides: an agent cannot take the jobs of another by calling i
 test('at an unknown address no spelling of a known agent counts', () => {
   for (const name of ['muse', 'M.u.s.e', 'M\u00fcse', 'Muse Agent', 'ChatGPT', 'chat-gpt', 'Chat GPT 5', 'Claude', 'Claude Code', 'Cursor', '\u041cuse', '\uff2d\uff35\uff33\uff25'])
     refusal(name, at('https://agent.example.com/cb', name));
+  // Names that only look like one: other signs, digits for letters, and "rn" for "m".
+  for (const name of ['Mus\u212e', 'M\u222ase', 'Mu5e', 'rnuse', 'C1aude', 'CIaude', 'Curs0r', 'Ch4tGPT']) {
+    refusal(name, at('https://agent.example.com/cb', name));
+    refusal(name, at('http://localhost:43111/callback', name));
+  }
+  for (const name of ['Helper \u{1F916}', 'Agent 47', 'Pilot-3 (beta)', 'Bernard']) assert.equal(send(name, at('https://agent.example.com/cb', name)), 'hosted', name);
   // A program on this computer has no address of its own, and "Claude Code" is not the name of the app at the known address.
   const here = 'http://localhost:43111/callback';
   assert.equal(send('claude code', at(here, 'Claude Code')), 'hosted');
