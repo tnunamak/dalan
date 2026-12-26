@@ -3,8 +3,8 @@
 // from the line and the time at each look and never stored, so no crash, update or way back can leave a result without somebody, or with two.
 //
 // This file only says who hears of what. It starts nobody (src/thread-messages.mjs does) and gives nobody a right to read.
-import {isSessionNoticeConsumer} from './consumer.mjs';
-import {isThreadId} from './requester-thread.mjs';
+import {consumerCandidates,isSessionNoticeConsumer} from './consumer.mjs';
+import {isThreadId,returnThread} from './requester-thread.mjs';
 import {correctedSql} from './open-results.mjs';
 import {hasHeldFollowup} from './held-followups.mjs';
 
@@ -70,7 +70,7 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
   const excluded=thread=>!!db.prepare('SELECT 1 FROM thread_message_settings WHERE key IN (?,?)').get(`never:thread:${thread}`,`never:${thread}`);
   /** The line of a job: whose names the sender has, and those of the agent above it. Null: there is none, or Dalan does not know it. */
   function line({consumer,session,thread}) {
-    const from=thread??(consumer.startsWith('t3:')?consumer.slice(3):null);
+    const from=thread??returnThread({consumer,env:{}});
     // A Claude Code helper runs inside the session that started it, so the two have the same session and thread.
     if(consumer.startsWith('subagent:')) return {sender:null,above:session||from?{session,thread:from}:null};
     const own=isSessionNoticeConsumer(consumer)?consumer:session, parent=from===null?null:parentOf(from)?.parent??null;
@@ -146,7 +146,7 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
   function took(requestId,names) {
     const row=db.prepare(`SELECT ${FIELDS},a.status,coalesce(r.created_at,a.cancelled_at) at FROM assignments a LEFT JOIN reports r USING(request_id) LEFT JOIN job_senders s USING(request_id)
       WHERE a.request_id=? AND a.status IN ('finished','cancelled')`).get(requestId); if(!row?.at) return;
-    const now=store.nowMs(), {sender,above}=line(row), person=names.length>0&&names.every(name=>name===PERSONS_NAME), is=one=>one!==null&&(one.session!==null&&names.includes(one.session)||one.thread!==null&&names.includes(`t3:${one.thread}`));
+    const now=store.nowMs(), {sender,above}=line(row), person=names.length>0&&names.every(name=>name===PERSONS_NAME), is=one=>one!==null&&(one.session!==null&&names.includes(one.session)||one.thread!==null&&consumerCandidates({thread:one.thread,env:{}}).some(name=>names.includes(name)));
     const turn=names.includes(row.consumer)||is(sender)?0:is(above)?1:!person?null:sender===null&&above===null?0:above===null?1:2; if(turn===null) return;
     db.prepare('INSERT INTO work_reads VALUES(?,?,0) ON CONFLICT(request_id) DO UPDATE SET at=min(at,excluded.at)').run(requestId,new Date(Math.max(now,Date.parse(row.at)+turn*handOnMs)).toISOString());
   }

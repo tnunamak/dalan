@@ -1,6 +1,6 @@
 # Who answers for a result
 
-A job finishes, or its worker asks something, and the agent that sent it never hears of it. This page says why that happened, from the records of two weeks, and which rules end it. The rules are checked over every reachable state in [ResultOwner.tla](../../spec/tla/ResultOwner.tla) (`scripts/result-owner-model-test.mjs`), and on the real program (`scripts/result-owner-e2e.mjs`, `src/work-owner.test.mjs`).
+A job finishes, or its worker asks something, and the agent that sent it never hears of it. This page says why that happened, from the records of two weeks, and which rules end it. The rules are checked over every reachable state in `spec/tla/ResultOwner.tla` (`scripts/result-owner-model-test.mjs`), and on the real program (`scripts/result-owner-e2e.mjs`, `src/work-owner.test.mjs`).
 
 ## What went wrong (12 to 25 December 2026, one busy installation)
 
