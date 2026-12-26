@@ -6689,10 +6689,6 @@ export class Store {
   workerPushGuided(id) {
     return this.db.prepare('SELECT 1 FROM worker_push_jobs WHERE request_id=? AND guided_at IS NOT NULL').get(id)!==undefined;
   }
-  holdsSealedPatch(id,artifactIds) {
-    const find=this.db.prepare("SELECT 1 FROM artifacts WHERE id=? AND request_id=? AND kind='patch' AND sealed=1");
-    return Array.isArray(artifactIds)&&artifactIds.some(artifact=>typeof artifact==='string'&&find.get(artifact,id)!==undefined);
-  }
   // The draft that this run opens itself, or null: the one answer that every reply about the job to its holder uses.
   ownPullRequest(worker,assignment,claimId) {
     const push=this.publicationGuidanceOptions(worker,assignment,claimId).workerPush;

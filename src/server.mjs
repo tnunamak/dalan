@@ -1852,7 +1852,7 @@ function compactClaimGrant(grant) {
     ...(grant.assignment?{assignment:{request_id:grant.request_id}}:{}),
     ...(grant.recovery?.handback_note?{recovery:{handback_note:grant.recovery.handback_note}}:{}),
     ...(grant.assignment?.pull_request?.opened_by?{pull_request:shortPullRequest(grant.assignment.pull_request)}:{}),
-    guidance:'Read the assignment, its scope and notes with get using the request ID and claim ID.'};
+    guidance:'Read the assignment, its scope and notes with get using both IDs.'};
 }
 function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   if(!['list_pending','claim','progress','finish'].includes(name)) return reply;
@@ -2987,7 +2987,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const note='CHECKPOINT v1: '+JSON.stringify({key:a.key,summary:a.summary,artifact_ids:a.artifact_ids??[]});
       const receipt=store.progress(requestId,claimId,note,subject,false,worker,null,undefined,connectionId);
       notifyAttachedWaiter(requestId);
-      return store.holdsSealedPatch(requestId,a.artifact_ids)?withPullRequestReminder(receipt,requestId,claimId,worker):receipt;
+      return workspace.holdsUploadedPatch(requestId,a.artifact_ids)?withPullRequestReminder(receipt,requestId,claimId,worker):receipt;
     }
     case 'release': {
       if(strictJob) throw new Error('release is not available for revisioned protocol jobs');

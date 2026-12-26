@@ -159,7 +159,7 @@ test('a finished patch is published once and never twice', async () => {
   const w = world({ repos: { [REPO]: repoEntry() } });
   w.addJob(finishedJob('job-alpha-1'));
   const first = await w.pass();
-  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-alpha-1', clone: '/work/widget', prBase: null }]);
+  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-alpha-1', clone: '/work/widget', prBase: null, byName: true }]);
   assert.equal(first.counts.published, 1);
   assert.match(first.actions[0].result, /published https:\/\/github.com\/acme\/widget\/pull\/1/);
   assert.ok(w.record.isPushed(REPO, 1, sha('head-job-alpha-1')));
@@ -191,7 +191,7 @@ test('pr_base reaches publication, and exclude patterns hold a job back without 
   w.addJob(finishedJob('exact-id-1'));
   w.addJob(finishedJob('job-keep-1'));
   const pass = await w.pass();
-  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-keep-1', clone: '/work/widget', prBase: 'ship' }]);
+  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-keep-1', clone: '/work/widget', prBase: 'ship', byName: true }]);
   assert.deepEqual(pass.actions.filter(item => item.result === 'excluded').map(item => item.object).sort(), ['draft-notes-7', 'exact-id-1']);
   assert.equal(w.record.get('publish:draft-notes-7'), null);
   assert.equal(w.record.get('excluded:draft-notes-7').action, 'excluded');

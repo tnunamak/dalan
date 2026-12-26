@@ -2,6 +2,7 @@
 // A trusted worker learns from the job itself that it opens its own draft pull request, in every answer about a job it holds. The worker
 // here takes jobs in batches and reads them with get. The bridge is real and GitHub is a stand-in (scripts/lib/draft-bridge-fixture.mjs).
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { draftBridge, draftBridgeMissing, REPO } from './lib/draft-bridge-fixture.mjs';
@@ -9,7 +10,7 @@ import { draftBridge, draftBridgeMissing, REPO } from './lib/draft-bridge-fixtur
 if (draftBridgeMissing) { console.log('SKIP own draft instruction: this computer cannot run the bridge of this test'); process.exit(0); }
 // The owner limits how long a run may take, and the drafts go to a branch with a longer name: both make the short grant longer.
 const NEXT = 'one-dalan/next-133';
-const { config, work, bare, base, git, json, dalan, task, db, write, worker, close } = await draftBridge({ env: { DALAN_CATALOG_PROFILE: 'batch-claim-v1' }, limits: { worker_run_cap_ms: { dot: 36_000_000 } } });
+const { config, work, bare, base, git, json, dalan, task, db, worker, close } = await draftBridge({ env: { DALAN_CATALOG_PROFILE: 'batch-claim-v1' }, limits: { worker_run_cap_ms: { dot: 36_000_000 } } });
 try {
   const trust = (...names) => json('steward.json', { schema_version: 1, publish_since: '2026-01-01T00:00:00Z', repos: { [REPO]: { clone: work, publish: true, auto_draft: { branches: ['main', NEXT], max_open: 50, ...(names.length ? { trusted_workers: names } : {}) } } } });
   const receiptFile = path.join(config, 'service-install.json'), installed = fs.existsSync(receiptFile) ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')) : {};
@@ -37,7 +38,7 @@ try {
   for (const [publication, target] of [[undefined, 'main'], ['draft', 'main'], ['draft', NEXT]]) {
     const id = await submit(publication, { inputs: [{ github_repo: REPO, base_sha: base, base_ref: target }] }), before = stored(id), grant = await claimNext(), what = `${publication ?? 'silent'}, ${target}`;
     assert.equal(grant.request_id, id); assert.deepEqual(grant.pull_request, short(id, target), `${what}: the short grant`); assert.ok(grant.run_cap_deadline_at, JSON.stringify(grant));
-    assert.ok(Buffer.byteLength(JSON.stringify(grant)) < 600, `a grant stays under 600 bytes: ${JSON.stringify(grant).length}`); assert.doesNotMatch(JSON.stringify(grant), opposite);
+    assert.ok(Buffer.byteLength(JSON.stringify(grant)) < 600, `a grant stays under 600 bytes, not ${JSON.stringify(grant).length}: ${JSON.stringify(grant)}`); assert.doesNotMatch(JSON.stringify(grant), opposite);
     const held = activity(id);
     const byRequest = await worker('get', { request_id: id }); assert.deepEqual(activity(id), held, 'a read by request ID alone records no activity');
     for (const [how, got] of [['without claim_id', byRequest], ['with claim_id', await worker('get', { request_id: id, claim_id: grant.claim_id })]]) {
@@ -52,9 +53,11 @@ try {
     assert.equal(applied.next, `Next: push this to ${own(id).branch} and open the draft pull request against ${target}, then finish with its link.`); assert.deepEqual(applied.pull_request, short(id, target));
     const saved = await worker('checkpoint', { request_id: id, claim_id: grant.claim_id, key: 'half', summary: 'Half done' });
     assert.equal(saved.next, undefined, 'a checkpoint without a patch says nothing more');
-    // A patch that an earlier run of the job had sealed, named in a checkpoint of this one.
-    write("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at) VALUES(?,?,?,'patch',?,9,1,?)", `art_${id}`, id, grant.claim_id, `sealed-${id}`, new Date().toISOString());
-    const withPatch = await worker('checkpoint', { request_id: id, claim_id: grant.claim_id, key: 'sealed', summary: 'The patch is sealed', artifact_ids: [`art_${id}`] });
+    // Uploaded files: a log says nothing new, the patch itself does.
+    const upload = async (name, text) => (await worker('artifact_chunk', { request_id: id, claim_id: grant.claim_id, artifact_id: name, offset: 0, data_base64: Buffer.from(text).toString('base64'), final: true, sha256: createHash('sha256').update(text).digest('hex') })).artifact_id;
+    const withLog = await worker('checkpoint', { request_id: id, claim_id: grant.claim_id, key: 'log', summary: 'The test log', artifact_ids: [await upload(`art_log_${id}`.slice(0, 60), 'ok 1\n')] });
+    assert.equal(withLog.next, undefined);
+    const withPatch = await worker('checkpoint', { request_id: id, claim_id: grant.claim_id, key: 'sealed', summary: 'The patch is sealed', artifact_ids: [await upload(`art_diff_${id}`.slice(0, 60), patch)] });
     assert.equal(withPatch.next, applied.next, 'a checkpoint that holds a patch says it once more'); assert.deepEqual(withPatch.pull_request, short(id, target));
     assert.deepEqual(stored(id), before, 'the stored job and its digest are what the sender sent');
     await finish(grant, `PR: https://github.com/${REPO}/pull/9\nDone.`);
