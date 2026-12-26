@@ -3,7 +3,7 @@ name: The trial's agent stays in its folder
 on:
   pull_request:
     paths: [.github/workflows/agent-stays-in-folder.yml, src/agent-confinement*.mjs, src/confined-reading*.mjs, src/reading-starts-nothing.test.mjs, src/plain-git-folder.mjs, src/git-env.mjs,
-      src/worker-command.mjs, src/worker-folder.mjs, src/worker-run.mjs, src/test-support/worker-run-world.mjs]
+      src/worker-command.mjs, src/worker-command-mac.test.mjs, src/worker-folder.mjs, src/worker-run.mjs, src/test-support/worker-run-world.mjs]
   schedule:
     - cron: '41 9 * * 1' # a new version of macOS can change its sandbox
   workflow_dispatch:
@@ -31,4 +31,4 @@ jobs:
         run: |
           TMPDIR=$(cd "$(mktemp -d /tmp/dalan.XXXXXX)" && pwd -P)
           export TMPDIR GIT_CONFIG_GLOBAL=/dev/null NODE_OPTIONS="--import=$PWD/src/test-support/fixture-consumer-preload.mjs"
-          node --test src/agent-confinement.test.mjs src/reading-starts-nothing.test.mjs
+          node --test src/agent-confinement.test.mjs src/reading-starts-nothing.test.mjs src/worker-command-mac.test.mjs

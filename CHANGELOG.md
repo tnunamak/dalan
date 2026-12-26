@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.132 (not released)
+
+- **On a Mac, a job is not done twice at the same time after a crash.** When `dalan worker run` was cut off, it could start the job again while a program of the first run was still working. It now names that program and waits with the job until you start it again after the program has ended.
+
 ## 0.9.131
 
 Finished changes of the workers you trust can become draft pull requests by themselves, and no result is forgotten when the agent that asked for it stops.

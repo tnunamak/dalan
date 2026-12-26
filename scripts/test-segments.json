@@ -1016,6 +1016,7 @@
   "node --test src/agent-confinement.test.mjs",
   "node --test src/reading-starts-nothing.test.mjs",
   "node --test src/worker-command-look.test.mjs",
+  "node --test src/worker-command-mac.test.mjs",
   "node --test scripts/apply-trial-words-test.mjs",
   "node --test src/answered-job-not-listed.test.mjs",
   "node --test src/submit-turns.test.mjs",
