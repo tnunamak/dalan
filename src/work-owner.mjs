@@ -124,7 +124,7 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
   const replyLine=who=>{ const rows=forAgent(who).filter(row=>row.age>=replyAfterMs&&!row.read); return rows.length?words(rows):null; };
   /** What stands before the person until somebody closes it. A patch that was read and never decided is a number of its own. */
   function forPerson() {
-    const rows=ready(open().filter(row=>row.reached===PERSON)), unread=rows.filter(row=>!row.read);
+    const rows=ready(open().filter(row=>row.reached===PERSON)), unread=rows.filter(row=>!row.read).sort((a,b)=>Number(!!b.human)-Number(!!a.human)); // first what only a person may decide
     return {count:unread.length,undecided:rows.length-unread.length,items:unread.slice(0,LISTED).map(row=>({request_id:row.request_id,...(row.question_id?{question_id:row.question_id,...(row.human?{only_a_person:true}:{})}:{outcome:row.outcome}),
       since:row.at,...(row.sender??row.above?{sent_by:(row.sender??row.above).thread??(row.sender??row.above).session}:{})}))};
   }

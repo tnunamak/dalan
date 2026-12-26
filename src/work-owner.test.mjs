@@ -2,6 +2,7 @@
 // bridge, command and hook: scripts/result-owner-e2e.mjs. In every order of steps: scripts/result-owner-model-test.mjs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {noAgentTookLine} from './status-summary.mjs';
 import {createHash} from 'node:crypto';
 import {cpSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -188,4 +189,13 @@ test('the line of words is short, names no word of a worker, and says how to end
   const w=world(t); for(let n=0;n<5;n++) { w.finish({session:S}); w.at(MIN); }
   const line=w.owner.turnLine(session(S)); assert.equal(line.split('\n').length,1); assert.ok(!line.includes('WORKER WORDS')); assert.match(line,/^Dalan: 5 waiting for you/); assert.match(line,/and 2 more/); assert.match(line,/--mark-read/);
   assert.equal(w.owner.replyLine(session(S)),null,'a reply waits ten minutes: the agent may be on its way'); w.at(10*MIN); assert.ok(w.owner.replyLine(session(S)));
+});
+
+test('a few are named, many are one line, and what only a person may decide keeps its name',async t=>{
+  const w=world(t), first=w.finish({session:S}); w.at(STEP); assert.match(noAgentTookLine(w.owner.forPerson()),new RegExp(`^No agent took: ${first} \\(completed\\)`));
+  for(let n=0;n<6;n++) w.finish({session:S}); w.at(STEP); const many=w.owner.forPerson(); assert.equal(many.count,7);
+  assert.equal(noAgentTookLine(many),'No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json');
+  const mine={request_id:'fixture_question',question_id:'q',only_a_person:true,since:'2026-01-05T12:00:00.000Z'}, line=noAgentTookLine({count:8,items:[mine,...many.items]});
+  assert.equal(line,'Only you may decide: dalan questions fixture_question. No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json');
+  assert.equal(noAgentTookLine({count:0,items:[]}),null);
 });
