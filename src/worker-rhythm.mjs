@@ -50,10 +50,12 @@ export function workerRhythm(db, worker, nowMs) {
 // Since when Dalan has watched without a break of more than five minutes (restart, sleep of the computer), in milliseconds.
 // It has its own table and not a row in bridge_state: a backup and the way back to an older version compare that table row by row,
 // and this row changes every minute.
-const AWAY_MS = 5 * MIN;
+const AWAY_MS = 5 * MIN, SAVE_MS = 3 * MIN;
 const watch = db => db.prepare('SELECT since_ms,seen_ms FROM worker_watch WHERE id=1').get();
 export function watchTick(db, nowMs) {
   const row = watch(db), since = !row || nowMs - row.seen_ms > AWAY_MS || nowMs < row.seen_ms ? nowMs : row.since_ms;
+  // Saved every third minute: that stays inside AWAY_MS, and a restart can only make the watch look shorter, never longer.
+  if (row && since === row.since_ms && nowMs - row.seen_ms < SAVE_MS) return since;
   db.prepare('INSERT INTO worker_watch(id,since_ms,seen_ms) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET since_ms=excluded.since_ms,seen_ms=excluded.seen_ms').run(since, nowMs);
   return since;
 }
