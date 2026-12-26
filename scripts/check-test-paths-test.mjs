@@ -19,6 +19,7 @@ const { availableChecks, detectCheck, argvNamesPath, argvTestFiles, normalizeChe
 const { filesNamedById, argvCovers, lintChecksFile } = await import('../src/check-lint.mjs');
 const { Store } = await import('../src/store.mjs');
 const { Workspace } = await import('../src/workspace.mjs');
+const { writeOwnerHostChecks } = await import('./lib/owner-host-checks.mjs');
 const run = (cmd, args, cwd, env) => { const x = spawnSync(cmd, args, { cwd, encoding: 'utf8', env: env ?? process.env }); if (x.status !== 0) throw new Error(x.stderr || x.stdout); return x.stdout.trim(); };
 const NODE = '/runtime/node';
 
@@ -100,10 +101,12 @@ async function legacyJourney() {
   run('git', ['init', '-q'], repo); run('git', ['config', 'user.email', 't@example.com'], repo); run('git', ['config', 'user.name', 'T'], repo);
   fs.writeFileSync(path.join(repo, 'tests/a.test.mjs'), 'console.log("A_RAN");\n');
   fs.writeFileSync(path.join(repo, 'tests/sample-feature50.test.mjs'), 'console.log("SAMPLE_FEATURE_RAN");\n');
-  fs.writeFileSync(path.join(repo, '.dot-bridge.json'), JSON.stringify({ checks: {
+  // The commands are the owner's: a repository file cannot supply one.
+  process.env.DOT_BRIDGE_CHECKS_FILE = path.join(home, '.config/dot-bridge/checks.json');
+  writeOwnerHostChecks(home, 'example-owner/fixture', {
     focused: { argv: [NODE, 'tests/a.test.mjs'], test_paths: ['tests/a.test.mjs'], timeout_ms: 30000 },
     'sample-feature50': { argv: [NODE, 'tests/a.test.mjs'], timeout_ms: 30000 },
-  } }));
+  });
   run('git', ['add', '.'], repo); run('git', ['commit', '-qm', 'base'], repo);
   const base = run('git', ['rev-parse', 'HEAD'], repo);
   process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
@@ -165,7 +168,7 @@ async function legacyJourney() {
   assert.match(out.stdout, /o\/r2\n {2}sample-feature50-adapter: tests\/v1-sample-helper\.test\.mjs\n {4}WARNING: id suggests tests\/v1-sample-feature50-adapter\.test\.mjs, which argv does not run/);
   assert.match(out.stdout, / {2}sample-engine: tests\/v1-sample-engine\.test\.mjs\n/);
   assert.doesNotMatch(out.stdout, /sample-engine[^\n]*\n {4}WARNING/);
-  assert.match(out.stdout, /broken: \(argv names no test files\)\n {4}ERROR: test_paths broken: x\/y\.test\.mjs is not named in argv/);
+  assert.match(out.stdout, /broken: \(argv names no test files\)\n {4}ERROR: owner_check_invalid: check "broken" is invalid; review test_paths in owner configuration/);
   assert.match(out.stdout, /o\/nomirror \(no local mirror: id\/file name lint skipped\)/);
   assert.match(out.stdout, /1 warning\(s\), 1 error\(s\)/);
   out = doctor('--json');

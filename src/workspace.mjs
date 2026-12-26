@@ -200,8 +200,8 @@ function touch(file) { try { const t=new Date();if(t-fs.statSync(file).mtime<600
 // Remove a directory that a concurrent check or submit may want next: the rename is atomic and sync, so no one can start using it after
 // the caller decided it was idle, and the slow delete runs on the tombstone.
 async function evictDir(dir) { const tomb=`${dir}.evicting-${randomUUID().slice(0,8)}`;fs.renameSync(dir,tomb);await removeCache(tomb); }
-// The npm content store can contain attacker-controlled bytes. Partition it by worker and hash the exact repo identity so workers
-// and distinct repo strings never share writable cache state. Only _cacache is shared within that boundary.
+// A check's /cache is private to that check. Older versions kept one npm store per worker and repository in caches/shared/npm;
+// nothing writes there now, and these keys only let cleanup find the folders they left.
 const repoCacheKey=repo=>typeof repo!=='string'||!repo?null:`r-${sha(repo)}`;
 const workerCacheKey=worker=>`w-${sha(String(worker))}`;
 const npmCacheKey=(worker,repo)=>{const repoKey=repoCacheKey(repo);return repoKey?`${workerCacheKey(worker)}-${repoKey}`:null;};
