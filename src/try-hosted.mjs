@@ -839,7 +839,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     // Cleanup that threw, or a started route whose removal was not confirmed, is reported with the trial failure as its
     // cause. A route that never started keeps the trial's own error.
     if (cleanupError || (route && !cleaned)) {
-      const debt = new RouteError('cleanup_debt', `${trialError.message} Also: ${cleanupError?.message ?? 'Gozar could not confirm route removal.'}`);
+      const debt = new RouteError('cleanup_debt', cleanupError?.message ?? 'Gozar could not confirm route removal.');
       throw Object.assign(debt, { cause: trialError });
     }
     throw trialError;
