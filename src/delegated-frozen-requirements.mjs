@@ -115,17 +115,23 @@ export function freezePublication(assignment,{baseAdvance,ownerPrBase}={}) {
   return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),...(ownerBase!==undefined?{owner_pr_base:ownerBase}:{}),base_advance:advance};
 }
 // The owner may let Dalan open a draft for a job that said nothing about publication (steward.json auto_draft). Returns the target
-// branch, or null: then the job stays what it is today, a patch. It never refuses a job, and a job that declared anything, patch_only
-// too, never comes here. `setting` is the owner's key for this repository and job, `bar` the rule every publication must pass.
+// branch, or null: then the job stays what it is today, a patch. It never refuses a job. `patch_only` and `branch` never come through.
+// An explicit `draft` means the same as silence when its target (`target`, as frozen) is a branch of the setting and the setting trusts
+// the worker. For any other worker it stays an ordinary requested draft, with all that such a draft needs.
+// `setting` is the owner's key for this repository and job, `bar` the rule every publication must pass.
 export const OWNER_SETTING='owner_setting';
+// Does this effect act on the owner's setting? The steward always does. For a person, a draft that the requester also asked for is an
+// ordinary requested draft.
+export const actsOnOwnerSetting=(requirements,automatic)=>requirements?.publication_by!==undefined&&(automatic||requirements.publication_asked!==true);
 export const trustsWorker=(setting,worker)=>typeof worker==='string'&&setting?.trusted_workers?.includes(worker)===true;
-export function ownerSettingDraftTarget(assignment,{setting,bar,worker,execution,requirements,continues=false}={}) {
+export function ownerSettingDraftTarget(assignment,{setting,bar,worker,execution,requirements,continues=false,target:asked}={}) {
   // Without a trusted worker only the owner's check can let the result through, so a job that gets no check is not marked.
   const tested=execution==='host'&&!!requirements?.plan;
-  if(!setting||typeof bar!=='function'||publicationIntent(assignment)!==undefined||continues||!(tested||trustsWorker(setting,worker))||
+  const intent=publicationIntent(assignment), trusted=trustsWorker(setting,worker);
+  if(!setting||typeof bar!=='function'||!(intent===undefined||intent==='draft'&&trusted)||continues||!(tested||trusted)||
     assignment.execution_scope!=='implementation'||/^steward-(?:fix|merge)-/.test(assignment.request_id)||
     !bringsOneGithubInput(assignment)) return null;
-  const target=pinnedBaseRef(assignment)??setting.branches[0];
+  const target=intent==='draft'?asked:pinnedBaseRef(assignment)??setting.branches[0];
   return setting.branches.includes(target)&&!bar(assignment.inputs[0].github_repo,'draft')?target:null;
 }
 // A branch or a draft is promised only when it can be kept: `bar` is the rule that publication itself applies (publicationBar in
@@ -160,7 +166,7 @@ export function publicationSourceWitness(frozen, assignment, execution, delivery
     source.disclosure!=='not_qualified') return null;
   return {source_sha256:fingerprint({source,publication:frozen.publication??null,base_ref:frozen.base_ref??null,
     owner_pr_base:frozen.owner_pr_base??null,base_advance:frozen.base_advance,
-    ...(frozen.publication_by?{publication_by:frozen.publication_by}:{})}),
+    ...(frozen.publication_by?{publication_by:frozen.publication_by}:{}),...(frozen.publication_asked?{publication_asked:true}:{})}),
     scope_sha256:source.scope_sha256,delivery_adapter:source.delivery_mode,
     operation:frozen.publication??null,base_ref:frozen.base_ref??null,base_advance:frozen.base_advance};
 }
@@ -169,12 +175,13 @@ export function recordFrozenPublication(db, requestId, frozen) {
   db.prepare('INSERT INTO frozen_publication(request_id,fields) VALUES(?,?)').run(requestId, JSON.stringify(frozen));
 }
 // A draft that only the owner's setting asks for is stored in its own field. A version that does not know the field reads a job that
-// declared nothing, and publishes nothing; here it becomes a draft request that says who made it (publication_by).
+// declared nothing, and publishes nothing; here it becomes a draft request that says who made it (publication_by). When the requester
+// asked for that same draft too (publication_asked), a person may still publish it by name.
 export function readFrozenPublication(db, requestId) {
   const row = db.prepare('SELECT fields FROM frozen_publication WHERE request_id=?').get(requestId);
   if(!row) return null;
   const {owner_setting_draft:draft,...frozen}=JSON.parse(row.fields);
-  return draft?{...frozen,publication:'draft',base_ref:draft.base_ref,publication_by:OWNER_SETTING}:frozen;
+  return draft?{...frozen,publication:'draft',base_ref:draft.base_ref,publication_by:OWNER_SETTING,...(frozen.publication==='draft'?{publication_asked:true}:{})}:frozen;
 }
 
 /**
@@ -340,7 +347,7 @@ export function publicFrozenRequirements(frozen, publication=null, planUnavailab
   const intent=publication ? publication.publication : frozen?.publication;
   const parts={
     ...(intent!==undefined?{publication:intent}:{}),
-    ...(publication?.publication_by?{publication_by:publication.publication_by}:{}),
+    ...(publication?.publication_by?{publication_by:publication.publication_by}:{}),...(publication?.publication_asked?{publication_asked:true}:{}),
     ...(publication?.base_ref!==undefined?{pr_base:publication.base_ref}:{}),
     ...(publication?.owner_pr_base!==undefined?{owner_pr_base:publication.owner_pr_base}:{}),
     ...(publication?.base_advance!==undefined?{base_advance:publication.base_advance}:{}),

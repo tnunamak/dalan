@@ -115,7 +115,7 @@ try {
       ['another worker finished it', row => { row.report.worker = 'muse'; }], ['the check failed', verification(v => { v.state = 'failed'; })], ['one check failed', verification(v => { v.checks = [{ state: 'failed' }]; })],
       ['the check still runs', verification(v => { v.reason = 'verification_pending'; })], ['a pass without its receipt', verification(v => { v.state = 'passed'; })],
       ['another patch', row => { row.report.delegated_result.candidate.patch_sha256 = '0'.repeat(64); }], ['no candidate', row => { row.report.delegated_result.candidate.state = 'missing'; }],
-      ['a person asks', undefined, { automatic: false }, 'publication_intent_not_declared'], ['asked for by name', row => { delete row.report.delegated_result.requirements.publication_by; }],
+      ['a person asks', undefined, { automatic: false }, 'publication_intent_not_declared'], ['a person asks for an untested draft that the requester asked for too', row => { row.report.delegated_result.requirements.publication_asked = true; }, { automatic: false }], ['asked for by name', row => { delete row.report.delegated_result.requirements.publication_by; }],
       ['the worker opened one', row => { row.worker_published = [{ kind: 'pull_request' }]; }, {}, 'automatic_draft_off'], ['decided', undefined, { decision: 'applied' }, 'result_already_decided'], ['corrected', row => { row.revised_by = 'other'; }, {}, 'result_not_current'],
       ['no grant', row => { row.publication_authority = null; }, {}, 'no_work_grant'],
     ]) assert.equal(ask(change, options).code, code, what);

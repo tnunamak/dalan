@@ -53,6 +53,7 @@
     "node scripts/publication-proof-test.mjs",
     "node scripts/automatic-draft-test.mjs",
     "node scripts/trusted-draft-test.mjs",
+    "node scripts/own-draft-instruction-test.mjs",
     "node --test src/agent-confinement.test.mjs"
   ],
   "local": [

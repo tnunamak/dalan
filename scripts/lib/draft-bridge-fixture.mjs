@@ -21,7 +21,7 @@ import { ghTargetStub, installFixturePublisher } from './publisher-fixture.mjs';
 export const draftBridgeMissing = process.platform !== 'linux' || !['/usr/bin/bwrap', '/usr/bin/bash', '/usr/bin/systemd-run', '/usr/bin/python3', '/sys/fs/cgroup/cgroup.controllers'].every(p => fs.existsSync(p));
 export const REPO = 'example-owner/example-repo';
 
-export async function draftBridge() {
+export async function draftBridge({ env: extraEnv = {} } = {}) {
   const source = path.resolve(import.meta.dirname, '../..'), REMOTE = `https://github.com/${REPO}.git`;
   fs.mkdirSync(path.join(os.homedir(), '.tmp'), { recursive: true, mode: 0o700 });
   const open = untrustedFolders(path.join(os.homedir(), '.tmp'));
@@ -76,7 +76,7 @@ export async function draftBridge() {
   permission(PERMISSION); installFixturePublisher(path.join(config, 'materialize.json'), [REPO]);
 
   const env = { ...process.env, HOME: home, DALAN_HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_ENABLE_WORKSPACE: '1', DALAN_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '1',
-    DALAN_WORKSPACE_ROOT: path.join(home, 'work'), DALAN_MIN_FREE_BYTES: '0', DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SEXAMPLE_HREPO: work, DALAN_GIT: path.join(root, 'git-stub'), DALAN_GH: path.join(root, 'gh-stub') };
+    DALAN_WORKSPACE_ROOT: path.join(home, 'work'), DALAN_MIN_FREE_BYTES: '0', DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SEXAMPLE_HREPO: work, DALAN_GIT: path.join(root, 'git-stub'), DALAN_GH: path.join(root, 'gh-stub'), ...extraEnv };
   for (const name of ['CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) delete env[name];
   let service, worker;
   const dalan = (...args) => { markTestHuman(home); const r = spawnSync(process.execPath, ['bin/dalan.mjs', ...args, '--json'], { cwd: source, env, encoding: 'utf8', timeout: 60_000 }); return { code: r.status, out: r.stdout, err: r.stderr }; };
@@ -141,5 +141,5 @@ export async function draftBridge() {
     const relationships = JSON.parse(dalan('relationships', 'list').out), relationship = (relationships.relationships ?? relationships)[0].relationship_id;
     assert.equal(dalan('relationships', 'publish', relationship, '--grant', `repo:${REPO}`).code, 0);
   } catch (error) { await close(); throw error; }
-  return { root, home, config, data, env, bare, work, base, git, json, executable, pull, creates, moment, merged, lost, others, target, PERMISSION, permission, dalan, agentTool, task, db, write, branches, drafts, reset, deliver, checked, build, offer, publish, decideWhen, stop, close };
+  return { root, home, config, data, env, bare, work, base, git, json, executable, pull, creates, moment, merged, lost, others, target, PERMISSION, permission, dalan, agentTool, task, db, write, branches, drafts, reset, deliver, checked, build, offer, publish, decideWhen, worker, stop, close };
 }

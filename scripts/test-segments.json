@@ -1001,6 +1001,7 @@
   "node scripts/publication-proof-test.mjs",
   "node scripts/automatic-draft-test.mjs",
   "node scripts/trusted-draft-test.mjs",
+  "node scripts/own-draft-instruction-test.mjs",
   "node --test src/public-text.test.mjs",
   "node scripts/mcp-after-update-test.mjs",
   "node scripts/host-sandbox-probe-test.mjs",

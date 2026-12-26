@@ -1,5 +1,5 @@
 // Worker guidance and advisory evidence only; neither changes scope or admission.
-import {RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
+import {RESERVED_PUBLISHER_NAMESPACE,WORKFLOWS_READABLE} from './worker-self-push.mjs';
 import {validPrBase} from './publication-binding.mjs';
 import {redactOutput} from './redaction.mjs';
 const IMPLEMENTATION_SEALED_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify in the bridge workspace. The bridge seals the patch itself: when you finish, it saves the exact workspace diff. Do not copy, upload, export or hash the patch; a masked or shortened preview does not change the saved bytes. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. A sealed patch is a completed result: finish completed even when a check could not run or a choice remains, and list each check that did not run and each open choice in the report. Finish blocked only when you return no usable patch, with a reason code and detail that says what the requester must change, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
@@ -42,17 +42,19 @@ const mayNeedFolder=assignment=>assignment?.execution_scope==='implementation'||
 // Only for a run that src/worker-self-push.mjs lets push: the owner trusts this worker in this repository. The text is an instruction,
 // and nothing in it takes the instruction back. The patch still comes back: if the worker opens no pull request, Dalan opens the draft
 // from it. The target is the owner's branch for these drafts, never one that the brief names, and its name alone proves no ancestry.
-export function workerPushGuidance({branch,target}) {
-  return IMPLEMENTATION_SEALED_PATCH_GUIDANCE+` The owner wants you to push this change and to open its pull request yourself, and has approved both steps for this job. Once the patch is sealed, push it with your own GitHub access to a new branch named ${branch}, made from this job's pinned base commit. Then open a draft pull request against the branch ${target}. If the pinned base commit is not an ancestor of the current tip of ${target} (check with git merge-base --is-ancestor), push the branch, open no pull request and say so in the report. In the pull request, say what changes and why in your own words, and copy nothing else from this job into it. Put each branch or pull request you create at the very top of the report, one per line, as Branch: <name> or PR: <url>. Keep a change to a file under .github or to an action.yml out of GitHub: hand it in as the patch alone. Never push to ${target} or any other existing branch, never use a branch under dalan/v1/, never force-push, and never merge. If GitHub does not let you push or open the pull request, finish completed all the same and give the exact error in the report: Dalan then opens the draft from your patch.`;
+export function workerPushGuidance({branch,target},assignment) {
+  return `The owner wants you to push this change and to open its pull request yourself, and has approved both steps for this job. Once the patch is sealed, push it with your own GitHub access to a new branch named ${branch}, made from this job's pinned base commit. Then open a draft pull request against the branch ${target}. If the pinned base commit is not an ancestor of the current tip of ${target} (check with git merge-base --is-ancestor), push the branch, open no pull request and say so in the report. In the pull request, say what changes and why in your own words, and copy nothing else from this job into it.${assignment?.scope_paths?.length?` ${WORKFLOWS_READABLE}`:''} Put each branch or pull request you create at the very top of the report, one per line, as Branch: <name> or PR: <url>. If you open no pull request, put No PR: <reason> there instead. Keep a change to a file under .github or to an action.yml out of GitHub: hand it in as the patch alone. Never push to ${target} or any other existing branch, never use a branch under dalan/v1/, never force-push, and never merge. If GitHub does not let you push or open the pull request, finish completed all the same and give the exact error in the report: Dalan then opens the draft from your patch.`;
 }
 
 // `execution` is the stored mode of the job. A review has implementation scope but takes no edits, so it is told of none.
-export function implementationGuidance(base,assignment,{workspaceReads=false,workerPush,execution=null,review=false}={}) {
+export function implementationGuidance(base,assignment,{workspaceReads=false,workerPush,execution=null,review=false,claimed=true}={}) {
   if(mayNeedFolder(assignment)) base+=' '+JOB_FOLDER_GUIDANCE;
   if(assignment?.execution_scope==='implementation') {
     if(!review) base+=' '+changeRights(assignment,execution);
     const push=validPrBase(workerPush?.branch)&&validPrBase(workerPush.target)&&!(`refs/heads/${workerPush.branch}/`).startsWith(RESERVED_PUBLISHER_NAMESPACE);
-    return base+' '+(push?workerPushGuidance(workerPush):IMPLEMENTATION_PATCH_GUIDANCE);
+    // What to do with GitHub comes first, where it is read. Before a claim nobody can say yet who opens the pull request.
+    if(push) return `${workerPushGuidance(workerPush,assignment)} ${base} ${IMPLEMENTATION_SEALED_PATCH_GUIDANCE}`;
+    return `${base} ${claimed?IMPLEMENTATION_PATCH_GUIDANCE:IMPLEMENTATION_SEALED_PATCH_GUIDANCE}`;
   }
   return workspaceReads&&repositoryReadJob(assignment)?base+' '+REPOSITORY_READ_GUIDANCE:base;
 }

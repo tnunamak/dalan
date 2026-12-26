@@ -5,6 +5,7 @@ import {validateAssignmentAttemptControls,INVALID_ATTEMPT_CONTROLS} from './assi
 import {recordNonstoredAdmission,readAdmissionRecord} from './admission-accuracy.mjs';
 import {assertManagedRestoreTreeClear,assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
 import { submissionLogLabels, logReasonCodes, logSubmissionBytes, t3AuditFailure, startupHeldLogEvent } from './diagnostic-events.mjs';
+import {ownPullRequestReminder,withOwnPullRequest} from './worker-self-push.mjs';
 import { withAnswerReceipt } from './answer-owner-receipt.mjs';
 import {INVALID_SUBMIT_CONTROLS,validateSubmitControls,validateSubmitWaiting} from './submit-controls.mjs';
 import { requesterPluginStatus } from './requester-plugins.mjs';
@@ -916,7 +917,13 @@ function hasWorkspaceFinishEvidence(requestId) {
     SELECT claim_id FROM artifacts WHERE request_id=?`).all(requestId,requestId,requestId,requestId)).length>0;
 }
 const jobEnded=response=>['finished','cancelled'].includes(response.status);
-function withAvailableChecks(response,workerSurface=false,worker='dot',subject=null,workspaceAllowed=null,connectionId=null) {
+// Every reply to a worker that holds an assignment goes through here, so its own pull request is said in one place and the same each time.
+function withAvailableChecks(response,workerSurface=false,worker='dot',...rest) {
+  const reply=withJobFacts(response,workerSurface,worker,...rest);
+  const own=workerSurface&&reply.assignment?store.ownPullRequest(worker,reply.assignment,reply.claim_id??reply.claim?.claim_id):null;
+  return own?{...reply,assignment:withOwnPullRequest(reply.assignment,own)}:reply;
+}
+function withJobFacts(response,workerSurface,worker,subject=null,workspaceAllowed=null,connectionId=null) {
   response=withoutT3(response);
   if(workerSurface) response=store.forNextWorker(response);
   const artifacts=store.sealedUploads(response.request_id,{clientIds:workerSurface});
@@ -1813,6 +1820,12 @@ function compactPickupEntry(row) {
   const {repos,scope_paths,scope_paths_total,output_paths,output_paths_total,...rest}=row;
   return typeof rest.title==='string'?{...rest,title:rest.title.slice(0,96)}:rest;
 }
+// Said once more at the moment it matters: the patch is there and the push comes next.
+function withPullRequestReminder(reply,requestId,claimId,worker) {
+  const own=store.ownPullRequest(worker,store.get(requestId)?.assignment,claimId);
+  return own?{...reply,pull_request:shortPullRequest(own),next:ownPullRequestReminder(own)}:reply;
+}
+const shortPullRequest=({opened_by,branch,target,base_sha,approved_by})=>({opened_by,branch,target,base_sha,approved_by});
 function compactClaimGrant(grant) {
   if(!grant.claim_id||grant.error) return grant;
   const fields=['request_id','claim_id','epoch','lease_ms','lease_expires_at','heartbeat_interval_ms','run_deadline_at','run_cap_deadline_at',
@@ -1820,6 +1833,7 @@ function compactClaimGrant(grant) {
   return {...Object.fromEntries(fields.filter(field=>Object.hasOwn(grant,field)).map(field=>[field,grant[field]])),
     ...(grant.assignment?{assignment:{request_id:grant.request_id}}:{}),
     ...(grant.recovery?.handback_note?{recovery:{handback_note:grant.recovery.handback_note}}:{}),
+    ...(grant.assignment?.pull_request?.opened_by?{pull_request:shortPullRequest(grant.assignment.pull_request)}:{}),
     guidance:'Read the assignment, its scope and notes with get using the request ID and claim ID.'};
 }
 function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
@@ -2899,10 +2913,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(row.cancellation_requested||store.parkedClaim(requestId,grant.claim_id)||store.workerRunCapEnded(grant))return {};
         return {admission_record:readAdmissionRecord(store.db,requestId,{worker:true})};
       };
-      // Only the batch catalog has a claim_id field on get. Elsewhere a second-epoch worker cannot name its grant, so its request ID
-      // stands for the live claim it holds itself; without that, notes sent after a reclaim never reach it. The grant check below still
-      // binds subject, worker and connection. Such a read cannot be told from a delayed one, so it records no claim activity.
-      const claimId=a.claim_id??(batchClaimProfile||strictJob?undefined:status.claim?.claim_id);
+      // A worker that reads by request ID alone means the live claim it holds itself; without that, it would not see its job's notes or
+      // that it opens the pull request. The grant check below still binds subject, worker and connection. Such a read cannot be told from a delayed one, so it records no claim activity.
+      const claimId=a.claim_id??(strictJob?undefined:status.claim?.claim_id);
       const projected=projectWorkerStatus(store,status,{claimId,subject,worker,connectionId},grant=>{
         const touched=!strictJob&&a.claim_id?store.touchClaim(requestId,grant.claim_id,subject,worker,connectionId):false;
         const row=store.get(requestId);
@@ -2918,7 +2931,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
           ...pinnedSourceReply(row,principal,connectionId,a),
           ...(quiet.length?{also_held:quiet}:{}),
-          guidance:store.guidanceFor(worker,row.assignment,a.claim_id?grant.claim_id:null)+checkpointHint(strictJob)+questionHint(strictJob)+(quiet.length?
+          guidance:store.guidanceFor(worker,row.assignment,grant.claim_id)+checkpointHint(strictJob)+questionHint(strictJob)+(quiet.length?
             ` You also hold ${quiet.length===1?'a job':`${quiet.length} jobs`} with no sign of work for 5 minutes: ${quiet.slice(0,8).join(', ')}. If nobody works on ${quiet.length===1?'it, go on with it':'them, go on with them'} first or call release.`:'')+(pendingCheck?
             ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}). Poll workspace_result for its result, or call finish now: finish stores your report once and records a check that has not ended as not run. Do not keep polling get.`:'')};
       });
@@ -2954,7 +2967,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const note='CHECKPOINT v1: '+JSON.stringify({key:a.key,summary:a.summary,artifact_ids:a.artifact_ids??[]});
       const receipt=store.progress(requestId,claimId,note,subject,false,worker,null,undefined,connectionId);
       notifyAttachedWaiter(requestId);
-      return receipt;
+      return store.holdsSealedPatch(requestId,a.artifact_ids)?withPullRequestReminder(receipt,requestId,claimId,worker):receipt;
     }
     case 'release': {
       if(strictJob) throw new Error('release is not available for revisioned protocol jobs');
@@ -3168,7 +3181,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         store.recordPatchAttempt(requestId,claimId,rejected?'rejected':'applied',
           rejected?String(patchResult.error||'patch refused'):null,subject,worker,connectionId);
       } catch(recordError) {log({kind:'patch_attempt_not_recorded',request_id:requestId,reason:safeDiagnostic(recordError?.message,120)});}
-      return patchResult;
+      return rejected?patchResult:withPullRequestReminder(patchResult,requestId,claimId,worker);
     }
     case 'run_check': {
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');

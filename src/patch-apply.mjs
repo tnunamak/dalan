@@ -1,6 +1,6 @@
 // Apply a worker build patch to a checkout, or observe a matching tree. Used by `dalan apply` and by the ACP
 // adapter's read-only check. Nothing here talks to the bridge.
-import { OWNER_SETTING, publicationScopeDigest } from './delegated-frozen-requirements.mjs';
+import { OWNER_SETTING, actsOnOwnerSetting, publicationScopeDigest } from './delegated-frozen-requirements.mjs';
 import { spawnSync } from 'node:child_process';
 import { publisherAttestationProblem, publisherGhEnv, publisherCommitIdentity, publisherGitEnv, publisherRemote, publisherExecutable, publisherProcessEnv, readPublisherCredential } from './publisher-credential.mjs';
 import { gitEnv } from './git-env.mjs';
@@ -326,7 +326,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   // The one exception is a draft of the owner's auto_draft setting from a worker that this setting trusts. Only the Store says so, in its
   // proof (untested), and it is asked again before each write. A check that failed still stops it.
   const frozen=got.report?.delegated_result?.requirements;
-  const byOwnerSetting=frozen?.publication_by===OWNER_SETTING;
+  const byOwnerSetting=frozen?.publication_by===OWNER_SETTING&&actsOnOwnerSetting(frozen,automatic);
   const checkState=got.report?.delegated_result?.verification?.state;
   const proved=couldWrite&&automatic&&byOwnerSetting&&checkState==='not_run'?w4DisclosureGate(got,{inputRepo:repo,destinations:[repo],verify:verifyW4}):null;
   const untested=proved?.untested===true;
