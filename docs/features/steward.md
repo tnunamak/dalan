@@ -1,6 +1,6 @@
 # Steward: standing chores for finished work
 
-If you run Dalan jobs every day, you do the same chores after each one: open a pull request for each finished patch, send a fix job when its checks fail, and record that a merged patch was useful. The steward is there to do these chores for you, every few minutes, from one policy file. In this version it does the first one. It never merges, and it never touches a pull request that a person opened or pushed to.
+If you run Dalan jobs every day, you do the same chores after each one: open a pull request for each finished patch, send a fix job when its checks fail, and record that a merged patch was useful. The steward is there to do these chores for you, every few minutes, from one policy file. It never merges, and it never touches a pull request that a person opened or pushed to.
 
 ## What it does
 
@@ -8,22 +8,24 @@ One pass (`dalan steward tick`) does three duties in order.
 
 The publish duty follows every rule of [publishing](publish-pr.md#which-jobs-can-be-published), and asks for the same proof before each write. A job is published only when its requester asked for a branch or a draft, or when you turned on [drafts for jobs that ask for nothing](#drafts-for-jobs-that-ask-for-nothing).
 
-The other two duties are off in this version. The steward sends no fix job and records no decision for a pull request, because it cannot yet prove who published one. For a pull request that it recorded earlier it only notes whether that is open, merged or closed. Duties 2 and 3 below say what it does once they are on.
+The other two duties work only on pull requests that the steward itself published and recorded, and only while GitHub's own list of pushes shows that your publishing account made them. If a fact is missing or changed, it does nothing for that pull request and `dalan steward status` says why. It looks at such a pull request, and at a closed one, once a day. When GitHub did not answer, the pass ends with an error and asks again the next time. GitHub's lists can also be a little late after a push or a merge, so an answer that may only be late is asked for on each pass for an hour, then once a day.
+
+After an update from a version before 0.9.133, the first passes also take up older pull requests that the steward recorded with their base branch: merged ones are recorded as used, and failing ones get a fix job. To keep it from doing so, switch the two duties off before you update (see [the policy file](#the-policy-file)).
 
 1. **Publish.** The steward reads every job receipt in the bridge home that was written at or after `publish_since` minus 48 hours, asks the bridge which of them are finished, and fetches each finished job about once. For each finished implementation job you own that has a sealed patch, in a repository you marked `publish`, finished after `publish_since`, it runs the same step as `dalan materialize ID --standing-only` and opens a draft pull request. It needs the standing grant in `materialize.json`. A per-pull-request grant never publishes from the steward. It publishes each job once. The branch is named `dalan/v1/<hash>` for the commit it holds, and a rerun that makes a different commit gets a new name; it never replaces a branch. The standing grant allows the branch push only. A draft pull request is opened only when the grant carries `"draft": true`; without it the steward records the branch as published with no pull request and decides it by the branch (below).
-2. **Repair** (only for repositories with a `repair` entry). For pull requests whose branch is a Dalan branch (`dalan/<id>` or `dalan/v1/<hash>`) and whose job this computer owns or published:
-   - If the branch head is a commit the steward did not push, a person worked on it. The steward records `human_owned` and stops for that pull request.
-   - If a fix job it sent has finished, it builds the fix as a commit in your clone (under `refs/dalan/fix-ready/<sha>`), checks with a read-only call that the remote branch is still where the fix was made, and records `fix_ready`: nothing is pushed. It tells you to read the fix with `dalan get ID` and apply it with `dalan apply ID`. If the branch moved, it records `fix_stale` and decides again on the next pass.
+2. **Repair** (only for repositories with a `repair` entry). Only for pull requests this steward recorded as published and whose local receipt and fresh GitHub publisher proof agree:
+   - The exact publication receipt, repository, PR number, branch, original commit and current recorded head must agree. The GitHub branch activity must name the attested publisher's numeric account ID for the receipt commit and the newest head move, and the PR opener must be that numeric account. Missing or changed facts stop the work with a status reason.
+   - If a fix job it sent has finished, it builds the fix as a commit in your clone (under `refs/dalan/fix-ready/<sha>`), checks with a read-only call that the remote branch is still where the fix was made, and records `fix_ready`: nothing is pushed. It tells you to read the fix with `dalan get ID` and apply it with `dalan apply ID`. If the branch moved, it records `fix_stale` and decides again on the next pass. Once you push to the pull request, the steward leaves it alone: it sends no more fix jobs for it, and you record yourself that the result was used.
    - If the branch conflicts with its base, it records `conflict` and stops with `needs_owner`. It sends no merge job and changes nothing: you resolve the conflict.
    - If checks are still running, it waits.
-   - If checks failed, it drops the checks that also fail on the base branch (`blocked_by_default_branch`) and sends one fix job for the rest. A check counts as the same failure only when its workflow and its job name both match; a cancelled check is not a failure, because a newer run replaced it. The brief carries the lines of the failed logs that name the error. The steward never sends a fix brief without failure evidence: if no failed check has a readable log, it sends nothing and tries again on the next pass, because logs often appear a minute later. After three passes with no evidence for the same head it stops with `needs_owner`.
+   - If checks failed, it drops the checks that also fail on the base branch (`blocked_by_default_branch`) and sends one fix job for the rest, at most one for each repository and pass. A job that could not be sent is tried again after an hour, so that the next pull request gets its turn. A check counts as the same failure only when its workflow and its job name both match; a cancelled check is not a failure, because a newer run replaced it. The brief carries the lines of the failed logs that name the error. The steward never sends a fix brief without failure evidence: if no failed check has a readable log, it sends nothing and tries again on the next pass, because logs often appear a minute later. After three passes with no evidence for the same head it stops with `needs_owner`.
    - If a fix job ends without a patch (cancelled, failed, or finished with nothing to apply), the pull request goes to `needs_owner` with `fix job <id> returned no patch`, and no new job is sent for that head. The same happens when a sealed patch cannot be applied (`patch_does_not_apply`, `patch_empty`). Any other error while building the fix is tried again, at most five times, and then the pull request goes to `needs_owner`. One bad fix never stops the steward's work on other pull requests.
    - After `max_fix_attempts` jobs for one pull request it stops with `needs_owner`.
-3. **Decide.** When a pull request it published or fixed is merged, it records `applied` for the patch job and for each fix job it applied, with the note `merged in <url>`. A pull request closed without a merge records `applied` only when the base branch already holds its changes (for example, you folded it into another pull request that merged, or squashed it by hand), with the note `pull request #N closed; its changes are on <base>`. Otherwise the steward records nothing for it: whether closed work was useful is your call, and the bridge's own sweep marks it stale. It checks again on each pass while the pull request is among the 200 most recently closed. A branch published with no pull request is decided the same way: it records `applied` when its changes are already on the base branch, and otherwise nothing; it only reads the remote.
+3. **Decide.** When its recorded pull request is merged and the fresh publisher proof still holds, it records the merge and `applied` for the original patch job, once, with the note `merged in <url>`. If the bridge refuses for good, because the job has a newer revision or its use is recorded with another commit, the steward ends that step and does not ask again; any other refusal is an error of the pass and is tried again after an hour (on the next pass when the bridge did not answer). A pull request closed without a merge is only noted. A branch published with no pull request is decided the same way: it records `applied` when its changes are already on the base branch, and otherwise nothing; it only reads the remote.
 
 Each fix job has a fixed request ID (`steward-fix-<owner>-<repo>-<hash8>-<pr>-<head12>`; the repository name is lowercased and clipped to fit the 128-character limit, and `<hash8>` is the first 8 hex digits of the SHA-256 of the exact `owner/repo`), and a retry sends the same bytes. Two repositories never share an ID, even when their clipped names match. A repeat pass cannot send a second job for the same head.
 
-The steward lists up to 1,000 open pull requests of a repository (newest first), and the 200 most recently closed and 200 most recently merged ones for decisions.
+The steward never repairs or records use of a pull request discovered in a list. It reads only the exact PR in its own publication receipt, and asks for the whole proof immediately before each effect. A pull request with nothing to do costs one read for each pass. If the publisher is also the owner's account, an unrecorded change of head is how the steward distinguishes a person's later push. Missing or incomplete branch activity refuses automation rather than guessing.
 
 ### Drafts for jobs that ask for nothing
 
@@ -124,6 +126,13 @@ Put it at `~/.config/dot-bridge/steward.json` (next to `materialize.json`). It f
 | `auto_draft` | Optional. `branches` (1 to 16 branch names) and `max_open` (1 to 50, default 5). Opens a draft for a job that asked for no publication; see [above](#drafts-for-jobs-that-ask-for-nothing). `trusted_workers` (1 to 16 worker names, default none) lets a result of these workers through without a passed check, and tells them to open the draft themselves; see [Workers you trust](#workers-you-trust). Needs `"publish": true`. |
 | `repair` | Optional. `worker` and `execution` (`host`, `worker` or `none`) for fix jobs, and `max_fix_attempts` from 1 to 10. Without it, the steward does not repair that repository. |
 
+To switch a duty off again, change this file; the next pass follows it, and no restart is needed:
+
+- **No repairs:** delete the `repair` entry of the repository. A repair job that was already sent goes on; its result is not used.
+- **No decisions:** write `"decide_merged": false`. Leaving the field out keeps them on.
+- **No publishing:** write `"publish": false` and delete `auto_draft` if it is there. Pull requests that are open stay open. Without a `repair` entry this also stops the decisions: the steward then has no duty left in that repository.
+- **Nothing at all for a repository:** delete its entry under `repos`. The file needs at least one entry; for the last one, switch the three duties off instead.
+
 The steward refuses unknown keys, relative paths, a malformed repository name and out-of-range numbers. Each error names the field and the fix.
 
 ## Commands
@@ -142,13 +151,13 @@ With no policy file, every command prints `no steward policy at <path>; nothing 
 
 ### Adopt a pull request you published by hand
 
-A pull request published before the steward ran has a head commit the steward never pushed, so it stops there with `human_owned`. If you know nobody has pushed to it since, run `dalan steward adopt OWNER/REPO#N`. The steward records the pull request's current head as Dalan's and clears an earlier `human_owned` mark, and a pass that repairs treats it like any other (in this version no pass repairs). Adopt checks that:
+A pull request published before the steward ran has a head commit the steward never pushed, so the steward leaves it alone. If you know nobody has pushed to it since, run `dalan steward adopt OWNER/REPO#N`. The steward records the pull request's current head as Dalan's and clears a `human_owned` mark that an earlier version left, but adoption alone does not establish the original publication or the GitHub publisher proof required for automatic repair. Adopt checks that:
 
 - the repository is in the policy with a `repair` entry;
 - the pull request is open and its branch is a Dalan branch (`dalan/<request id>` or `dalan/v1/<hash>`, found through the publication record);
 - this bridge home holds the receipt for that request ID.
 
-Adopt is the only way to clear `human_owned`. You are vouching for the head: if a person pushed to the branch, do not adopt it. A later push by a person still ends the steward's work.
+Adopt cannot bypass the recorded publication and GitHub activity checks. A later unrecorded push prevents automatic work.
 
 A second pass while one is running exits with an error: `another steward pass is running`. `tick --dry-run`, `check` and `status` open the record read-only and write nothing.
 
@@ -164,6 +173,7 @@ To run it on a schedule, call `dalan steward tick` from a timer or cron entry ev
 
 - It never merges, approves or reviews.
 - It never changes a pull request that a person opened, or one that a person pushed to.
+- It leaves its own pull request alone once a person has pointed it at another base branch.
 - It never writes to a remote: no push of any kind, no merge, no rebase, no retarget, no delete. A fix or a conflict becomes a `fix_ready` or `conflict` record for you.
 - It never publishes with a per-pull-request grant, and it uses no permission you could not use by hand with `dalan materialize`.
 - It never writes code. Every change comes from a worker job.
@@ -177,13 +187,24 @@ To run it on a schedule, call `dalan steward tick` from a timer or cron entry ev
 | `fix_running` | A fix job is queued or running. | Wait. |
 | `waiting_checks` | Checks are still running. | Wait. |
 | `blocked_by_default_branch` | The failing checks also fail on the base branch. | Repair the base branch. |
-| `human_owned` | A person pushed to the branch. | It is yours now. |
+| `fix_waiting` | Its checks fail, and another pull request of the repository got a fix job in this pass. One is sent for each repository and pass. | Wait. |
+| `recorded_head_changed`, `publisher_push_identity_unverified` | Somebody pushed to the branch, you included. An earlier version called this `human_owned`. | It is yours now. |
+| `recorded_pull_changed`, `recorded_pull_identity_unverified` | The pull request is not the one that was recorded, for example because it now goes to another base branch. | It is yours now. |
+| `recorded_base_unknown` | It was recorded by a version that did not write the base branch down. | Look after it by hand. |
+| `recorded_repair_unverified` | Its head is recorded as Dalan's, but not as a fix that the steward built (after `adopt`, for example). | Look after it by hand. |
+| `publication_receipt_unverified`, `publication_receipt_ambiguous` | This computer's own record of the publication is missing, or two jobs claim the same pull request. | Look after it by hand. |
+| `publication_receipt_incomplete` | This computer's own record of the publication has no full address, number, head or branch. The line may name the job instead of a pull request. | Look after it by hand. |
+| `repository_not_in_settings` | Dalan published it, but `steward.json` does not name its repository (any more). | Add the repository again, or look after it by hand. |
+| `publisher_identity_unverified` | `publisher.json` does not cover the repository, or another account opened the pull request. | Check `publisher.json`. |
+| `branch_activity_unverified`, `branch_head_activity_changed`, `merge_commit_unverified` | GitHub's list of pushes, or the merge commit, is missing or does not fit yet. | Wait an hour; after that it is asked once a day. |
+| `branch_activity_unordered`, `recorded_pull_state_unverified` | GitHub's answer contradicts itself. | Nothing; it is asked again once a day. |
+| `publisher_proof_unreadable` | GitHub could not be asked. The pass also ends with the error. | Check `gh auth status`. |
 | `needs_owner` | The attempt budget is spent, no log of a failed check could be read in three passes, a fix job ended without a patch, or a patch could not be applied. A publish that ended in a state the steward cannot resolve (a draft that GitHub did not confirm after the branch was pushed) also adds to the `needs_owner` count of the pass. | Look at it by hand. |
-| `passing` | No failed checks and no conflict. | Merge it when you are ready. |
+| `passing` | No failed checks and no conflict. Who pushed is looked at only before the steward acts. | Look at its commits, then merge it when you are ready. |
 
 ## Limits to know
 
 - A job submitted more than 48 hours before `publish_since` is never looked at, even if it finishes later. Publish it by hand.
 - A job that can never publish (not an implementation job, no patch, sent with `patch_only` or without a word about publication, a repository the policy does not publish, revised, cancelled, or finished before `publish_since`) is recorded once as `ineligible` and not fetched again. The record of a repository the policy did not publish is forgotten when you change the policy file.
-- A pull request you published by hand before the steward existed has a head commit the steward did not push, so it is treated as `human_owned`. See `adopt` below.
+- A pull request you published by hand before the steward existed has a head commit the steward did not push, so the steward leaves it alone. See [adopt](#adopt-a-pull-request-you-published-by-hand).
 - The steward needs `gh` signed in as the user who runs Dalan, as `dalan materialize` does.
