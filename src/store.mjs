@@ -6606,19 +6606,23 @@ export class Store {
       ORDER BY m.created_at,m.message_id LIMIT ?`).all(worker,limit);
     return {total:rows[0]?.total??0,messages:rows.map(({bound_request_id,bound_target_worker,total,told_count,last_told_at,...r})=>{const m={...r,...Store.repeatFields(told_count,last_told_at)};return bound_request_id&&bound_target_worker===worker?{...m,bound_request_id,stale:false}:m;})};
   }
-  // Owner socket only: pending inbox items older than thirty minutes whose worker
-  // has since made a completed poll or actually obtained a claim. No acknowledgment,
-  // wake or other database write is inferred from this observation.
+  // Owner socket only: messages older than thirty minutes that a worker has not read, although it has asked for jobs or
+  // taken one since. Reading this writes nothing. Every /status runs it, so it never walks all messages or claims: one row
+  // of the claims per worker, and the newest 500 messages still marked pending, which include those of ended jobs.
   ownerUnreadMessageWarnings() {
     const cutoff=new Date(this.nowMs()-30*60_000).toISOString();
-    const rows=this.db.prepare(`SELECT m.message_id,m.target_worker AS worker,m.created_at,m.text AS preview FROM messages m
+    const seen=new Map(this.claimHistoryWorkers().map(worker=>[worker,this.claimHistoryTime(worker,true)??'']));
+    for(const {worker,asked_at} of this.db.prepare('SELECT worker,max(last_list_pending_at) asked_at FROM worker_activity GROUP BY worker').all())
+      if((asked_at??'')>(seen.get(worker)??'')) seen.set(worker,asked_at);
+    const unread=this.db.prepare(`SELECT m.message_id,m.target_worker AS worker,m.created_at,m.text AS preview
+      FROM (SELECT message_id FROM messages WHERE target_worker=? AND status='pending' AND created_at<=? AND created_at<?
+        ORDER BY created_at DESC,message_id DESC LIMIT 500) recent
+      CROSS JOIN messages m ON m.message_id=recent.message_id
       LEFT JOIN work_messages w ON w.message_id=m.message_id
       LEFT JOIN assignments a ON a.request_id=w.request_id
-      WHERE m.status='pending' AND m.acknowledged_at IS NULL AND m.created_at<=?
-        AND (a.request_id IS NULL OR a.status IN ('queued','claimed'))
-        AND (EXISTS (SELECT 1 FROM worker_activity p WHERE p.worker=m.target_worker AND p.last_list_pending_at>m.created_at)
-          OR EXISTS (SELECT 1 FROM claims c WHERE CAST(c.worker AS TEXT)=m.target_worker AND c.claimed_at>m.created_at))
-      ORDER BY m.created_at,m.message_id`).all(cutoff);
+      WHERE m.acknowledged_at IS NULL AND (a.request_id IS NULL OR a.status IN ('queued','claimed'))`);
+    const rows=[...seen].flatMap(([worker,at])=>at?unread.all(worker,cutoff,at):[])
+      .sort((a,b)=>a.created_at.localeCompare(b.created_at)||a.message_id.localeCompare(b.message_id));
     return rows.map(row=>({...row,preview:Array.from(String(redactOutput(row.preview??''))
       .replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu,' ').replace(/\s+/g,' ').trim()).slice(0,80).join('')}));
   }

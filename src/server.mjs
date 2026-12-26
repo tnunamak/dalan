@@ -131,7 +131,7 @@ import { callerRoutes } from './caller-route-status.mjs';
 import { AckLedger, observeDeliveryAcceptance } from './ack-ledger.mjs';
 import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
-import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
+import { assertTaskSize, briefSize, renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
 import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest } from './work-order.mjs';
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
@@ -1855,15 +1855,13 @@ function withPullRequestReminder(reply,requestId,claimId,worker) {
   const own=store.ownPullRequest(worker,store.get(requestId)?.assignment,claimId);
   return own?{...reply,pull_request:shortPullRequest(own),next:ownPullRequestReminder(own)}:reply;
 }
-// A grant stays under 600 bytes, so the base commit and the approval are only in get.
+// A grant stays under 600 bytes, so the base commit, the approval and the size of the brief are only in get.
 const shortPullRequest=({opened_by,branch,target})=>({opened_by,branch,target});
-// The size of the task as Dalan holds it, in front of the task itself: a client that cuts an answer cuts the end, so the
-// worker still sees that something is missing.
-const briefSize=assignment=>typeof assignment?.brief==='string'?{brief_bytes:Buffer.byteLength(assignment.brief)}:{};
+const BRIEF_SIZE_GUIDANCE='If the brief you see is shorter than brief_bytes, ask before you start.';
 function compactClaimGrant(grant) {
   if(!grant.claim_id||grant.error) return grant;
   const fields=['request_id','claim_id','epoch','lease_ms','lease_expires_at','heartbeat_interval_ms','run_deadline_at','run_cap_deadline_at',
-    'queued_after_claim','free_lanes','duplicate','resumed','previous_epoch','idle_seconds','status','terminal','parked_answer','brief_bytes'];
+    'queued_after_claim','free_lanes','duplicate','resumed','previous_epoch','idle_seconds','status','terminal','parked_answer'];
   return {...Object.fromEntries(fields.filter(field=>Object.hasOwn(grant,field)).map(field=>[field,grant[field]])),
     ...(grant.assignment?{assignment:{request_id:grant.request_id}}:{}),
     ...(grant.recovery?.handback_note?{recovery:{handback_note:grant.recovery.handback_note}}:{}),
@@ -2974,7 +2972,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
           ...pinnedSourceReply(row,principal,connectionId,a),
           ...(quiet.length?{also_held:quiet}:{}),
-          guidance:store.guidanceFor(worker,row.assignment,grant.claim_id)+checkpointHint(strictJob)+questionHint(strictJob)+(quiet.length?
+          guidance:`${store.guidanceFor(worker,row.assignment,grant.claim_id)} ${BRIEF_SIZE_GUIDANCE}`+checkpointHint(strictJob)+questionHint(strictJob)+(quiet.length?
             ` You also hold ${quiet.length===1?'a job':`${quiet.length} jobs`} with no sign of work for 5 minutes: ${quiet.slice(0,8).join(', ')}. If nobody works on ${quiet.length===1?'it, go on with it':'them, go on with them'} first or call release.`:'')+(pendingCheck?
             ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}). Poll workspace_result for its result, or call finish now: finish stores your report once and records a check that has not ended as not run. Do not keep polling get.`:'')};
       });
@@ -4000,6 +3998,7 @@ const adminServer=http.createServer(async(req,res)=>{
           // An offer to a worker whose relationship ended is not held for the repository: it is refused below with both causes.
           &&!(continuingSelection&&relationshipEnded(scopeWorker))) exceeds.push('repo');
         if(exceeds.length) {
+          assertTaskSize(payload);
           const snapshot=scopePreview(payload,scopeWorker,exceeds);
           const ownerHash=createHash('sha256').update(owner).digest('hex');
           const held=store.transaction(()=>requireConfirmation(store.db,{snapshot,ownerHash,nowMs:store.nowMs(),stamp:store.stamp}));

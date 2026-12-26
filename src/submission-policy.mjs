@@ -1,6 +1,6 @@
 import { defaultPath } from './paths.mjs';
 import { serviceHomeFor } from './default-home.mjs';
-import { secretContent, secretContentRule, hasSecretContent, registerSecret, registeredSecrets } from './redaction.mjs';
+import { secretContent, secretContentRule, hasSecretContent, redactOutput, registerSecret, registeredSecrets } from './redaction.mjs';
 import { hiddenFromWorker, hiddenWarning, taskHiddenMessage } from './hidden-text.mjs';
 import {secretArrayFields,secretDiagnosticField,secretDiagnosticFields,secretInputFields} from './secret-place.mjs';
 import {gitEnv} from './git-env.mjs';
@@ -46,6 +46,22 @@ function cap(value,limit,label) {
   if(measured>limit) throw new Error(`${label}: ${measured} UTF-8 bytes exceeds ${limit}; cut at least ${measured-limit} bytes`);
   return measured;
 }
+function checkInstructionSize(r) {
+  const total=instructionBytes(r);
+  if(total>submissionLimits.instructions) throw Object.assign(new Error(`task instructions: ${total} UTF-8 bytes exceeds ${submissionLimits.instructions}; cut at least ${total-submissionLimits.instructions} bytes`),{expandedPayload:r});
+}
+/** The size limits of validateSubmission alone, for a job that waits for the owner's approval before it is validated: the
+ *  owner is not asked about a job that is refused afterwards. Text that Dalan or the client added is not counted. */
+export function assertTaskSize(rendered) {
+  const at=rendered.brief.indexOf(requesterLocalContextMarker), own=at<0?rendered.brief:rendered.brief.slice(0,at);
+  const brief=briefWithoutBridgeSuffix(own,bridgeSuffixContext(rendered));
+  cap(brief,submissionLimits.brief,'brief');
+  cap(rendered.expected_output,submissionLimits.instructions,'expected output');
+  checkInstructionSize({...rendered,brief});
+}
+/** The size of the brief as the worker gets it, after hidden values were replaced. It stands in front of the task: a client
+ *  that cuts an answer cuts the end, so the worker still sees that something is missing. */
+export const briefSize=assignment=>typeof assignment?.brief==='string'?{brief_bytes:bytes(redactOutput(assignment).brief)}:{};
 export function validateOwnerNote(text,existingNotes=[]) {
   if(!text) throw new Error('invalid note text');
   const measured=cap(text,submissionLimits.note,'owner note');
@@ -747,10 +763,6 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const outputBytes=cap(rendered.expected_output,submissionLimits.instructions,'expected output');
   if(rendered.scope_text!==undefined&&typeof rendered.scope_text!=='string') throw new Error('invalid scope_text');
   const scopeText=typeof rendered.scope_text==='string'?rendered.scope_text:'';
-  const checkInstructionSize=r=>{
-    const total=instructionBytes(r);
-    if(total>submissionLimits.instructions) throw Object.assign(new Error(`task instructions: ${total} UTF-8 bytes exceeds ${submissionLimits.instructions}; cut at least ${total-submissionLimits.instructions} bytes`),{expandedPayload:r});
-  };
   checkInstructionSize(pagedReadPrior?{...rendered,scope_paths:[]}:rendered);
   if([authority,grantedAuthority].some(pattern=>pattern.test([rendered.brief,rendered.expected_output,scopeText].join('\n')))) throw new Error('live-slot or expanded-authority claim in instructions');
   // A caller-provided diff header is not proof that its text came from the pinned source.

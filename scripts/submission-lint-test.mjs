@@ -3,7 +3,8 @@
 // Regression: valid prose and framework route names must not be misclassified.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { validateSubmission, allowListHeading, outputPathsHeading } from '../src/submission-policy.mjs';
+import { redactOutput, registerSecret } from '../src/redaction.mjs';
+import { briefSize, validateSubmission, allowListHeading, outputPathsHeading } from '../src/submission-policy.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 
 const routeFile='app/api/example-requests/[id]/cancel/route.ts',groupFile='app/(app-shell)/(with-nav)/(main)/mcp/page-client.tsx',consoleFile='app/(console)/lib/client.ts';
@@ -24,6 +25,12 @@ const kept=(brief,name,scope=['src'],scanInput=scan)=>{
 const refused=(brief,pattern,scope)=>assert.throws(()=>validateSubmission(task(brief,scope),{scanInput:scan}),pattern,brief);
 
 
+await test('the size a worker is told is the size of the brief it gets, with hidden values replaced',()=>{
+  const value=['fixture','value','to','hide','4711'].join('-');registerSecret(value);
+  const assignment=task(`Read the notes. ${value} is hidden. The last sentence.`),shown=redactOutput({assignment}).assignment.brief;
+  assert.ok(!shown.includes(value)&&Buffer.byteLength(shown)!==Buffer.byteLength(assignment.brief));
+  assert.deepEqual(briefSize(assignment),{brief_bytes:Buffer.byteLength(shown)});
+});
 await test('a brief above 32 KiB is accepted with a warning, a shorter one without',()=>{
   const sent=length=>{const warnings=[];validateSubmission({...task('x',['src']),brief:'word '.repeat(20_000).slice(0,length)},{scanInput:scan,warnings});return warnings.filter(w=>/bytes reaches it whole/.test(w));};
   assert.deepEqual(sent(32_768),[]);
