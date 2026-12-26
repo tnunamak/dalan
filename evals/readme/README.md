@@ -17,6 +17,8 @@ There are 32 questions, such as "You pay for a personal ChatGPT plan. Will it wo
 
 **Score:** the share of right answers, where each question in each view counts the same. A third of the questions is held back: they are scored every time, but nobody reads their answers while the page is being improved. One local kind of reader and two readers from other companies are held back until the end.
 
+**Then ask somebody else.** Whoever writes the page and the questions ends up writing the page for the questions, also for the third that is held back. So before a version counts as final, have another agent or person write new questions from [IDENTITY.md](IDENTITY.md), without showing them the page, and do not read them. Put them as `cases.json` beside a copy of `run.py`, and read the old and the new page with them. Expect a smaller gain there; that is the honest one. Once you have looked at them, they are ordinary questions, and the next version needs new ones.
+
 Beside the score: the list of what an agent would type to do the trial, how willing the readers say they are to try it (a weak sign: models are polite), the number of words, and blind pairs against the tops of README pages that developers praise (`pairs.py`).
 
 ## Use
@@ -34,7 +36,7 @@ It needs a signed-in Claude Code and uses its plan. `others.py` sends the same q
 - `judgecheck.py`: the key must pass, and an empty answer, "I don't know" and a right answer to another question must fail. The same answers graded twice must agree.
 - `faults.py`: seven pages with one planted fault each. The questions that belong to the fault must notice it, and the others must not.
 - `audit.py`: a strong model reads every question with its key and the page, and looks for keys that are too strict, answers that a reader can guess, and questions that the page cannot answer. It found 12 of the first 32; those were rewritten, and every page was then read again from the beginning.
-- The same page read twice gives the noise. A new version counts as better only if it wins by more than that.
+- The same page read twice gives the noise. A new version counts as better only if it wins by more than that. `run.py --noise --flow DIR VARIANT` halves the readings of one page in every way and shows how far the halves lie apart. How willing readers say they are to try it moved by two points of ten between two almost equal pages, so do not steer by it.
 
 ## What it cannot show
 
