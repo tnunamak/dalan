@@ -124,6 +124,13 @@ Put it at `~/.config/dot-bridge/steward.json` (next to `materialize.json`). It f
 | `auto_draft` | Optional. `branches` (1 to 16 branch names) and `max_open` (1 to 50, default 5). Opens a draft for a job that asked for no publication; see [above](#drafts-for-jobs-that-ask-for-nothing). `trusted_workers` (1 to 16 worker names, default none) lets a result of these workers through without a passed check, and tells them to open the draft themselves; see [Workers you trust](#workers-you-trust). Needs `"publish": true`. |
 | `repair` | Optional. `worker` and `execution` (`host`, `worker` or `none`) for fix jobs, and `max_fix_attempts` from 1 to 10. Without it, the steward does not repair that repository. |
 
+To switch a duty off again, change this file; the next pass follows it, and no restart is needed:
+
+- **No repairs:** delete the `repair` entry of the repository. A repair job that was already sent goes on; its result is not used.
+- **No decisions:** write `"decide_merged": false`. Leaving the field out keeps them on.
+- **No publishing:** write `"publish": false` and delete `auto_draft` if it is there. Pull requests that are open stay open.
+- **Nothing at all for a repository:** delete its entry under `repos`. The file needs at least one entry; for the last one, switch the three duties off instead.
+
 The steward refuses unknown keys, relative paths, a malformed repository name and out-of-range numbers. Each error names the field and the fix.
 
 ## Commands
