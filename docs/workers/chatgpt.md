@@ -1,6 +1,6 @@
 # ChatGPT as a worker
 
-ChatGPT can claim Dalan jobs through a custom MCP connector. It needs a ChatGPT account whose plan or workspace policy allows custom MCP connectors (developer mode), and a bridge with a public HTTPS address.
+ChatGPT can claim Dalan jobs through a custom MCP connector. It needs a ChatGPT account that can add a custom MCP server, and a bridge with a public HTTPS address. OpenAI's [help page](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) names Business, Enterprise and Edu (read on December 25, 2026). The bridge measured below uses a personal plan, which OpenAI's page does not mention, so another personal plan may differ.
 
 ## Connect
 

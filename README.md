@@ -87,7 +87,9 @@ Once Muse or ChatGPT is connected, it takes the place of opencode here.
 You need one of these:
 
 - **Muse,** which Meta doesn't offer everywhere yet.
-- **ChatGPT in a Business, Enterprise or Edu workspace** where you may add [custom MCP servers](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt). OpenAI doesn't name the personal plans there.
+- **ChatGPT,** where you can add a [custom MCP server](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt). It works with our personal plan. OpenAI's help page names only Business, Enterprise and Edu, so we can't promise it for every personal plan.
+
+[Claude Duet](docs/workers/claude-chat.md), Anthropic's cloud agent, does jobs too.
 
 Both work in the cloud, so they need a web address to reach Dalan on your computer. Dalan can open a free, temporary address for up to three hours. An outside service provides it, and could in most cases read or change what passes through. Dalan names that service and asks you before it opens the address. An agent gets in only after you approve its code.
 
@@ -117,9 +119,8 @@ Once you install Dalan, it runs in the background. Muse or ChatGPT can then read
 
 ## Good to know
 
-- Dalan cannot start Muse or ChatGPT. You tell them to take a job.
+- Dalan cannot start Muse or ChatGPT. You tell them to take a job, or [set up Muse once](docs/workers/muse.md#let-muse-check-by-itself) to look for jobs by itself.
 - Your computer must be on and online while they work.
-- Give Muse small jobs. It often hands a long one back unfinished.
 - Dalan uses the custom connectors that Muse and ChatGPT offer. We have not asked Meta or OpenAI about it; their terms apply.
 - On a Mac, the trial is tested with a script in the place of opencode, and not yet with real agents.
 - Dalan is at version 0.9, and one person maintains it.

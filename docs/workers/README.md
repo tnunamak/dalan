@@ -13,7 +13,7 @@ Hosted chat agents, coding CLIs and your own programs all qualify. Dalan does no
 | Worker | Runs where | Starts work how | Guide |
 |---|---|---|---|
 | ChatGPT | OpenAI's cloud | A message in its chat, or Dalan's wake event | [ChatGPT](chatgpt.md) |
-| Claude (claude.ai, Claude Desktop) | Anthropic's cloud | A message in its chat | [Claude](claude-chat.md) |
+| Claude Duet, or a Claude chat (claude.ai, Claude Desktop) | Anthropic's cloud | A message in its chat; Claude Duet also by a scheduled task | [Claude](claude-chat.md) |
 | Muse | Meta's cloud | A recurring task that you ask for once (worked on one account), or a wake hook | [Muse](muse.md) |
 | Gemini | Google's cloud, or Gemini CLI on a computer | A message, or a scheduled CLI run | [Gemini](gemini.md) |
 | Another hosted agent | The agent's cloud | Whatever the agent offers | [Other hosted agents](other-hosted-agents.md) |
