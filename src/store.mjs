@@ -32,7 +32,7 @@ import {workerPushStatus} from './worker-push-status.mjs';
 import {workerPushDecision,parseWorkerPublished,WORKER_PUBLISHED_LABEL} from './worker-self-push.mjs';
 import {ensureWorkerModeTable,readOnlyWorkerMode,refreshWorkerMode} from './worker-mode.mjs';
 import {workerResultRows} from './worker-results.mjs';
-import {ensureWorkerPausesTable,pruneWorkerPauses,recordPause} from './worker-rhythm.mjs';
+import {ensureWorkerPausesTable,lastSeenMs,markBack,pruneWorkerPauses,recordPause} from './worker-rhythm.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,recordWorkCheckpointProjection,projectWorkRecovery,workContinuity} from './work-recovery.mjs';
@@ -875,6 +875,7 @@ export class Store {
     this.batchWorkerWakes=options.batchWorkerWakes===true;
     this.stamp=()=>new Date(this.nowMs()).toISOString();
     this.startedMs=this.nowMs();
+    this.absences=[];
     this.dbPath=databasePath(file);
     this.db=this.dbPath?openBridgeDatabase(this.dbPath,{
       managedHome:options.managedHome,
@@ -2199,6 +2200,49 @@ export class Store {
       }
     });
   }
+  // While Dalan is away for a restart or an update no worker can reach it, so the clocks of the jobs under way stand still: the
+  // lease, the worker's own run limit, its run cap and its start window all end later by the time away. Only the server calls this
+  // (at its start, when an update is confirmed, when a sealed restart is called off); other programs open the store too and were
+  // never away. A second call for the same time finds nothing to add, because the first one moves the mark.
+  creditAbsence() {
+    const now=this.nowMs(), seen=lastSeenMs(this.db), away=seen===null?0:now-seen;
+    // Without a confirmed time the start already gave each open lease its full length (initializeLeaseClock).
+    if(this.startedUnsure||!(away>0)) return {away_ms:0,claims:0};
+    const runCaps=Object.values(this.limits.workerRunCapMs??{}), capMs=runCaps.length?Math.max(...runCaps):0;
+    // One clock's move, or 0: nothing for a clock that had run out before Dalan went away, and never more than its full length from now.
+    const shiftOf=(deadline,bootId,monotonic,full)=>{
+      const own=this.leaseBootId&&bootId===this.leaseBootId&&Number.isFinite(monotonic);
+      const left=own?monotonic-this.monotonicNow():Date.parse(deadline)-now;
+      return Number.isFinite(left)&&left+away>0?Math.max(0,Math.floor(Math.min(away,full-left))):0;
+    };
+    const later=(deadline,shift)=>iso(Date.parse(deadline)+shift);
+    const claims=this.inTransaction(()=>{
+      let moved=0;
+      for(const c of this.db.prepare(`SELECT * FROM claims WHERE state='active' AND lease_deadline_at IS NOT NULL
+        AND request_id IN (SELECT request_id FROM assignments WHERE status='claimed')`).all()) {
+        if(this.stopUnprovedHold(c.request_id,c.claim_id)) continue;
+        const full=this.handoffAwaitingStart(c)?Date.parse(c.lease_deadline_at)-Date.parse(c.claimed_at):this.claimLeaseMs(c);
+        const shift=shiftOf(c.lease_deadline_at,c.lease_boot_id,c.lease_deadline_monotonic_ms,full);
+        if(!shift) continue;
+        moved++;
+        this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_deadline_monotonic_ms=lease_deadline_monotonic_ms+?,
+          run_timeout_ms=run_timeout_ms+? WHERE request_id=? AND claim_id=?`).run(later(c.lease_deadline_at,shift),shift,away,c.request_id,c.claim_id);
+      }
+      // A claim's run cap is a copy of its acquisition's, and the two are compared (exactExchangeRun), so both move alike.
+      for(const [table,key] of [['claims','request_id'],['hosted_run_caps','acquisition_key']])
+        for(const cap of this.db.prepare(`SELECT ${key} id,run_cap_deadline_at at,run_cap_boot_id boot,run_cap_monotonic_ms ms FROM ${table}
+          WHERE run_cap_deadline_at>?`).all(iso(seen))) {
+          const shift=shiftOf(cap.at,cap.boot,cap.ms,capMs);
+          if(shift) this.db.prepare(`UPDATE ${table} SET run_cap_deadline_at=?,run_cap_monotonic_ms=run_cap_monotonic_ms+? WHERE ${key}=?`).run(later(cap.at,shift),shift,cap.id);
+        }
+      markBack(this.db,now);
+      return moved;
+    });
+    this.absences.push({from:seen,to:now});
+    return {away_ms:away,claims};
+  }
+  // How much of the time since this claim was made Dalan was away, as far as this process knows.
+  absentSince(claimedMs) { return this.absences.reduce((sum,{from,to})=>sum+Math.max(0,to-Math.max(from,claimedMs)),0); }
   initializeSubscriptionStorage() {
     const marker = this.validateSubscriptionStorage();
     if (marker.state !== 'cleanup') return;
@@ -4442,7 +4486,7 @@ export class Store {
     if(windowMs===null||c.state!=='active'||!c.claim_id||c.run_timeout_ms!=null||this.isProtocolJob(c.request_id)||this.handoffAwaitingStart(c))return false;
     // A start that could not confirm the time counts the window from that start (see initializeLeaseClock).
     const claimedMs=Date.parse(c.claimed_at), since=this.startedUnsure?Math.max(claimedMs,this.startedMs):claimedMs;
-    if(this.nowMs()<since+windowMs||this.callsInFlight.get(c.claim_id)>0||Date.parse(c.declared_expected_end_at)>this.nowMs())return false;
+    if(this.nowMs()<since+windowMs+this.absentSince(since)||this.callsInFlight.get(c.claim_id)>0||Date.parse(c.declared_expected_end_at)>this.nowMs())return false;
     return !this.claimWorkEvidence(c,windowMs);
   }
   // Cheap hand-back: an unworked claim goes back to the queue (reason unworked:, which spends no max_claim_expiries_per_job and
@@ -4454,7 +4498,7 @@ export class Store {
     const row=c.claimed_at&&c.state?c:this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(c.request_id);
     if(!row||(c.claim_id&&row.claim_id!==c.claim_id)||!this.claimUnworked(row)) return false;
     if(this.priorBootUnstarted(row))return true;
-    const windowEnd=Date.parse(row.claimed_at)+windowMs;
+    const claimedMs=Date.parse(row.claimed_at), windowEnd=claimedMs+windowMs+this.absentSince(claimedMs);
     return this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id) WHERE c.worker=? AND c.subject=? AND c.request_id<>?
       AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).all(row.worker,row.subject,row.request_id)
       .some(o=>Date.parse(o.last_successful_work_at)>windowEnd||this.claimWorkEvidence(o));

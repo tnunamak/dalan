@@ -196,6 +196,7 @@ import { cancelHttpRequest, decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpE
 import { claimInternalErrorFrame, recordClaimInternalError, snapshotClaimQueue } from './claim-internal-error.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
 import { witnessRootFor } from './restore-witness.mjs';
+import { markSeen } from './worker-rhythm.mjs';
 import { ISSUE_TRANSPORT_SESSIONS, currentTransportSession, endTransportSession, grantTransportSession, issueTransportSession, observeTransportSession } from './transport-sessions.mjs';
 import { workContinuity } from './work-recovery.mjs';
 // The warning that a send to this worker would carry, or null. A failed look is no reason to hold up the send.
@@ -469,6 +470,15 @@ if(t3ToolsEnabled) await loadT3Audit();
 const absentId=`req_${randomUUID()}`;
 if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
+// The clocks of the jobs under way stand still while Dalan is away (Store.creditAbsence). Time in which this process runs but takes
+// no worker call, because its version is not confirmed yet, is added when that ends and before the first call or sweep.
+const creditAbsence=()=>{
+  try { const credit=store.creditAbsence(); if(credit.claims) log({kind:'absence_credited',...credit}); }
+  catch(error) { log({kind:'absence_credit_error',reason:String(error?.message).slice(0,200)}); }
+};
+creditAbsence();
+let windowCreditDue=updateWindowOpen();
+const creditClosedWindow=()=>{ if(windowCreditDue&&!updateWindowOpen()) { windowCreditDue=false; creditAbsence(); } };
 // Test seams, not product configuration: where the route records are read from (default: the shipped records), and the
 // caller route of every job. The bridge records a job's caller route at admission (see below), so a successor is
 // offered only when a route wave qualifies that pairing.
@@ -617,6 +627,8 @@ const workerOfTrial=(asked,agent)=>trialWorkerFor(asked,{worker:trialWorker,agen
 const endTrialSignIn=done=>{ if(!as.store.activeConnection(trialWorker)) return; as.ops.revoke({worker:trialWorker}); console.log(done); };
 logShutdownSignals(log,{signals:trialWorker?['SIGTERM','SIGINT','SIGHUP']:undefined,beforeExit:()=>{
   stopRecoveryChecks({ownStop:true});
+  // Sealed, or not confirmed yet: Dalan had stopped taking calls earlier, and that moment is already on record.
+  if(!sealing()&&!windowCreditDue) try { markSeen(store.db,store.nowMs()); } catch {}
   if(trialWorker&&as) try { endTrialSignIn('Trial sign-in ended.'); } catch(error) { console.log(`Trial sign-in not ended: ${String(error?.message).slice(0,200)}`); }
 }});
 if(trialWorker) endWithParent();
@@ -2473,7 +2485,9 @@ async function submitPolicy(body,req,dryRun,statedMinutes) {
 
 let admittedInFlight=0;
 const restartQuiesceText='bridge_quiescing: bridge paused for a restart; retry after it reopens.';
-const drainingHeldTools=new Set(['progress','release','finish','ask_question','consume_answer','checkpoint','renew_claim']);
+const drainingHeldTools=new Set(['progress','release','finish','ask_question','consume_answer','checkpoint','renew_claim','apply_patch','artifact_chunk']);
+// Most workers reach the question tools through call_tool_write, so the tool it names decides.
+const openWhileDraining=(name,a)=>drainingHeldTools.has(name==='call_tool_write'?a?.tool:name);
 const quiesceProblem=()=>({code:'bridge_quiescing',error:restartQuiesceText,retryable:true});
 const quiesceRpcRefusal=()=>restartHoldReply('bridge_quiescing');
 function assertNewWorkOpen() {
@@ -2487,13 +2501,14 @@ function ownsCommittedSubmission(body) {
 }
 function quiesceStatus() {
   const counts={admitted_in_flight:admittedInFlight,delivery_in_flight:delivering?1:0,...store.quiesceCounts()};
+  counts.host_checks_unverified+=workspace?.verificationsAtWork()??0;
   if(restartPhase==='sealing'&&!counts.admitted_in_flight&&!counts.delivery_in_flight&&!counts.host_checks_unverified) {
     // Defense in depth for delayed callbacks. The installer still stops this process before copying state.
     store.db.exec('PRAGMA query_only=ON');
     as?.store.db.exec('PRAGMA query_only=ON');
     restartPhase='sealed';
   }
-  return {on:quiescing(),phase:restartPhase,...counts};
+  return {on:quiescing(),phase:restartPhase,...counts,...(workspace?.restarting?{checks_stopping:true}:{})};
 }
 async function trackRestartEffect(run) {
   admittedInFlight++;
@@ -2525,7 +2540,7 @@ function lateRefusalCall(name,a,{worker,subject}) {
 async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null,handoffReservation=null) {
   if(!registryDefinition&&!toolNames.has(name)) throw new Error('unknown tool');
   if(sealing()||(quiescing()&&toolAnnotations[name]?.readOnlyHint!==true&&
-    !(restartPhase==='draining'&&drainingHeldTools.has(name)))) {
+    !(restartPhase==='draining'&&openWhileDraining(name,a)))) {
     throw Object.assign(new Error(restartQuiesceText),{code:'bridge_quiescing'});
   }
   admittedInFlight++;
@@ -3056,7 +3071,12 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             finishFence();
             workspaceScopeFence(requestId);
             // The wait for a check is bounded for every job. Host readiness never holds intake (v3 W5.3 item 2).
-            const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true,connectionId});
+            let pending;
+            try { pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true,connectionId}); }
+            catch(error) {
+              if(error.code==='bridge_quiescing'&&adoption?.adopted&&!workspace.undoAdoptedPatch(adoption)) log({kind:'upload_adopt_not_undone',request_id:requestId});
+              throw error;
+            }
             finishFence();
             workspaceScopeFence(requestId);
             if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
@@ -3372,6 +3392,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
     // A worker's call gets its answer below, after the checks of the route.
     const hold=updateWindowOpen()?'service_updating':sealing()?'bridge_quiescing':null;
+    if(!hold) creditClosedWindow();
     if(hold&&(req.url!==publicPath||req.method!=='POST')) return refuseInHold(res,hold);
     if(loopback && !loopbackRequestAllowed(req, `http://127.0.0.1:${port}`)) { log({kind:'mcp_inbound',status:403,route:'loopback',ua:uaToken(req)}); res.writeHead(403); res.end(); return; }
     // Both authentication modes serve only the configured public Host, including discovery and verifier routes.
@@ -4942,6 +4963,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(req.method==='POST') {
         if(typeof body.on!=='boolean')return json(res,400,{error:'on must be a boolean'});
         if(body.phase!==undefined&&(!body.on||!['draining','sealed'].includes(body.phase)))return json(res,400,{error:'invalid quiesce phase'});
+        if(body.stop_checks!==undefined&&(body.stop_checks!==true||!body.on||body.phase!=='draining'))return json(res,400,{error:'stop_checks takes true, with phase draining'});
         if(sealing()&&body.on&&body.phase==='draining')return json(res,409,{error:'restart snapshot barrier is already closing'});
         if(sealing()&&body.on)return json(res,200,quiesceStatus());
         // Clear the old eligibility at entry too: an interrupted quiesce may never receive an off call.
@@ -4950,7 +4972,12 @@ const adminServer=http.createServer(async(req,res)=>{
           as?.store.db.exec('PRAGMA query_only=OFF');
         }
         if(body.on!==quiescing())store.restartSkipClock({releaseReservations:body.on});
+        const wasSealing=sealing();
         restartPhase=!body.on?'open':body.phase==='sealed'?'sealing':body.phase??'legacy';
+        if(sealing()) markSeen(store.db,store.nowMs());
+        else if(wasSealing) creditAbsence();
+        if(!body.on) workspace?.restartCalledOff();
+        else if(body.stop_checks) { workspace?.stopChecksForRestart();log({kind:'checks_stopped_for_restart',count:store.quiesceCounts().host_checks_unverified}); }
       }
       return json(res,200,quiesceStatus());
     }
@@ -5545,6 +5572,11 @@ const watchQueuedPrReviews=createQueuedPrReviewWatch(store,{
 setInterval(()=>void watchQueuedPrReviews().catch(error=>log({kind:'queued_pr_review_watch_failed',reason:error.message})),
   QUEUED_PR_REVIEW_INTERVAL_MS).unref();
 setInterval(maintain,500).unref(); maintain();
+if(workspace) setInterval(()=>{
+  if(quiescing()||updateWindowOpen()) return;
+  try { workspace.resumeInterruptedChecks(requestId=>{ cleanupFinishedWorkspace(requestId);deliverSettledResult(requestId); }); }
+  catch(error) { log({kind:'interrupted_check_resume_error',reason:String(error?.message).slice(0,200)}); }
+},1000).unref();
 setInterval(runDrain,500).unref(); runDrain();
 // The bridge's own finish and cancel paths are many; one cheap indexed check twice a second catches every ending, and a restart.
 setInterval(()=>void releaseFollowups(),500).unref();
@@ -5604,7 +5636,7 @@ const serveApprovals=()=>as.app.serve({log,
     loadEntry:(file,name)=>loadWorkers(file,{builtin:true,auditGrants:true}).workers.get(name),
     activeConnection:name=>as.store.activeConnection(name),
     startRelationship:startWorkerRelationshipAfterApproval,registerTools:name=>registerWorkerTools([name]),takeBackTools:takeBackGivenTools}});
-const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else { startBackground(); if(appLine) void publicListening.then(serveApprovals); } };
+const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else { creditClosedWindow(); startBackground(); if(appLine) void publicListening.then(serveApprovals); } };
 startWhenWindowCloses();
 void recoveryPoint.attempt();
 

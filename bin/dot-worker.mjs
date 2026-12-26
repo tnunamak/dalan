@@ -1823,12 +1823,12 @@ async function main() {
     case 'resume': result=await request('/resume','POST',{}, {'x-operator-key':operator()}); break;
     case 'quiesce': {
       const modes=args.filter(x=>x!=='--json'&&!x.startsWith('-')),mode=modes[0];
-      if(modes.length!==1||!['on','off','status','drain','seal'].includes(mode)||args.some(x=>x.startsWith('-')&&x!=='--json'))
-        throw new Error('quiesce takes on, off, status, drain or seal (optional --json)');
+      if(modes.length!==1||!['on','off','status','drain','seal'].includes(mode)||args.some(x=>x.startsWith('-')&&x!=='--json'&&!(x==='--stop-checks'&&mode==='drain')))
+        throw new Error('quiesce takes on, off, status, drain (optional --stop-checks) or seal (optional --json)');
       const phase=mode==='drain'?'draining':mode==='seal'?'sealed':null;
       const headers={'x-operator-key':operator()};
       result=mode==='status'?await request('/quiesce','GET',null,headers):
-        await request('/quiesce','POST',{on:mode!=='off',...(phase?{phase}:{})},headers);
+        await request('/quiesce','POST',{on:mode!=='off',...(phase?{phase}:{}),...(args.includes('--stop-checks')?{stop_checks:true}:{})},headers);
       break;
     }
     case 'pool': {

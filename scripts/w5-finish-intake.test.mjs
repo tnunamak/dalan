@@ -201,6 +201,30 @@ test('a throw after a run id is reserved still never starts verification again',
   assert.equal(runs,1,'a retry never starts a second verification');
 });
 
+test('a check that an update stopped keeps the result waiting, and Dalan runs it again by itself after the start',async t=>{
+  const f=verificationFixture(t,'update');
+  const stopped=await scheduleCommittedVerification(f.store,{...f.options,runCheck:async ()=>({state:'not_run',reason:'interrupted_by_update',host_stop:'verified'})});
+  assert.deepEqual(stopped,{interrupted:true});
+  assert.equal(f.obligation().state,'open','no verdict, and the result still waits');
+  assert.equal(f.attempts(),0);
+  let runs=0;
+  const workspace={store:f.store,restarting:false,resumeDue:true,resuming:new Set(),finishVerificationNotRun:Workspace.prototype.finishVerificationNotRun,
+    verifyCommittedMaterialization:()=>scheduleCommittedVerification(f.store,{...f.options,runCheck:async ()=>{runs++;return f.exited;}})};
+  Workspace.prototype.recoverUnmaterializedVerification.call(workspace);
+  assert.equal(f.obligation().state,'open','the start does not settle it as lost');
+  const settled=await new Promise(resolve=>Workspace.prototype.resumeInterruptedChecks.call(workspace,resolve));
+  assert.equal(settled,f.requestId);
+  assert.equal(runs,1);
+  assert.equal(f.obligation().state,'done');
+  assert.equal(JSON.parse(f.obligation().receipt).state,'passed');
+});
+
+test('a check whose stop is not proved is not run again after an update',async t=>{
+  const f=verificationFixture(t,'update-unproved');
+  await scheduleCommittedVerification(f.store,{...f.options,runCheck:async ()=>({state:'not_run',reason:'interrupted_by_update',host_stop:'unverified'})});
+  assert.equal(f.obligation().state,'indeterminate');
+});
+
 test('timeout after dispatch retains only exact run IDs through a Store reopen, never relaunches', async t => {
   const f=verificationFixture(t,'timeout-after-dispatch');
   let runs=0, stamps=0, runId;

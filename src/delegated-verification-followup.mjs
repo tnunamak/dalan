@@ -83,6 +83,7 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
     try {
 
     const absent=new Map();
+    let interrupted=false;
     // A process crash leaves the attempt and each reserved run ID intact.
     // All runner observations are bound by the existing verifier.
     const stillOpen=()=>!!pending();
@@ -92,6 +93,7 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
         if(!stillOpen()) return {state:'not_run',reason:'verification_no_longer_open'};
         dispatched=true;
         const answer=await runCheck(spec,{stillOpen});
+        if(answer?.reason==='interrupted_by_update') interrupted=true;
         if(answer?.state==='not_run'&&typedReasons.has(answer.reason)) absent.set(spec.check_id,answer.reason);
         return answer;
       }});
@@ -127,6 +129,16 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
           WHERE report_id=? AND request_id=? AND kind='verification' AND operation_id=? AND state='open'`)
           .run(JSON.stringify({...leg,verification:leg,receipts:stoppedUnknown}),now(),reportId,requestId,operationId).changes;
         return settled?{verification:leg,receipts:stoppedUnknown}:null;
+      }
+      // Stopped for a restart, with every stop proved: no verdict. The obligation stays open with this mark, and Dalan runs the
+      // plan again from its start (Workspace.resumeInterruptedChecks) under a new attempt.
+      if(interrupted) {
+        if(!pending()) { if(obligationSettled()) pruneAttempt(); return null; }
+        db.prepare(`UPDATE delegated_result_obligations SET receipt=?,updated_at=?
+          WHERE report_id=? AND request_id=? AND kind='verification' AND operation_id=? AND state='open'`)
+          .run(JSON.stringify({state:'not_run',reason:'interrupted_by_update'}),now(),reportId,requestId,operationId);
+        pruneAttempt();
+        return {interrupted:true};
       }
       if(!sameCandidate()) return null;
       // An earlier selector can lose permission while a later one is awaited.

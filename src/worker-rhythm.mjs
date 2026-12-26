@@ -51,6 +51,11 @@ export function workerRhythm(db, worker, nowMs) {
 // It has its own table and not a row in bridge_state: a backup and the way back to an older version compare that table row by row,
 // and this row changes every minute.
 const AWAY_MS = 5 * MIN, SAVE_MS = 3 * MIN;
+// Exactly when Dalan stops taking calls: with it the next start knows how long it was away (Store.creditAbsence).
+export function markSeen(db, nowMs) { db.prepare('INSERT INTO worker_watch(id,since_ms,seen_ms) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET seen_ms=max(seen_ms,excluded.seen_ms)').run(nowMs, nowMs); }
+// Back again: the time away is dealt with, and a long one still breaks the watch, as in watchTick.
+export function markBack(db, nowMs) { db.prepare('UPDATE worker_watch SET since_ms=CASE WHEN ?-seen_ms>? THEN ? ELSE since_ms END,seen_ms=? WHERE id=1').run(nowMs, AWAY_MS, nowMs, nowMs); }
+export const lastSeenMs = db => watch(db)?.seen_ms ?? null;
 const watch = db => db.prepare('SELECT since_ms,seen_ms FROM worker_watch WHERE id=1').get();
 export function watchTick(db, nowMs) {
   const row = watch(db), since = !row || nowMs - row.seen_ms > AWAY_MS || nowMs < row.seen_ms ? nowMs : row.since_ms;

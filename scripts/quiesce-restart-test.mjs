@@ -67,6 +67,7 @@ try {
   assert.equal(consumed.answer,'This fixture');
 
   // the real drain through the real CLI: must return while the lease is still live
+  const sealedAt=Date.now();
   await sealServiceRestart(home);
   assert.equal((await admin('/quiesce')).on,true,'the drain leaves the gate closed for the restart');
   assert.equal((await admin('/quiesce')).live_leases,1,'the live lease was not waited on');
@@ -86,7 +87,8 @@ try {
   assert.equal((await admin('/quiesce')).on,false,'a restart reopens the gate');
   const after=(await admin('/claims')).claims.find(c=>c.request_id==='req_restart_1');
   assert.ok(after,'the lease survived the restart');
-  assert.equal(after.lease_expires_at,new Date(renew.leaseUntil).toISOString());
+  const later=Date.parse(after.lease_expires_at)-renew.leaseUntil;
+  assert.ok(later>=0&&later<=Date.now()-sealedAt,`the lease ends later by the time away, never earlier: ${later} ms`);
   assert.deepEqual(parse(await rpc('renew_claim',{...held,lease_ms:60000,command_key:'renew',expected_revision:claim.revision})),renew);
   const progress=parse(await rpc('progress',{...held,note:'still mine after the restart',command_key:'progress',expected_revision:consumed.revision}));
   parse(await rpc('finish',{...held,outcome:'completed',result:JSON.stringify(binding),command_key:'finish',expected_revision:progress.revision}));

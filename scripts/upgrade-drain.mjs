@@ -91,6 +91,10 @@ async function main() {
     const startedWith=pick(initial);
     let lastStatus=initial;
     let sealRequested=false;
+    // Most checks end by themselves. For one that does not, the last fifth of the budget (at most a minute) is kept to stop it with
+    // proof; Dalan starts it again after the restart. An older service does not know the option, and the wait goes on as before.
+    let checksStopped=!supportsPhases||alreadyClosed;
+    const stopChecksAt=deadline-Math.min(60000,timeoutMs/5);
     for(;;) {
       const status=cli('quiesce','status');
       lastStatus=status;
@@ -105,6 +109,11 @@ async function main() {
         if(!['sealing','sealed'].includes(sealed?.phase))fail('dalan quiesce seal did not report the snapshot barrier.');
         sealRequested=true;
         continue;
+      }
+      if(!checksStopped&&status.phase==='draining'&&status.host_checks_unverified>0&&Date.now()>=stopChecksAt) {
+        checksStopped=true;
+        const stop=spawnSync(process.execPath,['bin/dot-worker.mjs','quiesce','drain','--stop-checks','--json'],{encoding:'utf8',timeout:Math.max(1,deadline-Date.now()),killSignal:'SIGKILL'});
+        console.log(stop.status===0&&jsonOf(stop.stdout)?.checks_stopping===true?`Stopping ${status.host_checks_unverified} running check(s); Dalan starts them again after the restart.`:'This service cannot stop its running checks for a restart; still waiting for them.');
       }
       if(Date.now()>=deadline)fail('Upgrade drain timed out while work was still in flight.');
       await delay(Math.min(1000,Math.max(0,deadline-Date.now())));
