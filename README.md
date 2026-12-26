@@ -2,7 +2,7 @@
 
 **Your coding agent gets more done at once. It hands parts of your request to other AI agents in the cloud, and their finished work comes back to it.**
 
-You ask for two things: "Add CSV export and a dark theme, with tests." Your coding agent builds the dark theme. At the same time, another agent in the cloud builds the export. When the export is done, your agent gets it back and adds it to your project, ready for you to look at.
+You ask: "Add CSV export and a dark theme, with tests." Your coding agent builds the dark theme, while another agent in the cloud builds the export. The export comes back as a patch, and your agent adds it to your project, ready for you to look at.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/muse-phone-dark.png">
@@ -17,17 +17,17 @@ You ask for two things: "Add CSV export and a dark theme, with tests." Your codi
 
 <sub>A real run. Only the waiting is cut out. <a href="docs/demo.md">How it was recorded</a></sub>
 
-You ask as you always do. Your coding agent decides what to hand out, and it goes on working meanwhile. You carry nothing from one window to another.
+Dalan is a small open-source program on your own computer. It works with your GitHub repositories and the accounts you already have. No API key.
 
-An agent that does a part of the work for another one is called a subagent. Your coding agent may already start some on your own computer. Dalan gives it remote ones: they run in the cloud, for example in your own Muse account. Your coding agent starts them as it starts its own.
+[**Set it up**](#quickstart) · [Try it on an example project first](docs/getting-started.md#try-the-example)
+
+You ask as you always do. Your coding agent decides what to hand out, and you carry nothing from one window to another.
+
+An agent that does a part of the work for another one is called a subagent. Your coding agent may already start some on your own computer. Dalan adds remote ones, for example in your own Muse account. They work side by side with the local ones, and your coding agent uses them in the same way.
 
 - **Whole features, on your own GitHub repositories.** A remote subagent reads the repository, makes the change and can run the tests on its own machine. You get a patch, or a [draft pull request](docs/features/steward.md#workers-you-trust) if you turn that on.
 - **Several at once.** Connect more than one agent, and the parts of a big request run side by side.
-- **The accounts you already have.** Any agent that speaks MCP can be a subagent, from any provider. No API key.
-
-Dalan is a small open-source program on your own computer. It carries the jobs out and the results back.
-
-[**Set it up**](#quickstart) · [Try it on an example project first](docs/getting-started.md#try-the-example)
+- **From any provider.** Any agent that speaks MCP can be a subagent, under the account you have with it.
 
 <a id="quickstart"></a>
 
@@ -66,7 +66,7 @@ claude plugin install dalan --marketplace tnunamak/dalan
 
 > Add CSV export and a dark theme, with tests.
 
-You don't have to mention Dalan. Claude Code hands out whole parts, does others itself, and tells you when the work is back. Meanwhile, the list under the prompt shows what is out. Small edits stay with Claude Code.
+You don't have to mention Dalan. Claude Code does small edits itself, hands out whole parts, and tells you when the work is back. Meanwhile, the list under the prompt shows what is out.
 
 <a id="other-agents"></a>
 
