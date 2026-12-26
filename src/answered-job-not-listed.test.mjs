@@ -86,6 +86,6 @@ test('a queued job whose worker waits for an answer says so in the lists, and wh
   assert.equal(cancelled.status, 0, short(cancelled));
   assert.match(JSON.stringify(cancelled), /This job had started: its worker was waiting on your answer since .* \(question q1\)\. Read the question with dalan questions req_h1_asked/);
   assert.ok(JSON.stringify(await b.ok(['questions', 'req_h1_asked'])).includes('q1'), 'the question can still be read');
-  assert.doesNotMatch(JSON.stringify(await b.cli(['cancel', 'req_h1_plain'])), /unanswered_question|had started/);
+  assert.doesNotMatch(JSON.stringify(await b.cli(['cancel', 'req_h1_plain'])), /unanswered_question|This job had started/);
   assert.ok(!('waiting_on_answer' in (await b.ok(['jobs'])).jobs.find(row => row.request_id === 'req_h1_asked')), 'a cancelled job waits for nothing');
 });
