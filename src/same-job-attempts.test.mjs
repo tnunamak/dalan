@@ -1770,7 +1770,7 @@ const EVERY_ATTEMPT={
     ['workspace','SELECT claim_id,path FROM workspaces'],['workspace','SELECT * FROM workspaces WHERE request_id=?',2],['workspace','SELECT * FROM workspaces WHERE path=?'],
     ['workspace','SELECT path,base_sha FROM workspaces'],['workspace','SELECT r.claim_id,r.workspace_evidence,rr.body']],
   'reads only the named worker\'s or epoch\'s own rows; no worker has two attempts of a job':[
-    ['store','SELECT 1 FROM work_checkpoints'],['store','SELECT accepted_at FROM work_checkpoints'],['w2-question-park','SELECT seq,intent FROM work_checkpoints'],
+    ['store','SELECT 1 FROM progress WHERE request_id=? AND worker=?'],['store','SELECT 1 FROM work_checkpoints'],['store','SELECT accepted_at FROM work_checkpoints'],['w2-question-park','SELECT seq,intent FROM work_checkpoints'],
     ['w2-question-park','SELECT intent,summary,artifact_refs'],['work-recovery','SELECT seq,intent,accepted_at'],['work-recovery','SELECT * FROM work_checkpoints']],
   'history, and the notes of every attempt as the sender reads them':[
     ['same-job-attempts',"SELECT note FROM progress WHERE request_id=? AND note LIKE '[bridge] BLOCKED"],['server',"SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='set-aside-patch'"],
