@@ -20,7 +20,6 @@ import { requireUpgradeCustody } from './service-recovery-custody.mjs';
 import { planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages, CONFIG_MIGRATIONS, compareVersions } from './config-migrations.mjs';
 import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, rebindRestoredServiceHome, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
-import { wakeShimPreflight } from './w2-wake-shim-preflight.mjs';
 import { COMPLETE_BUT_BACKUPS, backupsParked, bytesOf, finishedBackups, leavesBackupsInPlace, notInSavedCopy, parkBackups, putBackupsBack, validLeftOut } from './finished-backups.mjs';
 import { compareRetainedEffects, historyState, issuerGeneration, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, servicePid as defaultPid, sealServiceRestart } from './service-update-runtime.mjs';
@@ -1362,18 +1361,6 @@ export async function updateService({ home, check = false, yes = false, retry = 
     if (candidate !== path.join(versions, r.version, 'node_modules', ...PACKAGE.split('/')) || !candidate.startsWith(`${versions}${path.sep}`) || fs.realpathSync(candidate) !== candidate) fail('candidate repository does not match exact package version path');
     const packageInfo = JSON.parse(fs.readFileSync(path.join(candidate, 'package.json'), 'utf8'));
     if (packageInfo.name !== PACKAGE || packageInfo.version !== r.version) fail('installed candidate package identity does not match registry release');
-    // Wake runner preflight stages stale privileged configuration and reports the
-    // owner's install step; a staging failure stays visible without blocking update.
-    let wakeShim = null;
-    try {
-      wakeShim = (seams.wakeShimPreflight ?? wakeShimPreflight)({ home,
-        releaseShim: path.join(candidate, 'src/w2-wake-runner-shim.mjs'),
-        releaseLogic: path.join(candidate, 'src/w2-wake-runner.mjs'),
-        page: seams.pageOwner ?? null });
-    } catch {
-      wakeShim = { status: 'staging_failed', message: 'Could not stage wake runner configuration; ask the service owner to verify the installed shim and allowlist.' };
-      console.error(`dalan: ${wakeShim.message}`);
-    }
     phase = 'verify_candidate';
     const base = await probeLive(probe, home, receipt), legacy = base.legacy === true;
     const configBeforeCandidate = configurationDigest(home, receipt);
@@ -1529,7 +1516,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       }
       tx.phase = 'committed';
       const { migrated: _migrated, ...publicRehearsal } = rehearsal ?? {};
-      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: publicRehearsal } : {}), ...(configMigrations.length ? { config_migrations: configMigrations } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}), ...(wakeShim && !['match','not_installed','no_release_shim'].includes(wakeShim.status) ? { wake_shim_preflight: wakeShim } : {}) };
+      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: publicRehearsal } : {}), ...(configMigrations.length ? { config_migrations: configMigrations } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
       const cleanupWarnings = [...requesterRefreshWarnings];
       clearFailedReleaseMarker(home, cleanupWarnings);
       try {
