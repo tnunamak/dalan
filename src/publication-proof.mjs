@@ -3,6 +3,7 @@
 // into a yes. The answer is never stored and never reused for another write.
 import { checkReceiptProblem, untestedResultProblem } from './owner-check-receipt.mjs';
 import { OWNER_SETTING, bringsOneGithubInput, trustsWorker } from './delegated-frozen-requirements.mjs';
+import { openedByWorker } from './worker-self-push.mjs';
 import { workGrantProblem } from './publication-authority.mjs';
 import { readPublicationSealedPatch } from './publication-operations.mjs';
 import { localAttachmentPublicationRestriction } from './local-attachment-result.mjs';
@@ -45,9 +46,9 @@ export function issuePublicationProof({ db, got, effect, bar, write = null, auto
   // Only the steward acts on the owner's setting and counts its drafts; for anyone else the job asked for nothing. The rule
   // is kept here, as every rule that must hold for each caller.
   if (result.requirements.publication_by !== undefined && !automatic) return no('publication_intent_not_declared');
-  // The worker of a job that was asked to push opens the change itself; a second one would only repeat it.
+  // A second pull request would only repeat the one the worker opened. That it was asked to open one is no reason: it may have opened none.
   const setting = result.requirements.publication_by === OWNER_SETTING ? autoDraft?.(input?.github_repo, id) : null;
-  if (result.requirements.publication_by !== undefined && (got.worker_push || !setting?.branches.includes(source.base_ref))) return no('automatic_draft_off');
+  if (result.requirements.publication_by !== undefined && (openedByWorker(got) || !setting?.branches.includes(source.base_ref))) return no('automatic_draft_off');
   if (dealtWith(decision) && automatic) return no('result_already_decided');
   if (foreignContent(db, id, assignment)) return no('content_origin_not_public');
   const sealed = readPublicationSealedPatch(db, id);

@@ -493,6 +493,33 @@ export async function readJobVerificationWithRecovery(job, options={}) {
   return readJobVerification(job,options);
 }
 
+// A pull request that the worker says it opened. Its link proves nothing by itself, so GitHub is asked whether this is the result of this
+// job: in the job's repository, on the branch the worker was told to use, against the job's target branch, built on the pinned commit, and
+// holding exactly the sealed change. `matches`, `differs` (with the first fact that is wrong) or `unknown` (GitHub did not answer).
+// It is still the worker's own publication (v3 Amendment 12): nothing is stored and no route counts it.
+export function checkWorkerPull(job,{readPull=readPublicationPull,readCompare=readPullCompare}={}) {
+  const url=job?.worker_published?.find(item=>item.kind==='pull_request')?.url;
+  if(!url) return null;
+  const repo=jobRepo(job),input=job.assignment?.inputs?.[0],delegated=job.report?.delegated_result;
+  const say=(state,detail,more={})=>({url,state,detail,...more});
+  const number=repo&&prNumber(url,repo), tree=delegated?.candidate?.git_tree;
+  if(!number) return say('differs','it is in another repository');
+  if(!sha40.test(tree??'')||!sha40.test(input?.base_sha??'')) return say('unknown','this result has no recorded tree to compare with');
+  try {
+    const pr=readPull({repo,number}), head=pr?.head?.sha, same=side=>side?.repo?.full_name?.toLowerCase()===repo.toLowerCase();
+    if(pr?.number!==number||!sha40.test(head??'')) return say('unknown','GitHub did not describe the pull request');
+    const pull=pr.merged===true?'merged':pr.state==='closed'?'closed':pr.draft===true?'draft':'open', target=delegated.requirements?.pr_base??input.base_ref??pr.base?.repo?.default_branch;
+    if(!same(pr.base)||!same(pr.head)) return say('differs','it comes from another repository',{pull});
+    if(pr.base.ref!==target) return say('differs',`it is against ${text(pr.base.ref)}, not ${target}`,{pull});
+    if(!job.worker_push?.branch||pr.head.ref!==job.worker_push.branch) return say('differs','it is not on the branch this worker was told to use',{pull});
+    const compared=readCompare({repo,base:input.base_sha,head}), last=compared?.commits?.at(-1);
+    if(compared?.merge_base_commit?.sha!==input.base_sha) return say('differs','it is not built on the commit this job started from',{pull});
+    if(last?.sha!==head||last.commit?.tree?.sha!==tree) return say('differs','it does not hold exactly the change of this result',{pull});
+    return say('matches',null,{pull,publication:{request_id:job.request_id,repo,patch_sha256:jobPatchSha256(job),head_sha:head,pr_url:url,branch:pr.head.ref,at:pr.created_at}});
+  } catch(error) { return say('unknown',redactSinkText(String(error?.message??error)).slice(0,200)); }
+}
+const readPullCompare=({repo,base,head,gh=process.env.DALAN_GH||'gh',timeoutMs=10000})=>forgeApi(`repos/${repo}/compare/${base}...${head}`,{gh,timeoutMs});
+
 function readPublicationPull({repo,number,gh=process.env.DALAN_GH||'gh',timeoutMs=2500}) {
   return forgeApi(`repos/${repo}/pulls/${number}`,{gh,timeoutMs});
 }
@@ -530,17 +557,19 @@ async function recoveryReceipt(job,repo,patch,op,readPull) {
     ...(typeof pr.created_at==='string'&&Number.isFinite(Date.parse(pr.created_at))?{at:pr.created_at}:{})};
 }
 
-function answerJob(job, { grantFile, read = readForgeChecks, readHead = readPublishedHead, now = Date.now(), recovered = null }) {
+function answerJob(job, { grantFile, read = readForgeChecks, readHead = readPublishedHead, now = Date.now(), recovered = null, readPull, readCompare }) {
   if (job?.status==='checking'||job?.report?.delegated_result?.verification?.reason==='verification_pending') return requesterVerification(job);
   if (job?.status !== 'finished') return null;
   const patch = jobPatchSha256(job), repo = jobRepo(job);
   if (!patch) return verificationEvidence(job, { repo });
-  const publication = recovered ?? (grantFile ? readPublication(grantFile, job.request_id, { repo, patchSha256: patch }) : null);
-  if (!publication) return verificationEvidence(job, { forge: { reason: 'not_published' }, repo });
+  const own = recovered ?? (grantFile ? readPublication(grantFile, job.request_id, { repo, patchSha256: patch }) : null);
+  const { publication: opened = null, ...worker } = own ? {} : checkWorkerPull(job, { readPull, readCompare }) ?? {};
+  const publication = own ?? opened, shown = worker.url ? { worker_pull_request: worker } : {};
+  if (!publication) return { ...verificationEvidence(job, { forge: { reason: 'not_published' }, repo }), ...shown };
   let forge;
   try { forge = forgeVerdict(read({ repo: publication.repo, headSha: publication.head_sha }), { publication, now }); }
   catch (error) { forge = { reason: 'forge_ci_unreadable', detail: redactSinkText(String(error?.message ?? error)).slice(0, 400), head_sha: publication.head_sha, pr_url: publication.pr_url }; }
-  return { ...verificationEvidence(job, { forge, repo, publication }), published_head: headObservation(publication, readHead, now),
+  return { ...verificationEvidence(job, { forge, repo, publication }), published_head: headObservation(publication, readHead, now), ...shown,
     ...(recovered?{publication_pr:{state:recovered.prState,url:recovered.pr_url,observed_at:new Date(now).toISOString()}}:{}) };
 }
 
@@ -570,6 +599,9 @@ export function verificationLines(view) {
   else if (head?.state === 'stale') lines.push('Published head: stale; ' + (head.current ? 'the branch is now at ' + head.current.slice(0, 12) + ', not the published ' + head.published.slice(0, 12) : 'the branch is gone') + '; the checks above describe the published head only');
   else if (head) lines.push('Published head: unknown (' + head.detail + '); the checks above describe the published head only');
   if(view.evidence?.some(entry=>entry.label==='worker_attested')) lines.push('  Worker evidence: worker_attested (not a verification verdict).');
+  const opened=view.worker_pull_request;
+  if(opened) lines.push(`Pull request opened by the worker${opened.pull?` (${opened.pull})`:''}: ${opened.url}; `+(opened.state==='matches'
+    ?'it holds exactly this result, against the right branch':opened.state==='differs'?`do not take it as this result: ${opened.detail}`:`not checked: ${opened.detail}`));
   const pr=view.publication_pr;
   if(pr?.state==='open_draft') lines.push('Publication PR: open draft when observed; not publication authority');
   else if(pr?.state==='historical_closed') lines.push('Publication PR: closed; historical evidence only');

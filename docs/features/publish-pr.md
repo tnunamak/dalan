@@ -74,6 +74,18 @@ The brief, the answers to a worker's questions and later notes are your requeste
 
 The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the local clone) and `dry_run`. It runs the same code as `dalan materialize`. `dry_run` defaults to `true`: the first call previews and changes nothing. With `dry_run` set to `false` it publishes only when a standing grant in `materialize.json` covers the repository, and it returns the draft pull request URL. It never passes `--approve`. With a `per_pr` policy nothing is published in this version. A refusal comes back as `not_published` with the reason, what it means and the fix.
 
+## A pull request that the worker opened
+
+A worker with its own access to the repository can open the draft itself: allow it with `dalan worker push NAME on`, and send the job with `--worker-push`. Many hosted agents may not push on their side, whatever Dalan allows. They hand in the patch, and Dalan opens the draft if you [trust that worker](steward.md#workers-you-trust).
+
+The worker's link is only its word, so `dalan get REQUEST_ID` and `dalan_result` ask GitHub about it, with your `gh` login:
+
+- **It holds exactly this result** when the pull request is in the job's repository, on the branch the worker was told to use, against the job's target branch, built on the commit the job started from, and its files are the ones of the sealed patch. Its checks are then shown as the checks of this result.
+- **Do not take it as this result** when one of these is wrong. The line names the first one, and no checks are shown. A commit added to the pull request later has the same effect.
+- **Not checked** when GitHub did not answer.
+
+Dalan stores none of this, never merges the pull request, and does not count it as its own publication.
+
 ## If it refuses
 
 | Reason | What to check |

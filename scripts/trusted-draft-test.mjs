@@ -85,11 +85,24 @@ try {
   assert.match(said(ticked(), onMain.request_id), /stays a patch: already_on_target/); count(3, 'on the target branch');
   console.log('PASS nothing is opened for a change that is there already');
 
+  // A worker that was asked to open the pull request itself and could not: Dalan opens it. One that did: nothing is opened twice.
+  const workers = JSON.parse(fs.readFileSync(path.join(config, 'workers.json'), 'utf8')); workers.workers.dot.worker_push = true; json('workers.json', workers);
+  const asks = async file => { const job = { ...task(), output_paths: [file] }; delete job.publication; const at = path.join(work, '..', 'job.json'); fs.writeFileSync(at, JSON.stringify(job));
+    const sent = dalan('submit', '--file', at, '--worker', 'dot', '--execution', 'worker', '--consumer', 'owner-digest', '--worker-push'); assert.equal(sent.code, 0, sent.err || sent.out); return JSON.parse(sent.out); };
+  const could = await asks('new/could'), couldNot = await asks('new/not');
+  assert.match(couldNot.automatic_draft?.note ?? '', /if the worker opened none itself/);
+  await add(could.request_id, 'new/could', 'new', { result: `PR: https://github.com/${REPO}/pull/9\nDone.` });
+  await add(couldNot.request_id, 'new/not', 'new', { result: 'I may not push here. The patch is complete.' });
+  assert.equal(JSON.parse(dalan('get', couldNot.request_id).out).worker_push?.guidance_let_worker_push, true, 'the worker was told that it may push');
+  const asked = ticked('--dry-run'); assert.equal(said(asked, couldNot.request_id), 'would_publish', JSON.stringify(asked)); assert.equal(said(asked, could.request_id), 'would_not_publish: worker_opened_pull_request');
+  assert.match(said(ticked(), couldNot.request_id), /published/); count(4, 'only the change without a pull request');
+  console.log('PASS a worker that was asked to push and could not still gets its draft');
+
   // Trust taken back while the pass runs, right before the first write; and before the pass.
   const late = await adds('new/late'); await add(late.request_id, 'new/late');
   fs.writeFileSync(moment, JSON.stringify({ when: 'read', file: path.join(config, 'steward.json'), text: JSON.stringify(steward({})) }));
-  dalan('steward', 'tick'); assert.ok(!fs.existsSync(moment)); count(3, 'trust taken back during the pass');
-  ticked(); count(3, 'and later');
+  dalan('steward', 'tick'); assert.ok(!fs.existsSync(moment)); count(4, 'trust taken back during the pass');
+  ticked(); count(4, 'and later');
   console.log('PASS trust taken back stops the next write');
 
   // The issuer alone: only the worker that filed the report counts, and only when no check judged the result.
@@ -106,7 +119,7 @@ try {
       ['the check still runs', verification(v => { v.reason = 'verification_pending'; })], ['a pass without its receipt', verification(v => { v.state = 'passed'; })],
       ['another patch', row => { row.report.delegated_result.candidate.patch_sha256 = '0'.repeat(64); }], ['no candidate', row => { row.report.delegated_result.candidate.state = 'missing'; }],
       ['a person asks', undefined, { automatic: false }, 'publication_intent_not_declared'], ['asked for by name', row => { delete row.report.delegated_result.requirements.publication_by; }],
-      ['the worker pushes', row => { row.worker_push = {}; }, {}, 'automatic_draft_off'], ['decided', undefined, { decision: 'applied' }, 'result_already_decided'], ['corrected', row => { row.revised_by = 'other'; }, {}, 'result_not_current'],
+      ['the worker opened one', row => { row.worker_published = [{ kind: 'pull_request' }]; }, {}, 'automatic_draft_off'], ['decided', undefined, { decision: 'applied' }, 'result_already_decided'], ['corrected', row => { row.revised_by = 'other'; }, {}, 'result_not_current'],
       ['no grant', row => { row.publication_authority = null; }, {}, 'no_work_grant'],
     ]) assert.equal(ask(change, options).code, code, what);
     const tree = got.report.delegated_result.candidate.git_tree, write = outgoing => ask(undefined, { write: { repo: REPO, fields: ['', '', ...REPO.split('/'), '', '', 'refs/heads/main', base], binding: { outgoing } } });

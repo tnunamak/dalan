@@ -75,6 +75,9 @@ export function workerPushDecision({worker,assignment,setting,ask,allowed,author
 // reserved publisher namespace, or any other branch name Dalan publishes under (isDalanBranch, including the legacy
 // dalan/<request id>), is refused in any letter case, so the worker must report again without it.
 export const WORKER_PUBLISHED_LABEL='worker_published: the worker pushed this under its own access; it is not a W3-verified publication, is not in the publication ledger, does not count toward route qualification, and Dalan never merges it';
+// Whether the finished report names a pull request. Only then may Dalan open none of its own: a worker that was asked to push and may not
+// on its side hands in the patch alone, and that patch still has to become the draft.
+export const openedByWorker=job=>job?.worker_published?.some(item=>item.kind==='pull_request')===true;
 const PR_URL=/^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\/pull\/[1-9]\d{0,9}$/;
 // allowed is the ref this job was told to use ({repo,branch} from workerPushDecision, recorded when guidance was
 // given). A reported branch must be that branch and a reported PR must be in that repository; anything else is

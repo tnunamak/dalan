@@ -6,6 +6,7 @@ import { OWNER_DENIAL_CLASSIFICATION } from './owner-http-problems.mjs';
 import { OWNER_STATE_INVALID_RESPONSE } from './steward-receipts.mjs';
 import { OWNER_SETTING } from './delegated-frozen-requirements.mjs';
 import { dealtWith } from './publication-proof.mjs';
+import { openedByWorker } from './worker-self-push.mjs';
 import { sha256 } from './steward-record.mjs';
 import { encodePublicationRef, legacyRequestId } from './publication-ref.mjs';
 
@@ -445,7 +446,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const asked = got.report?.delegated_result?.requirements, ownerSetting = asked?.publication_by === OWNER_SETTING;
     // The requester said so when the job was sent, and that never changes. Ended here, before any gate that is worth trying again.
     if (asked && !['branch', 'draft'].includes(asked.publication)) { ineligible(id, asked.publication === 'patch_only' ? 'publication_not_requested' : 'publication_intent_not_declared'); return; }
-    if (ownerSetting && got.worker_push) { ineligible(id, 'worker_pushes'); return; }
+    if (ownerSetting && openedByWorker(got)) { ineligible(id, 'worker_opened_pull_request'); return; }
     // The proof refuses this too, before every write; here it only saves the attempt.
     if (dealtWith(got.decision?.decision)) { ineligible(id, 'already_decided'); return; }
     // The owner's check still runs. Its result decides; writing the job off now would lose the draft for good.

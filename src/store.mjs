@@ -3294,12 +3294,12 @@ export class Store {
   // What the hand-over answer says about it, or null: which branch, what the draft shows, and how to refuse it.
   automaticDraft(requestId) {
     const frozen=readFrozenPublication(this.db,requestId);
-    if(frozen?.publication_by!==OWNER_SETTING||this.workerPushAsk(requestId)) return null;
+    if(frozen?.publication_by!==OWNER_SETTING) return null;
     const row=this.db.prepare('SELECT target_worker,payload FROM assignments WHERE request_id=?').get(requestId);
     let trusted=false;
     try { trusted=trustsWorker(this.readAutoDraft(JSON.parse(row.payload).inputs[0].github_repo,requestId),row.target_worker); } catch { /* an unreadable setting trusts nobody */ }
-    const when=trusted?'when this job finishes, unless the owner\'s check fails':'when this job finishes and passes the owner\'s check';
-    return {target_branch:frozen.base_ref,note:`By the owner's setting, Dalan opens a public draft pull request against ${frozen.base_ref} ${when}. It shows the changed files${trusted?', the commands the worker says it ran':''} and nothing from this request. To keep a job a patch, send it with publication patch_only (CLI: --publication patch_only).`};
+    const when=trusted?'when this job finishes, unless the owner\'s check fails':'when this job finishes and passes the owner\'s check', asked=this.workerPushAsk(requestId)!==null;
+    return {target_branch:frozen.base_ref,note:`By the owner's setting, Dalan opens a public draft pull request against ${frozen.base_ref} ${when}${asked?', if the worker opened none itself':''}. It shows the changed files${trusted?', the commands the worker says it ran':''} and nothing from this request. To keep a job a patch, send it with publication patch_only (CLI: --publication patch_only).`};
   }
   // The target branch the requester selected for this job, frozen at admission (pr_base), or null when it named none.
   publicationTarget(requestId) {
