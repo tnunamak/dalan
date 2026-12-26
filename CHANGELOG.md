@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.133
+
+A remote agent you trust opens its own draft pull request, and you can update Dalan while jobs are running.
+
+- **You can restart or update Dalan while your agents work.** You had to wait for a moment without jobs, or an agent could lose its job. Now each job goes on afterwards with the same agent, and the time of a normal restart does not count against it. An agent that calls in the meantime is told to repeat its call. A check that is still running when Dalan has to stop is started again afterwards. The first update to this version still waits as before, because the older one does the stopping.
+- **A remote agent that you trust opens its own draft pull request, without a word from you.** With `trusted_workers` set, it often handed back only a patch, because the job named the branch in a long text beside the task and a later look at the job left it out. The job itself now names the branch and the target each time. Asking for `draft` by name means the same as asking for nothing; before, it made Dalan tell the agent not to push. When the agent has opened its pull request, Dalan opens no second one, also when you publish the result by hand; it names the agent's instead.
+- **A finished change without a pull request says why.** `dalan get`, `dalan wait`, `dalan steward status` and the message to your thread carry one line: the agent's own reason, that Dalan tries to open the draft at its next pass, that your check failed, that Dalan's GitHub token may not write to the repository (the message to your thread comes before Dalan can know that), or that only a patch was asked for.
+- **The steward sends a fix job for its own drafts and records merged ones as used.** `repair` and `decide_merged` in `steward.json` did nothing since the steward could not prove who had published a pull request. It now reads that from GitHub's list of pushes, for the pull requests that it published and recorded, and again right before each step. It keeps the finished fix for you to apply; after you push to the draft, it leaves it alone. When somebody else pushed, when the base branch was changed, or when a fact is missing, it does nothing there and `dalan steward status` says why. After the update it also takes up older drafts that it recorded with their base branch: merged ones are recorded as used, and failing ones get a fix job, at most one for each repository every five minutes. To keep it from doing so, switch the two duties off in `steward.json` before you update.
+- **In a trial on Linux, the coding agent reaches less of your system.** With bubblewrap 0.8 or newer it can no longer open a small Linux of its own inside the folder it is kept in. Nothing changes with an older one.
+- **An agent can name a file it uploaded in a checkpoint.** Dalan refused each such checkpoint, because it looked for the file under its own internal name and not under the one the agent had given it.
+- **A remote agent that works quietly keeps its job.** When an agent had said that it would report every minute, Dalan took the job away after three quiet minutes, and the work began again. Now it waits at least as long as your own silence limit for that agent (`worker_claim_silence_ms`), or 20 minutes when you set none.
+
 ## 0.9.132
 
 Claude Code hands work to your remote agents by itself, and what a worker had changed is kept for 14 days when Dalan ends its job.

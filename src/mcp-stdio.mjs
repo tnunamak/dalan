@@ -18,6 +18,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PR_URL } from './worker-self-push.mjs';
 import { hasSecretContent, redactLogEntry, redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { recordClaimInternalError } from './claim-internal-error.mjs';
@@ -932,8 +933,9 @@ const handlers = {
           typeof receipt.refusal === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(receipt.refusal)) {
         const help = publicationReasonHelp(receipt.refusal, shellWord(id), shellWord(args.dir));
         const reason = help ? receipt.refusal : 'publication_refused';
+        const link = PR_URL.test(receipt.worker_pull_request ?? '') ? receipt.worker_pull_request : null;
         return asResult({ isError: true, value: { code:'not_published', request_id:id, reason,
-          outcome:REFUSED_BEFORE_WRITE, refusal:reason, patch_available:true,
+          outcome:REFUSED_BEFORE_WRITE, refusal:reason, patch_available:true, ...(link?{worker_pull_request:link}:{}),
           error:help ? 'Not published: ' + reason + '. ' + help : 'The publication was refused before writing.',
           fix:[help || 'Read the original job with dalan get ' + shellWord(id) + ' and review its publication evidence.'] } });
       }

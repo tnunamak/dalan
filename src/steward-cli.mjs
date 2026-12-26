@@ -11,12 +11,14 @@ import { baseAdvanceOf, loadStewardPolicy, repoPolicy } from './steward-policy.m
 export { baseAdvanceOf };
 import { acquirePassLock, openRecord, readLastPass, sha256, stewardDir, writeLastPass } from './steward-record.mjs';
 import { runStewardPass } from './steward.mjs';
+import { recordedWithoutPullRequest } from './no-pull-request.mjs';
 import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal, remoteForRepo } from './steward-git.mjs';
 import { ownerStatuses, scanOwnerReceipts } from './steward-receipts.mjs';
 import * as github from './steward-github.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
-import { PUBLISHER_ATTESTATION_FIELDS, publisherAttestationProblem, readPublisherCredential } from './publisher-credential.mjs';
+import { PUBLISHER_ATTESTATION_FIELDS, publisherAttestationProblem, readPublisherIdentity, readPublisherCredential } from './publisher-credential.mjs';
 import { readEnv } from './env.mjs';
+import { terminalSafeLine } from './terminal-safe.mjs';
 
 const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const usage = 'usage: dalan steward tick [--dry-run] [--json] | check [--json] | status [--json] | adopt OWNER/REPO#N [--json]';
@@ -28,6 +30,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
   const headers = id => ({ 'x-owner-capability': deps.receiptFor(id).token });
   const getJob = id => deps.request('/get?id=' + encodeURIComponent(id) + '&peek=1', 'GET', null, headers(id));
   const remoteFor = (clone, repo) => remoteForRepo(clone, repo);
+  const publisherIds = new Map(); // These ops live for one pass, so GitHub is asked for the account's number once in it.
   return {
     scanReceipts: options => scanOwnerReceipts(deps.receipts, options),
     statuses: (items, options) => ownerStatuses((route, method, payload) => deps.request(route, method, payload), items, options),
@@ -41,12 +44,23 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     getPull: (repo, number) => fetchGithub.pullByNumber(repo, number),
     // The pass supplies only a previously recorded exact repository/number.
     getRecordedPull: (repo, number) => fetchGithub.pullByNumber(repo, number),
+    ...(fetchGithub.publisherNumericId && fetchGithub.recordedPullIdentity && fetchGithub.branchActivity ? {
+      async recordedPublisherId(repo) {
+        const identity = readPublisherIdentity(grantFile);
+        if (!identity?.covers(repo)) return null;
+        const login = identity.attestation.principal;
+        if (!publisherIds.has(login)) publisherIds.set(login, fetchGithub.publisherNumericId(login));
+        return publisherIds.get(login);
+      },
+      async recordedPullIdentity(repo, number) { return fetchGithub.recordedPullIdentity(repo, number); },
+      branchActivity: (repo, branch, head) => fetchGithub.branchActivity(repo, branch, head),
+    } : {}),
     openPullsOfBranch: (repo, branch) => fetchGithub.openPullsOfBranch(repo, branch),
     baseTip: (repo, entry, base) => baseTipOrNull({ clone: entry.clone, repo, remote: remoteFor(entry.clone, repo), base }),
     changesOnBase: (repo, entry, pull, baseTip) => changesOnBase({ clone: entry.clone, repo, remote: remoteFor(entry.clone, repo), base: pull.base ?? entry.pr_base, baseTip, ...(pull.number ? { number: pull.number } : { branch: pull.head }), headSha: pull.headSha }),
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
     previewPublication(options) { return this.materialize({ ...options, dryRun: true }); },
-    async materialize({ id, clone, prBase, recordPrepared, dryRun = false }) {
+    async materialize({ id, clone, prBase, recordPrepared, dryRun = false, byName = false }) {
       const h = headers(id);
       // Every question and every write of the steward says that no person asked for it.
       const ask = (route, payload) => deps.request(route, 'POST', { ...payload, automatic: true }, h);
@@ -62,7 +76,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
         return job;
       };
       const got = await readJob();
-      return materialize({ id, got, grantFile, dir: clone, dryRun, standingOnly: true, automatic: true, defaultPrBase: prBase, recordPrepared, ledger: publicationLedgerOver(ask),
+      return materialize({ id, got, grantFile, dir: clone, dryRun, standingOnly: true, automatic: true, byName, defaultPrBase: prBase, recordPrepared, ledger: publicationLedgerOver(ask),
         recheck: readJob, download: art => deps.downloadBytes(art.artifact_id, h) }, { verifyW4: () => proof });
     },
     async readPublicationReceipt(id, operation) {
@@ -181,7 +195,7 @@ async function adopt(target, { policy, ops, dir, json }) {
     record.forget(`pr:${entry.name}#${pr}`);
   } finally { record.close(); unlock(); }
   const result = { adopted: true, repo: entry.name, pull_request: pr, head: pull.headSha };
-  return { result: json ? result : `adopted ${entry.name}#${pr}: its head ${pull.headSha.slice(0, 7)} now counts as Dalan's, so the steward will repair this pull request`, plain: !json, exitCode: 0 };
+  return { result: json ? result : `adopted ${entry.name}#${pr}: its head ${pull.headSha.slice(0, 7)} is recorded locally; automatic repair still requires the original publication and GitHub publisher proof`, plain: !json, exitCode: 0 };
 }
 
 function status(dir, policy, json) {
@@ -193,14 +207,18 @@ function status(dir, policy, json) {
     const record = db?.stateCounts() ?? {};
     // Jobs the bridge could not give a state for, and the reason, so they are not lost in the record.
     const unreadable = rows.filter(row => row.action === 'ineligible' && /^owner_state_error/.test(parseDetail(row.detail).reason ?? '')).map(row => ({ job: row.object, reason: parseDetail(row.detail).reason, since: row.updated_at }));
-    const summary = { policy: policy ? { sha256: policy.policy_sha256, repos: Object.keys(policy.repos) } : null, last_pass: last, record, pull_requests: pulls, owner_state_errors: unreadable };
+    // Every finished change of the last week without a pull request, and why.
+    const without = db ? recordedWithoutPullRequest(db, rows) : [];
+    const summary = { policy: policy ? { sha256: policy.policy_sha256, repos: Object.keys(policy.repos) } : null, last_pass: last, record, pull_requests: pulls, owner_state_errors: unreadable, without_pull_request: without };
     if (json) return { result: summary, plain: false, exitCode: 0 };
     const lines = [policy ? `policy: ${Object.keys(policy.repos).join(', ')}` : 'policy: none (no steward.json)',
       last ? `last pass: ${last.finished_at} ${last.ok ? 'ok' : 'with errors'}; ${Object.entries(last.counts).map(([key, value]) => `${key.replaceAll('_', ' ')} ${value}`).join(', ')}` : 'last pass: none yet',
       ...(last?.errors ?? []).map(error => `  error ${error.object}: ${error.message}`),
       `record: ${Object.entries(record).map(([key, value]) => `${key} ${value}`).join(', ') || 'empty'}`,
       ...pulls.map(pr => `${pr.pull_request}  ${pr.state.replaceAll('_', ' ')}`),
-      ...unreadable.map(item => `${item.job}  ${item.reason}`)];
+      ...unreadable.map(item => `${item.job}  ${item.reason}`),
+      ...without.slice(0, 20).map(item => terminalSafeLine(`${item.job}  no pull request: ${item.reason}`)),
+      ...(without.length > 20 ? [`and ${without.length - 20} more; all of them: dalan steward status --json`] : [])];
     return { result: lines.join('\n'), plain: true, exitCode: 0 };
   } finally { db?.close(); }
 }

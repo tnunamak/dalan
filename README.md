@@ -33,7 +33,7 @@ An agent that does a part of the work for another one is called a subagent. Your
 
 ## Set it up
 
-You need Claude Code, [Node.js](https://nodejs.org) 24 or newer, Git and Python 3.8 or newer, on macOS, Linux or [WSL](docs/compatibility.md). Another coding agent? [See its guide](docs/clients/README.md).
+You need Claude Code 2.1.292 or newer, [Node.js](https://nodejs.org) 24 or newer, Git and Python 3.8 or newer, on macOS, Linux or [WSL](docs/compatibility.md). Another coding agent? [See its guide](docs/clients/README.md).
 
 **1. Install Dalan.**
 
@@ -55,14 +55,14 @@ npm install -g @tnunamak/dalan
 
   The first command asks you to accept that programs on this computer can use Dalan as you: type `y`. The second one asks for six characters that it shows, then says `Waiting for jobs`. Leave it running. It takes each job by itself. [Other agents, and what they may do](docs/worker-run.md)
 
-**3. Choose a repository** that is on GitHub, and add Dalan to Claude Code. Use the name of your subagent in place of `helper`. A private repository also needs the [GitHub CLI](https://cli.github.com), signed in.
+**3. Choose a repository** that is on GitHub, with your latest work pushed, and add Dalan to Claude Code. A remote agent sees only what is on GitHub. Use the name of your subagent in place of `helper`. A private repository also needs the [GitHub CLI](https://cli.github.com), signed in.
 
 ```sh
 dalan worker allow helper OWNER/REPO
 claude plugin install dalan --marketplace tnunamak/dalan
 ```
 
-**4. Work as always.** Open Claude Code in that repository and ask for something, for example:
+**4. Work as always.** Start a new Claude Code session in that repository, because an open one does not hand out work yet, and ask for something, for example:
 
 > Add CSV export and a dark theme, with tests.
 

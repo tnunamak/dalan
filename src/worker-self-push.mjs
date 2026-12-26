@@ -29,6 +29,16 @@ export function workerPushDecision({worker,assignment,epoch,target,setting,autho
   return branch?{branch,target}:null;
 }
 
+// The worker reads its job from `assignment`, so its own pull request stands there, near the top. This is a view for the holder: the
+// stored assignment, its digest and what the sender wrote do not change, and `added_by` says that these fields are not the sender's.
+export const WORKFLOWS_READABLE='If the repository is public, you may read .github/workflows in it on your own machine, to see which workflows a push starts. scope_paths limits what you change, not this.';
+export function withOwnPullRequest(assignment,pullRequest) {
+  const {schema_version,request_id,...rest}=assignment;
+  return {...(schema_version===undefined?{}:{schema_version}),request_id,publication:'draft',
+    pull_request:{...pullRequest,added_by:'Dalan',...(assignment.scope_paths?.length?{workflows:WORKFLOWS_READABLE}:{})},...rest};
+}
+export const ownPullRequestReminder=({branch,target})=>`Next: push this to ${branch} and open the draft pull request against ${target}, then finish with its link.`;
+
 // What a worker reports it published, read from the top of its report: one line per item, `Branch: <name>` or
 // `PR: <url>`. Dalan records each as worker_published: the worker's own statement, outside W3's guarantees. A ref in the
 // reserved publisher namespace, or any other branch name Dalan publishes under (isDalanBranch, including the legacy
@@ -37,13 +47,31 @@ export const WORKER_PUBLISHED_LABEL='worker_published: the worker pushed this un
 // Whether the finished report names a pull request. Only then does Dalan open none of its own: a worker that was told to push and could
 // not hands in the patch alone, and that patch still has to become the draft.
 export const openedByWorker=job=>job?.worker_published?.some(item=>item.kind==='pull_request')===true;
-const PR_URL=/^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\/pull\/[1-9]\d{0,9}$/;
+export const workerPullRequest=job=>job?.worker_published?.find(item=>item.kind==='pull_request'&&PR_URL.test(item.url??''))?.url??null;
+// Why the worker opened none, in its own words: the line `No PR: <reason>` among the leading lines of its report. A report without the
+// line is as good as one with it.
+const NO_PR=/^No PR: *(\S.*)$/i;
+export function workerNoPullRequestReason(result) {
+  for(const line of typeof result==='string'?result.split(/\r?\n/,10):[]) {
+    const reason=NO_PR.exec(line)?.[1].trim();
+    if(reason) return reason.length>300?`${reason.slice(0,300)}...`:reason;
+    if(!/^(Branch|PR): \S/.test(line)) return null;
+  }
+  return null;
+}
+// Whether the run that finished the job was told to open its draft. A run after it that was not told leaves the earlier branch on record.
+export function toldToOpen(job) {
+  const branch=job?.worker_push?.branch, claim=job?.claim;
+  return !!branch&&(!claim?.worker||branch===workerPushBranch(claim.worker,job.request_id,claim.epoch));
+}
+export const PR_URL=/^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\/pull\/[1-9]\d{0,9}$/;
 // repo is the repository of this job. A pull request elsewhere is not recorded for this job. Another branch name than the one that the
 // worker was told is recorded as it is: the change is the worker's either way, and refusing the report over a name would lose the result.
 export function parseWorkerPublished(result,repo=null) {
   if(typeof result!=='string') return [];
   const out=[];
   for(const line of result.split(/\r?\n/)) {
+    if(NO_PR.test(line)) continue; // says why there is no pull request; workerNoPullRequestReason reads it
     const match=/^(Branch|PR): (\S.*)$/.exec(line);
     if(!match) break; // only the leading lines are a report of published work
     const value=match[2].trim();
