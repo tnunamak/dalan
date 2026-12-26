@@ -13,11 +13,11 @@
   <img src="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/muse.gif" width="100%" alt="Three steps. 1. In a terminal, two of three tests fail, and Claude Code is told: Have Muse fix it with Dalan. 2. In Muse's own app, Muse takes the job and says that the tests pass. 3. Back in the terminal, all three tests are green.">
 </picture>
 
-<sub>A real run on a small example project, without the waiting. <a href="docs/demo.md">How it was recorded</a></sub>
+<sub>A real run, without the waiting. <a href="docs/demo.md">How it was recorded</a></sub>
 
-Claude Code is stuck on a bug, or you want a second opinion before you merge. Say "Have Muse fix it with Dalan" or "Have ChatGPT review it with Dalan," and tell that agent to take the job. Claude Code sends your request and the files it needs, and gets the answer back. If it is a fix, Claude Code puts it in and runs the tests.
+Claude Code is stuck on a bug, or you want a second opinion before you merge. Say "Have Muse fix it with Dalan" or "Have ChatGPT review it with Dalan," and tell that agent to take the job. Claude Code sends the files it needs, gets the answer back, puts a fix in and runs the tests.
 
-Dalan is an open-source program on your computer that carries the job there and the answer back. ChatGPT and [Muse](https://muse.ai), Meta's AI agent, work under the accounts that you already have with them. You need no API key, and you copy nothing between windows.
+Dalan is an open-source program on your computer that carries the job there and the answer back. ChatGPT and [Muse](https://muse.ai), Meta's AI agent, work under the accounts you already have. No API key, and no copying between windows.
 
 **Try it on your own computer first, without Muse or ChatGPT.** You need Claude Code, Git and [Node.js](https://nodejs.org) 24 or newer, on macOS, Linux or WSL:
 
