@@ -9,7 +9,7 @@ import { terminalBatchSlotOutcomeSql } from './w4-batch-slot.mjs';
 // N_i is the bridge's settlement capacity. Relationship caps N_i,r apply per worker relationship.
 import { createHash, randomUUID } from 'node:crypto';
 import { createW4ServiceReference } from './w4-service-health.mjs';
-import { createSettlementClock, W4_CLOCK_MAX_GROWTH_MS } from './w4-clock.mjs';
+import { createSettlementClock, W4_CLOCK_MAX_GROWTH_MS, W4_QUIET_SAVE_MS } from './w4-clock.mjs';
 import { createDrainMeter } from './w4-drain-meter.mjs';
 import { refusalText } from './requester-advice.mjs';
 import { createRecoveryCatchup, RECOVERY_REASON } from './w4-restore.mjs';
@@ -207,6 +207,8 @@ export function createSettlement(store, options = {}) {
   });
   // The recovery gate arms at construction (M-465), so intake is held from open until the overdue backlog drains.
   let armed = false, lastAttemptTick = null, lastError = null, lastDrainTick = null;
+  // Rounds that found nothing to do and were not written down since the last receipt that was.
+  let unsavedRounds = 0, receiptTick = null;
   const meter = createDrainMeter(() => store.nowMs());
   const clock = createSettlementClock(store, { uncertaintyMs: cfg.clockUncertaintyMs, elapsedWitness: cfg.elapsedWitness !== false });
   // A reopened Store must honor its prior authority even before the first scheduled drain.
@@ -225,7 +227,14 @@ export function createSettlement(store, options = {}) {
   const recovery = createRecoveryCatchup({ db, tenant: LOCAL_TENANT, openedMs: openingCutoff, openedTickMs: tick(), budget: cfg.budget, intervalMs: cfg.intervalMs, uncertaintyMs: cfg.clockUncertaintyMs });
   const row = id => db.prepare("SELECT * FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id);
   const kindHandlers = new Map(), jobDeadlineHooks = [];
-  const meta = () => db.prepare('SELECT * FROM settlement_service WHERE id=1').get();
+  const meta = () => {
+    const m = db.prepare('SELECT * FROM settlement_service WHERE id=1').get();
+    m.opportunity_seq += unsavedRounds;
+    return m;
+  };
+  // Whether trusted time decides anything now: an obligation, an open job or an allocator hold.
+  const nothingOpen = () => !db.prepare("SELECT 1 FROM settlement_envelopes WHERE tenant=? AND state IN ('open','isolated') LIMIT 1").get(LOCAL_TENANT) &&
+    !db.prepare("SELECT 1 FROM assignments WHERE status IN ('queued','claimed') LIMIT 1").get() && !store.openAllocatorHolds().length;
   // Weighted occupancy: raw open/isolated envelopes plus each open job's still-unused reserved transition room.
   // Opening a reserved-kind obligation for that job consumes room, leaving the weighted total unchanged.
   const occupancy = (relationship = null) => {
@@ -245,6 +254,7 @@ export function createSettlement(store, options = {}) {
   function insert(fields, dueSource) {
     const e = { version: ENVELOPE_VERSION, tenant: LOCAL_TENANT, generation: 1, incarnation: meta().incarnation, request_id: null, ...fields };
     if (!Number.isSafeInteger(e.due_ms)) throw new Error(`settlement: unreadable deadline for ${e.kind} ${e.obligation_id}`);
+    clock.saveHighWaterInTransaction();
     const { lastInsertRowid } = db.prepare(`INSERT INTO settlement_envelopes(kind,obligation_id,request_id,tenant,owner_hash,relationship,
       generation,due_ms,due_source,incarnation,version,integrity,admitted_at,state,payload_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?)`)
       .run(e.kind, e.obligation_id, e.request_id, e.tenant, e.owner_hash, e.relationship, e.generation, e.due_ms, dueSource,
@@ -638,7 +648,7 @@ export function createSettlement(store, options = {}) {
           const m = meta();
           // Freeze both clocks and the bounded cohort. The authority cutoff
           // never expands while a round is in progress.
-          const interval = clock.advanceInTransaction();
+          const interval = clock.advanceInTransaction({ quiet: nothingOpen() });
           if (interval.reason === 'clock_sample_unreadable') return { clockUnreadable:true };
           const cutoff = Math.max(Math.floor(interval.L), m.cutoff_ms);
           const now = store.nowMs();
@@ -687,12 +697,15 @@ export function createSettlement(store, options = {}) {
           const empty = !db.prepare(`SELECT 1 FROM settlement_envelopes WHERE ${DUE} LIMIT 1`).get(LOCAL_TENANT, cutoff);
           const deferred = db.prepare(`SELECT count(*) n FROM settlement_envelopes e JOIN settlement_retries r ON r.seq=e.seq
             WHERE e.tenant=? AND e.state='open' AND e.due_ms<=? AND r.next_ms>?`).get(LOCAL_TENANT, cutoff, now).n;
-          db.prepare('UPDATE settlement_service SET opportunity_seq=?,cutoff_ms=?,removed=?,empty=?,at=? WHERE id=1')
+          // The clock row carries every cutoff, so a round that ended nothing and again finds nothing due is only counted.
+          const saved = removed.length > 0 || empty !== (meta().empty === 1) || receiptTick === null || startTick - receiptTick >= W4_QUIET_SAVE_MS;
+          if (saved) db.prepare('UPDATE settlement_service SET opportunity_seq=?,cutoff_ms=?,removed=?,empty=?,at=? WHERE id=1')
             .run(step, cutoff, removed.length, empty ? 1 : 0, store.stamp());
           clock.afterRoundInTransaction({ cutoff, empty });
-          return { status: 'committed', tenant: LOCAL_TENANT, step, cutoff, now, removed, empty, deferred, paused, lateness,
+          return { status: 'committed', tenant: LOCAL_TENANT, step, cutoff, now, removed, empty, deferred, paused, lateness, saved,
             oldestDueAgeMs: oldestDue == null ? null : now - oldestDue };
         });
+        if (receipt.saved) { unsavedRounds = 0; receiptTick = startTick; } else unsavedRounds++;
         if (receipt.paused) { lastError = 'settlement_version_unverified'; return { status: 'paused', reason: lastError, ended }; }
         // An independent read of the due index after commit is the witness for the round.
         const seqs = receipt.removed.map(id => Number(id.slice(1)));
@@ -757,6 +770,7 @@ export function createSettlement(store, options = {}) {
     },
     // The authority interval from this one clock instance. W1 allocator holds and lease release read it too (src/allocator-holds.mjs).
     readClock: () => clock.read(),
+    saveClockInTransaction: () => clock.saveHighWaterInTransaction(),
     acknowledgeIncident: (id, by) => clock.acknowledge(id, by),
     attestClock: by => clock.attest(by),
     reconcileVersion: by => clock.reconcileVersion(by),
