@@ -3,6 +3,7 @@
 ## 0.9.133 (not released)
 
 - **In a trial on Linux, the coding agent reaches less of your system.** With bubblewrap 0.8 or newer it can no longer open a small Linux of its own inside the folder it is kept in. Nothing changes with an older one.
+- **A remote agent that works quietly keeps its job.** When an agent had said that it would report every minute, Dalan took the job away after three quiet minutes, and the work began again. Now it waits at least as long as your own silence limit for that agent (`worker_claim_silence_ms`), or 20 minutes when you set none.
 
 ## 0.9.132
 

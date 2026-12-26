@@ -373,6 +373,8 @@ export function submitIntentDigest(identity,delivery,environmentId,review,priori
 }
 export const ADAPTIVE_LANES_RETIRED='adaptive_lanes is retired: Dalan v3 adopts no per-worker inferred capacity as an authority (v3:41). Remove it from limits.json or set every worker to false; use worker_max_claims for a fixed cap.';
 const QUIET_HELD_MS=5*60_000;
+// The shortest lease a promised heartbeat can cause when the owner set no silence limit.
+const UNCONFIGURED_PROMISE_FLOOR_MS=20*60_000;
 const defaultRedeliveryLimits={maxFencedClaimDropsPerJob:3,dispatchBoundMs:1_200_000,startBoundMs:1_200_000,intervalMs:600000,maxCount:3,silenceMs:DEFAULT_WORKER_SILENCE_MS,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerStartWindowMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
 const DEFAULT_MAX_FENCED_CLAIM_DROPS = defaultRedeliveryLimits.maxFencedClaimDropsPerJob;
 const RUN_DEADLINE_MARK=' (run deadline)';
@@ -3776,6 +3778,17 @@ export class Store {
     const caps=this.limits.workerClaimLeaseMs;
     return caps&&Object.hasOwn(caps,worker)?caps[worker]:Infinity;
   }
+  // The owner's silence limit for this worker, or 0 when none is set.
+  configuredSilenceMs(worker) {
+    const limits=this.limits?.workerClaimSilenceMs??{};
+    const configured=Object.hasOwn(limits,worker)?limits[worker]:this.limits?.claimSilenceMs;
+    return configured>0?configured:0;
+  }
+  // A worker's promise to report every heartbeatMs may shorten its lease, but never below the owner's silence limit:
+  // a model that works quietly past its own promise is still at work.
+  promisedHeartbeatLeaseMs(worker,heartbeatMs,leaseMs=this.limits.leaseMs) {
+    return Math.min(Math.max(heartbeatMs*3,this.configuredSilenceMs(worker)||UNCONFIGURED_PROMISE_FLOOR_MS),leaseMs);
+  }
   cappedClaimLeaseMs(leaseMs,worker) {
     if(!Number.isInteger(leaseMs)||leaseMs<1||leaseMs>this.limits.leaseMs) throw new Error(`invalid lease_ms: must be an integer from 1 to ${this.limits.leaseMs}`);
     return Math.min(leaseMs,this.workerClaimLeaseCap(worker));
@@ -4912,10 +4925,9 @@ export class Store {
   silenceExpired(claim) { return this.silence(claim)!==null; }
   // {at, limitMs}: when the claim went silent and the worker's limit, or null while the claim is not silence-expired.
   silence(claim) {
-    const limits=this.limits?.workerClaimSilenceMs??{};
     if(!claim?.worker) return null;
-    const configured=Object.hasOwn(limits,claim.worker)?limits[claim.worker]:this.limits.claimSilenceMs;
-    if(!(configured>0)) return null;
+    const configured=this.configuredSilenceMs(claim.worker);
+    if(!configured) return null;
     const row=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(claim.request_id);
     if(!row||(claim.claim_id&&row.claim_id!==claim.claim_id)||row.run_timeout_ms!=null||this.handoffAwaitingStart(row)||this.isProtocolJob(row.request_id)) return null;
     if(this.callsInFlight.get(row.claim_id)>0) return null;
@@ -7808,7 +7820,7 @@ export class Store {
       this.assertPoolCapacity(id,worker,subject,capacity);
       if(batchMode==='retry'&&!this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id),claimant,subject,acquisitionId)) throw new Error('batch grant no longer live');
       const granted=this.isProtocolJob(id)
-        ?this.protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx?{...ctx,requestedLeaseMs}:ctx,connectionId,runCap)
+        ?this.protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx?{requestedLeaseMs,...ctx}:ctx,connectionId,runCap)
         :this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs,runCap);
       if(currentExchange&&granted?.claim_id) {
         if(granted.duplicate)throw new Error('finish_exchange_unavailable: not_a_fresh_grant');
