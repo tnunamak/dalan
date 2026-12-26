@@ -5528,10 +5528,11 @@ export class Store {
     const summary=this.db.prepare(`SELECT count(*) subscriptions_with_intent,coalesce(sum(r.count),0) generations_for_retained_jobs,
       max(r.last_announced_at) last_intent_at
       FROM assignment_reannouncements r CROSS JOIN assignments a ON a.request_id=r.request_id WHERE a.target_worker='dot' AND a.caller_waiting=1`).get();
+    // The repeated wake_kind term lets SQLite use notifications_wake_latest and read only the last day (see RECENT_NAMED_WAKES_SQL).
     const rows=this.db.prepare(`SELECT n.state,count(*) n FROM assignment_reannouncements r
       CROSS JOIN notifications n ON n.request_id=r.request_id AND n.subscription_id=r.subscription_id
       CROSS JOIN assignments a ON a.request_id=r.request_id
-      WHERE a.target_worker='dot' AND a.caller_waiting=1 AND n.wake_kind='rewake' AND n.created_at>=? GROUP BY n.state`).all(recent);
+      WHERE a.target_worker='dot' AND a.caller_waiting=1 AND n.wake_kind='rewake' AND n.wake_kind IN ('submit','rewake') AND n.created_at>=? GROUP BY n.state`).all(recent);
     // Delay includes delivered re-wakes for all workers and does not filter caller_waiting.
     // Correlate by request before examining claim rows. Unary + keeps the type/at index out of this lookup.
     const hops=this.db.prepare(`SELECT created_at,claim_at FROM (
@@ -5539,7 +5540,7 @@ export class Store {
         WHERE l.request_id=n.request_id AND +l.type='claimed' AND l.source='live' AND l.at>=n.created_at) claim_at
       FROM assignment_reannouncements r
       CROSS JOIN notifications n ON n.request_id=r.request_id AND n.subscription_id=r.subscription_id
-      WHERE n.wake_kind='rewake' AND n.created_at>=? AND n.state='delivered') WHERE claim_at IS NOT NULL`).all(recent);
+      WHERE n.wake_kind='rewake' AND n.wake_kind IN ('submit','rewake') AND n.created_at>=? AND n.state='delivered') WHERE claim_at IS NOT NULL`).all(recent);
     const delays=hops.map(r=>Date.parse(r.claim_at)-Date.parse(r.created_at)).sort((a,b)=>a-b);
     return {...summary,wake_states_24h:Object.fromEntries(rows.map(r=>[r.state,r.n])),
       claim_delay_24h:{basis:'same_request_after_callback_intent',causal:false,observed:delays.length,p50_ms:delays.length?delays[Math.ceil(delays.length/2)-1]:null}};
@@ -10777,8 +10778,9 @@ export class Store {
   // records at most `limit` per call, oldest first, so a first run on an old database stays small.
   // How many days a result may wait for a decision before the sweep files it as stale.
   get decisionStaleDays() { const days=Number(readEnv('DALAN_DECISION_STALE_DAYS')); return Number.isFinite(days)&&days>0?days:7; }
+  // CROSS JOIN: nearly every report has a decision, and that is seen from two indexes. Starting from the finished jobs reads each one.
   sweepStaleDecisions(days,{limit=500,now=Date.now()}={}) { return this.transaction(() => {
-    const ids=this.db.prepare(`SELECT r.request_id FROM reports r JOIN assignments a USING(request_id) WHERE a.status='finished' AND r.created_at<? AND r.created_at>=?
+    const ids=this.db.prepare(`SELECT r.request_id FROM reports r CROSS JOIN assignments a USING(request_id) WHERE a.status='finished' AND r.created_at<? AND r.created_at>=?
       AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=r.request_id) AND NOT ${correctedSql('r.request_id')}
       AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=r.request_id AND (e.type='accepted' OR e.type='consumed' AND e.reason LIKE 'rejected%'))
       ORDER BY r.created_at LIMIT ?`).all(new Date(now-days*86400000).toISOString(),new Date(now-90*86400000).toISOString(),limit).map(r=>r.request_id);
