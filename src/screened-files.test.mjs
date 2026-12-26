@@ -105,6 +105,19 @@ test('a changed file with a secret is left out of a review only while something 
       error.secret_place.file === 'src/a.ts' && error.secret_place.line === 2 && !error.message.includes(token), JSON.stringify(scope));
 });
 
+test('a left-out file that the brief names stands first in the warning, and the job still goes', () => {
+  const token = 'gh' + 'p_' + random(36), files = [...Array.from({ length: 7 }, (_, i) => `src/a${i}.ts`), 'src/deep/zeta.ts', 'src/plain.ts'];
+  const change = (file, line) => `diff --git a/${file} b/${file}\nindex 1..2 100644\n--- a/${file}\n+++ b/${file}\n@@ -1 +1,2 @@\n one\n+${line}\n`;
+  const scan = () => ({ files, symlinks: [], diffFiles: files, diff: files.map(file => change(file, file === 'src/plain.ts' ? 'two' : token)).join('') });
+  const told = brief => {
+    const warnings = [], kept = validateSubmission({ schema_version: 1, request_id: 'left-out-2', brief, expected_output: 'Findings.', execution_scope: 'read-only', inputs: [{ github_repo: 'test/fixture', base_sha: 'a'.repeat(40), head_sha: 'b'.repeat(40) }], scope_paths: ['src'] }, { scanInput: scan, warnings });
+    assert.equal(kept.scope_excluded.length, 8);
+    return warnings.find(text => text.startsWith('the worker does not get 8 files'));
+  };
+  for (const name of ['src/deep/zeta.ts', 'zeta.ts']) assert.match(told(`Review the change in ${name}.`), /of the scope: src\/deep\/zeta\.ts, which the brief names, \(secret content.*, and 3 more/);
+  assert.doesNotMatch(told('Review the change.'), /which the brief names|zeta/);
+});
+
 test('a value of very short pieces stays hidden in a JSON text with several lines', () => {
   const value = '9f:86:d0:81:88:4c:7d:65';
   for (const text of [`{\n "pass\\u0077ord": "${value}",\n "n": "x"\n}`, `[\n "Authorization: Bearer",\n "${value}"\n]`])

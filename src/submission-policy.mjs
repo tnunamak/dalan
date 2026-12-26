@@ -931,7 +931,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     input.input_patch===undefined&&(!input.head_sha||input.head_sha===input.base_sha)&&
     !rendered.output_paths?.length&&rendered.checks===undefined&&sensitiveScopeOverride===null;
   const physicalWithholding=withholdImplementation||filtered;
-  const dropped=input?[...inheritedExclusions]:[];let narrowedScope=null,pagedFiles=null;
+  const dropped=input?[...inheritedExclusions]:[];let narrowedScope=null,pagedFiles=null,namedInBrief=()=>false;
   const firstPass=mentionedPaths(mentionText,scope,nonRepositoryNames);
   for(const file of firstPass) {
     const bare=bareToken(file)&&!firstPass.explicit.has(file);
@@ -956,6 +956,8 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     // Index only the suffixes the brief mentions. Keep tree order for ambiguity
     // diagnostics and recheck matches against the scope as that scope grows.
     const mentions=new Set(treePass),suffixMatches=new Map();
+    const names=new Set(treePass.map(name=>name.replace(/[./]+$/,''))); // a name at the end of a sentence keeps its full stop
+    namedInBrief=file=>file.split('/').some((_,i,parts)=>names.has(parts.slice(i).join('/')));
     const indexMatch=(suffix,file)=>{
       if(!mentions.has(suffix))return;
       if(!suffixMatches.has(suffix))suffixMatches.set(suffix,[]);
@@ -1170,7 +1172,9 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(filtered?{filtered_host_read:true}:{}),...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
   const finalBriefBytes=bytes(brief);
   if(finalBriefBytes>submissionLimits.brief) throw Object.assign(new Error(`brief: ${finalBriefBytes} UTF-8 bytes exceeds ${submissionLimits.brief}; cut at least ${finalBriefBytes-submissionLimits.brief} bytes`),{expandedPayload:expanded});
-  warn(`the worker does not get ${dropped.length} file${dropped.length===1?'':'s'} of the scope: ${dropped.slice(0,5).map(d=>`${d.path} (${d.reason})`).join(', ')}${dropped.length>5?`, and ${dropped.length-5} more (scope_excluded lists all)`:''}. If the job needs what is in such a file, put the harmless part of it into the brief.`);
+  // A name in the brief decides nothing, but a file that the brief names stands first here: the job most likely needs it.
+  const named=dropped.filter(d=>namedInBrief(d.path)),told=[...named,...dropped.filter(d=>!named.includes(d))],shown=Math.max(5,Math.min(named.length,20));
+  warn(`the worker does not get ${dropped.length} file${dropped.length===1?'':'s'} of the scope: ${told.slice(0,shown).map(d=>`${d.path}${named.includes(d)?', which the brief names,':''} (${d.reason})`).join(', ')}${dropped.length>shown?`, and ${dropped.length-shown} more (scope_excluded lists all)`:''}. If the job needs what is in such a file, put the harmless part of it into the brief.`);
   // read_paths and read_list must keep equalling scope_paths, or they would still name a dropped file's directory.
   const result=expanded;
   checkInstructionSize(result);
