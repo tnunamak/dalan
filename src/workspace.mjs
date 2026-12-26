@@ -200,8 +200,8 @@ function touch(file) { try { const t=new Date();if(t-fs.statSync(file).mtime<600
 // Remove a directory that a concurrent check or submit may want next: the rename is atomic and sync, so no one can start using it after
 // the caller decided it was idle, and the slow delete runs on the tombstone.
 async function evictDir(dir) { const tomb=`${dir}.evicting-${randomUUID().slice(0,8)}`;fs.renameSync(dir,tomb);await removeCache(tomb); }
-// The npm content store can contain attacker-controlled bytes. Partition it by worker and hash the exact repo identity so workers
-// and distinct repo strings never share writable cache state. Only _cacache is shared within that boundary.
+// A check's /cache is private to that check. Older versions kept one npm store per worker and repository in caches/shared/npm;
+// nothing writes there now, and these keys only let cleanup find the folders they left.
 const repoCacheKey=repo=>typeof repo!=='string'||!repo?null:`r-${sha(repo)}`;
 const workerCacheKey=worker=>`w-${sha(String(worker))}`;
 const npmCacheKey=(worker,repo)=>{const repoKey=repoCacheKey(repo);return repoKey?`${workerCacheKey(worker)}-${repoKey}`:null;};
@@ -899,6 +899,17 @@ function gitPathRead(text) {
     else bytes.push(named[next]??next.charCodeAt(0));
   }
   return Buffer.from(bytes).toString('utf8');
+}
+// The bytes of a name as git writes it in quotes, as hex.
+const quotedHex=text=>text.slice(1,-1).replace(/\\([0-7]{3})|\\(.)|([^\\]+)/g,(_,octal,sign,plain)=>
+  octal?parseInt(octal,8).toString(16).padStart(2,'0'):Buffer.from(plain??({a:'\x07',b:'\b',t:'\t',n:'\n',v:'\v',f:'\f',r:'\r'}[sign]??sign)).toString('hex'));
+// A patch without the binary parts of the files with these names (as hex). Such a part shows nothing of what the file holds.
+function withoutBinaryParts(bytes,names) {
+  const kept=bytes.toString('latin1').split(/^(?=diff --git )/m).filter(part=>{
+    const header=/^diff --git ("(?:[^"\\]|\\.)*")/.exec(part);
+    return !(header&&part.includes(BINARY_PART)&&names.has(quotedHex(header[1]).slice(4)));
+  });
+  return Buffer.from(kept.join(''),'latin1');
 }
 // A patch is kept and sent as text, which would change a file that is not UTF-8. Git writes a file as a binary patch when
 // told that it is binary. The repository's own attributes outrank all others but the ones in its git folder, so the lines
@@ -1600,8 +1611,13 @@ export class Workspace {
     const tracked=(only=[])=>git(['-C',dir,...names,'diff',OUTSIDE_SUBMODULES,'--no-ext-diff','--no-textconv','--binary',base,'--',...only],{encoding:'buffer'});
     let bytes=tracked();
     // A file that git itself calls binary: its part shows nothing of what the file holds.
-    const hidden=bytes.includes(BINARY_PART)?splitNames(git(['-C',dir,'diff',OUTSIDE_SUBMODULES,'--no-ext-diff','--no-textconv','--no-renames','--numstat','-z',base,'--'],{encoding:'buffer'}))
-      .filter(line=>line.startsWith('-\t-\t')).map(line=>line.slice(4)).filter(file=>!RAW_NAME.test(file)):[];
+    // Each line is cut before it is decoded: one name that is not UTF-8 must not hide the two signs in front of it.
+    let hidden=bytes.includes(BINARY_PART)?splitRaw(git(['-C',dir,'diff',OUTSIDE_SUBMODULES,'--no-ext-diff','--no-textconv','--no-renames','--numstat','-z',base,'--'],{encoding:'buffer'}))
+      .filter(line=>line.subarray(0,4).toString('latin1')==='-\t-\t').map(line=>decodeName(line.subarray(4))):[];
+    // A binary file whose name is not UTF-8 cannot be read back by that name, so nobody could look into it: it is left out and named.
+    const unread=hidden.filter(file=>RAW_NAME.test(file));
+    for(const file of unread) omit(file,null,'non_utf8_name');
+    hidden=hidden.filter(file=>!RAW_NAME.test(file));
     if(hidden.length||!isUtf8(bytes)) {
       const listed=[...changed];
       // One diff answers for all files; only when its parts cannot be told apart is each file asked for.
@@ -1627,6 +1643,7 @@ export class Workspace {
         bytes=rest();
       });
     }
+    if(unread.length) bytes=withoutBinaryParts(bytes,new Set(unread.map(file=>RAW_NAME.exec(file)[1])));
     let patch=bytes.toString('utf8');
     const others=spawnSync('git',['-C',dir,'ls-files','--others','--exclude-standard','-z'],{timeout:10000,maxBuffer:64*1024*1024,env:gitEnv()});
     if(others.status!==0) throw new Error('cannot enumerate untracked files');

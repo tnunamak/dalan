@@ -54,14 +54,12 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
     });
   };
   const hostChecksOpen = id => !!db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(id);
-  // Outside effects the host cannot see (v3 lines 69-70, 223; Amendment 12 item 3): a job given worker push guidance may still push, and a
-  // worker no longer in workers.json may act on its own. Host runs stopping proves nothing about those, so this observer
-  // gives no stop proof for such a job, and the fence cannot free it either (Store.fenceRefusal refuses the same two cases): its held
+  // Outside effects the host cannot see (v3 lines 69-70, 223): a worker no longer in workers.json may act on its own. Host runs
+  // stopping proves nothing about that, so this observer gives no stop proof for such a job, and the fence cannot free it either (Store.fenceRefusal): its held
   // lane is freed only by the explicit retirement of v3 line 120. This is deliberate, not a gap; docs/operations.md says so.
-  const unseenEffects = claim => store.workerPushGuided(claim.request_id) || typeof store.workerUnmediatedEffects(claim.worker) !== 'boolean';
-  // A worker that declares unmediated effects can still act outside Dalan after its host runs stop: the same residual
-  // recordFencedRecovery records for a fenced release.
-  const residualOf = claim => store.workerUnmediatedEffects(claim.worker) === true ? 'worker_unmediated_effects_possible' : null;
+  const unseenEffects = claim => typeof store.workerUnmediatedEffects(claim.worker) !== 'boolean';
+  // What can still happen outside Dalan after the host runs stop: the same residual as for a fenced release.
+  const residualOf = claim => store.releaseResidual(claim);
   // Whether the hold may be resolved from these runs and these unit readings. Pure: no write, so it can run twice.
   const provable = (claim, hold, runs, readings) => {
     if (hold.fence_refused?.startsWith('native_protocol_job') || store.isProtocolJob(claim.request_id)) return false;

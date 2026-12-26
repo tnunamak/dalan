@@ -622,6 +622,7 @@ export function registerSecret(value) {
   const raw = String(value ?? '');
   // Explicit registration has no placeholder exemption beyond literals that occur everywhere in text.
   if (raw.trim().length < 6 || /^(?:true|false|null|undefined)$/i.test(raw.trim())) return;
+  const before = knownSecrets.size, encodedBefore = registeredEncodedForms.size;
   registeredValues.add(raw);
   const forms = [raw, ...raw.split(/\r?\n/).map(line => line.trim()).filter(line => line.length >= 6)];
   const bytes = Buffer.from(raw);
@@ -634,9 +635,9 @@ export function registerSecret(value) {
       if(encoded.length>=6) registeredEncodedForms.add(encoded);
     }
   }
-  const before = knownSecrets.size;
   for (const form of forms) if (form.length >= 3) knownSecrets.add(form);
-  if (knownSecrets.size === before) return;
+  // A form that was known already can now count as an encoded one, which hides more around it.
+  if (knownSecrets.size === before && registeredEncodedForms.size === encodedBefore) return;
   // Longest first, so an encoded form that contains a shorter one is masked whole.
   knownPattern = new RegExp([...knownSecrets].sort((a, b) => b.length - a.length).map(form => form.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
   artifactRuleEpoch++;

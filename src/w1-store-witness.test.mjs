@@ -327,13 +327,13 @@ test('ConfigWritesRequireScopedWitness: worker push links the consumed live gene
   assert.deepEqual({...edge},{generation:1,kind:'grant_exposure'});
   const assignment={...payload('fixture-effect'),execution_scope:'implementation',
     inputs:[{github_repo:'private-fixture/repo',base_sha:'a'.repeat(40)}]};
-  s.recordWorkerPushAsk(assignment.request_id,'owner');
   let setting=true,fail=false,reads=0;
-  s.destinationProfile=()=>{
+  s.ownerSettingTarget=()=>'main';
+  s.publicationAuthority=()=>({relationship_id:'r',ended:false,publish_grant:['repo:private-fixture/repo']});
+  s.readAutoDraft=()=>{
     reads++;
     if(fail)throw new Error('fixture reload error');
-    return {workers:new Map([['dot',{workerSelfPush:setting}]]),allowsRepo:()=>true,
-      repoPolicy:()=>({mode:'exact',repos:['private-fixture/repo']})};
+    return {branches:['main'],trusted_workers:[setting?'dot':'other']};
   };
   const guidance=()=>s.publicationGuidanceOptions('dot',assignment,c.claim_id);
   assert.deepEqual(s.publicationGuidanceOptions('dot',assignment),{},'an active row alone is not guidance authority');
@@ -382,12 +382,12 @@ test('push guidance without a live claim is withheld without a guided mark',()=>
   try {
     s.bindW1StartupConfig();
     submit(s,'not-claimed-yet');
-    s.recordWorkerPushAsk('not-claimed-yet','owner');
-    s.destinationProfile=()=>({workers:new Map([['dot',{workerSelfPush:true}]]),allowsRepo:()=>true,
-      repoPolicy:()=>({mode:'exact',repos:['fixture/repo']})});
+    s.ownerSettingTarget=()=>'main';
+    s.publicationAuthority=()=>({relationship_id:'r',ended:false,publish_grant:['repo:fixture/repo']});
+    s.readAutoDraft=()=>({branches:['main'],trusted_workers:['dot']});
     assert.deepEqual(s.publicationGuidanceOptions('dot',{...payload('not-claimed-yet'),
       execution_scope:'implementation',inputs:[{github_repo:'fixture/repo'}]}),{});
-    assert.equal(s.db.prepare("SELECT guided_at FROM worker_push_jobs WHERE request_id='not-claimed-yet'").get().guided_at,null);
+    assert.equal(s.workerPushRow('not-claimed-yet'),null);
   } finally {s.db.close();}
 });
 

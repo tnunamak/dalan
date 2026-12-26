@@ -206,7 +206,7 @@ async function stewardRefusedAlerts(store,steward,send) {
     if(told(job))continue;
     const why=reason==='check_failed'?'its owner host checks failed':'no passed owner host check is recorded for it';
     const text=reason==='github_files_changed'
-      ?`its patch changes files under .github, which decide what runs on GitHub. Run dalan get ${job} and review it; then publish it yourself with dalan materialize ${job} --dir DIR, or apply it with dalan apply ${job} --dir DIR.`
+      ?`its patch changes files under .github or an action.yml, which decide what runs on GitHub. Run dalan get ${job} and review it; then publish it yourself with dalan materialize ${job} --dir DIR, or apply it with dalan apply ${job} --dir DIR.`
       :`${why}. Run dalan get ${job}; ${process.platform==='darwin'?'owner host checks need Linux, so':'turn on owner checks with dalan checks enable OWNER/REPO and submit the work again, or'} apply it yourself with dalan apply ${job} --dir DIR.`;
     const published=await send('Dalan attention',`steward_publication_refused: the steward will not publish job ${job}: ${text}`,`alert:steward-refused:${job}`);
     if(published)remember(job);
@@ -418,12 +418,6 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
       store.db.prepare('DELETE FROM bridge_state WHERE key=?').run(retryKey);
     } else store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(retryKey,String(store.nowMs()+600000));
   }
-  // v3 Amendment 12 item 3a: a job whose guidance let the worker push keeps its lane held (the fence is never proof of no outside effect).
-  // Once that lane has been held past the cooling floor, tell the owner once per hold episode. Ids, times and the retire route only.
-  for(const lane of store.pendingWorkerPushHeldAlerts()) {
-    const message=`worker_push_held_lane: job ${lane.request_id} (worker ${lane.worker}, epoch ${lane.epoch}) asked for worker push and was told the worker may push, so Dalan cannot know the worker is done: its lane has been held since ${lane.held_at}, past the ${Math.round(lane.cooling_ms/60000)}-minute cooling floor. It is freed when the host shows the run stopped. You may retire the charge only if retirement is on for ${lane.worker} (it is off by default), before its decision cutoff, within its risk allowance (dalan retire list).`;
-    if(await send('Dalan attention',message,`alert:worker_push_held_lane:${lane.request_id}:${lane.claim_id}:${lane.epoch}:${lane.held_at}`)) store.markWorkerPushHeldAlerted(lane);
-  }
   // W4: each open settlement incident's notice, acknowledgement reminder (5 min) and backup escalation (15 min) (src/w4-clock.mjs).
   for(const n of store.settlement.pendingIncidentNotices())
     if(await send(n.title,n.message,n.key)) store.settlement.markIncidentNotice(n.incident_id,n.stage,n.monitor);
@@ -464,7 +458,8 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   // While a check runs, for example after a restart, nothing is known yet: an open episode stays open.
   // A check that a restart ended has its own condition: a check that really fails after it is then still told.
   if(['held','verified','not_required'].includes(recoveryPoint?.state)) {
-    conditions.backup_check_interrupted={active:recoveryPoint.state==='held'&&recoveryPoint.interrupted===true,
+    // Only a proved backup is good news: a check that then really fails must not first read as "recovered".
+    conditions.backup_check_interrupted={active:recoveryPoint.state==='held'&&recoveryPoint.interrupted===true,unsaid:recoveryPoint.state==='held',
       message:()=>'backup_check_interrupted: Dalan has not finished a backup check since it was restarted. It tries again by itself; dalan status says when.'};
     if(!recoveryPoint.interrupted) conditions.backup_unproved={active:recoveryPoint.state==='held',
       message:()=>`backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};

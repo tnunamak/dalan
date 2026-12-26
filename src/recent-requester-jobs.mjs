@@ -182,7 +182,9 @@ export function recentOwnedJobs(store,{items,limit,filter}={}) {
     const preview=oneLine(statement.get(lineProbe,row.request_id)?.first_line);
     const status=row.status==='finished'&&verificationOpen(store.db,row.request_id)?'checking':row.status;
     if(options.filter&&![row.request_id,status,row.worker,row.created_at,preview].some(part=>part?.toLowerCase().includes(options.filter))) continue;
-    jobs.push({...row,status,summary:preview,target_branch:targetOf(row,statement)});
+    // A job whose worker waits for an answer is queued again: say so, or it reads as a job that nobody took.
+    const waiting=statement===summary?store.waitingOnOwnerAnswer?.(row.request_id):null;
+    jobs.push({...row,status,summary:preview,target_branch:targetOf(row,statement),...(waiting?{waiting_on_answer:waiting}:{})});
     if(jobs.length===options.limit) break;
   }
   return recentResult(jobs);

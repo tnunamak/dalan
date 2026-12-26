@@ -57,7 +57,7 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
   db.exec('CREATE TABLE claims(request_id TEXT PRIMARY KEY, claimant TEXT NOT NULL)'); // read for the claiming worker's write tools
   // The route-record decision is stubbed: it passes only while `w.decision` is set and only for the serving release it was set for.
   db.exec('CREATE TABLE artifacts(request_id TEXT NOT NULL, sealed INTEGER NOT NULL)');
-  const w={clock:{now:T0},pushGuided:new Set(),publishGrants:new Set(),pushGrants:new Set(),writeTools:{},wallOffset:0,decision:null,hostOverride:{},releaseId:'fixture-release',decisionRelease:'fixture-release',fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
+  const w={clock:{now:T0},pushGuided:new Set(),publishGrants:new Set(),writeTools:{},wallOffset:0,decision:null,hostOverride:{},releaseId:'fixture-release',decisionRelease:'fixture-release',fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
   const wallClock=()=>w.clock.now+w.wallOffset;
   const authorityNow=()=>({status:'verified',L:w.clock.now,U:w.clock.now});
   const readyOf=(requestId,eventId)=>Date.parse(db.prepare('SELECT created_at FROM notifications WHERE id=? AND request_id=?').get(eventId,requestId)?.created_at);
@@ -65,8 +65,7 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
     settlement:{readClock:authorityNow},w2Effects:createW2Effects({db,clock:()=>w.clock.now,wallClock,rootOf:id=>id,readyOf}),
     // The Store's Amendment 6 grant reads (src/store.mjs): a job in `w.pushGuided` was given push guidance; `w.writeTools` maps a worker to its write tools.
     workerPushGuided:id=>w.pushGuided.has(id),outsideEffectTools:c=>w.writeTools[c.worker]??[],
-    publicationAuthority:id=>w.publishGrants.has(id)?{publish_grant:{ fixture:true }}:null,
-    workerPushAuthority:id=>w.pushGrants.has(id)?{worker_push_grant:{ fixture:true }}:null};
+    publicationAuthority:id=>w.publishGrants.has(id)?{publish_grant:{ fixture:true }}:null};
   const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','w2svc-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const transcript=path.join(dir,'s.jsonl');
   const otherTranscript=path.join(dir,'other.jsonl');

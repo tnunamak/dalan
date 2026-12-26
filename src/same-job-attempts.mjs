@@ -146,7 +146,7 @@ export function openAtAdmission(store,id,{named=true,minutes,maxQueued}={}) {
   if(!carrying(store)) return;
   const db=store.db; need(db);
   const a=assignmentRow(db,id);
-  if(!ordinary(store,a)||readRow(db,id)||hasLocalAttachment(db,id)||store.workerPushAsk(id)) return;
+  if(!ordinary(store,a)||readRow(db,id)||hasLocalAttachment(db,id)) return;
   const payload=JSON.parse(a.payload);
   try { validateAssignmentAttemptControls(payload); } catch { return; }
   const policy=payload.attempts??{}, worker=a.target_worker;
@@ -566,9 +566,8 @@ function whyNot(store,a,payload,from,to) {
     }
     // The new worker's own relationship must be live and must allow exactly as much as the one that governs the job now.
     const next=store.relationshipForSubmission(to), now=governingId(store.db,a);
-    const was=now&&store.db.prepare('SELECT publish_grant,worker_push_grant FROM relationships WHERE relationship_id=?').get(now);
+    const was=now&&store.db.prepare('SELECT publish_grant FROM relationships WHERE relationship_id=?').get(now);
     if((was?.publish_grant??null)!==(next?.publish_grant??null)) return `what ${to} may publish is not the same as for ${from}`;
-    if((was?.worker_push_grant??null)!==(next?.worker_push_grant??null)) return `what ${to} may push is not the same as for ${from}`;
     return null;
   } catch { return ''; }
 }
@@ -594,7 +593,7 @@ function movePlan(store,old,how) {
   if(checkPending(db,id)) return null;
   const stopProved=!!db.prepare("SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolution='stop_proved'").get(id,old.claim_id);
   const basis=stopProved?'verified_stop':store.fenceReleases(old)?'qualified_no_outside_effect':null;
-  if(basis===null||store.workerPushAsk(id)) return null;
+  if(basis===null) return null;
   const a=assignmentRow(db,id);
   // Past the sender's own deadline the job is not offered again. A learned queue deadline does not count against a claimed job.
   if(!ordinary(store,a)||a.valid_until_source!=='queue_p90'&&store.deadlinePassed(id)) return null;
@@ -826,7 +825,6 @@ function heldBecause(store,claim) {
   if(!profile.legacy&&!profile.workers.has(worker)) return `${worker} is no longer in workers.json`;
   const why=String(store.fenceRefusal(claim)??'');
   if(!why&&!store.outsideEffectTools(claim).length&&!store.exposureMark(claim)) return null;
-  if(why.startsWith('worker_push')) return `${worker} was told it may push, so its run may still do that`;
   return `${worker} was lent a tool that acts outside Dalan, so its run may still use it`;
 }
 

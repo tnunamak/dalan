@@ -1,5 +1,6 @@
 // The approval screen: the first lines say who asks, what it can read, what it cannot do, how long that lasts and how to
 // undo it, and each sentence is true for the grants that are live at that moment.
+import { trustWorker } from '../scripts/lib/trust-worker.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -293,7 +294,7 @@ test('a running bridge shows the live grants, and `connect pending --json` carri
   assert.match(first, /<p>A program on a computer wants to be your worker &quot;assistant&quot;\. Not checked:/);
   assert.match(dalan('connect', 'pending'), NO_TOOL);
 
-  dalan('worker', 'push', 'assistant', 'on');
+  trustWorker(home, 'assistant');
   const spec = path.join(home, 'tool.json');
   fs.writeFileSync(spec, JSON.stringify({ name: 'tell_me', description: 'Ask the owner a question.', class: 'write', handler: { kind: 't3_post', thread_id: 'thread-1' },
     inputSchema: { type: 'object', properties: { kind: { type: 'string' }, text: { type: 'string' } }, required: ['kind', 'text'], additionalProperties: false } }), { mode: 0o600 });

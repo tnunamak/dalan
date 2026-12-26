@@ -191,6 +191,24 @@ test('a living process that hides its mark holds the job after a crash, and is n
   }
 });
 
+test('a service that got the mark from the login session is not the command\'s, and is not signalled', { skip: linuxOnly }, async t => {
+  const marker = randomUUID(), child = spawn('/bin/sleep', ['120'], { stdio: 'ignore', detached: true, env: { DALAN_WORKER_RUN: marker } });
+  endAfter(t, child.pid);
+  const own = fs.readFileSync(`/proc/${child.pid}/cgroup`, 'utf8'), readFile = fs.readFileSync;
+  // Where the process is, as systemd would say it. The rest of /proc is real.
+  const at = place => t.mock.method(fs, 'readFileSync', (file, ...rest) => file === `/proc/${child.pid}/cgroup` ? `0::${place}\n` : readFile(file, ...rest));
+  const user = '/user.slice/user-1000.slice/user@1000.service/app.slice', record = { pid: null, start: null, after: null, boot: bootId(), marker, cgroup: `0::${user}/app-term.scope\n` };
+  for (const [place, state] of [[`${user}/editor.service`, 'ended'], [`${user}/editor.service/sub`, 'ended'], [`${user}/app-term.scope`, 'running'], [`${user}/run-u12.scope`, 'running']]) {
+    const mock = at(place);
+    assert.equal(whatIsLeft(record).state, state, place);
+    // A runner that is a service itself: what is in it stays the command's.
+    if (place.endsWith('/editor.service')) assert.equal(whatIsLeft({ ...record, cgroup: `0::${place}\n` }).state, 'running');
+    mock.mock.restore();
+  }
+  assert.equal(whatIsLeft({ ...record, cgroup: own }).state, 'running');
+  assert.equal(alive(child.pid), true);
+});
+
 test('a command whose starter was killed is stopped from the saved record alone', async t => {
   const starter = spawn(node, ['--input-type=module', '-e', `
     import { startCommand } from ${JSON.stringify(new URL('./worker-command.mjs', import.meta.url).href)};

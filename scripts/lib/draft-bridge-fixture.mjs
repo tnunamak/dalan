@@ -33,6 +33,7 @@ export async function draftBridge() {
   const json = (name, value) => fs.writeFileSync(path.join(config, name), JSON.stringify(value), { mode: 0o600 });
   const executable = (file, body) => fs.writeFileSync(file, `#!${process.execPath}\n${body}`, { mode: 0o700 });
 
+  // others.json: the open pull requests of other people, as [{number, headRefOid}]; their heads lie in the bare repository as refs/pull/N/head.
   // The repository, its checkout with a GitHub URL, and the bare copy that plays GitHub.
   const bare = path.join(root, 'github.git'), work = path.join(root, 'work');
   git(root, 'init', '-q', '--bare', bare); git(root, 'init', '-q', '-b', 'main', work);
@@ -42,7 +43,7 @@ export async function draftBridge() {
   const base = git(work, 'rev-parse', 'HEAD');
   seedPinnedFixtureMirror(work, path.join(home, 'work'), 'dot', REPO);
 
-  const pull = path.join(root, 'pull'), creates = path.join(root, 'creates'), moment = path.join(root, 'moment.json'), merged = path.join(root, 'merged'), lost = path.join(root, 'lost'), target = path.join(root, 'target.json');
+  const pull = path.join(root, 'pull'), creates = path.join(root, 'creates'), moment = path.join(root, 'moment.json'), merged = path.join(root, 'merged'), lost = path.join(root, 'lost'), others = path.join(root, 'others.json'), target = path.join(root, 'target.json');
   // A test can change one file of the owner, run one command, or stop the publisher as a power cut would, at one moment: when it first reads GitHub, or right
   // after its push.
   executable(path.join(root, 'git-stub'), `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2),hit=args.includes(${JSON.stringify(REMOTE)});
@@ -57,6 +58,7 @@ export async function draftBridge() {
     if(a[0]==='auth') console.log('Logged in to github.com account fixture');
     else if(a[0]==='repo') console.log('main');
     else if(a[1]==='create') { fs.appendFileSync(${JSON.stringify(creates)},JSON.stringify(a)+'\\n'); fs.writeFileSync(${JSON.stringify(pull)},a[a.indexOf('--head')+1]); if(fs.existsSync(${JSON.stringify(lost)})) { fs.rmSync(${JSON.stringify(lost)}); process.exit(1); } console.log('https://github.com/${REPO}/pull/1'); }
+    else if(a[1]==='list'&&a.includes('number,headRefOid')) { let o=[]; try { o=JSON.parse(fs.readFileSync(${JSON.stringify(others)},'utf8')); } catch(e) { if(e.code!=='ENOENT') process.exit(1); } console.log(JSON.stringify(o)); }
     else if(a[1]==='list'&&a.includes('number')) console.log(JSON.stringify(shown().filter(p=>p.headRefName===a[a.indexOf('--head')+1]&&p.state==='OPEN')));
     else if(a[1]==='view') { const p=shown()[0]; if(!p) { console.error('no pull requests found'); process.exit(1); } console.log(JSON.stringify(p)); }
     else if(a[1]==='list') { if(fs.existsSync(${JSON.stringify(pull)})&&fs.readFileSync(${JSON.stringify(pull)},'utf8')===a[a.indexOf('--head')+1]) console.log('https://github.com/${REPO}/pull/1'); }
@@ -100,12 +102,12 @@ export async function draftBridge() {
   const reset = () => { for (const ref of branches()) git(root, '--git-dir=' + bare, 'update-ref', '-d', ref); for (const f of [pull, creates, moment, target, merged, lost]) fs.rmSync(f, { force: true }); permission(PERMISSION); };
 
   // The worker's part: take the job, send a patch, finish. Then wait until the owner's check has settled.
-  async function deliver(id, text, { patch, summary = 'Changed a.txt', result = 'WORKER PROSE that must not be published', note } = {}) {
+  async function deliver(id, text, { patch, summary = 'Changed a.txt', result = 'WORKER PROSE that must not be published', note, runs } = {}) {
     const claim = await worker('claim', { request_id: id, claimant: 'dot' });
     assert.ok(claim.claim_id, JSON.stringify(claim));
     await worker('apply_patch', { request_id: id, claim_id: claim.claim_id, patch: patch ?? `diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+${text}\n` });
     if (note) await worker('progress', { request_id: id, claim_id: claim.claim_id, note });
-    await worker('finish', { request_id: id, claim_id: claim.claim_id, outcome: 'completed', summary, result });
+    await worker('finish', { request_id: id, claim_id: claim.claim_id, outcome: 'completed', summary, result, ...(runs ? { runs } : {}) });
   }
   async function checked(id) {
     let now; await until(() => { now = JSON.parse(dalan('get', id).out).report?.delegated_result?.verification?.state; return ['passed', 'failed'].includes(now); }, directoryChanges(data), { timeoutMs: 45_000, label: `the owner's check of ${id}` });
@@ -139,5 +141,5 @@ export async function draftBridge() {
     const relationships = JSON.parse(dalan('relationships', 'list').out), relationship = (relationships.relationships ?? relationships)[0].relationship_id;
     assert.equal(dalan('relationships', 'publish', relationship, '--grant', `repo:${REPO}`).code, 0);
   } catch (error) { await close(); throw error; }
-  return { root, home, config, data, env, bare, work, base, git, json, executable, pull, creates, moment, merged, lost, target, PERMISSION, permission, dalan, agentTool, task, db, write, branches, drafts, reset, deliver, checked, build, offer, publish, decideWhen, stop, close };
+  return { root, home, config, data, env, bare, work, base, git, json, executable, pull, creates, moment, merged, lost, others, target, PERMISSION, permission, dalan, agentTool, task, db, write, branches, drafts, reset, deliver, checked, build, offer, publish, decideWhen, stop, close };
 }

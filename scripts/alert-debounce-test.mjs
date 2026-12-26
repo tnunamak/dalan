@@ -145,6 +145,10 @@ await test('a backup check that a restart ended says so, not that no backup is p
   h.recoveryPoint({state:'held',message:'The backup contents could not be verified.'});
   await h.tick();h.advance(30*MIN);await h.tick();
   assert.equal(h.count('attention','backup_unproved'),1);
+  assert.equal(h.count('recovered','backup_check_interrupted'),0,'nothing recovered: the check failed');
+  h.recoveryPoint({state:'held',interrupted:true,message:'unused'});await h.tick();h.advance(30*MIN);await h.tick();
+  h.recoveryPoint({state:'verified'});await h.tick();
+  assert.equal(h.count('recovered','backup_check_interrupted'),1,'a proved backup is told');
 }));
 
 await test('a delivered wake keeps its deadline through a second wake and restart',()=>fixture(async h=>{

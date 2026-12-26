@@ -119,7 +119,7 @@ export function approvalSummary({ view, worker, scopes, repos, access, signInSec
     // Repositories come with a claimed job, so only a sign-in that can do work reaches them.
     !read ? 'It did not ask to read your jobs.' : `Now it can read: every job sent to ${worker}${work ? `, and the repositories you allow for it (${reach})` : ''}.`,
     ...(limits.length ? [limits.join(' ')] : []),
-    ...(push ? ['It may also push its own branch and open a draft pull request under its own access, for a job that asks for this, in a repository you allow.'] : []),
+    ...(push ? ['It may also push its own branch and open a draft pull request under its own access, in a repository where steward.json names it under trusted_workers.'] : []),
     ...(command.length ? [`It can also run commands with tools you granted it: ${list(command)}.`] : []),
     ...(files.length ? [`It can also read files with tools you granted it: ${list(files)}.`] : []),
     ...(post.length ? [`It can also post messages into a T3 thread of yours with tools you granted it: ${list(post)}.`] : []),

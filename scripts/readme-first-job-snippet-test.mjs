@@ -81,7 +81,7 @@ test('the published guide still has every command the release walk runs', () => 
 test('the guide still has the commands and the job file of its path to a code change', () => {
   const commands = readmeCommands(readme);
   for (const command of ['dalan service workspace on', 'dalan worker allow assistant OWNER/REPO', 'dalan worker list assistant --json',
-    'dalan submit --worker assistant --execution none --consumer owner-digest --file change-job.json --wait', 'dalan apply REQUEST_ID --dir PATH', 'dalan worker deny assistant OWNER/REPO']) readmeCommand(commands, command);
+    'dalan submit --worker assistant --consumer owner-digest --file change-job.json --wait', 'dalan apply REQUEST_ID --dir PATH', 'dalan worker deny assistant OWNER/REPO']) readmeCommand(commands, command);
   assert.deepEqual(readmeJson(readme, '"execution_scope": "implementation"').scope_paths, ['README.md']);
 });
 

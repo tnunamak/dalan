@@ -47,7 +47,7 @@ import { assertPortableRequesterMetadata, assertRequesterContextSelector, captur
 import { isLiteralScopePath, secretTextPlace, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
 import { returnThread } from './requester-thread.mjs';
-import { consumerCandidates, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
+import { consumerCandidates, sentByHeader, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 import { programFile } from './follow-current.mjs';
 import { RUN_MARKER } from './worker-command.mjs';
@@ -138,8 +138,7 @@ export const TOOLS = [
       on_failure: { type: 'string', enum: ['cancel', 'run'], description: 'With after: when the earlier job did not complete, cancel this job (default) or run it anyway.' },
       dry_run: { type: 'boolean', description: 'Check the assignment and store nothing.' },
       queue_anyway: { type: 'boolean', description: 'Queue even when the bridge would defer or warn.' },
-      refuse_defer: { type: 'boolean', description: 'Fail instead of deferring.' },
-      worker_push: { type: 'boolean', description: 'Ask for worker push for this implementation job (the same as dalan submit --worker-push). If the worker\'s push setting is on and the repository is on its allowlist, the worker may also push its own branch and open a draft pull request under its own access; Dalan labels it worker_published. Left out, the job returns a sealed patch only.' } } },
+      refuse_defer: { type: 'boolean', description: 'Fail instead of deferring.' } } },
     annotations: { title: 'Submit a job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_forecast', title: 'Forecast a job',
     description: 'Check a bounded job and estimate its admission without submitting it or reserving capacity. Returns the same verdict as a submit dry run, plus available queue and worker estimates.',
@@ -767,8 +766,7 @@ const submitJob = (args, flags = []) => {
       throw fail('pass_result_requires_brief: pass_result needs a plain literal brief (top-level brief/task or assignment.brief) with no assignment.objective/stop_rule; put the objective and stop rule into the brief text and remove assignment.objective/stop_rule, or omit pass_result. Nothing was sent.');
   }
   return submit(args, [...flags, ...(args.follows ? ['--follows', args.follows] : []), ...(args.after ? ['--after', args.after] : []),
-    ...(args.pass_result === true ? ['--pass-result'] : []), ...(args.on_failure ? ['--on-failure', args.on_failure] : []),
-    ...(args.worker_push === true ? ['--worker-push'] : [])]);
+    ...(args.pass_result === true ? ['--pass-result'] : []), ...(args.on_failure ? ['--on-failure', args.on_failure] : [])]);
 };
 
 // The command as it works here: under npx, or with a trial's home, a bare `dalan` does not exist or finds another bridge.
@@ -1361,7 +1359,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         // Outside the offer's fingerprint: the thread says where the result is awaited, not what the work is.
         const thread=returnThread({consumer:payload.consumer,delivery,optedOut:rawArgs.return_to==='none'}), wire=()=>({...payload,...(thread?{requester_thread:thread}:{}),...(args.minutes===undefined?{}:{minutes:args.minutes})});
         let reply, instead={};
-        try { reply=await sendAfterClockStop(()=>send('/submit',token,'POST',wire())); }
+        try { reply=await sendAfterClockStop(()=>call('/submit',{method:'POST',token,payload:wire(),headers:sentByHeader()})); }
         catch(e) {
           // The same offer sent again: the bridge already holds it, as the patch it became the first time.
           const repeated=sealed!==undefined&&['branch','draft'].includes(a.publication)&&e?.request_certainty==='declined';
@@ -1369,14 +1367,14 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           instead=patchInstead(a.publication,e);
           payload.assignment=a={...a,publication:'patch_only'};
           pendingOffer.offer_fingerprint=workOfferFingerprint(payload,token);
-          try { reply=await sendAfterClockStop(()=>send('/submit',token,'POST',wire())); }
+          try { reply=await sendAfterClockStop(()=>call('/submit',{method:'POST',token,payload:wire(),headers:sentByHeader()})); }
           catch(second) { throw repeated?e:second; }
         }
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id||
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','Dalan did not confirm this job. It may have arrived. Call dalan_work_recover with the same request_id and subagent_id before you send anything.');
         }
-        return asResult({value:{...instead,...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target','automatic_draft','worker_record','hand_over','job_length_note','open_results','submission_warnings','sent_to']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
+        return asResult({value:{...instead,...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target','automatic_draft','worker_record','hand_over','open_results','submission_warnings','sent_to']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');

@@ -54,6 +54,15 @@ export function consumerCandidates({ explicit = null, thread = null, env = proce
   return [...new Set(found.filter(isConsumerName))];
 }
 
+/** The agent that this program runs for, as it goes with each job that it sends. */
+export const sentBy = (env = process.env) => ({ session: sessionNoticeConsumer(env), thread: currentThread(env) });
+
+export const SENT_BY_HEADER = 'x-dalan-sent-by';
+export const sentByHeader = (env = process.env) => ({ [SENT_BY_HEADER]: JSON.stringify(sentBy(env)) });
+export function readSentBy(value) {
+  try { const { session, thread } = JSON.parse(value); return { session, thread }; } catch { return {}; }
+}
+
 /** The names a read speaks as: the above and the T3 thread this program runs in, which can hold several agent sessions over time. */
 export const readerNames = options => {
   const thread = currentThread(options?.env ?? process.env);

@@ -1,12 +1,26 @@
+const hex=(value,length)=>typeof value==='string'&&new RegExp('^[a-f0-9]{'+length+'}$','u').test(value);
+// Is the sealed candidate exactly this job's, this report's, this patch's and this base's?
+const candidateBound=(got,{id,sha256,baseSha})=>{
+  const candidate=got?.report?.delegated_result?.candidate;
+  return candidate?.state==='materialized'&&candidate.request_id===id&&candidate.report_id===got.report.receipt_id&&
+    Number.isSafeInteger(candidate.epoch)&&candidate.epoch>=1&&(got.claim?.epoch==null||got.claim.epoch===candidate.epoch)&&
+    candidate.patch_sha256===sha256&&candidate.artifact_id===got.report.workspace_evidence?.patch_artifact?.artifact_id&&candidate.base_sha===baseSha&&
+    hex(candidate.git_tree,40)&&hex(candidate.tree_digest,64)&&hex(candidate.execution_input_sha256,64);
+};
+// A result that no check of the owner judged, from a worker the owner trusts (auto_draft trusted_workers). Trust replaces a check that did
+// not run. It never overrules one that failed or still runs, and the candidate stays bound to the sealed patch.
+export function untestedResultProblem(got,pin) {
+  const verification=got?.report?.delegated_result?.verification;
+  const rows=[...(verification?.checks??[]),...(verification?.acceptance??[])];
+  if(verification?.state==='failed'||rows.some(row=>row?.state==='failed')) return 'check_failed';
+  return verification?.state==='not_run'&&verification.reason!=='verification_pending'&&candidateBound(got,pin)?null:'check_receipt_absent';
+}
 // Read-only match against the sealed result, approved plan, and its host receipts.
 export function checkReceiptProblem(got,{id,sha256,baseSha}) {
   const result=got?.report?.delegated_result, verification=result?.verification, candidate=result?.candidate;
   const receipts=result?.receipts?.e5_check_runs, plan=result?.requirements?.plan;
-  const hex=(value,length)=>typeof value==='string'&&new RegExp('^[a-f0-9]{'+length+'}$','u').test(value);
   if(!Array.isArray(receipts)||!receipts.length||!plan||!Array.isArray(plan.checks)||!plan.checks.length) return 'check_receipt_absent';
-  if(candidate?.state!=='materialized'||candidate.request_id!==id||candidate.report_id!==got.report.receipt_id||
-     !Number.isSafeInteger(candidate.epoch)||candidate.epoch<1||(got.claim?.epoch!=null&&got.claim.epoch!==candidate.epoch)||
-     candidate.patch_sha256!==sha256||candidate.artifact_id!==got.report.workspace_evidence?.patch_artifact?.artifact_id||candidate.base_sha!==baseSha||!hex(candidate.git_tree,40)||!hex(candidate.tree_digest,64)||!hex(candidate.execution_input_sha256,64)) return 'check_receipt_absent';
+  if(!candidateBound(got,{id,sha256,baseSha})) return 'check_receipt_absent';
   if(verification?.plan?.id!==plan.id||verification.plan.version!==plan.version) return 'check_receipt_absent';
   const rows=[...(verification.checks??[]),...(verification.acceptance??[])];
   for(const checkId of [...plan.checks,...(result.requirements.acceptance??[])]) {

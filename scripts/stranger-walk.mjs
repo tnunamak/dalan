@@ -409,7 +409,7 @@ function walker({ spec, home, commands, markdown, account }) {
         job.inputs = [{ github_repo: REPOSITORY, base_sha: sha }];
         fs.writeFileSync(path.join(work, 'change-job.json'), JSON.stringify(job, null, 2));
 
-        const submit = dalan(readme('dalan submit --worker assistant --execution none --consumer owner-digest --file change-job.json --wait'), { terminal: true, cwd: work });
+        const submit = dalan(readme('dalan submit --worker assistant --consumer owner-digest --file change-job.json --wait'), { terminal: true, cwd: work });
         await submit.until(/Send your worker:/, 90_000);
         const call = await openSession(url, token, { signal: AbortSignal.timeout(120_000) });
         const held = { request_id: job.request_id, claim_id: (await claimQueued(call, job.request_id, 'stranger-walk')).claim_id };

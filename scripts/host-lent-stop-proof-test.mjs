@@ -292,21 +292,20 @@ test('an old mark with no recorded kind stays indeterminate: the current registr
 });
 
 // Review M-005 (v3 lines 69-70, 223; Amendment 12 item 3): host evidence covers only the host command runs. The observer refuses
-// the same epochs the fence refuses for a reason it cannot see past: a job given worker push guidance, and a worker that has not
-// declared unmediated_effects. A worker that declares true is proved with the fence's residual, as recordFencedRecovery records it.
+// the same epochs the fence refuses for a reason it cannot see past: a worker that has not declared unmediated_effects. A worker that
+// declares true, or was told to push, is proved with the fence's residual, as recordFencedRecovery records it.
 const declare = (f, value) => { const entry = f.store.workers.workers.get(worker); if (value === undefined) delete entry.unmediatedEffects; else entry.unmediatedEffects = value; };
 const proveReady = async f => { f.expire(); await f.endRun(); f.tick(1_000); };
 
-test('a job given worker push guidance keeps its hold after its host runs end: the push can still land', async t => {
+test('a job whose worker was told to push is proved stopped with the residual recorded: a late push reaches only its own branch', async t => {
   const f = await fixture(t);
   declare(f, false);
   f.store.transaction(() => f.store.db.prepare("INSERT INTO worker_push_jobs(request_id,asked_by,asked_at,guided_at,guided_worker,guided_branch) VALUES(?,'owner',?,?,?,'b')")
     .run(requestId, f.store.stamp(), f.store.stamp(), worker));
-  assert.equal(f.store.workerPushGuided(requestId), true);
   await proveReady(f);
-  assert.deepEqual(await f.observer.sweep(), []);
-  assert.equal(f.hold().resolved_at, null);
-  assert.equal(f.lane(), 1, 'the lane stays held');
+  assert.deepEqual(await f.observer.sweep(), [requestId]);
+  assert.equal(f.hold().resolution, 'stop_proved');
+  assert.equal(f.hold().residual, 'worker_unmediated_effects_possible');
 });
 
 test('a worker that has not declared unmediated_effects keeps its hold after its host runs end', async t => {

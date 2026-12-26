@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Requester CLI checks that need no bridge, or only a stub on the admin socket: --base validation (R-218 to R-222), repeated
-// --worker-push (R-199), relationship grants (R-223), publication evidence arguments and replies (R-203, R-204), --new-operation (R-205).
+// relationship grants (R-223), publication evidence arguments and replies (R-203, R-204), --new-operation (R-205).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -75,13 +75,13 @@ try {
   // R-223: grants are checked locally, before anything is sent.
   calls.length = 0;
   for (const bad of [['--grant', '--revoke'], ['--grant', 'nonsense'], ['--grant', 'org:x', '--grant', 'org:x'], ['--grant', 'repo:noslash']]) {
-    run = await dalan(['relationships', 'worker-push', 'rel_fixture', ...bad]);
+    run = await dalan(['relationships', 'publish', 'rel_fixture', ...bad]);
     assert.notEqual(run.status, 0, bad.join(' '));
     assert.match(run.text, /is not a grant|more than once/, run.text);
   }
   assert.deepEqual(calls, [], 'a refused grant is never sent');
-  answers.set('/relationships/worker-push', { ok: true });
-  run = await dalan(['relationships', 'worker-push', 'rel_fixture', '--grant', 'org:acme', '--grant', 'repo:acme/widgets.js', '--json']);
+  answers.set('/relationships/publish', { ok: true });
+  run = await dalan(['relationships', 'publish', 'rel_fixture', '--grant', 'org:acme', '--grant', 'repo:acme/widgets.js', '--json']);
   assert.equal(run.status, 0, run.text);
   assert.deepEqual(calls.at(-1).body.grant, ['org:acme', 'repo:acme/widgets.js']);
 
@@ -106,19 +106,6 @@ try {
   run = await dalan(['materialize', 'req_materialize_fixture', '--new-operation', '--dry-run']);
   assert.notEqual(run.status, 0);
   assert.match(run.text, /--new-operation cannot be combined with --dry-run/, run.text);
-
-  // R-199: the receipt records --worker-push, so a replay cannot drop it, and adding it to a saved request is a conflict.
-  const pushJob = id => JSON.stringify({ schema_version: 1, request_id: id, brief: 'Change it.', inputs: [], expected_output: 'a patch', execution_scope: 'read-only' });
-  const savedReceipt = id => JSON.parse(fs.readFileSync(ownerReceiptFile(receipts, id), 'utf8'));
-  answers.set('/submit', { error: 'unavailable', __status: 503 });
-  await dalan(['submit', '--stdin', '--worker', 'local', '--worker-push', '--consumer', 'owner-digest'], pushJob('req_push_saved_01'));
-  assert.equal(savedReceipt('req_push_saved_01').worker_push, true, 'the receipt records the push request');
-  await dalan(['submit', '--stdin', '--worker', 'local', '--consumer', 'owner-digest'], pushJob('req_push_plain_01'));
-  assert.equal(savedReceipt('req_push_plain_01').worker_push, undefined);
-  run = await dalan(['submit', '--stdin', '--worker', 'local', '--worker-push', '--consumer', 'owner-digest'], pushJob('req_push_plain_01'));
-  assert.match(run.text, /request_id conflict with local receipt/, run.text);
-  run = await dalan(['submit', '--stdin', '--worker', 'local', '--consumer', 'owner-digest'], pushJob('req_push_saved_01'));
-  assert.doesNotMatch(run.text, /request_id conflict with local receipt/, 'a replay without the flag inherits it: ' + run.text);
 
   // R-200: the early --wait lines show the target branch the submit reply carries (the wait result replaces the submit reply).
   answers.set('/submit', { status: 'queued', target_branch: 'topic-fixture' });

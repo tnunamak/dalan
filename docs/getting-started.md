@@ -168,7 +168,7 @@ Send a first job that needs no repository:
 dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief "Explain what a database index does. Do not read files, run commands or call external services."
 ```
 
-`--execution none` lets the job run no commands on your computer. `--consumer owner-digest` says you read the result yourself. In a terminal that is the default. Inside a Claude Code or Codex session, leave it out and that session takes the result. `--wait` keeps the command running and prints the result here when the worker finishes. Dalan first prints a request ID.
+`--execution none` means that Dalan runs nothing on your computer for this job. It does not stop the worker from running commands on a computer of its own; the brief above does. `--consumer owner-digest` says you read the result yourself. In a terminal that is the default. Inside a Claude Code or Codex session, leave it out and that session takes the result. `--wait` keeps the command running and prints the result here when the worker finishes. Dalan first prints a request ID.
 
 If `dalan worker run` is running, it takes the job by itself. Otherwise paste the line that starts with `Send your worker:` into the worker's chat. This is the one thing you tell the worker: a hosted chat agent acts only when someone messages it, so Dalan cannot start it from outside. You can also [ask Muse to look for jobs by itself](workers/muse.md#let-muse-check-by-itself). If your worker runs on a schedule, skip it; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](pull-workers.md).
 
@@ -264,10 +264,10 @@ The same grant lets a job return a patch. Save this as `change-job.json`, with y
 ```
 
 ```sh
-dalan submit --worker assistant --execution none --consumer owner-digest --file change-job.json --wait
+dalan submit --worker assistant --consumer owner-digest --file change-job.json --wait
 ```
 
-`--execution none` means that no tests are asked for: the worker still changes files and hands in a patch, and says that no tests ran. Without the option, the worker may also run tests on its own machine. To get changes back tested, [turn on tested results](features/tested-results.md).
+The worker changes files, may run tests on its own machine, and hands in a patch. Leave `--execution` out: when you have approved a check for this repository, Dalan then runs it on your computer. `--execution none` only means that Dalan runs nothing there; it forbids the worker nothing on its own machine. If no command may run at all, say so in the brief. To get changes back tested by Dalan, [turn on tested results](features/tested-results.md).
 
 ### Apply or publish a patch
 
