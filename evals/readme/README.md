@@ -33,6 +33,7 @@ It needs a signed-in Claude Code and uses its plan. `others.py` sends the same q
 
 - `judgecheck.py`: the key must pass, and an empty answer, "I don't know" and a right answer to another question must fail. The same answers graded twice must agree.
 - `faults.py`: seven pages with one planted fault each. The questions that belong to the fault must notice it, and the others must not.
+- `audit.py`: a strong model reads every question with its key and the page, and looks for keys that are too strict, answers that a reader can guess, and questions that the page cannot answer. It found 12 of the first 32; those were rewritten, and every page was then read again from the beginning.
 - The same page read twice gives the noise. A new version counts as better only if it wins by more than that.
 
 ## What it cannot show

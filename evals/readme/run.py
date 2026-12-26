@@ -86,7 +86,7 @@ SEE = dict(pic='You see only the moving picture at the top of the page, as it lo
   skim='You scan the page as people do: you see headings, bold words, code and the beginning of each paragraph. "…" marks text that you did not read.',
   full='You read the whole page. "[picture]" marks a picture that you do not see here.')
 def number(cases, seed): q = cases[:]; random.Random(seed).shuffle(q); return {f'Q{i+1}': c for i, c in enumerate(q)}
-def parse(text, qs): return {m.group(1): m.group(2).strip() for m in re.finditer(r'^\W*(Q\d+)\W*:\W*(.*?)(?=^\W*Q\d+\W*:|\Z)', text, re.M | re.S) if m.group(1) in qs}
+def parse(text, qs): return {m.group(1): m.group(2).strip() for m in re.finditer(r'^\W*(Q\d+)\W*:[\s*]*(.*?)(?=^\W*Q\d+\W*:|\Z)', text, re.M | re.S) if m.group(1) in qs}
 def sheet(page, view, reader, rep, pics):
     model, who, width, _ = READERS[reader]
     qs = number([c for c in CASES if view in c['views']], f'{view}{reader}{rep}')
@@ -191,12 +191,21 @@ def compare(flow, a, b, split=None, n=4000):
     pool = [(sum(diff[i]), len(diff[i])) for i in ids]; est = sum(s for s, _ in pool) / sum(m for _, m in pool)
     bs = sorted((lambda p: sum(s for s, _ in p) / sum(m for _, m in p))(r.choices(pool, k=len(pool))) for _ in range(n))
     return 100 * est, 100 * bs[int(.025 * n)], 100 * bs[int(.975 * n)], sorted(((100 * mean(v), i) for i, v in diff.items()))
+def noise(flow, v):
+    """How far two halves of the readings of ONE page lie apart, for every way to halve them. A new page must win by more than the largest."""
+    import itertools
+    rs = rows(flow, v); reps = sorted({x['rep'] for x in rs}); h = len(reps) // 2
+    for s in (None, 'train', 'test'):
+        part = {k: [x for x in rs if x['rep'] == k and (not s or x['tags'][3] == s)] for k in reps}
+        d = sorted(abs(100 * (score(sum((part[k] for k in c), [])) - score(sum((part[k] for k in reps if k not in c), [])))) for c in itertools.combinations(reps, h))
+        print(f'{s or "all"}: {h} readings against {len(reps)-h} of the same page differ by {mean(d):.1f} points on average, {d[-1]:.1f} at most')
 if __name__ == '__main__':
     p = argparse.ArgumentParser(); p.add_argument('page', nargs='?'); p.add_argument('variant', nargs='?'); p.add_argument('--flow', required=True); p.add_argument('--pic'); p.add_argument('--reps', type=int, default=3)
     p.add_argument('--first-rep', type=int, default=0); p.add_argument('--readers'); p.add_argument('--views', default='pic,first,skim,full,walk'); p.add_argument('--parallel', type=int, default=4)
-    p.add_argument('--force', action='store_true'); p.add_argument('--show-views', action='store_true'); p.add_argument('--report', action='store_true')
+    p.add_argument('--force', action='store_true'); p.add_argument('--show-views', action='store_true'); p.add_argument('--report', action='store_true'); p.add_argument('--noise', action='store_true')
     a = p.parse_args()
     if a.show_views: m = pathlib.Path(a.page).read_text(); print('=== first\n' + first(m) + '\n\n=== skim\n' + skim(m) + '\n\n=== full: ' + str(len(visible(m).split())) + ' words')
+    elif a.noise: noise(a.flow, a.page)
     elif a.report:
         print(line(a.flow, a.page)); print(line(a.flow, a.variant))
         for s in (None, 'train', 'test'):

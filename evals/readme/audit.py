@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+"""A strong model reads every question and key once and looks for bad ones: ambiguous, wrong, too strict, too lenient, answerable without the page."""
+import json, run
+C = [dict(id=c['id'], view=c['views'], question=c['q'], must=c['must'], never=c['never']) for c in run.CASES]
+S = '''You audit the questions of a comprehension test about the front page of a software project. Fresh readers see the page, answer in their own words, and a judge marks an answer right only if it states every "must" point and no "never" claim. For each question decide whether the key fits the question: could a careful reader who understood the page well give a good answer to the question as asked and still be marked wrong (too_strict), or a reader who understood nothing be marked right (too_lenient, or answerable from the wording or from general knowledge)? Is the key wrong according to the statement of facts, or could two experts disagree (ambiguous)? Be conservative: only flag what would make results misleading. Reply with a JSON list of the flagged ones only: [{"id": "...", "flag": "...", "why": "at most 25 words", "repair": "the changed question or must/never, in full"}].'''
+print(run.ask(run.JUDGE, S, '<facts>\n' + (run.HERE / 'IDENTITY.md').read_text() + '\n</facts>\n\n' + json.dumps(C, ensure_ascii=False, indent=0), effort='high', limit=170)[0])

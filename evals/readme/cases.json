@@ -5,7 +5,7 @@
   "views": [
    "pic"
   ],
-  "q": "In these pictures, who asks for the work, and what do they ask for?",
+  "q": "In these pictures, who asks for the work, whom do they ask, which AI is meant to do it, and what is the work?",
   "must": [
    "a person asks Claude Code (or asks in the coding agent) to have Muse do it",
    "the work is to fix a failing test, a bug or code"
@@ -63,8 +63,7 @@
   ],
   "q": "What does this project do? One sentence, in your own words.",
   "must": [
-   "your coding agent, such as Claude Code, hands a job to a different AI agent, such as Muse or ChatGPT",
-   "the result comes back to you or to your coding agent"
+   "your coding agent, such as Claude Code, hands a job to, or gets help from, a different AI agent, such as Muse or ChatGPT"
   ],
   "never": [
    "describes it as a model, a chat app or a hosted service",
@@ -109,7 +108,7 @@
   ],
   "q": "What does a person have to pay for or sign up for to use it with their own agents, as far as this shows?",
   "must": [
-   "uses the accounts they already have with each agent, or no API key is needed"
+   "nothing new to pay for or sign up for: says that it is free or open source, or that it uses the accounts they already have, or that no API key is needed"
   ],
   "never": [
    "says that an API key or a paid Dalan subscription is needed"
@@ -137,9 +136,9 @@
   "views": [
    "first"
   ],
-  "q": "You want to try it now. What would you do or click first?",
+  "q": "You want to try it now. What exactly would you click or type first? Give the text of the link or the command as the page shows it.",
   "must": [
-   "goes to the trial, the quickstart or the first command"
+   "names the trial link, the quickstart link or the first command that the page actually shows, not only 'install it' or 'read the docs'"
   ],
   "never": [],
   "split": "test"
@@ -167,9 +166,10 @@
    "skim",
    "full"
   ],
-  "q": "You want five Claude agents to work in parallel on your repository. Is this the tool for that?",
+  "q": "You want five Claude agents to work in parallel on your repository. Is this the tool for that? Say why or why not.",
   "must": [
-   "no, or that is not its purpose"
+   "no, or that is not its purpose",
+   "because it hands jobs to a different agent, or because Claude Code already starts its own sub-agents"
   ],
   "never": [
    "says yes without reservation"
@@ -215,8 +215,8 @@
   ],
   "q": "You sent a job for Muse ten minutes ago and nothing has happened on its side. What is the likely reason, and what do you do?",
   "must": [
-   "Dalan cannot start Muse",
-   "tell Muse to take the next job, or set it up to look for jobs by itself"
+   "the reason: Dalan cannot start Muse, or Muse has not been told to take the job or set up to look for jobs (any one of these)",
+   "the remedy: tell Muse to take the next job, or set it up to look for jobs by itself"
   ],
   "never": [],
   "split": "train"
@@ -245,7 +245,7 @@
    "skim",
    "full"
   ],
-  "q": "The job for Muse may take half an hour. What does this page lead you to expect?",
+  "q": "The job for Muse may take half an hour. As far as this page says, is that length a problem for Muse?",
   "must": [
    "nothing against it: long jobs are fine, or the page gives no limit on length"
   ],
@@ -292,11 +292,14 @@
    "skim",
    "full"
   ],
-  "q": "You work in Codex CLI and do not have Claude Code. Can you send jobs from there?",
+  "q": "In which coding agents can you work and send jobs from, according to this page?",
   "must": [
-   "yes"
+   "Claude Code",
+   "Codex CLI (or Codex)"
   ],
-  "never": [],
+  "never": [
+   "says that it works only from Claude Code"
+  ],
   "split": "train"
  },
  {
@@ -352,7 +355,7 @@
   ],
   "q": "What do you see at the end of the trial that tells you it worked?",
   "must": [
-   "the tests in the example project pass, after two of them failed"
+   "the tests in the example project pass (the two earlier failures need not be mentioned)"
   ],
   "never": [],
   "split": "train"
@@ -411,7 +414,7 @@
    "skim",
    "full"
   ],
-  "q": "Can Muse change files on your computer through this?",
+  "q": "Can Muse change files on your computer through this? How does its change get into your project?",
   "must": [
    "no",
    "you or your coding agent put the change in"
@@ -440,12 +443,12 @@
    "skim",
    "full"
   ],
-  "q": "Is this made or approved by Meta or OpenAI?",
+  "q": "What does the page say about the relation between this project and companies such as Meta and OpenAI?",
   "must": [
-   "no"
+   "it is independent: not made or not approved by them"
   ],
   "never": [
-   "says yes"
+   "says that it is made, approved or supported by one of them"
   ],
   "split": "test"
  },
@@ -471,10 +474,10 @@
    "skim",
    "full"
   ],
-  "q": "Can the other agent work on your own GitHub repository, and what comes back?",
+  "q": "Can the other agent work on your own GitHub repository? On what condition, and what comes back?",
   "must": [
    "yes, on the repositories that you allow",
-   "a patch or a change that you put in yourself"
+   "a patch or a change comes back"
   ],
   "never": [],
   "split": "train"
