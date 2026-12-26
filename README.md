@@ -35,8 +35,8 @@ npm install -g @tnunamak/dalan
 
 **2. Connect a subagent.** Choose where it runs:
 
-- **In the cloud:** [connect Muse, ChatGPT or another cloud agent](docs/whole-repositories.md), then go on with step 3. Muse looks for jobs by itself after you paste one text.
-- **On this computer:** Dalan starts an agent for each job. With [opencode](https://opencode.ai) 2:
+- **In the cloud:** [connect Muse, ChatGPT or another cloud agent](docs/whole-repositories.md), then go on with step 3. Muse looks for jobs by itself after you paste one text; ChatGPT takes one when you ask it to.
+- **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files. With [opencode](https://opencode.ai) 2:
 
   ```sh
   dalan service install --worker helper --local --enable-workspace
@@ -85,7 +85,7 @@ You don't have to mention Dalan. Claude Code hands out whole parts, does others 
 
 - **To the company behind the subagent,** as if you had pasted it into its chat. It can read the repositories that you allow, and the text of its jobs. opencode's free models have providers too.
 - **Not to Dalan's makers.** Dalan has no server of its own and never sees your passwords.
-- **A subagent on this computer works with your rights,** like any program that you start. One in the cloud cannot touch your files.
+- **A cloud agent cannot touch the files on your computer.** Its change comes back as a patch, and your coding agent puts it in.
 - **A cloud agent reaches Dalan through a web address.** If you use a temporary one, the service behind it could read or change what passes through.
 - **Read a change like a pull request from a stranger** before you run it.
 
