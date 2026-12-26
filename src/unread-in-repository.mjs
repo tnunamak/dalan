@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { gitEnv } from './git-env.mjs';
+import { decidedSql } from './consumption.mjs';
 
 const DAY_MS = 86400000;
 /** Sent between seven days and one day ago: younger ones may still be read by the session that asked. */
@@ -20,7 +21,7 @@ export function unreadInRepository(db, { repository, nowMs, limit = LISTED }) {
   const rows = db.prepare(`SELECT a.request_id,a.target_worker worker,a.created_at sent_at FROM assignments a
     WHERE a.status='finished' AND a.priority='normal' AND a.created_at>=? AND a.created_at<? AND a.owner_read_at IS NULL
       AND json_extract(a.payload,'$.inputs[0].github_repo')=? COLLATE NOCASE
-      AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id)
+      AND NOT ${decidedSql('a.request_id')}
     ORDER BY a.created_at DESC,a.request_id`).all(iso(nowMs - UNREAD_FROM_MS), iso(nowMs - UNREAD_UNTIL_MS), repository);
   return { repository, count: rows.length, items: rows.slice(0, limit) };
 }

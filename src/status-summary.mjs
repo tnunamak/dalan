@@ -138,6 +138,13 @@ const pauseEnds = status => Number.isNaN(Date.parse(status?.paused_until)) ? ''
 
 // What Dalan's own folders take on disk (home-size.mjs); null from a service that does not measure it.
 const gb = bytes => bytes < 1e8 ? `${Math.ceil(bytes / 1e6)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
+/** What no agent took in its time, and the questions that only a person may decide (src/work-owner.mjs), or null. */
+export function noAgentTookLine(list,cli='dalan') {
+  if(!(list?.count>0)) return null;
+  const what=item=>item.question_id?item.only_a_person?'a question that only you may decide':'a question':item.undecided?'read, not decided':item.outcome;
+  return terminalSafeLine(`No agent took: ${list.items.slice(0,5).map(item=>`${item.request_id} (${what(item)})`).join(', ')}${list.count>5?` and ${list.count-5} more (${cli} status --json)`:''}. Read a result: ${cli} get ID. A question: ${cli} questions ID`);
+}
+
 export function folderSizeLine(size, { now = Date.now() } = {}) {
   if (!size) return null;
   const at = Date.parse(size.measured_at);
@@ -209,6 +216,8 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const look=emptyLookReason(offer,now);
     if(look) lines.push(terminalSafeLine(`${name} looked ${age(look.elapsed)} ago and got no job: ${look.reason} (${look.ready} eligible then, ${look.consecutive} such looks)`));
   }
+  const untaken=noAgentTookLine(status?.waiting_for_person,cli);
+  if(untaken) lines.push(untaken);
   const decisions=status?.result_decisions;
   const unreadLine=decisions?.undecided>0 ? null : unreadByReaderLine(status?.unconsumed_by_reader);
   if(unreadLine) lines.push(unreadLine+countedAt(status?.unconsumed_results_computed_at));
@@ -338,6 +347,8 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
   const countedMs = Date.parse(status?.unconsumed_results_computed_at ?? ''), old = now - countedMs >= 90_000;
   lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}${old ? ` (finished results counted ${age(now - countedMs)} ago)` : ''}`, `Do now: ${todo}`);
+  const untaken = noAgentTookLine(status?.waiting_for_person, cli);
+  if (untaken) lines.splice(-1, 0, untaken);
   // An agent with an old plugin works with old instructions and may lack a tool. Nothing else would tell its owner.
   for (const [key, label] of PLUGIN_CLIENTS) {
     const plugin = status?.requester_plugins?.[key];

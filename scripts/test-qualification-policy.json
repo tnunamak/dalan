@@ -244,6 +244,7 @@
     "node --test src/mcp-sdk-binding.test.mjs",
     "node --test src/continuing-events.test.mjs",
     "node --test src/thread-messages.test.mjs src/artifact-expiry.test.mjs",
+    "node --test src/work-owner.test.mjs",
     "node scripts/thread-messages-e2e.mjs",
     "node scripts/stated-minutes-e2e.mjs",
     "node scripts/unread-in-repository-e2e.mjs",

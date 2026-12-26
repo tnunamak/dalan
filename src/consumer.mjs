@@ -54,6 +54,9 @@ export function consumerCandidates({ explicit = null, thread = null, env = proce
   return [...new Set(found.filter(isConsumerName))];
 }
 
+/** The agent that this program runs for, as it goes with each job that it sends. */
+export const sentBy = (env = process.env) => ({ session: sessionNoticeConsumer(env), thread: currentThread(env) });
+
 /** The names a read speaks as: the above and the T3 thread this program runs in, which can hold several agent sessions over time. */
 export const readerNames = options => {
   const thread = currentThread(options?.env ?? process.env);

@@ -87,7 +87,7 @@ import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers,
 import { forgetWakeAddress, keepWakeAddress } from '../src/signal.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
-import { admissionAction, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { admissionAction, consumerCandidates, sentBy, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { currentThread, returnThread } from '../src/requester-thread.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import { completeRequest, pinRepositoryInputs, repositoryAlias, repositoryInput } from '../src/requester-defaults.mjs';
@@ -760,12 +760,23 @@ async function readRecentWindow(cutoff, deadline = null, consumer = null, offset
   }
   return {ids:new Set(got.ids),receipts:receiptsFor,more:got.more===true,next_cursor:got.next_cursor};
 }
+// What the agent that runs this command has not taken yet (src/work-owner.mjs), or null. Best effort, and never a reason to fail.
+async function waitingLine({reply=false}={}) {
+  const {session,thread}=sentBy(), who=new URLSearchParams({...(session?{consumer:session}:{}),...(thread?{thread}:{}),...(reply?{reply:'1'}:{})});
+  if(!session&&!thread) return null;
+  try { return (await request('/owner-inbox/turn?'+who,'GET',null,{'x-operator-key':operator()},3000,true)).line; } catch { return null; }
+}
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
 // With --mark-read it records the owner read, without fetching results, for the listed ids or for items older than --before.
 async function inbox() {
   if(parsedArgs.has('--notice')) {
     if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
     return inboxNotice();
+  }
+  // What the agent whose turn begins has not read yet. Like --notice it never fails, so a turn always begins.
+  if(parsedArgs.has('--turn')) {
+    if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--turn','--json'].includes(a))) throw new Error('usage: dalan inbox --turn [--json]');
+    return {notice:await waitingLine()};
   }
   if(parsedArgs.has('--repository')) {
     const repository=option('--repository');
@@ -1408,7 +1419,7 @@ async function main() {
       if(parsedArgs.has('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
       if((attachTools.length||useTools.length)&&!worker) throw jobFix(`${attachTools.length?'--tool':'--use-tool'} needs --worker NAME: attached tools belong to one worker`,'add --worker NAME (the worker that should run the job)');
       const resultThread=dryRun?null:returnThread({consumer,delivery,optedOut:option('--deliver')==='none'}); // the T3 thread to tell when the result is ready
-      const sendOnce=(timeoutMs=30000)=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(minutes===undefined?{}:{minutes}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(resultThread?{requester_thread:resultThread}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(parsedArgs.has('--wait')||parsedArgs.has('--consumer-waits')?{consumer_waits:true}:{}), ...(parsedArgs.has('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(parsedArgs.has('--pass-result')?{pass_result:true}:{}),...(parsedArgs.has('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(parsedArgs.has('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(parsedArgs.has('--allow-main')?{allow_main:true}:{}), ...(parsedArgs.has('--exclude-sensitive')||excludeSensitive?{exclude_sensitive:true}:{}), ...(workerPush?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(parsedArgs.has('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(parsedArgs.has('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})},timeoutMs);
+      const sendOnce=(timeoutMs=30000)=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(minutes===undefined?{}:{minutes}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(resultThread?{requester_thread:resultThread}:{}), sent_by:sentBy(), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(parsedArgs.has('--wait')||parsedArgs.has('--consumer-waits')?{consumer_waits:true}:{}), ...(parsedArgs.has('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(parsedArgs.has('--pass-result')?{pass_result:true}:{}),...(parsedArgs.has('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(parsedArgs.has('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(parsedArgs.has('--allow-main')?{allow_main:true}:{}), ...(parsedArgs.has('--exclude-sensitive')||excludeSensitive?{exclude_sensitive:true}:{}), ...(workerPush?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(parsedArgs.has('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(parsedArgs.has('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})},timeoutMs);
       // No clear answer to a send: ask the bridge whether the job is there. When it is, the same request again returns the reply
       // that was lost; a request ID never makes a second job.
       const send=async()=>{
@@ -2505,6 +2516,8 @@ async function main() {
   if(['get','wait','questions','inbox','submit'].includes(command)&&(!plainOutput||!process.stdout.isTTY)&&(workerWords||holdsWorkerWords(result))) console.error(REPORT_NOTICE_LINE);
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
   if(endNote) console.error(endNote);
+  // An agent in a long turn hears here of what waits, and so does one without a hook.
+  if(['get','wait','status','jobs','recent-jobs','submit','questions','answer','decide','cancel'].includes(command)) { const waits=await waitingLine({reply:true}); if(waits) console.error(waits); }
 }
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one
 // fix with the example, and "nothing was queued". Byte counts are shown only when the bridge measured the brief.

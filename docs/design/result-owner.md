@@ -1,25 +1,26 @@
 # Who answers for a result
 
-A job finishes, or its worker asks something, and the agent that sent it never hears of it. This page says why that happened, from the records of two weeks, and which rules end it. The rules are checked over every reachable state in [ResultOwner.tla](../../spec/tla/ResultOwner.tla) (`scripts/result-owner-model-test.mjs`). Status: design. No rule below marked *new* is in a release.
+A job finishes, or its worker asks something, and the agent that sent it never hears of it. This page says why that happened, from the records of two weeks, and which rules end it. The rules are checked over every reachable state in [ResultOwner.tla](../../spec/tla/ResultOwner.tla) (`scripts/result-owner-model-test.mjs`), and on the real program (`scripts/result-owner-e2e.mjs`, `src/work-owner.test.mjs`).
 
 ## What went wrong (12 to 25 December 2026, one busy installation)
 
-Eight results were lost, 173 were read late, and 26 of 65 questions ended without an answer. Nothing was lost in storage or on the way. Each time Dalan had the result and nobody answered for it any more.
+Eight results were lost, 170 were read late, and 26 of 65 questions ended without an answer. Nothing was lost in storage or on the way. Each time Dalan had the result and nobody answered for it any more.
 
 | What happened | Cases | Rule |
 | --- | --- | --- |
 | A helper ended its turn before its result came. Nobody told the agent that had started it, which worked on, in three cases for about 890 more turns. Two of the results reported serious bugs. | 6 lost | 2 |
 | The session that waited had ended. | 1 lost | 3 |
-| The sender named no way back, and did not ask or asked hours later. | 1 lost, 158 late | 3 |
+| The sender named another reader (`owner-digest`). Dalan did not keep who had sent the job, so it could not tell the sender, which worked on. | 1 lost, 158 late | 1 |
 | The sender was idle for a day. | 4 late | 3 |
-| The sender worked on and called Dalan up to 125 times. No reply said that its result was there. | 3 late | 1 |
+| The sender worked on, and nothing said for ten hours that its result was there. | 1 late | 1 |
 | The sender had used up its message limit. It began 141 turns in the nine hours that it waited. | 7 late | 1 |
 | The job said `queued`. The sender took it for one that no worker had begun, and cancelled it. The worker had asked a question. | 11 questions | 4 |
 | The sender cancelled a group of jobs after one question, and did not know that the others had asked too. | 5 questions | 4 |
 | Only a person may decide the question, and only an agent was told. None of these was answered. | 6 questions, 3 of them also in the row for `queued` | 3 |
-| A message said "nobody has read this" about a result that was read: some reads left no record. | 15 messages | 5 |
+| Dalan files a result that nobody decided for a week. In two places it then took its own filing for a decision, and the result was closed unread. | the first 3 of the first row | 5 |
+| A message said "nobody has read this" about a result that was read: a report that names no patch left no record of the read. | 15 messages | 5 |
 
-One late row (a session without a transcript), the canceller of one question, and about 2,300 old rows without a record of the read stay unknown. A read record on every path (rule 5) makes the last kind measurable. Six more questions were seen and cancelled on purpose; they are not losses.
+**Unknown, and what would settle it.** One late row (no transcript of the session); who cancelled one job with a question (Dalan stores "owner" only); 9 results of an editor client that keeps no log here; 6 results found only in another agent's transcript; 8 answers that came after an hour; about 2,300 old rows without a record of the read. Many agents read results straight from the database or from files, and no record can come from that. Six more questions were seen and cancelled on purpose; they are not losses.
 
 ## The cause behind the cases
 
@@ -27,30 +28,37 @@ Dalan holds a result for **one name** and then waits for that name to act. An ag
 
 ## The rules
 
-**The line.** Each job has a line: the agent that sent it, the agent that started that one as a helper, the person. A thread counts as the same agent after a move to another account.
+**The line.** Each job has a line: the agent that sent it, the agent that started that one as a helper, the person. Dalan keeps the session and the thread that sent each job, whoever is to read it. A thread counts as the same agent after a move to another account.
 
-1. **A turn that begins says what waits** (*new*). At each turn Dalan's existing prompt hook lists the agent's finished, unread results and open questions, until they are read or answered. It keeps no mark of what was shown, so compaction, a crash or a second session cannot use it up. It starts nobody, so no limit applies.
-2. **After 30 minutes it is also the next one's** (*new*). Then the agent above the sender hears of it at its turns, too. 99 of 100 results are read within 18 minutes. Who answers is worked out from the line and the time at each look and is never stored. So there is always exactly one, also after a crash, an update or the way back.
-3. **At the end stands the person** (*new*). After another 30 minutes, or at once when only a person may decide or the job named no way back, it stands on one list: in `dalan status`, `dalan inbox` and the line that a new session in the same repository gets today, which now waits a day and leaves out questions.
-4. **A question is not `queued`** (*new*). The status word is `waiting_for_answer`. Cancelling a job with a question that the sender was not shown is refused once, with the question in the refusal. Some senders read the database and not the reply; the refusal reaches them all.
-5. **Every read counts** (*new*). Reading by anyone in the line, deciding and applying each leave a record, also when the report names no patch.
-6. **One start at most** (*kept*). A message that can start an idle agent is stored first, in the one table that every version reads, and names each result once. A hand-on shows; it never starts a second agent. When the answer to a send is lost, it counts as sent.
+1. **A turn that begins says what waits** (*new*), and so does a reply of the `dalan` command, for a long turn and for agents without a prompt hook. An answer is listed until it is read, a patch until it is decided, a question until it is answered. There is no mark of what was shown, so compaction, a crash or a second session cannot use it up. It starts nobody, so no limit applies. The line is short: a number, the three oldest, and how to end it (`dalan inbox --mark-read ID` for a result that was used without `dalan get`). A reply says only what has waited ten minutes.
+2. **After 30 minutes it is also the next one's** (*new*): the agent above the sender hears of it at its turns, too. In the last three days 98.7 % of results were read within 18 minutes. A patch that was read is handed on after a day. Who answers is worked out from the line and the time at each look and is never stored. So there is always exactly one, also after a crash, an update or the way back.
+3. **At the end stands the person** (*new*): after another 30 minutes; after the first 30 when nobody is above the sender, or T3 cannot say who; at once when only a person may decide or nobody knows who sent the job. The list is in `dalan status`, has no limit in days, and keeps each item until somebody closes it. The line that a new session in the same repository gets once a day stays as it is, with its limits.
+4. **A cancel names the question** (*new*). A job whose worker waits for an answer is cancelled only when the reason names the question. The refusal is one line that begins with the question, marked as a worker's words: some senders read only the status, or only the first or the last line of a reply. The job lists say that the job waits for an answer (a change of its own, beside this one).
+5. **Reads count, and filing does not** (*new*). A read by anyone in the line leaves a record, also when the report names no patch. What Dalan files by itself closes nothing.
+6. **One start at most** (*kept*). A message that can start an idle agent is stored first, in the one table that every version reads, and names each result once. A hand-on shows; it never starts a second agent. When the answer to a send is lost, it counts as sent. A thread that the owner excluded from messages hears of its own jobs and never of those of its helpers: the line skips it.
 7. **The first word counts** (*kept*). A patch is applied behind its reservation. An agent that comes second is told who was first.
 
-**What is promised.** Every finished result and every question is read, answered or decided, or it stands on the person's list within an hour. No result starts two turns, and no patch is applied twice. While one agent of the line goes on working, an agent takes it and the person need not. All of it holds after an update and after going back to 0.9.130, whose own rules apply while it runs.
+**What is promised.** Every finished result and every question is read, answered or decided, or it stands on the person's list within an hour and stays there. No result starts two turns, and no patch is applied twice. While one agent of the line begins turns or calls Dalan, an agent takes it and the person need not. An update and the way back to 0.9.130 lose nothing.
 
-**What is not promised.** Dalan knows that a result was handed over, not that it was understood: an agent that is killed directly after it read an *answer* leaves a closed result (a patch stays open until it is decided). Two agents can both read one answer. A person who looks at no list sees nothing.
+**What is not promised.**
+- For a job that 0.9.130 sent, Dalan may not know the sender or the agent above it. Then the person comes earlier. While 0.9.130 runs, its own rules apply.
+- Dalan knows that a result was handed over, not that it was understood. An agent that is killed directly after it read an *answer*, or a script that fetched it, leaves a closed result. A patch stays open until it is decided.
+- An agent that works for hours without a new turn and without the `dalan` command hears nothing. The replies of the MCP tools do not say it yet.
+- Two agents can both read one answer. A person who looks at no list sees nothing.
 
 ## What the model says
 
-Each row of the table is a scenario. With the rules of 0.9.130 it fails, with all rules it holds, and without its rule it fails again. Then everything happens in every order: rest, end, move, compaction, a full limit, a lost send, a cancel, an update and the way back. The model assumes that time passes and that a *busy* agent goes on. It assumes nothing about an idle agent, a new session or a start.
+Each cause in the table is a scenario. With the rules of 0.9.130 it happens, with all rules every promise holds, and without its rule it happens again. Then everything happens in every order: rest, end, move, compaction, a full limit, a lost send, a cancel, a filing, a job from an older version, a sender with nobody above it, an update and the way back. The model assumes that time passes, and that an agent at work begins turns or calls Dalan. It assumes nothing about an idle agent, a new session or a start.
+
+An independent reader broke the first version of this page in six places: patches that were read and forgotten, Dalan's own filing, jobs without a known line, jobs for the digest, long turns, and one row of the table with two cases that were none. All are repaired above.
 
 ## What is kept, and what changes
 
 - [Architecture v3](target-architecture-v3.md), W2: the inbox is the floor, one occurrence for each event, no second receiver inbox, no automatic start of another actor. All kept: a hand-on is a view of the same record. Amendment 16 (messages to a thread) stays as it is, with its limits and exclusions.
 - Amendment 5 fails "if two sessions of one owner lose or duplicate an inbox item". Losing is what rules 1 to 3 end. Two agents may now *see* one item; one record closes it for both.
-- [Result return](result-return.md), decision 16, "at most one notice per finished job", is replaced for the agents of the line. A notice that is shown once is gone with the context that saw it. It stays for everybody else: another session never hears of the result itself, only of the number on the list.
-- An earlier try stored who answers in the table that 0.9.130 acts on, and one result could start two agents after a downgrade. Here nothing new is stored but the line, which never changes.
+- [Result return](result-return.md), decision 16, "at most one notice per finished job", is replaced for the agents of the line. A notice that is shown once is gone with the context that saw it. It stays for everybody else: another session never hears of the result itself, only of a number.
+- Since 0.9.116 the reply to a new job names older results of its sender, after three hours and under the same session name. It stays.
+- An earlier try stored who answers in the table that 0.9.130 acts on, and one result could start two agents after a downgrade. Here only the line is stored, which never changes, in tables that 0.9.130 does not read.
 
 ## Compared with
 
@@ -76,6 +84,6 @@ The same two weeks for helpers and messages inside T3 and Claude Code: 98 lost, 
 | A `dalan` helper gave back control while its job was open. | 3 lost, counted above | rule 2 |
 | A message waited behind a long turn, or behind a question to the person. | 246 late | T3 shows the sender how long its message has waited |
 
-**What holds without a change to either program.** A direct helper's final report reaches a parent that runs again: 6,197 of 6,356 were read, half of them within a second. Compaction lost none of 25 results that arrived shortly before it. Rules 1 to 7 hold for everything that is sent through Dalan.
+**What holds without a change to either program.** A direct helper's final report reaches a parent that runs again: 6,197 of 6,356 were read, half of them within a second. Compaction lost none of 25 results that arrived shortly before it. The rules above hold for everything that is sent through Dalan.
 
 **What cannot be promised without a change.** That a message, or a helper's end, is seen when the receiving run dies. Both programs hold the record, so a check from outside can list such cases for a person. It cannot deliver them safely: only the program knows whether a run will still answer.

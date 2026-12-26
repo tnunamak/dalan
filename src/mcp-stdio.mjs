@@ -47,7 +47,7 @@ import { assertPortableRequesterMetadata, assertRequesterContextSelector, captur
 import { isLiteralScopePath, secretTextPlace, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
 import { returnThread } from './requester-thread.mjs';
-import { consumerCandidates, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
+import { consumerCandidates, sentBy, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 import { programFile } from './follow-current.mjs';
 import { RUN_MARKER } from './worker-command.mjs';
@@ -1359,7 +1359,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         pendingOffer={subagent_id:handle,request_id:a.request_id,offer_fingerprint:workOfferFingerprint(payload,token)};
         mutationSent=true;
         // Outside the offer's fingerprint: the thread says where the result is awaited, not what the work is.
-        const thread=returnThread({consumer:payload.consumer,delivery,optedOut:rawArgs.return_to==='none'}), wire=()=>({...payload,...(thread?{requester_thread:thread}:{}),...(args.minutes===undefined?{}:{minutes:args.minutes})});
+        const thread=returnThread({consumer:payload.consumer,delivery,optedOut:rawArgs.return_to==='none'}), wire=()=>({...payload,...(thread?{requester_thread:thread}:{}),sent_by:sentBy(),...(args.minutes===undefined?{}:{minutes:args.minutes})});
         let reply, instead={};
         try { reply=await sendAfterClockStop(()=>send('/submit',token,'POST',wire())); }
         catch(e) {

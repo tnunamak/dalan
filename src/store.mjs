@@ -10518,7 +10518,8 @@ export class Store {
   consumptionFor(id) { return consumptionOf(this.db,id); }
   receiveInTransaction(id,readers,path) {
     if(!readers?.length||this.verificationSettling(id)) return null;
-    const receipt=recordReceipt(this.db,{id,readers,path,at:this.stamp(),digest:()=>this.exactResultDigest(id)});
+    // A report that names no patch, although its job left one, has no exact digest. It was read all the same, so the words of the report count.
+    const receipt=recordReceipt(this.db,{id,readers,path,at:this.stamp(),digest:()=>this.exactResultDigest(id)??this.reportDigest(id),readsFor:this.readsFor});
     if(receipt) settleConsumedWaitNotices(this.db,this.stamp(),id);
     if(receipt&&this.acceptedOnReading(id)) this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
     return receipt;
@@ -10558,6 +10559,10 @@ export class Store {
     if(row) return {...row};
     const legacy=this.db.prepare("SELECT type,at FROM lifecycle_events WHERE request_id=? AND (type='accepted' OR type='consumed' AND reason LIKE 'rejected%') ORDER BY id DESC LIMIT 1").get(id);
     return legacy?{decision:legacy.type==='accepted'?'accepted':'not_useful',note:null,actor:'owner',actor_kind:null,result_digest:null,via:null,at:legacy.at}:null;
+  }
+  reportDigest(id) {
+    const report=this.db.prepare('SELECT outcome,summary,result FROM reports WHERE request_id=? AND late=0').get(id);
+    return report?hash(JSON.stringify(canonical({...report}))):null;
   }
   // The digest a decision judges: the sealed patch artifact's sha256 when one exists, else a sha256 over the
   // canonical report text (outcome, summary, result with sorted keys). Null when there is no report yet.

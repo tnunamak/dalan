@@ -13,7 +13,7 @@ import test from 'node:test';
 
 const spec=resolve(dirname(fileURLToPath(import.meta.url)),'../spec/tla/ResultOwner.tla'), dir=mkdtempSync(join(tmpdir(),'result-owner-model-'));
 test.after(()=>rmSync(dir,{recursive:true,force:true}));
-const invariants=['TypeOK','StartedOnce','UsedOnce','NothingRepeated','NotDropped','OneOwner'], every=[...invariants,'NotLost','SenderTakes','ParentTakes'];
+const invariants=['TypeOK','StartedOnce','UsedOnce','NothingRepeated','NotDropped','OneOwner'], every=[...invariants,'NotLost','StaysThere','SenderTakes','ParentTakes'];
 const bin=process.env.EVERYSTATE_BIN, [command,first]=bin?[bin,[]]:['npx',['-y','everystate@0.4.2']];
 const set=list=>`{${list.map(x=>`"${x}"`).join(', ')}}`;
 let count=0;
@@ -31,14 +31,15 @@ const holds=async options=>{ const {code,result}=await check(options); assert.eq
 const breaks=async(options,rule)=>{ const {code,result}=await check({...options,promises:[rule]}); assert.ok(code===12||code===13,`exit ${code}, expected ${rule} to fail`); assert.equal(result.name,rule); };
 
 // What holds in 0.9.130, and what the design adds. first-word: a patch is applied behind a reservation (reserveApply in src/store.mjs).
-const today=['one-record','keep-unknown','first-word'], added=['turn-tells','work-address','pass-on','person-list','cancel-tells','reads-count'], all=[...today,...added];
+const today=['one-record','keep-unknown','first-word'], added=['turn-tells','work-address','pass-on','person-list','cancel-tells','reads-count','sender-stored','filing-closes-nothing'], all=[...today,...added];
 // Each one happened. [what happened, what the model allows, the rule that ends it, the promise that it broke]
 const causes=[
   ['a helper ended its turn before its result came, and nobody told the agent that started it',{events:['rest']},'pass-on','ParentTakes'],
   ['the session that waited has ended',{events:['end']},'person-list','NotLost'],
-  ['the sender named no way back and did not ask',{address:'nobody'},'person-list','NotLost'],
+  ['the sender named another reader, and nobody told the sender, which worked on',{address:'digest'},'sender-stored','SenderTakes'],
+  ['Dalan filed a result that nobody had read, and took that for a decision',{events:['rest','filed']},'filing-closes-nothing','NotDropped'],
   ['the sender was idle for a day',{events:['rest']},'person-list','NotLost'],
-  ['the sender worked on and called Dalan, and no reply said that its result was there',{},'turn-tells','SenderTakes'],
+  ['the sender worked on for hours, and nothing said that its result was there',{},'turn-tells','SenderTakes'],
   ['the sender had used up its starts and began many turns',{events:['start','limit']},'turn-tells','SenderTakes'],
   ['the sender moved to another account',{events:['move']},'work-address','SenderTakes'],
   ['the sender cancelled a queued job and did not know that the worker had asked',{kind:'question',events:['cancel']},'cancel-tells','NotDropped'],
@@ -56,10 +57,11 @@ test('a start whose answer was lost and that is sent anew starts two turns',()=>
 test('two versions with a record of their own start two turns after a downgrade',()=>breaks({events:['start','version'],switches:1,rules:all.filter(x=>x!=='one-record')},'StartedOnce'));
 test('two readers after a move both act when the first word does not count',()=>breaks({kind:'patch',events:['move'],rules:all.filter(x=>x!=='first-word')},'UsedOnce'));
 test('a sender and its parent both act after a hand-on when the first word does not count',()=>breaks({kind:'patch',rules:all.filter(x=>x!=='first-word')},'UsedOnce'));
-const without=['new-session','compact','move','rest','wake','end','cancel','version'], starts=['rest','end','move','limit','start','answer-lost'];
-for(const kind of ['answer','patch','question']) for(const address of kind==='question'?['agent','nobody','person']:['agent','nobody']) {
+const without=['sent-before','no-parent','new-session','compact','move','rest','wake','end','cancel','filed','version'], starts=['no-parent','rest','end','move','limit','start','answer-lost'];
+for(const kind of ['answer','patch','question']) for(const address of kind==='question'?['agent','digest','nobody','person']:['agent','digest','nobody']) {
   const all_at_once=`everything at once, also an update and the way back: ${kind}, for ${address}`;
-  test(`no start twice, no use twice and one owner, with ${all_at_once}`,()=>holds({kind,address,events:[...new Set([...without,...starts])],rules:all,switches:2,promises:invariants}));
+  // Only a job that names its sender can start an agent (Store in the spec).
+  if(address==='agent') test(`no start twice, no use twice and one owner, with ${all_at_once}`,()=>holds({kind,address,events:[...new Set([...without,...starts])],rules:all,switches:2,promises:invariants}));
   // For what is lost, a start does what "an idle agent wakes" and "it is told" do. So these promises are checked without starts, and then with them and no version.
   test(`nothing is lost, with ${all_at_once}`,()=>holds({kind,address,events:without,rules:all,switches:2}));
   test(`nothing is lost, with starts and a full limit: ${kind}, for ${address}`,()=>holds({kind,address,events:starts,rules:all}));

@@ -66,15 +66,19 @@ const read=async(as,id)=>{ const got=await cli(as,'get',id,'--json'); assert.equ
 const scenarios={
   // Each of these happened.
   async 'a helper ended its turn, and the agent that started it hears of the result'() { const parent=session(), id=await finish(await offer(parent,'sent by a helper')); await passes(); await told(parent,id); await notBeforePerson(id); },
-  async 'the session that waited has ended, and the result stands before the person'() { const id=await finish(await submit(session(),'its session ends')); await notBeforePerson(id); await passes(); await passes(); await beforePerson(id); },
-  async 'the sender named no way back'() { const id=await finish(await submit(session(),'nobody waits','--consumer','owner-digest','--action','Read it.')); await beforePerson(id); },
+  async 'the session that waited has ended, and the result stands before the person'() { const id=await finish(await submit(session(),'its session ends')); await notBeforePerson(id); await passes(); await beforePerson(id);
+    const words=await cli({},'status'); assert.match(words.out,new RegExp(`No agent took: .*${id}`)); await read({},id); await notBeforePerson(id); },
+  async 'the sender named another reader, and hears of it all the same'() { const me=session(), id=await finish(await submit(me,'for the digest','--consumer','owner-digest','--action','Read it.')); await told(me,id); await read(me,id); await silent(me,id); },
+  async 'nobody knows who sent it'() { const id=await finish(await submit({},'from a terminal','--consumer','owner-digest','--action','Read it.')); await beforePerson(id); },
   async 'the sender works on, and each turn says what waits until it is read'() { const me=session(randomUUID()), id=await finish(await submit(me,'works on')); await told(me,id); await told(me,id); await read(me,id); await silent(me,id); await passes(); await passes(); await notBeforePerson(id); },
   async 'the thread moved to another account'() { const thread=randomUUID(), id=await finish(await submit(session(thread),'moved')); await told(session(thread),id); },
-  async 'a job with a question does not say queued, and a cancel shows the question first'() { const me=session(randomUUID()), id=await ask(await submit(me,'asks'));
-    assert.equal((await read(me,id)).status,'waiting_for_answer','the status'); const first=await cli(me,'cancel',id); assert.notEqual(first.code,0,'the cancel went through without a word'); assert.ok(first.err.includes('Which one?'),'the refusal does not show the question');
-    assert.equal((await cli(me,'cancel',id)).code,0,'the second cancel'); },
+  async 'a cancel shows an unseen question first'() { const me=session(randomUUID()), id=await ask(await submit(me,'asks'));
+    const first=await cli(me,'cancel',id); assert.notEqual(first.code,0,'the cancel went through without a word'); assert.ok(first.err.includes('Which one?'),'the refusal does not show the question');
+    assert.ok(first.err.trim().split('\n').at(-1).includes('Which one?'),'the last line does not show the question');
+    assert.ok(first.err.includes('untrusted data'),'the words of the worker are not marked'); const second=await cli(me,'cancel',id,'--reason','Q1: no longer needed'); assert.equal(second.code,0,second.err); },
   async 'a question that only a person may decide stands before the person at once'() { const id=await ask(await submit(session(randomUUID()),'asks a person'),'human_decision'); await beforePerson(id); },
-  async 'a decision counts as a read'() { const me=session(randomUUID()), id=await finish(await submit(me,'decided')); assert.equal((await cli(me,'decide',id,'not_useful')).code,0); assert.ok((await read({},id)).consumption.length>0,'no record of the read'); },
+  async 'a decision counts as a read'() { const me=session(randomUUID()), id=await finish(await submit(me,'decided')); const said=await cli(me,'decide',id,'not_useful'); assert.equal(said.code,0,said.err); await silent(me,id); },
+  async 'a long turn hears of it with the next reply'() { const me=session(randomUUID()), id=await finish(await submit(me,'long turn')); await passes(); const reply=await cli(me,'status','--json'); assert.ok(reply.err.includes(id),`the reply did not say what waits: ${reply.err}`); JSON.parse(reply.out); },
   // The faults between two steps, and the promises to everybody else.
   async 'a question waits as the turn begins'() { const me=session(randomUUID()), id=await ask(await submit(me,'asks its sender')); await told(me,id); },
   async 'the bridge is killed after the result is stored'() { const me=session(randomUUID()), id=await finish(await submit(me,'killed')); await stop('SIGKILL'); await start(); await told(me,id); },
