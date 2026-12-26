@@ -4,6 +4,7 @@
 
 - **The steward sends a fix job for its own drafts and records merged ones as used.** `repair` and `decide_merged` in `steward.json` did nothing since the steward could not prove who had published a pull request. It now reads that from GitHub's list of pushes, for the pull requests that it published and recorded, and again right before each step. It keeps the finished fix for you to apply; after you push to the draft, it leaves it alone. When somebody else pushed, when the base branch was changed, or when a fact is missing, it does nothing there and `dalan steward status` says why. After the update it also takes up older drafts that it recorded with their base branch: merged ones are recorded as used, and failing ones get a fix job, at most one for each repository every five minutes. To keep it from doing so, switch the two duties off in `steward.json` before you update.
 - **In a trial on Linux, the coding agent reaches less of your system.** With bubblewrap 0.8 or newer it can no longer open a small Linux of its own inside the folder it is kept in. Nothing changes with an older one.
+- **A remote agent that works quietly keeps its job.** When an agent had said that it would report every minute, Dalan took the job away after three quiet minutes, and the work began again. Now it waits at least as long as your own silence limit for that agent (`worker_claim_silence_ms`), or 20 minutes when you set none.
 
 ## 0.9.132
 

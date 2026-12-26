@@ -307,7 +307,7 @@ try {
     assert.ok(Buffer.byteLength(JSON.stringify(grants))<1200,'two grants fit under 600 bytes each');
     assert.equal(new Set(grants.map(x=>x.claim_id)).size,2);
     assert.equal(second.free_lanes,1,'an unstarted limit is not a physical lane limit');
-    assert.ok(grants.every(grant=>grant.heartbeat_interval_ms===10000&&grant.lease_ms===30000&&grant.run_deadline_at));
+    assert.ok(grants.every(grant=>grant.lease_ms===1_800_000&&grant.heartbeat_interval_ms===600_000&&grant.run_deadline_at));
     const grant=batch.claims[0];
     const requestOnly=parse(await rpc('get',{request_id:grant.request_id}));
     assert.equal(requestOnly.claim_lease.mode,'request_only');
