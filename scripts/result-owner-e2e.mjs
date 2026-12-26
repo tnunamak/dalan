@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // A finished result, or a worker's question, stays in sight of the work that asked for it, through the real bridge, command, MCP server and
-// session-start hook. Each scenario is a way in which a result was lost in real use (docs/design/result-owner.md), and names what an agent
-// sees when its next session begins. All scenarios run before the test says which of them failed.
+// the hook that runs as a turn begins (docs/design/result-owner.md). All scenarios run before the test says which of them failed.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -12,8 +11,8 @@ import {join,resolve} from 'node:path';
 import readline from 'node:readline';
 import {portFromListeningBanner} from '../src/test-support/port.mjs';
 
-const repo=resolve(import.meta.dirname,'..'), home=mkdtempSync(join(tmpdir(),'dalan-owner-'));
-const env={...process.env,HOME:home,DALAN_LEGACY_PROFILE:'1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',PATH:`${join(home,'bin')}:${process.env.PATH}`};
+const HAND_ON_MS=1500, repo=resolve(import.meta.dirname,'..'), home=mkdtempSync(join(tmpdir(),'dalan-owner-'));
+const env={...process.env,HOME:home,DALAN_LEGACY_PROFILE:'1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',NODE_ENV:'test',DALAN_TEST_HAND_ON_MS:String(HAND_ON_MS),PATH:`${join(home,'bin')}:${process.env.PATH}`};
 for(const name of Object.keys(env)) if(/^(CLAUDE_CODE_SESSION_ID|CODEX_THREAD_ID|DALAN_HOME|DALAN_CONSUMER|T3CODE_)/.test(name)) delete env[name];
 const config=join(home,'.config','dot-bridge');
 mkdirSync(config,{recursive:true}); mkdirSync(join(home,'bin'));
@@ -39,31 +38,48 @@ const cli=(as,...args)=>run([process.execPath,'bin/dalan.mjs',...args],{as});
 
 const session=thread=>({CLAUDE_CODE_SESSION_ID:randomUUID(),...(thread?{T3CODE_THREAD_ID:thread}:{})});
 const job=(id,brief)=>({schema_version:1,request_id:id,brief,inputs:[],expected_output:'answer',execution_scope:'read-only'});
-async function submit(as,brief) {
-  const id=`req_${randomUUID()}`, sent=await run([process.execPath,'bin/dalan.mjs','submit','--consumer-waits','--stdin','--json'],{as,input:JSON.stringify(job(id,brief))});
+async function submit(as,brief,...flags) {
+  const id=`req_${randomUUID()}`, sent=await run([process.execPath,'bin/dalan.mjs','submit',...(flags.length?flags:['--consumer-waits']),'--stdin','--json'],{as,input:JSON.stringify(job(id,brief))});
   assert.equal(sent.code,0,sent.err); return id;
 }
 const finish=async id=>{ const {claim_id}=await rpc('claim',{request_id:id,claimant:'fixture'}); await rpc('finish',{request_id:id,claim_id,outcome:'completed',summary:'done',result:'the answer'}); return id; };
-/** What an agent is shown as a session of its begins. `source` is the word that Claude Code gives the hook. */
-async function begins(as,source='startup') {
-  const {T3CODE_THREAD_ID,CLAUDE_CODE_SESSION_ID}=as;
-  const hook=await run([process.execPath,'integrations/harnesses/claude/session-start-inbox.mjs'],{as:T3CODE_THREAD_ID?{T3CODE_THREAD_ID}:{},input:JSON.stringify({session_id:CLAUDE_CODE_SESSION_ID,source})});
-  assert.equal(hook.code,0,hook.err); return hook.out?JSON.parse(hook.out).systemMessage:'';
+/** What an agent is shown as its next turn begins: every command that the plugin runs for a prompt, as Claude Code runs it. */
+const promptHooks=JSON.parse(readFileSync(join(repo,'integrations/harnesses/claude/hooks/hooks.json'),'utf8')).hooks.UserPromptSubmit.flatMap(entry=>entry.hooks.map(hook=>hook.command));
+async function turn(as) {
+  const {CLAUDE_CODE_SESSION_ID,...rest}=as; let shown='';
+  for(const command of promptHooks) {
+    const hook=await run(['sh','-c',command],{as:{...rest,CLAUDE_PLUGIN_ROOT:join(repo,'integrations/harnesses/claude')},input:JSON.stringify({session_id:CLAUDE_CODE_SESSION_ID,hook_event_name:'UserPromptSubmit',prompt:'go on'})});
+    assert.equal(hook.code,0,hook.err); if(hook.out) shown+=JSON.parse(hook.out).hookSpecificOutput?.additionalContext??'';
+  }
+  return shown;
 }
-const told=async(as,id,source)=>assert.ok((await begins(as,source)).includes(id),'the session that began was not told');
-const silent=async(as,id,source)=>assert.ok(!(await begins(as,source)).includes(id),'a session was told of a result that is not its own, or twice');
+const told=async(as,id)=>assert.ok((await turn(as)).includes(id),'the turn that began did not say what waits');
+const silent=async(as,id)=>assert.ok(!(await turn(as)).includes(id),'an agent was told of a result that is not its own, or that it has read');
+const person=async()=>{ const seen=await cli({},'status','--json'); assert.equal(seen.code,0,seen.err); return JSON.stringify(JSON.parse(seen.out).waiting_for_person??[]); };
+const beforePerson=async id=>assert.ok((await person()).includes(id),'it does not stand on the person\'s list');
+const notBeforePerson=async id=>assert.ok(!(await person()).includes(id),'it stands on the person\'s list too early, or after it was read');
+const passes=()=>new Promise(done=>setTimeout(done,HAND_ON_MS+100)); // the time after which the next one in the line hears of it
+const ask=async(id,purpose)=>{ const {claim_id,epoch}=await rpc('claim',{request_id:id,claimant:'fixture'}); await rpc('ask_question',{request_id:id,claim_id,epoch,question_id:'Q1',text:'Which one?',...(purpose?{purpose}:{})}); return id; };
+const read=async(as,id)=>{ const got=await cli(as,'get',id,'--json'); assert.equal(got.code,0,got.err); return JSON.parse(got.out); };
 
 const scenarios={
-  async 'the thread moved to another account'() { const thread=randomUUID(), before=session(thread), id=await finish(await submit(before,'moved')); await told(session(thread),id); },
-  async 'the context was compacted after it was told'() { const me=session(randomUUID()), id=await finish(await submit(me,'compacted')); await told(me,id); await silent(me,id,'resume'); await told(me,id,'compact'); },
-  async 'another agent listed the inbox first'() { const me=session(randomUUID()), id=await finish(await submit(me,'listed')); assert.equal((await cli(session(),'inbox','--all','--json')).code,0); await told(me,id); },
-  async 'another agent read the result first'() { const me=session(randomUUID()), id=await finish(await submit(me,'read by another')); assert.equal((await cli(session(),'get',id,'--json')).code,0); await told(me,id); },
-  async 'a helper outside T3 sent the job and has ended'() { const me=session(), id=await offer(me,'sent by a helper'); await finish(id); await told(me,id); },
-  async 'a question waits as the session begins'() { const me=session(randomUUID()), id=await submit(me,'asks'), {claim_id,epoch}=await rpc('claim',{request_id:id,claimant:'fixture'});
-    await rpc('ask_question',{request_id:id,claim_id,epoch,question_id:'Q1',text:'Which one?'}); await told(me,id); },
+  // Each of these happened.
+  async 'a helper ended its turn, and the agent that started it hears of the result'() { const parent=session(), id=await finish(await offer(parent,'sent by a helper')); await passes(); await told(parent,id); await notBeforePerson(id); },
+  async 'the session that waited has ended, and the result stands before the person'() { const id=await finish(await submit(session(),'its session ends')); await notBeforePerson(id); await passes(); await passes(); await beforePerson(id); },
+  async 'the sender named no way back'() { const id=await finish(await submit(session(),'nobody waits','--consumer','owner-digest','--action','Read it.')); await beforePerson(id); },
+  async 'the sender works on, and each turn says what waits until it is read'() { const me=session(randomUUID()), id=await finish(await submit(me,'works on')); await told(me,id); await told(me,id); await read(me,id); await silent(me,id); await passes(); await passes(); await notBeforePerson(id); },
+  async 'the thread moved to another account'() { const thread=randomUUID(), id=await finish(await submit(session(thread),'moved')); await told(session(thread),id); },
+  async 'a job with a question does not say queued, and a cancel shows the question first'() { const me=session(randomUUID()), id=await ask(await submit(me,'asks'));
+    assert.equal((await read(me,id)).status,'waiting_for_answer','the status'); const first=await cli(me,'cancel',id); assert.notEqual(first.code,0,'the cancel went through without a word'); assert.ok(first.err.includes('Which one?'),'the refusal does not show the question');
+    assert.equal((await cli(me,'cancel',id)).code,0,'the second cancel'); },
+  async 'a question that only a person may decide stands before the person at once'() { const id=await ask(await submit(session(randomUUID()),'asks a person'),'human_decision'); await beforePerson(id); },
+  async 'a decision counts as a read'() { const me=session(randomUUID()), id=await finish(await submit(me,'decided')); assert.equal((await cli(me,'decide',id,'not_useful')).code,0); assert.ok((await read({},id)).consumption.length>0,'no record of the read'); },
+  // The faults between two steps, and the promises to everybody else.
+  async 'a question waits as the turn begins'() { const me=session(randomUUID()), id=await ask(await submit(me,'asks its sender')); await told(me,id); },
   async 'the bridge is killed after the result is stored'() { const me=session(randomUUID()), id=await finish(await submit(me,'killed')); await stop('SIGKILL'); await start(); await told(me,id); },
-  async 'its own read ends it, and another agent never hears of it'() { const me=session(randomUUID()), id=await finish(await submit(me,'own read')); await silent(session(randomUUID()),id); await silent(session(),id);
-    assert.equal((await cli(me,'get',id,'--json')).code,0); await silent(me,id); await silent(me,id,'compact'); },
+  async 'the bridge is killed after the hand-on, and still one agent answers'() { const parent=session(), id=await finish(await offer(parent,'killed after the hand-on')); await passes(); await told(parent,id); await stop('SIGKILL'); await start(); await told(parent,id); },
+  async 'another agent never hears of it, and its look changes nothing'() { const me=session(randomUUID()), other=session(randomUUID()), id=await finish(await submit(me,'not for others')); await silent(other,id);
+    assert.equal((await cli(other,'inbox','--all','--json')).code,0); await read(other,id); await told(me,id); },
 };
 /** As the `dalan` helper of Claude Code does it: over the MCP server of the session that the helper works for. */
 async function offer(as,brief) {

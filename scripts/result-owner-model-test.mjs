@@ -1,7 +1,7 @@
 // The rules of docs/design/result-owner.md in every order of steps (spec/tla/ResultOwner.tla). Three questions:
-//  1. Does each cause of loss that was found in real use fail with the rules of 0.9.130? A model that cannot lose a result proves nothing.
+//  1. Does each cause of loss that was found in real use fail with the rules of 0.9.130? A model that cannot lose what was lost proves nothing.
 //  2. Do all rules together pass each of them, and everything at once?
-//  3. Is each new rule needed? Without it, its scenario fails again.
+//  3. Is each new rule needed? Without it, a case that really happened fails again.
 // Checker: everystate 0.4.2 (EVERYSTATE_BIN, or `npx everystate@0.4.2`).
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
@@ -13,13 +13,13 @@ import test from 'node:test';
 
 const spec=resolve(dirname(fileURLToPath(import.meta.url)),'../spec/tla/ResultOwner.tla'), dir=mkdtempSync(join(tmpdir(),'result-owner-model-'));
 test.after(()=>rmSync(dir,{recursive:true,force:true}));
-const invariants=['TypeOK','StartedOnce','UsedOnce','OneLivingOwner'], every=[...invariants,'NotLost'];
+const invariants=['TypeOK','StartedOnce','UsedOnce','NothingRepeated','NotDropped','OneOwner'], every=[...invariants,'NotLost','SenderTakes','ParentTakes'];
 const bin=process.env.EVERYSTATE_BIN, [command,first]=bin?[bin,[]]:['npx',['-y','everystate@0.4.2']];
 const set=list=>`{${list.map(x=>`"${x}"`).join(', ')}}`;
 let count=0;
-function check({rules,events,kind='result',switches=0,promises=every}) {
+function check({rules,events=[],kind='answer',address='agent',switches=0,promises=every}) {
   const cfg=join(dir,`${count++}.cfg`);
-  writeFileSync(cfg,`SPECIFICATION Spec\nCONSTANTS\n  Rules = ${set(rules)}\n  Events = ${set(events)}\n  Kind = "${kind}"\n  MaxSwitches = ${switches}\n`+
+  writeFileSync(cfg,`SPECIFICATION Spec\nCONSTANTS\n  Rules = ${set(rules)}\n  Events = ${set(events)}\n  Kind = "${kind}"\n  Address = "${address}"\n  MaxSwitches = ${switches}\n`+
     promises.map(rule=>`${invariants.includes(rule)?'INVARIANT':'PROPERTY'} ${rule}\n`).join('')+'CHECK_DEADLOCK FALSE\n');
   return new Promise(done=>execFile(command,[...first,'-json','-workers','4','-config',cfg,spec],{cwd:dir,encoding:'utf8',timeout:240000,maxBuffer:1<<26},(error,stdout,stderr)=>{
     let result; try { result=JSON.parse(stdout.trim().split('\n').at(-1)); } catch { assert.fail(`no JSON from the checker: ${stdout}${stderr}`.slice(0,2000)); }
@@ -30,27 +30,32 @@ const steps=result=>(result.trace??[]).map(step=>step.action).filter(Boolean).jo
 const holds=async options=>{ const {code,result}=await check(options); assert.equal(code,0,`${result.name}: ${steps(result)}`); };
 const breaks=async(options,rule)=>{ const {code,result}=await check({...options,promises:[rule]}); assert.ok(code===12||code===13,`exit ${code}, expected ${rule} to fail`); assert.equal(result.name,rule); };
 
-// What holds in 0.9.130, and what the design adds.
-const today=['one-record','keep-unknown','first-word']; // first-word: a patch is applied behind a reservation (reserveApply in src/store.mjs)
-const added=['work-address','mark-per-context','owner-read','until-done','next-in-line','questions-too'];
-const all=[...today,...added];
-const scenarios=[
-  ['the thread moved to another account',{events:['move']},'work-address','NotLost'],
-  ['the context was compacted after it was told',{events:['compact','again']},'mark-per-context','NotLost'],
-  ['another agent listed the inbox first',{events:['again','other-lists']},'mark-per-context','NotLost'],
-  ['another agent read the result first',{events:['again','other-reads']},'owner-read','NotLost'],
-  ['the agent was killed after it read the result and before it did anything',{events:['kill','again']},'until-done','NotLost'],
-  ['the helper that asked has ended',{events:['helper-ends','again']},'next-in-line','NotLost'],
-  ['a question waits and the agent begins a new context',{events:['again'],kind:'question'},'questions-too','NotLost'],
+// What holds in 0.9.130, and what the design adds. first-word: a patch is applied behind a reservation (reserveApply in src/store.mjs).
+const today=['one-record','keep-unknown','first-word'], added=['turn-tells','work-address','pass-on','person-list','cancel-tells','reads-count'], all=[...today,...added];
+// Each one happened. [what happened, what the model allows, the rule that ends it, the promise that it broke]
+const causes=[
+  ['a helper ended its turn before its result came, and nobody told the agent that started it',{events:['rest']},'pass-on','ParentTakes'],
+  ['the session that waited has ended',{events:['end']},'person-list','NotLost'],
+  ['the sender named no way back and did not ask',{address:'nobody'},'person-list','NotLost'],
+  ['the sender was idle for a day',{events:['rest']},'person-list','NotLost'],
+  ['the sender worked on and called Dalan, and no reply said that its result was there',{},'turn-tells','SenderTakes'],
+  ['the sender had used up its starts and began many turns',{events:['start','limit']},'turn-tells','SenderTakes'],
+  ['the sender moved to another account',{events:['move']},'work-address','SenderTakes'],
+  ['the sender cancelled a queued job and did not know that the worker had asked',{kind:'question',events:['cancel']},'cancel-tells','NotDropped'],
+  ['a question for a person went to an agent, which may not answer it',{kind:'question',address:'person'},'person-list','NotLost'],
+  ['a start said that nobody had read a result that was read',{events:['start']},'reads-count','NothingRepeated'],
 ];
-for(const [name,scenario,rule,promise] of scenarios) {
-  test(`${name}: fails with the rules of 0.9.130`,()=>breaks({...scenario,rules:today},promise));
-  test(`${name}: holds with all rules`,()=>holds({...scenario,rules:all}));
-  test(`${name}: fails again without "${rule}"`,()=>breaks({...scenario,rules:all.filter(x=>x!==rule)},promise));
+for(const [name,scenario,rule,promise] of causes) {
+  test(`${name}: happens with the rules of 0.9.130`,()=>breaks({...scenario,rules:today},promise));
+  test(`${name}: every promise holds with all rules`,()=>holds({...scenario,rules:all}));
+  test(`${name}: happens again without "${rule}"`,()=>breaks({...scenario,rules:all.filter(x=>x!==rule)},promise));
 }
-const everything=['move','compact','kill','again','other-lists','other-reads','helper-ends','thread-ends','two-readers','start','answer-lost','version'];
-test('every promise holds with everything at once, also an update and the way back',()=>holds({events:everything,rules:all,switches:2}));
-test('every promise holds with everything at once for a question',()=>holds({events:everything,kind:'question',rules:all,switches:1}));
-test('a start whose answer was lost and that is sent anew starts two turns',()=>breaks({events:['again','start','answer-lost'],rules:all.filter(x=>x!=='keep-unknown')},'StartedOnce'));
-test('two versions with a record of their own start two turns after a downgrade',()=>breaks({events:['again','start','version'],switches:1,rules:all.filter(x=>x!=='one-record')},'StartedOnce'));
-test('two readers after a move both act when the first word does not count',()=>breaks({events:['move','two-readers'],rules:all.filter(x=>x!=='first-word')},'UsedOnce'));
+// These have no case in the records. They are the ways in which a new design could go wrong, and an earlier try did (#247).
+test('a compacted context is told again at its next turn',()=>holds({kind:'patch',events:['compact','new-session'],rules:all}));
+test('a start whose answer was lost and that is sent anew starts two turns',()=>breaks({events:['start','answer-lost'],rules:all.filter(x=>x!=='keep-unknown')},'StartedOnce'));
+test('two versions with a record of their own start two turns after a downgrade',()=>breaks({events:['start','version'],switches:1,rules:all.filter(x=>x!=='one-record')},'StartedOnce'));
+test('two readers after a move both act when the first word does not count',()=>breaks({kind:'patch',events:['move'],rules:all.filter(x=>x!=='first-word')},'UsedOnce'));
+test('a sender and its parent both act after a hand-on when the first word does not count',()=>breaks({kind:'patch',rules:all.filter(x=>x!=='first-word')},'UsedOnce'));
+const everything=['new-session','compact','move','rest','wake','end','limit','start','answer-lost','cancel','version'];
+for(const kind of ['answer','patch','question']) for(const address of kind==='question'?['agent','nobody','person']:['agent','nobody'])
+  test(`every promise holds with everything at once, also an update and the way back: ${kind}, for ${address}`,()=>holds({kind,address,events:everything,rules:all,switches:2}));
