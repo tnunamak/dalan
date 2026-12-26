@@ -173,7 +173,7 @@ function drafts(t,pulls,{decide=async()=>{},integrated=async()=>{},fetchGithub}=
       owns:async()=>true,scanReceipts:async()=>[],statuses:async()=>[],grantFingerprint:()=>'',
       getJob:async id=>({request_id:id,status:id.startsWith('steward-')?'queued':'finished',report:{outcome:'completed'},target_worker:'dot',execution:'worker',
         assignment:{execution_scope:'implementation',scope_paths:['src'],inputs:[{github_repo:repoOf(id)}]}}),
-      submit:async()=>{w.effects.push('fix');},
+      submit:async()=>{w.effects.push('fix');await w.submit?.();},
       integrated:async(...args)=>{w.effects.push('integrated');await w.integrated(...args);},decide:async(...args)=>{w.effects.push('decide');await w.decide(...args);}};
     return runStewardPass({policy,record,ops,now:()=>new Date(w.clock)});
   };
@@ -254,4 +254,36 @@ test('a publication record that cannot be used is named once, and works again wh
   assert.deepEqual([w.state('fixture/gone#2'),w.state('fixture-half')],['repository_not_in_settings','publication_receipt_incomplete']);
   assert.deepEqual(named(await w.pass()),[]);
   w.repos['fixture/gone']=gone;await w.pass();assert.equal(w.state('fixture/gone#2'),'passing');
+});
+
+test('a branch that was published without a pull request is no broken record',async t=>{
+  const w=drafts(t,[{pr:1}]);
+  w.record.begin({key:'publish:fixture-branch',object:'fixture-branch',action:'publish',input:'made up'});
+  w.record.settle('publish:fixture-branch','done',JSON.stringify({url:null,pr:null,branch:'dalan/fixture-branch',head:'e'.repeat(40),base:'main'}));
+  const {actions,errors}=await w.pass();
+  assert.deepEqual([errors,actions.filter(a=>a.object==='fixture-branch'),w.state('fixture-branch')],[[],[],undefined]);
+});
+
+test('an early answer long ago does not use up the hour of a later one',async t=>{
+  const w=drafts(t,[{pr:1,...failing}]), pull=w.pulls.get('fixture/one#1'), [branch,moves]=[...w.activity][0];
+  w.activity.set(branch,[]);await w.pass();assert.equal(w.state('fixture/one#1'),'branch_activity_unverified');
+  w.activity.set(branch,moves);pull.checks=[{name:'test',workflow:'ci',state:'passed'}];
+  await w.pass();assert.equal(w.state('fixture/one#1'),'passing');
+  await w.pass(7*24*60);Object.assign(pull,merged,{mergeCommit:null});
+  await w.pass();assert.equal(w.state('fixture/one#1'),'merge_commit_unverified');
+  pull.mergeCommit='c'.repeat(40);await w.pass();assert.deepEqual(w.effects,['integrated','decide']);
+});
+
+test('a pull request that is merged while a pass looks at it is recorded by the next pass',async t=>{
+  let reads=0;
+  const w=drafts(t,[{pr:1,...failing}],{fetchGithub:{pullByNumber:async()=>{
+    const pull=w.pulls.get('fixture/one#1');if(++reads===2)Object.assign(pull,merged);return {...pull};}}});
+  await w.pass();assert.deepEqual(w.effects,[]);
+  await w.pass();assert.deepEqual(w.effects,['integrated','decide']);
+});
+
+test('a fix job whose answer is lost still counts as the one of this pass',async t=>{
+  const w=drafts(t,[{pr:1,...failing},{pr:2,...failing}]);
+  w.submit=async()=>{throw new Error('no answer');};
+  assert.equal((await w.pass()).errors.length,1);assert.deepEqual(w.effects,['fix']);assert.equal(w.state('fixture/one#2'),'fix_waiting');
 });

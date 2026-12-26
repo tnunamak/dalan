@@ -602,8 +602,9 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         });
         if(!repaired) return refuse('recorded_repair_unverified');
       }
-      if(expected && (pull.headSha!==expected.headSha||pull.state!==expected.state||
-          pull.merged!==expected.merged||pull.mergeCommit!==expected.mergeCommit)) return refuse('recorded_pull_changed');
+      if(expected && pull.headSha!==expected.headSha) return refuse('recorded_pull_changed');
+      // Somebody merged, closed or opened it again since the first read of this pass. The next pass starts from there.
+      if(expected && (pull.state!==expected.state||pull.merged!==expected.merged||pull.mergeCommit!==expected.mergeCommit)) return null;
       if(!((pull.merged===true&&pull.state==='merged')||(pull.merged===false&&['open','closed'].includes(pull.state))))
         return refuse('recorded_pull_state_unverified');
       if(!full) return pull;
@@ -655,6 +656,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       const match=/^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9]\d{0,8})$/.exec(url??'');
       const complete=match&&pr===Number(match[2])&&fullHead(head)&&typeof branch==='string'&&branch;
       const entry=complete?repoPolicy(policy,match[1]):null;
+      // A branch that was published without a pull request has no address on purpose.
+      if(url===null&&branch) continue;
       if(!entry) {
         const object=match?match[1]+'#'+match[2]:row.object, reason=complete?'repository_not_in_settings':'publication_receipt_incomplete';
         const known=record.get('pr:'+object)?.detail;
@@ -675,6 +678,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       // Nothing is left to do for a merge that is not to be decided. A closed pull request can be opened again, and a proof that failed
       // rarely holds later: both are looked at once a day. A proof that GitHub did not answer is asked for at each pass, and one that
       // it may have answered too early is asked for at each pass for an hour.
+      if(!LATE_ANSWERS.has(seen)&&record.get('proof_wait:'+object)) write(()=>record.forget('proof_wait:'+object)); // that wait is over
       const late=LATE_ANSWERS.has(seen)&&now().getTime()-Date.parse(record.get('proof_wait:'+object)?.created_at)<HOUR_MS;
       const daily=!late&&(seen==='closed'||PROOF_FAILURES.has(seen));
       if(seen==='merged'&&!(entry.decide_merged&&(entry.publish||entry.repair))) continue;
@@ -996,9 +1000,9 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     } else row = record.begin({ key, object: obj, action: 'fix_job', input: row.payload, payload: row.payload });
     // The stored bytes are the job: a retry never rebuilds a brief for an ID already used.
     if (!(await reprove(repo,pull))) return;
+    fixSentIn.add(repo); // also when the answer is lost: the bridge may have the job
     try { await ops.submit({ payload: row.payload, worker: original.target_worker, execution: original.execution }); }
     catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
-    fixSentIn.add(repo);
     record.settle(key, 'done', JSON.stringify({ request_id: requestId, expected_head: pull.headSha }));
     state('fix_running');
     act(obj, 'submit_fix', key, `submitted ${requestId}`, 'fix_submitted');

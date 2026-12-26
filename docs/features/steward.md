@@ -200,7 +200,7 @@ To run it on a schedule, call `dalan steward tick` from a timer or cron entry ev
 | `branch_activity_unordered`, `recorded_pull_state_unverified` | GitHub's answer contradicts itself. | Nothing; it is asked again once a day. |
 | `publisher_proof_unreadable` | GitHub could not be asked. The pass also ends with the error. | Check `gh auth status`. |
 | `needs_owner` | The attempt budget is spent, no log of a failed check could be read in three passes, a fix job ended without a patch, or a patch could not be applied. A publish that ended in a state the steward cannot resolve (a draft that GitHub did not confirm after the branch was pushed) also adds to the `needs_owner` count of the pass. | Look at it by hand. |
-| `passing` | No failed checks and no conflict. | Merge it when you are ready. |
+| `passing` | No failed checks and no conflict. Who pushed is looked at only before the steward acts. | Look at its commits, then merge it when you are ready. |
 
 ## Limits to know
 
