@@ -112,11 +112,11 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
   /** What one agent hears of, for seven days. `consumer` is its session, `thread` its T3 thread. */
   function forAgent(asked) {
     const who=asWho(asked); if(who.consumer===null&&who.thread===null) return [];
-    return ready(open().filter(row=>row.age<BACK_MS).flatMap(row=>same(row.sender,who)?[{...row,helper:false}]:row.reached>=2&&same(row.above,who)?[{...row,helper:true}]:[]));
+    return ready(open().filter(row=>row.age<BACK_MS).flatMap(row=>same(row.sender,who)?[{...row,helper:false}]:row.reached>=2&&same(row.above,who)?[{...row,helper:true}]:[]).sort((a,b)=>Number(a.read)-Number(b.read))); // a new answer stands before patches that only wait for a decision
   }
   const brief=row=>row.question_id?`${row.request_id} (${row.human?'a question that only a person may decide: show it to them':'the worker asks something'}: dalan questions ${row.request_id})`
     :`${row.request_id} (${row.outcome==='ended'?'no worker finished it, and it was ended':['completed','blocked','failed'].includes(row.outcome)?row.outcome:'finished'}${row.read?', read but not decided: dalan decide':': dalan get'} ${row.request_id}${row.helper?'; a helper of yours sent it':''})`;
-  const words=(rows,said=SAID)=>`Dalan: ${rows.length} waiting for you, the oldest first: ${rows.slice(0,said).map(brief).join('; ')}${rows.length>said?`; and ${rows.length-said} more: dalan inbox --turn --all`:''}. `+
+  const words=(rows,said=SAID)=>`Dalan: ${rows.length} waiting for you, the unread first: ${rows.slice(0,said).map(brief).join('; ')}${rows.length>said?`; and ${rows.length-said} more: dalan inbox --turn --all`:''}. `+
     `Said until each is read, answered or decided.${rows.some(row=>!row.question_id)?' Used a result already: dalan inbox --mark-read ID.':''}`;
   /** What an agent hears as its turn begins. It names jobs, states and commands only, never a word that a worker wrote. */
   const turnLine=(who,{all=false}={})=>{ const rows=forAgent(who); return rows.length?words(rows,all?rows.length:SAID):null; };

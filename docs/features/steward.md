@@ -47,13 +47,13 @@ Without more, only a result that passed your check on this computer becomes a dr
 ```
 
 - **It replaces a check that did not run, not one that failed.** The job may be sent with any `--execution`. When your check did run, its result decides: a failed check means no draft, and while it runs the job waits.
-- **The draft says so.** Its text and its commit say that Dalan did not test the change. The text also lists the commands that the worker says it ran, with their exit codes, as the worker's own word. A command with quotes, a private folder or address, the job's ID or something that looks like a secret is only counted.
+- **The draft says so.** Its text and its commit say that Dalan did not test the change. The text also lists the commands that the worker says it ran, with their exit codes, as the worker's own word. Only a plain command is listed: a common build or test program with lowercase words, options without a value, and files, for example `npm test` or `node --test src/a.test.mjs`. Every other command is only counted, because it can hold a password or a private address.
 - **The worker that finished the job counts,** not the one it was first sent to.
 - **The worker opens the draft itself, if it can.** The job tells it to push a new branch and open a draft pull request against the target branch. If its report names a pull request, Dalan opens none; otherwise its patch becomes a draft like any other. What the worker opens is its own act: the scan for secrets, `max_open` and the result of your check hold only for the drafts of Dalan. Name only workers that you would let push from your own computer. [Publish a pull request](publish-pr.md#a-pull-request-that-the-worker-opened) says how the link is checked.
 - **Nothing else changes.** Each other rule above still holds: drafts only, `max_open`, no change under `.github`, the scan for secrets, the worker's publication grant (`dalan relationships publish`), and `patch_only` as the requester's refusal. A job sent before you named the worker keeps what it was sent with, unless it already waited for a draft.
 - **To see it first,** run `dalan steward tick --dry-run`. For each job it says `would_publish`, or which rule keeps it a patch. It does not look at GitHub, so `max_open` and changes that are there already show only in a real pass.
 
-Dalan 0.9.130 and earlier do not know `trusted_workers`. Take it out before you go back to one of them: they stop the steward until you do.
+Dalan 0.9.130 and earlier do not know `trusted_workers`. Take it out before you go back to one of them: they stop the steward until you do. Let the open jobs of these workers finish first: an earlier Dalan holds the place of such a job when its worker goes silent, until you free it.
 
 ### Before you turn it on: check your workflows
 

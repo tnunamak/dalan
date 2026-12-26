@@ -143,10 +143,10 @@ const gb = bytes => bytes < 1e8 ? `${Math.ceil(bytes / 1e6)} MB` : `${(bytes / 1
 export function noAgentTookLine(list,cli='dalan') {
   if(!(list?.count>0)) return null;
   const what=item=>item.question_id?item.only_a_person?'a question that only you may decide':'a question':item.outcome;
-  if(list.count<=5) return terminalSafeLine(`No agent took: ${list.items.map(item=>`${item.request_id} (${what(item)})`).join(', ')}. Read a result: ${cli} get ID. A question: ${cli} questions ID`);
+  if(list.count<=5) return terminalSafeLine(`No agent took: ${list.items.map(item=>`${item.request_id} (${what(item)})`).join(', ')}. Read a result: ${cli} get ID. A question: ${cli} questions ID. Done with it: ${cli} inbox --mark-read ID`);
   const mine=list.items.filter(item=>item.only_a_person), rest=list.count-mine.length, oldest=list.items.find(item=>!item.only_a_person)?.since;
   return terminalSafeLine([mine.length?`Only you may decide: ${mine.slice(0,5).map(item=>`${cli} questions ${item.request_id}`).join(', ')}${mine.length>5?` and ${mine.length-5} more`:''}.`:'',
-    rest?`No agent took ${rest} ${rest===1?'result or question':'results and questions'}${oldest?`, the oldest from ${oldest.slice(0,10)}`:''}. The list: ${cli} status --json`:''].filter(Boolean).join(' '));
+    rest?`No agent took ${rest} ${rest===1?'result or question':'results and questions'}${oldest?`, the oldest from ${oldest.slice(0,10)}`:''}. The list: ${cli} status --json. Done with one: ${cli} inbox --mark-read ID`:''].filter(Boolean).join(' '));
 }
 
 export function folderSizeLine(size, { now = Date.now() } = {}) {
