@@ -697,7 +697,7 @@ function repointUnit(o, { platform, env, log }) {
       const match = /<key>WorkingDirectory<\/key>\s*<string>([^<]+)<\/string>/.exec(text);
       if (!match) fail(`${file} has no WorkingDirectory; refusing to guess the old code directory`);
       old = match[1];
-      if (old !== o.repo && !text.includes(`<string>${path.join(old, 'src/server.mjs')}</string>`)) fail(`${file} runs a script other than ${path.join(old, 'src/server.mjs')}; refusing to guess what to change`);
+      if (!text.includes(`<string>${path.join(old, 'src/server.mjs')}</string>`)) fail(`${file} runs a script other than ${path.join(old, 'src/server.mjs')}; refusing to guess what to change`);
       if (old !== o.repo) {
         next = text.replace(/(<key>WorkingDirectory<\/key>\s*<string>)[^<]*(<\/string>)/, (_, head, tail) => `${head}${o.repo}${tail}`)
           .replace(`<string>${path.join(old, 'src/server.mjs')}</string>`, () => `<string>${path.join(o.repo, 'src/server.mjs')}</string>`);

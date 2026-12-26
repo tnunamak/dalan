@@ -546,7 +546,7 @@ test('a trial that loses its route reports cleanup debt with the trial failure a
     run.route.die();
     const { error } = await run.finished;
     assert.equal(error?.code, 'cleanup_debt');
-    assert.match(error.message, /route removal/);
+    assert.match(error.message, /^The temporary demo link stopped responding\..* Also: .*route removal/, 'the failure comes first, then the clean-up');
     assert.equal(error.cause?.tryKind, 'route_lost');
     assert.match(run.out, /public-route cleanup is unconfirmed/);
   } finally { await run.close(); }

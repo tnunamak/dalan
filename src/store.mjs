@@ -24,7 +24,7 @@ import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {completionFacts} from './build-test-summary.mjs';
 import {blockedReportReason,blockedSummary,checkBlockedReportReason,checkFinishResult,invalidFinishOutcome,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
-import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,patchLeftOutNote,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
+import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,patchLeftOutNote,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,NOTE_TURN_BACK,PROTOCOL_NOTE_GUIDANCE,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema,starvationSampleMs} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
@@ -856,6 +856,7 @@ export class Store {
     this.callsInFlight=new Map();
     this.reserveIdleMinutesCache=new Map();
     this.batchSettlements=new Map();
+    this.unpreparedJobs=new Map(); // request ID -> {worker,until}: batch claims pass over a job that could not be prepared (listPending)
     this.limits=options.limits??{...defaultRedeliveryLimits};
     this.w1Discovery=options.w1Discovery??null; // test-only override of the W1 discovery window and slices per call
     this.w1QualifiedReservationWidth=options.w1QualifiedReservationWidth??null; // fixtures modelling a qualified route (W1-03); never set by config
@@ -6930,6 +6931,7 @@ export class Store {
               refused.set(slot,preparationRefusal);
               continue;
             }
+            let unprepared=false;
             try {
               let reply;
               this.w1BatchMemos.set(perJob(id,slot),planMemo);
@@ -6937,11 +6939,13 @@ export class Store {
               finally {this.w1BatchMemos.delete(perJob(id,slot));}
               if(!reply) break; // The transport stopped asking for more grants.
               if(reply.claim_id&&!reply.error) {
+                this.unpreparedJobs.delete(id);
                 firstReplies.set(id,reply);
                 continue;
               }
             } catch(error) {
               recordConnectionRevocation(error);
+              unprepared=error?.code==='DOT_BRIDGE_INFRASTRUCTURE';
               if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended','route_width_changed','worker_disk_full','workspace_unavailable','no_compatible_run_window','pinned_checkout_prepared_dependencies_unavailable'].includes(error?.code))
                 refused.set(slot,error.code);
               if(error?.code==='capacity_full'||error?.message==='capacity_full'||error?.code==='capacity_unavailable') refused.set(slot,'capacity_unavailable');
@@ -6950,6 +6954,7 @@ export class Store {
             // If a grant committed before the reply failed, preserve the issued prefix.
             // A refusal before commit affects only this slot, not the remaining planned jobs.
             if(this.batchPlan(key).settlement.slots[slot]?.status!=='pending') break;
+            if(unprepared)this.unpreparedJobs.set(id,{worker,until:this.nowMs()+SKIP_AFTER_ELIGIBLE_MS});
             if(!refused.has(slot))refused.set(slot,'claim_refused');
           }
         } catch(error) {recordConnectionRevocation(error);throw error;}
@@ -7171,7 +7176,7 @@ export class Store {
     return !isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
   }
   // W4.3: a job blocked on a revoked or unavailable input is never a queue head, so it cannot hold up later jobs.
-  pendingBlocked(a,blocked) { return !!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)||this.inputAuthority.isBlocked(a.request_id); }
+  pendingBlocked(a,blocked,batch=false) { return !!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)||this.inputAuthority.isBlocked(a.request_id)||batch&&this.unpreparedJobs.get(a.request_id)?.until>this.nowMs(); }
   // W1 v3-silent: the chooser orders queued assignments. Native protocol jobs pass it in their own profile (w1DomainOf);
   // a pull-queue child is chosen among its orders (w1PullGateInTransaction), not here.
   w1Chooses(a) { return w1Live()&&!this.pullQueue.row(a.request_id); }
@@ -7255,7 +7260,7 @@ export class Store {
     const fillerOpen=!(this.activeCallerReserve(worker)>0)||this.fillerRoom(worker)>0;
     const legacy=this.workers.legacy, legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
     const hasClaim=this.db.prepare('SELECT 1 FROM claims WHERE request_id=?');
-    return {reservedId:handoff?null:reservedId,blocked,selectable:row=>this.w1Visible(row,worker,batch,memo)&&!this.pendingBlocked(row,blocked)&&!this.queuedOfferUncertain(row.request_id,hasClaim)&&
+    return {reservedId:handoff?null:reservedId,blocked,selectable:row=>this.w1Visible(row,worker,batch,memo)&&!this.pendingBlocked(row,blocked,batch)&&!this.queuedOfferUncertain(row.request_id,hasClaim)&&
       !(legacyClosed&&w1IsLegacyRow(row)&&row.request_id!==requeuedId)&&
       (row.reserve_hold===1||fillerOpen)&&this.w1Chooses(row)&&(!batch||!legacy||row.skipped_at===null)&&
       (!handoff||row.request_id!==reservedId&&!this.handoffLapsed(row.request_id,worker))};
@@ -7537,7 +7542,16 @@ export class Store {
   // a reader that needs the queue's order (the pass-over count) must not read that page.
   // withMessages:false: the plain page as it is with an empty inbox (resume offers and the 50-entry cut kept, no messages), for a reader
   // that counts or suggests jobs and must not have its answer changed by how many messages are waiting. list_pending keeps the default.
-  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null,generation=undefined,assignmentsOnly=false,withMessages=true,workerPoll=false,inbox=null}={}) {
+  // A batch claim takes the first jobs in order. One that could not be prepared, such as a review whose pull request GitHub
+  // cannot read, would be first again each time, so the others go ahead of it for a while. With no other job left it is tried again.
+  listPending(worker='dot',options={}) {
+    const rows=this.readPending(worker,options);
+    if(!options.batch||!this.unpreparedJobs.size||options.batchReadyLimit===0||(options.signalCount?rows:rows.some(row=>!row.blocked))) return rows;
+    let dropped=false;
+    for(const [id,entry] of this.unpreparedJobs) if(entry.worker===worker) dropped=this.unpreparedJobs.delete(id);
+    return dropped?this.readPending(worker,options):rows;
+  }
+  readPending(worker,{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null,generation=undefined,assignmentsOnly=false,withMessages=true,workerPoll=false,inbox=null}={}) {
     const blocked=this.destinationBlockRecheck();
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
@@ -7554,7 +7568,7 @@ export class Store {
       JOIN claims c USING(request_id,claim_id,epoch) WHERE r.worker=? AND r.hold_until>? AND c.state='abandoned'
       AND r.generation_key IS NOT ?`).all(worker,this.stamp(),holdKey).map(r=>r.request_id));
     const visible=a=>!(legacyClosed&&w1IsLegacyRow(a))&&!otherHandbacks?.has(a.request_id)&&this.w1Visible(a,worker,batch)&&!this.queuedOfferUncertain(a.request_id,hasPriorClaim);
-    const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked)});
+    const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked,batch)});
     const display=a=>({kind:'assignment',request_id:a.request_id,title:withoutRequesterLocalContext(JSON.parse(a.payload).brief).slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
     // W1.1: within each fairness domain the listing follows the chooser's service order, so the
     // first listed job of a domain is the one claim() will grant. A finish handoff never takes the
@@ -9300,6 +9314,10 @@ export class Store {
       if(error instanceof SealedPatchTurnBack) return this.transaction(()=>this.turnBackSealedPatch(id,claimId,subject,worker,connectionId));
       if(error instanceof ProtocolFinishTurnBack) return this.transaction(()=>{
         const claim=this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);
+        if(error.reply.owner_notes) {
+          this.db.prepare('INSERT OR IGNORE INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(Store.noteTurnBackId(claimId,error.reply.owner_notes),id,this.stamp(),NOTE_TURN_BACK);
+          return error.reply;
+        }
         const note=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
         if(note)return note;
         if(this.db.prepare('SELECT 1 FROM owner_notes WHERE id=? AND request_id=?').get(`note_bridge_unread_${claimId}`,id))return error.reply;
@@ -9327,6 +9345,8 @@ export class Store {
     const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     return !!c&&this.leaseExpired(c)&&!!this.stopUnprovedHold(id,claimId);
   }
+  // The marker of a protocol finish turned back for owner notes: one per claim and newest note, so a later note counts again.
+  static noteTurnBackId(claimId,notes) { return `note_bridge_unseen_${claimId}_${notes.at(-1).id}`; }
   // Guidance is not a finish. Check the same holder without restoring an expired lease or resolving its stop hold.
   assertFinishNoteClaim(id,claimId,subject,worker,connectionId) {
     if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(id)||
@@ -9484,7 +9504,8 @@ export class Store {
     // A blocked ending that does not clearly say the worker cannot is turned back once like any other: what it says about
     // passing the job on is already written, so a worker that then goes quiet keeps the job.
     const unclear=outcome==='blocked'&&!this.isProtocolJob(id)&&sameJobAttempts.keepsJob({outcome,summary,failureType})==='unclear';
-    if(!refused&&!this.isProtocolJob(id)) {
+    if(!refused) {
+      const protocol=this.isProtocolJob(id);
       let unseenNotes=this.db.prepare("SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? AND id NOT GLOB 'note_bridge_*' ORDER BY sequence")
         .all(id,claim.last_seen_note_seq??0);
       if(unseenNotes.some(note=>!note.id.startsWith('note_owner_'))) {
@@ -9497,9 +9518,11 @@ export class Store {
         });
       }
       // Leave the note watermark alone until the authenticated holder reads the job.
-      if(unseenNotes.length) {
+      // A protocol job is turned back once for its newest note: past its fixed deadline, or after a second claim, its worker has
+      // no get that records the reading, so waiting for one could hold the job for ever.
+      if(unseenNotes.length&&!(protocol&&this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(Store.noteTurnBackId(claimId,unseenNotes)))) {
         return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
-          guidance:'New owner notes arrived. Call get with this exact claim_id if your get tool lists that field; otherwise call get for the assignment. This records the current note carrier and supplies revision_seq and kind. Consider the notes, send note_acks if your finish tool lists that field, and finish again.'};
+          guidance:protocol?PROTOCOL_NOTE_GUIDANCE:'New owner notes arrived. Call get with this exact claim_id if your get tool lists that field; otherwise call get for the assignment. This records the current note carrier and supplies revision_seq and kind. Consider the notes, send note_acks if your finish tool lists that field, and finish again.'};
       }
     }
     if(outcome==='blocked'&&!refused) summary=blockedSummary(summary,result);

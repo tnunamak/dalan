@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { Store } from './store.mjs';
 import { w1Live } from './w1-chooser.mjs';
 import { LEGACY_PROFILE } from './workers.mjs';
+import { preflightPR } from './pr-preflight.mjs';
 import { formatStatusSummary } from './status-summary.mjs';
 
 const subject='local-principal',worker='dot',claimant='batch-fixture';
@@ -993,6 +994,47 @@ test('BatchPreparationSkipsLocallyClosedOriginalSlotsWithoutReplacingThem',async
     assert.deepEqual(replayed.acquisition_receipt,acquired.acquisition_receipt);
     assert.deepEqual(replayed.claims.map(row=>row.claim_id),acquired.claims.map(row=>row.claim_id));
   });
+});
+
+// GitHub cannot read the pull request of the first review. The refusal is the real one of preflightPR.
+for(const fair of [false,true]) for(const next of [1,2]) test(`a review whose pull request GitHub cannot read holds back no other job (claims of ${next}, fair order ${fair?'on':'off'})`,async t=>{
+  const before=process.env.DALAN_W1_LIVE;
+  if(fair) process.env.DALAN_W1_LIVE='1'; else delete process.env.DALAN_W1_LIVE;
+  t.after(()=>{ if(before===undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE=before; });
+  const ids=['unreadable_review','second_review','third_review'];
+  const {store,advance}=fixture(t,ids);
+  let readable=false;
+  const prepared=[];
+  const review={inputs:[{github_repo:'fixture/repo',pr_number:1,base_sha:'b'.repeat(40),head_sha:'a'.repeat(40)}],
+    prepared_at:new Date(start-1000).toISOString(),valid_until:new Date(start+7_000_000).toISOString()};
+  const grant=async(id,key,mode)=>{
+    if(mode==='queued') prepared.push(id);
+    if(id===ids[0]&&!readable) await preflightPR(review,{now:()=>start,read:async()=>{throw new Error('no answer');}});
+    return take(store)(id,key,mode);
+  };
+  let polls=0;
+  const poll=async()=>(await store.claimBatch({...options,next,available:next,acquisitionId:`unreadable-${++polls}`},grant)).claims.map(row=>row.request_id);
+  const claimed=[];
+  while(claimed.length<2&&polls<4) { claimed.push(...await poll()); advance(60_000); }
+  assert.deepEqual(claimed,ids.slice(1),'the later reviews are claimed');
+  assert.equal(prepared[0],ids[0],'the first review keeps its turn until it fails');
+  // With nothing else to do it is offered and tried again, and it is claimed as soon as GitHub answers.
+  assert.equal(store.batchClaimRoom(subject,worker,6,8).ready_queued,1);
+  assert.equal(store.listPending(worker,{batch:true,signalCount:true}),1);
+  assert.deepEqual(await poll(),[]);
+  readable=true;
+  assert.deepEqual(await poll(),[ids[0]]);
+});
+
+test('a review that could not be read has its turn again after ten minutes, however many jobs wait',async t=>{
+  const ids=['unreadable_review','second_review','third_review'];
+  const {store,advance}=fixture(t,ids);
+  const first=()=>store.ordinaryBatchReady(worker,1)[0].request_id;
+  const fails=()=>{throw Object.assign(new Error('pr_head_unknown'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});};
+  await store.claimBatch({...options,next:1,available:1,acquisitionId:'cannot-read'},fails);
+  assert.equal(first(),ids[1]);
+  advance(599_999); assert.equal(first(),ids[1]);
+  advance(1); assert.equal(first(),ids[0]);
 });
 
 // A requester hold is a queued job a waiting caller submitted (reserve_hold=1). The worker's lane for it is set aside by the
