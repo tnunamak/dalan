@@ -199,6 +199,8 @@ export function savedWorkspaceMirror(workspaceDir,requestId) {
     return actual.startsWith(allowed+path.sep)?actual:null;
   } catch { return null; }
 }
+// The same for a folder kept in set-aside, whose name is not that of its checkout.
+const keptFolderMirror=dir=>{ try { return savedWorkspaceMirror(dir,path.basename(fs.readFileSync(path.join(dir,'.git'),'utf8').trim())); } catch { return null; } };
 // Last-use clocks are file mtimes (no schema); touched at most once a minute.
 function touch(file) { try { const t=new Date();if(t-fs.statSync(file).mtime<60000) return;fs.utimesSync(file,t,t); } catch { try{fs.closeSync(fs.openSync(file,'a'));}catch{} } }
 // Remove a directory that a concurrent check or submit may want next: the rename is atomic and sync, so no one can start using it after
@@ -1485,8 +1487,8 @@ export class Workspace {
     try {
       const run=(args,stdin)=>spawnSync('git',['-C',dir,...args],{input:stdin,encoding:'utf8',timeout:10000,env:{...gitEnv(),GIT_INDEX_FILE:path.join(scratch,'index')}});
       if(run(['read-tree',from]).status!==0) throw new Error('the start of the checkout could not be read');
-      // Refused when the commit holds the change already: then the commit is the start.
-      if(run(['apply','--cached','-'],input.input_patch).status!==0) return from;
+      // The commit holds the change already, as `ensure` tests it too: then the commit is the start.
+      if(run(['apply','--cached','--reverse','--check','-'],input.input_patch).status===0||run(['apply','--cached','-'],input.input_patch).status!==0) return from;
       const tree=run(['write-tree']);
       if(tree.status!==0) throw new Error('the start of the checkout could not be read');
       const start=tree.stdout.trim();
@@ -1557,7 +1559,7 @@ export class Workspace {
         // The move into this place set the change time. A removal that did not end goes on at once.
         const unfinished=name.includes('.evicting-');
         if(!unfinished&&fs.lstatSync(dir).ctimeMs+ARTIFACT_RETENTION_MS>this.store.nowMs()) continue;
-        const pointer=path.join(dir,'.git'),mirror=fs.existsSync(pointer)?savedWorkspaceMirror(dir,path.basename(fs.readFileSync(pointer,'utf8').trim())):null;
+        const mirror=keptFolderMirror(dir);
         if(unfinished) await removeCache(dir); else await evictDir(dir);
         if(mirror) git(['-C',mirror,'worktree','prune']);
         removed++;
@@ -1860,6 +1862,12 @@ export class Workspace {
         // An unreadable .git pointer could depend on any mirror.
         if(!common)return null;
         paths.add(common);
+      }
+      // Git shows what changed in a kept folder only with its mirror.
+      const kept=path.join(root,'set-aside');
+      for(const name of fs.existsSync(kept)?fs.readdirSync(kept):[]) {
+        const common=keptFolderMirror(path.join(kept,name));
+        if(common) paths.add(common);
       }
       return paths;
     };

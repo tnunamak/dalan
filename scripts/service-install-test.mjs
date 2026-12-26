@@ -319,7 +319,7 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   assert.equal(createRuntimeFixture().status, 0, 'hostGitEnv restores its private askpass file for later runtime use');
 
   const runtimeRoot = generatedRuntime.runtime;
-  for (const directory of ['artifacts', 'caches', 'host-receipts', 'mirrors', 'run', 'worktrees']) {
+  for (const directory of ['artifacts', 'caches', 'host-receipts', 'mirrors', 'run', 'set-aside', 'worktrees']) {
     fs.mkdirSync(path.join(runtimeRoot, directory), { mode: 0o700 });
   }
   const worktree = path.join(runtimeRoot, 'worktrees/req_fixture');

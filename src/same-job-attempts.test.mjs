@@ -29,7 +29,7 @@ const tmp=fs.mkdtempSync(path.join(process.env.HOME,'.tmp','same-job-attempts-')
 test.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
 // Checkouts live under this root, which the workspace module reads when it loads.
 process.env.DALAN_WORKSPACE_ROOT=path.join(tmp,'work');
-const {Workspace}=await import('./workspace.mjs'), {prepareGithubRepo,copyPinnedSource,pinnedMirrorReady}=await import('./projects.mjs');
+const {Workspace,savedWorkspaceMirror}=await import('./workspace.mjs'), {prepareGithubRepo,copyPinnedSource,pinnedMirrorReady}=await import('./projects.mjs');
 
 const refusal=(fn,code)=>assert.throws(fn,e=>{
   const body=(()=>{try{return JSON.parse(e.message);}catch{return {};}})();
@@ -1681,6 +1681,9 @@ test('what a worker changed is still readable after Dalan ended its job, and not
   const git=(...args)=>execFileSync('git',['-C',source,'-c','user.name=fixture','-c','user.email=fixture@example.invalid',...args],{encoding:'utf8'}).trim();
   fs.writeFileSync(path.join(source,'pull.txt'),'the pull request\n'); git('add','.'); git('commit','-qm','head');
   const head=git('rev-parse','HEAD'), pin={github_repo:repo,base_sha:base}, sent=newFile('sent.txt','from the sender');
+  // The commit holds the sender's change already; among equal lines Git would add it a second time too.
+  fs.writeFileSync(path.join(source,'same.txt'),'top\nsame\nsame\nsame\nsame\n'); git('add','.'); git('commit','-qm','same');
+  const holds=git('rev-parse','HEAD'), same='diff --git a/same.txt b/same.txt\n--- a/same.txt\n+++ b/same.txt\n@@ -2,3 +2,4 @@ top\n same\n same\n same\n+same\n';
   const edit=newFile('left.txt','never handed in'), code='implementation';
   const cases={
     hand_backs:{input:pin,scope:code,edit,kept:/never handed in/},
@@ -1688,6 +1691,7 @@ test('what a worker changed is still readable after Dalan ended its job, and not
     cancel:{input:pin,scope:code,edit,end:'cancel'},
     review:{input:{...pin,head_sha:head},scope:'read-only'},
     sent_only:{input:{...pin,input_patch:sent},scope:code},
+    sent_already:{input:{...pin,base_sha:holds,input_patch:same},scope:code},
     sent_and_removed:{input:{...pin,input_patch:sent},scope:code,edit:sent.replace('new file','deleted file').replace('--- /dev/null\n+++ b/sent.txt','--- a/sent.txt\n+++ /dev/null').replace('@@ -0,0 +1 @@\n+','@@ -1 +0,0 @@\n-'),kept:/deleted file mode[\s\S]*-from the sender/},
     sent_and_edit:{input:{...pin,input_patch:sent},scope:code,edit,kept:/never handed in/},
   };
@@ -1781,6 +1785,10 @@ test('a token or a left-out file in what an ended attempt changed keeps its fold
     // The next checkout can still be removed, and the kept folder goes after the time that the note names.
     f.store.cancel(id,'not needed');
     assert.equal(await space.removeTerminalWorkspace(id),'removed',kind);
+    // As long as the folder is kept, Git can show what changed in it: the repository copy that it reads from stays.
+    const used=path.join(savedWorkspaceMirror(kept,path.basename(fs.readFileSync(path.join(kept,'.git'),'utf8').trim())),'dot-last-used');
+    fs.writeFileSync(used,''); fs.utimesSync(used,1,1); await space.sweepMirrors(false,1);
+    assert.match(execFileSync('git',['-C',kept,'status','--porcelain'],{encoding:'utf8'}),/left\.txt/,`${kind}: git still works in the kept folder`);
     const failures=[], sweep=()=>space.sweepSetAside((entry,error)=>failures.push(error.message));
     f.tick(Date.now()-f.clock()[0]+13*86_400_000); await sweep(); assert.ok(fs.existsSync(kept),kind);
     f.tick(2*86_400_000); await sweep(); assert.equal(fs.existsSync(kept),false,kind);
