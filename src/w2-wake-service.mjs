@@ -55,12 +55,12 @@ export function supervisorDisposition(observed,{installation,sessionId,route,req
 export function jobGrantCarriesOutsideEffect(store,requestId) {
   try {
     if(typeof store?.workerPushGuided!=='function'||typeof store?.outsideEffectTools!=='function'
-      ||typeof store?.publicationAuthority!=='function'||typeof store?.workerPushAuthority!=='function') return true;
+      ||typeof store?.publicationAuthority!=='function') return true;
     const job=store.db.prepare('SELECT target_worker w FROM assignments WHERE request_id=?').get(requestId);
     if(!job) return true;
     if(store.workerPushGuided(requestId)) return true;
-    const publication=store.publicationAuthority(requestId),push=store.workerPushAuthority(requestId);
-    if(publication?.publish_grant!=null||push?.worker_push_grant!=null) return true;
+    const publication=store.publicationAuthority(requestId);
+    if(publication?.publish_grant!=null) return true;
     if(store.db.prepare('SELECT 1 FROM artifacts WHERE request_id=? AND sealed=1 LIMIT 1').get(requestId)) return true;
     const workers=new Set([job.w,store.db.prepare('SELECT claimant w FROM claims WHERE request_id=?').get(requestId)?.w]
       .filter(w=>typeof w==='string'));

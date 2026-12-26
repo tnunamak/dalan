@@ -49,7 +49,7 @@ function submitCodes() {
     ...codesIn(errors).filter(code => ['confined_workspace_unavailable', 'bridge_quiescing', 'patch_artifact_mismatch',
       'human_confirmation_required', 'deleted', 'successor_refusal_unconfirmed', 'settlement_capacity_full'].includes(code)),
     'action_required', 'invalid_action', 'action_changed', 'consumer_required', 'invalid_consumer', 'consumer_changed',
-    'consumer_unreachable', 'return_mode_unsupported', 'worker_push_changed', 'work_offer_conflict', 'invalid_named_check',
+    'consumer_unreachable', 'return_mode_unsupported', 'work_offer_conflict', 'invalid_named_check',
     'scope_representation_limit', 'w1_configuration_unverified']);
 }
 // What the requester reads for a send that the bridge refused with this code, by either way the code can arrive.
@@ -101,7 +101,7 @@ test('a send refused on this computer, before anything leaves it, has a text for
 // The fix for these would give the user less or something else than they asked for: less testing, a wider scope, publishing,
 // another destination. Only the user may choose that, so the text names them.
 const USER_DECIDES = ['output_paths_in_review', 'output_paths_with_patch', 'output_path_sensitive', 'output_path_taken', 'symlink_in_scope',
-  'unknown_override', 'invalid_named_check', 'worker_push_not_requester', 'worker_push_not_owner', 'worker_push_route_unsupported',
+  'unknown_override', 'invalid_named_check',
   'confined_workspace_unavailable', 'invalid_publication', 'build_input_unpublished', 'working_tree_read_only', 'working_tree_unavailable',
   'input_patch_too_large', 'confirmation_required', 'w1_configuration_unverified',
   'return_mode_unsupported', 'return_mode_invalid', 'return_mode_requires_native_tasks', 'return_mode_conflict'];

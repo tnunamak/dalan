@@ -23,6 +23,18 @@ export function changedFilesTitle(files) {
   if(!plain.length) return `Change ${count}`;
   return files.length===1?`Change ${plain[0]}`:`Change ${plain[0]} and ${files.length-1} more file${files.length===2?'':'s'}`;
 }
+// What the worker says it ran, for a draft that Dalan did not test. A command is the worker's own text, so only a plain one is shown: no
+// quotes (they hold prose), no folder of a person or a computer, no address, no job ID, nothing that looks like a secret. The rest is counted.
+const PLAIN_COMMAND=/^[\w%+=:,.\/&|@ -]{1,200}$/, MAX_RUN_LINES=20;
+export function workerRunLines(runs,{id='',clean=text=>text,local=localIdentityPattern()}={}) {
+  const all=(Array.isArray(runs)?runs:[]).filter(run=>Number.isInteger(run?.exit_code));
+  const shown=all.filter(({command})=>typeof command==='string'&&PLAIN_COMMAND.test(command)&&!PRIVATE_TEXT.test(command)&&!/\S@\S+\.[a-z]{2,}/i.test(command)&&
+    !(id&&command.includes(id))&&!local.test(command)&&clean(command)===command).slice(0,MAX_RUN_LINES);
+  const hidden=all.length-shown.length;
+  return ['## What the worker says it ran',
+    all.length?'This is the worker\'s own word. Dalan did not run or check it.':'The worker named no command that it ran. Dalan did not test this change.',
+    ...(all.length?[[...shown.map(run=>'- `'+run.command.trim()+'`: exit '+run.exit_code),...(hidden?['- '+hidden+' more, not shown here']:[])].join('\n')]:[])];
+}
 /** Said when the job is sent: later nobody can give a title any more, and the commit stays in the repository for good. */
 export const publicTitleWarnings=(assignment,local=localIdentityPattern())=>
   !['branch','draft'].includes(assignment?.publication)||publicTitle(assignment.title,'x',local)!=='Dalan patch x'?[]:

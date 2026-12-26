@@ -58,13 +58,15 @@ export function validateStewardPolicy(parsed) {
     if (entry.auto_draft !== undefined) {
       const field = `${at}.auto_draft`;
       if (!isObject(entry.auto_draft)) throw refuse(field, 'must be an object', 'write "auto_draft": { "branches": ["main"], "max_open": 5 }, or remove it so that a job that asks for no draft stays a patch');
-      onlyKeys(field, entry.auto_draft, ['branches', 'max_open']);
-      const { branches, max_open: maxOpen = DEFAULT_MAX_OPEN } = entry.auto_draft;
+      onlyKeys(field, entry.auto_draft, ['branches', 'max_open', 'trusted_workers']);
+      const { branches, max_open: maxOpen = DEFAULT_MAX_OPEN, trusted_workers: trusted } = entry.auto_draft;
       if (!Array.isArray(branches) || !branches.length || branches.length > 16 || !branches.every(validPrBase) || new Set(branches).size !== branches.length)
         throw refuse(`${field}.branches`, 'must list 1 to 16 different branch names', 'name each branch these drafts may target, for example ["main"]; the first one is used for a job that names none');
       if (!Number.isInteger(maxOpen) || maxOpen < 1 || maxOpen > 50) throw refuse(`${field}.max_open`, 'must be a whole number from 1 to 50', `write how many of these drafts may be open at one time, or remove it (default ${DEFAULT_MAX_OPEN})`);
+      if (trusted !== undefined && (!Array.isArray(trusted) || !trusted.length || trusted.length > 16 || !trusted.every(name => typeof name === 'string' && workerName.test(name)) || new Set(trusted).size !== trusted.length))
+        throw refuse(`${field}.trusted_workers`, 'must list 1 to 16 different worker names', 'use names from `dalan status`, for example ["builder"], or remove it so that only a result that passed your check becomes a draft');
       if (entry.publish !== true) throw refuse(field, 'needs "publish": true', 'set "publish": true for this repository, or remove auto_draft');
-      autoDraft = { branches: [...branches], max_open: maxOpen };
+      autoDraft = { branches: [...branches], max_open: maxOpen, ...(trusted ? { trusted_workers: [...trusted] } : {}) };
     }
     let repair;
     if (entry.repair !== undefined) {
@@ -117,9 +119,12 @@ export const baseAdvanceOf = policy => repo => (policy ? repoPolicy(policy, repo
 // branch of its own is admitted only when the owner has bound one (v3:577, M-509). Publication still reads pr_base itself.
 export const prBaseOf = policy => repo => (policy ? repoPolicy(policy, repo)?.pr_base : undefined);
 // The branches for which the owner lets Dalan open a draft for a job that said nothing about publication, or null: none.
+// `trusted_workers`: whose results need no pass of the owner's check for it, and who opens that draft itself. Absent: nobody.
 // Read at admission and again before every write, so taking the key out stops the next write (publication-proof.mjs).
 export const autoDraftOf = policy => (repo, requestId) => {
   const entry = policy ? repoPolicy(policy, repo) : null;
   if (!entry?.publish || !entry.auto_draft || excludeMatcher(entry.exclude)(requestId)) return null;
   return entry.auto_draft;
 };
+// Whether the owner trusts this worker in at least one repository: what the approval of its connection has to say.
+export const trustsWorkerAnywhere = (policy, worker) => Object.values(policy?.repos ?? {}).some(entry => entry.publish && entry.auto_draft?.trusted_workers?.includes(worker));

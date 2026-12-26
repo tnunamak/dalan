@@ -2534,10 +2534,48 @@ test('the setting taken out, a branch taken off the list, a result already dealt
   const other = publishingWorld(autoEntry()); other.addJob(silentJob('job-off-2', { pr_base: 'release' }));
   assert.equal(other.said(await other.pass(), 'job-off-2'), 'stays a patch: automatic_draft_off');
   const w = publishingWorld(autoEntry(5));
-  w.addJob({ ...silentJob('job-used-1'), decision: { decision: 'applied' } }); w.addJob({ ...silentJob('job-pushed-1'), worker_push: { asked_by: 'owner' } });
+  w.addJob({ ...silentJob('job-used-1'), decision: { decision: 'applied' } }); w.addJob({ ...silentJob('job-pushed-1'), worker_published: [{ kind: 'pull_request', url: 'https://github.com/o/r/pull/9' }] });
   w.addJob({ ...silentJob('job-accepted-1'), decision: { decision: 'accepted' } });
   await w.pass(); assert.deepEqual(w.sent.draft, ['job-accepted-1']);
   assert.equal(without.sent.branch.length + other.sent.branch.length, 0);
+});
+
+test('trusted_workers is off unless written, and refuses what is not a list of worker names', () => {
+  const read = trusted_workers => policyOf({ [REPO]: repoEntry({ auto_draft: { branches: ['main'], ...(trusted_workers === undefined ? {} : { trusted_workers }) } }) });
+  assert.equal('trusted_workers' in autoDraftOf(read(undefined))(REPO, 'job-a'), false, 'a policy from before keeps its meaning');
+  assert.deepEqual(autoDraftOf(read(['builder', 'b-2']))(REPO, 'job-a').trusted_workers, ['builder', 'b-2']);
+  for (const bad of [true, 'builder', [], ['Builder'], ['*'], [1], ['builder', 'builder'], Array.from({ length: 17 }, (_, n) => 'w' + n)]) assert.throws(() => read(bad), /trusted_workers.*Fix: /, JSON.stringify(bad));
+});
+
+test('a job that asked for no publication ends at once, whatever else is missing, and holds up no other', async () => {
+  const w = publishingWorld(autoEntry(5)), send = w.materializeImpl;
+  // The gate that kept such a job waiting for good: the worker has no grant for the repository.
+  w.materializeImpl = async args => args.id === 'job-silent-ok' ? send(args) : { published: false, decision: { push: false, reason: 'no_work_grant' } };
+  w.addJob(silentJob('job-patch-only', { publication: 'patch_only', publication_by: undefined })); w.addJob(silentJob('job-nothing-1', { publication: undefined, publication_by: undefined })); w.addJob(silentJob('job-silent-ok'));
+  const pass = await w.pass();
+  assert.equal(pass.counts.waiting, 0); assert.deepEqual(pass.refused, []); assert.deepEqual(w.sent.draft, ['job-silent-ok']);
+  assert.deepEqual(w.calls.materialize.map(call => call.id ?? call), ['job-silent-ok']);
+  w.calls.getJob.length = 0; w.advance(3_600_001); await w.pass(); assert.ok(!w.calls.getJob.includes('job-patch-only'), 'it is not read again');
+});
+
+test('the change is on the branch or in an open pull request already: it stays a patch, and the next job goes on', async () => {
+  for (const code of ['already_on_target', 'already_in_pull_request']) {
+    const w = publishingWorld(autoEntry(5)), send = w.materializeImpl;
+    w.materializeImpl = async args => { if (args.id === 'job-there-1') throw Object.assign(new Error(code + ': there'), { local_code: code }); return send(args); };
+    w.addJob(silentJob('job-there-1')); w.addJob(silentJob('job-there-2'));
+    const pass = await w.pass(); assert.equal(w.said(pass, 'job-there-1'), 'stays a patch: ' + code); assert.deepEqual(pass.errors, []); assert.deepEqual(w.sent.draft, ['job-there-2']);
+  }
+  const w = publishingWorld(autoEntry(5)); w.addJob(silentJob('job-unread-1'));
+  w.materializeImpl = async () => { throw Object.assign(new Error('open_pulls_unread: no answer'), { local_code: 'open_pulls_unread' }); };
+  assert.match(w.said(await w.pass(), 'job-unread-1'), /^waiting: open_pulls_unread/); assert.equal(w.record.get('publish:job-unread-1').state, 'retry');
+});
+
+test('a dry run names the gate that would stop a job, and writes nothing', async () => {
+  const w = publishingWorld(autoEntry(5)); for (const id of ['job-dry-yes', 'job-dry-no', 'job-dry-off']) w.addJob(silentJob(id, id === 'job-dry-off' ? { pr_base: 'release' } : {}));
+  w.ops.previewPublication = async ({ id }) => id === 'job-dry-no' ? { refusal: 'github_files_changed', decision: { push: false } } : { decision: { push: true }, reason: 'standing_grant' };
+  const pass = await w.pass({ dryRun: true });
+  assert.deepEqual(['job-dry-yes', 'job-dry-no', 'job-dry-off'].map(id => w.said(pass, id)), ['would_publish', 'would_not_publish: github_files_changed', 'would_stay_a_patch: automatic_draft_off']);
+  assert.deepEqual(w.sent, { branch: [], draft: [] }); assert.equal(w.record.get('publish:job-dry-yes'), null);
 });
 
 const byName = id => { const job = silentJob(id); delete job.report.delegated_result.requirements.publication_by; return job; };

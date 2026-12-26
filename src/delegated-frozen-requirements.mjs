@@ -118,9 +118,12 @@ export function freezePublication(assignment,{baseAdvance,ownerPrBase}={}) {
 // branch, or null: then the job stays what it is today, a patch. It never refuses a job, and a job that declared anything, patch_only
 // too, never comes here. `setting` is the owner's key for this repository and job, `bar` the rule every publication must pass.
 export const OWNER_SETTING='owner_setting';
-export function ownerSettingDraftTarget(assignment,{setting,bar,execution,requirements,continues=false}={}) {
-  if(!setting||typeof bar!=='function'||publicationIntent(assignment)!==undefined||continues||execution!=='host'||
-    assignment.execution_scope!=='implementation'||!requirements?.plan||/^steward-(?:fix|merge)-/.test(assignment.request_id)||
+export const trustsWorker=(setting,worker)=>typeof worker==='string'&&setting?.trusted_workers?.includes(worker)===true;
+export function ownerSettingDraftTarget(assignment,{setting,bar,worker,execution,requirements,continues=false}={}) {
+  // Without a trusted worker only the owner's check can let the result through, so a job that gets no check is not marked.
+  const tested=execution==='host'&&!!requirements?.plan;
+  if(!setting||typeof bar!=='function'||publicationIntent(assignment)!==undefined||continues||!(tested||trustsWorker(setting,worker))||
+    assignment.execution_scope!=='implementation'||/^steward-(?:fix|merge)-/.test(assignment.request_id)||
     !bringsOneGithubInput(assignment)) return null;
   const target=pinnedBaseRef(assignment)??setting.branches[0];
   return setting.branches.includes(target)&&!bar(assignment.inputs[0].github_repo,'draft')?target:null;

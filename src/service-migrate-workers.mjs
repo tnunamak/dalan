@@ -119,7 +119,6 @@ export function migrateWorkers({ home, sources, sourceDbs = [], workspaceWorkers
       workers[name] = {
         repos: [],
         workspaceAllowed: worker.workspaceAllowed === true || workspaceWorkers.includes(name),
-        ...(worker.workerSelfPush ? { worker_push: true } : {}),
         ...(worker.maxConcurrent !== undefined ? { max_concurrent: worker.maxConcurrent } : {}),
         ...(worker.publish !== undefined ? { publish: worker.publish } : {}),
         ...(worker.unmediatedEffects !== undefined ? { unmediated_effects: worker.unmediatedEffects } : {}),

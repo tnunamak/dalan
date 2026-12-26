@@ -13,7 +13,7 @@ export const submissionLogLabels=body=>{
     source:objectiveSources.includes(source)?source:null,task_kind:taskFamilies.has(taskKind)?taskKind:null,
     objective_key_sha256:privateLabel(meta?.objective_key),revision_sha256:privateLabel(meta?.revision)};
 };
-const extraReasons=new Set(['worker_push_changed','t3_metadata_timeout','invalid_assignment','invalid_delivery','receipt_conflict']);
+const extraReasons=new Set(['t3_metadata_timeout','invalid_assignment','invalid_delivery','receipt_conflict']);
 export function logReasonCodes(reasons) {
   const known=code=>typeof code==='string'&&(Object.hasOwn(REFUSAL_ACCEPTABILITY,code)||extraReasons.has(code));
   return [...new Set((Array.isArray(reasons)?reasons:[]).slice(0,32).map(r=>known(r?.code)?r.code:'refused'))];
@@ -26,7 +26,7 @@ export function logSubmissionBytes(value) {
 }
 const alertClasses=new Set(['uncertain_delivery','settlement_fault','runner_gone','parent_stale','claim_denied','skipped_by_worker',
   'usage_over_estimate','worker_break','paused','pause_suspected','stale_claims','unclaimed_queued','steward_stale','steward_failing',
-  'steward_publication_refused','transport_failing','worker_push_missing','delivery_blocks_job','worker_silent','worker_cannot_work','held_stop_unproved','legacy_stranded','worker_push_held_lane',
+  'steward_publication_refused','transport_failing','worker_push_missing','delivery_blocks_job','worker_silent','worker_cannot_work','held_stop_unproved','legacy_stranded',
   'settlement_service_unverified','clock_unverified','backup_unproved','backup_check_interrupted','pickup_deadline','dot_liveness','denial_mentioned']);
 export const localAlertEvent=message=>{
   const prefix=typeof message==='string'?/^[a-z_]+(?=:)/.exec(message)?.[0]:undefined;

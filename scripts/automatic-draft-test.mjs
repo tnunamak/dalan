@@ -130,6 +130,12 @@ try {
   assert.deepEqual(lastPass().filter(item => item.object === wanted.request_id), [{ object: wanted.request_id, reason: 'github_files_changed' }], 'the bridge reads it there and tells the owner');
   ticked(); assert.deepEqual(lastPass(), [], 'told once'); count(sent + 2, 5, 'and later');
   fs.rmSync(merged); assert.match((await publish(wanted.request_id)).pr_url ?? '', /\/pull\/1$/); count(sent + 3, 6, 'files under .github by hand');
+  // A worker the owner trusts: its check still counts. A pass is shown as a pass, and a failure is no draft.
+  json('steward.json', steward({ branches: ['main'], trusted_workers: ['dot'] })); fs.writeFileSync(merged, '');
+  const good = await submit(), bad = await submit(); assert.match(good.automatic_draft.note, /unless the owner's check fails/);
+  await deliver(good.request_id, 'eleven'); await deliver(bad.request_id, 'broken'); assert.equal(await checked(good.request_id), 'passed'); assert.equal(await checked(bad.request_id), 'failed');
+  const judged = ticked(); assert.match(said(judged, bad.request_id), /check_failed/); assert.match(said(judged, good.request_id), /published/); count(sent + 4, 7, 'trusted, with a check');
+  assert.match(JSON.stringify(drafts().at(-1)), /owner host checks: unit\): passed/); assert.doesNotMatch(JSON.stringify(drafts().at(-1)), /did not test it|own word/);
   console.log('PASS a decision stops the next write, and a person can still publish what was asked for');
 } finally { await close(); }
 console.log('automatic-draft-test: PASS');

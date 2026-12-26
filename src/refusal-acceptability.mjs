@@ -21,7 +21,7 @@ const classes = {
     'human_confirmation_required','pairing_plan_changed','pairing_window_too_long','pairing_window_open',
     'action_required','invalid_action','consumer_required','invalid_consumer','consumer_changed','action_changed','consumer_unreachable',
     'publication_binding_unavailable','publication_route_unqualified','invalid_arguments','invalid_acceptance_checks','work_contract_version_unsupported','invalid_attempt_controls','invalid_submit_controls','stated_minutes_too_long',
-    'invalid_named_check','scope_representation_limit','return_mode_unsupported','return_mode_invalid','return_mode_requires_native_tasks','return_mode_conflict','worker_push_invalid','worker_push_not_requester','worker_push_not_owner','worker_push_changed','worker_push_misplaced','worker_push_route_unsupported','patch_artifact_mismatch','deleted','bridge_quiescing','work_artifact_slow','confined_workspace_unavailable'],
+    'invalid_named_check','scope_representation_limit','return_mode_unsupported','return_mode_invalid','return_mode_requires_native_tasks','return_mode_conflict','patch_artifact_mismatch','deleted','bridge_quiescing','work_artifact_slow','confined_workspace_unavailable'],
   no: ['stale_question','withdrawal_key_conflict','sensitive_path_hard','secret_content','output_path_sensitive','provider_refused','provider_refusal','guardian_denied','owner_access_unavailable','owner_cancelled',
     'input_scope_revoked','input_bytes_unavailable',
     'context_sensitive_content_withheld','context_path_withheld','context_local_requester_required',

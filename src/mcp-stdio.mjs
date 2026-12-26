@@ -138,8 +138,7 @@ export const TOOLS = [
       on_failure: { type: 'string', enum: ['cancel', 'run'], description: 'With after: when the earlier job did not complete, cancel this job (default) or run it anyway.' },
       dry_run: { type: 'boolean', description: 'Check the assignment and store nothing.' },
       queue_anyway: { type: 'boolean', description: 'Queue even when the bridge would defer or warn.' },
-      refuse_defer: { type: 'boolean', description: 'Fail instead of deferring.' },
-      worker_push: { type: 'boolean', description: 'Ask for worker push for this implementation job (the same as dalan submit --worker-push). If the worker\'s push setting is on and the repository is on its allowlist, the worker may also push its own branch and open a draft pull request under its own access; Dalan labels it worker_published. Left out, the job returns a sealed patch only.' } } },
+      refuse_defer: { type: 'boolean', description: 'Fail instead of deferring.' } } },
     annotations: { title: 'Submit a job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_forecast', title: 'Forecast a job',
     description: 'Check a bounded job and estimate its admission without submitting it or reserving capacity. Returns the same verdict as a submit dry run, plus available queue and worker estimates.',
@@ -767,8 +766,7 @@ const submitJob = (args, flags = []) => {
       throw fail('pass_result_requires_brief: pass_result needs a plain literal brief (top-level brief/task or assignment.brief) with no assignment.objective/stop_rule; put the objective and stop rule into the brief text and remove assignment.objective/stop_rule, or omit pass_result. Nothing was sent.');
   }
   return submit(args, [...flags, ...(args.follows ? ['--follows', args.follows] : []), ...(args.after ? ['--after', args.after] : []),
-    ...(args.pass_result === true ? ['--pass-result'] : []), ...(args.on_failure ? ['--on-failure', args.on_failure] : []),
-    ...(args.worker_push === true ? ['--worker-push'] : [])]);
+    ...(args.pass_result === true ? ['--pass-result'] : []), ...(args.on_failure ? ['--on-failure', args.on_failure] : [])]);
 };
 
 // The command as it works here: under npx, or with a trial's home, a bare `dalan` does not exist or finds another bridge.

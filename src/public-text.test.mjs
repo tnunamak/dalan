@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { addsLocalIdentity, changedFilesTitle, localIdentityPattern, publicTitle, publicTitleWarnings } from './public-text.mjs';
+import { addsLocalIdentity, changedFilesTitle, localIdentityPattern, publicTitle, publicTitleWarnings, workerRunLines } from './public-text.mjs';
 
 const local = localIdentityPattern({ homes: ['/home/jane.doe', '/'], host: 'heron.example.net' });
 const patch = line => `diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+${line}\n`;
@@ -29,6 +29,17 @@ test('the title of a draft that nobody named comes from the changed files alone'
   assert.equal(changedFilesTitle(['@octocat/a.txt']), 'Change 1 file'); assert.equal(changedFilesTitle(['docs/GH-12']), 'Change 1 file');
   assert.equal(changedFilesTitle(['@octocat/a.txt', 'gh-7.md', 'b']), 'Change b and 2 more files');
   assert.ok(changedFilesTitle([`${'d/'.repeat(30)}a`, 'x'.repeat(4000)]).length <= 120);
+});
+
+test('what the worker says it ran: plain commands as its own word, the rest only counted', () => {
+  const lines = (commands, options = {}) => workerRunLines(commands.map((command, n) => ({ command, exit_code: n ? 1 : 0 })), { id: 'job-abc-1', local, ...options }).join('\n');
+  const plain = lines(['npm test', 'node --test src/a.test.mjs && npm run lint']);
+  assert.match(plain, /says it ran[\s\S]*worker's own word\. Dalan did not run or check it\.[\s\S]*- `npm test`: exit 0\n- `node --test src\/a\.test\.mjs && npm run lint`: exit 1$/);
+  for (const hidden of ['cat /home/x/notes', 'ls ~/code/app', 'curl 192.168.1.4', 'ssh heron', 'grep "the secret plan" a', "echo 'words'", 'a `b`', 'one\ntwo', 'npm test job-abc-1', 'mail jane@example.com', 'x'.repeat(201), '<b>x</b>', 'say #12']) {
+    const text = lines(['npm test', hidden]); assert.match(text, /- 1 more, not shown here$/, hidden); assert.ok(!text.includes(hidden), hidden);
+  }
+  assert.match(lines(['run KEYLIKE'], { clean: text => text.replace('KEYLIKE', '[redacted]') }), /- 1 more, not shown here$/);
+  assert.match(workerRunLines([]).join(' '), /named no command.*did not test/); assert.match(workerRunLines(undefined).join(' '), /named no command/);
 });
 
 test('a send that may be published says at once that its title will not be', () => {

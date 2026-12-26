@@ -96,7 +96,7 @@ import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailure
 import { workerWakeBodyRefusal } from './webhook-events.mjs';
 import { pauseLength } from './operator-pause.mjs';
 import { stewardHealth, stewardStatus } from './steward-health.mjs';
-import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf } from './steward-policy.mjs';
+import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf, trustsWorkerAnywhere } from './steward-policy.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
@@ -127,7 +127,6 @@ import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
 import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest } from './work-order.mjs';
-import { parseWorkerPushAsk, checkWorkerPushAsk, previewWorkerPushAsk, workerPushAsker } from './worker-self-push.mjs';
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
 import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
@@ -811,7 +810,7 @@ for(const worker of workers.workers.keys()) if(startupPolicy.repoPolicy(worker)?
   log(entry);console.error(JSON.stringify(redactLogEntry(entry)));
 }
 const workerAccess=worker=>approvalAccess({worker,grants:toolRegistry.listGrants(),kindOf:name=>toolRegistry.getTool(name).handler.kind,
-  push:loadEffectiveOwnerWorkers(workersFile).workers.get(worker)?.workerSelfPush===true,
+  push:trustsWorkerAnywhere(loadStewardPolicy(path.join(configDir,'steward.json')),worker),
   t3:t3ToolsEnabled&&hasCapability(workers,worker,'t3'),t3ReadTools,t3ReadToolsOff:t3ReadToolsOff(),nowMs:store.nowMs()});
 // Built-in authorization server (DALAN_AUTH_MODE=builtin): the bridge issues and checks its own opaque tokens. Without it,
 // DALAN_AUTH_MODE=oauth keeps the external-issuer path (Keycloak JWTs) exactly as it was.
@@ -3675,11 +3674,6 @@ const adminServer=http.createServer(async(req,res)=>{
     log({kind:'admin_call',route:url.pathname,method:req.method});
     if(url.pathname==='/submit'&&url.searchParams.get('dry_run')==='1') throw new Error('dry run requires POST /submit-preview; /submit always submits');
     if(url.pathname==='/submit'&&body.dry_run===true) validateSubmitControls(body);
-    // v3 Amendment 12: a routed policy job and a held --after job have no requester of their own at this step; the field is refused, never dropped.
-    if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.worker_push!==undefined&&(body.routing!==undefined||body.after!==undefined)) {
-      parseWorkerPushAsk(body.worker_push);
-      checkWorkerPushAsk({wanted:body.worker_push,asker:'requester',stored:null,assignment:null,routed:true});
-    }
     if(url.pathname==='/submit-preview'&&body.after!==undefined) validateSubmitControls(body,{preview:true,route:'held'});
     const submitsAfter=url.pathname==='/submit'&&body.after!==undefined;
     if(submitsAfter) {
@@ -3910,15 +3904,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // confirmation of this exact preview, never admitted silently and never left without a way forward. A home with no
       // workers.json has no standing scope yet, so its deny-by-default repository policy stays a refusal.
       const operatorPresented=(()=>{try{adminOperator(req);return true;}catch{return false;}})();
-      // v3 Amendment 12 item 3a: the ask for worker push is checked here, before any guidance exists and before anything is stored.
-      // The owner asks for an owner job with the operator key or with this home's owner proof: a signed CLI or MCP stdio entry
-      // header, or an owner token derived from the home secret. Anyone else asks as the requester of its own job.
-      const workerPushWanted=parseWorkerPushAsk(body.worker_push);
       const homeOwnerPresented=resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)})!==ROUTE_UNLABELLED||store.homeOwnerSubmitting(body.assignment.request_id,owner,body.subagent_id);
-      const pushOptions={wanted:workerPushWanted,asker:workerPushAsker(operatorPresented,homeOwnerPresented),
-        stored:retry?store.workerPushAsk(body.assignment.request_id):null,assignment:body.assignment,existing:retry};
-      const workerPushPreview=dryRequested?previewWorkerPushAsk(pushOptions):null;
-      const workerPushAsk=dryRequested?null:checkWorkerPushAsk(pushOptions);
       const requesterScope=url.pathname==='/submit'&&!retry&&!operatorPresented&&!Object.hasOwn(payload,'protocol')&&supersedes===null&&revises===null&&follows===null;
       let scopeApproval=null;
       const scopePreview=(payload, worker, exceeds)=>{
@@ -4192,17 +4178,6 @@ const adminServer=http.createServer(async(req,res)=>{
       };
       if(dryRun){warnUntested();warnNoCommands();}
       if(dryRun) {
-        // This request is still identified and authorized as an exact retry by
-        // checkRetry above. A hypothetical preference is never stored or usable
-        // on the original ID, and a fresh job is subject to normal admission.
-        if(workerPushPreview) {
-          const reasons=[{code:'worker_push_changed',field:'worker_push',
-            message:'This is a preview only; the saved worker-push preference did not change.',
-            fix:'Use a new request ID to submit with the requested preference. It does not grant permission to push.'}];
-          log({kind:'submit_dry_run',...rejected,verdict:'clarify',reason_codes:['worker_push_changed'],attempt_latency_ms:Date.now()-requestStartedAt});
-          return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,
-            verdict:'clarify',reasons,worker_push_preview:workerPushPreview});
-        }
         log({kind:'submit_dry_run',...rejected,verdict:order?.verdict??'admissible',reason_codes:logReasonCodes(order?.reasons),attempt_latency_ms:Date.now()-requestStartedAt});
         const scope=!order||order.verdict==='admissible'?repositoryReadScope(existingRequest?.assignment??payload):{};
         return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(agent?{goes_to:shownAgent(agent)}:{}),...(payload?{execution:jobExecution}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...projectWorkOrderPreview(order,payload?{...admission(),...(forecastW5?{w5:forecastW5}:{})}:null,operatorPresented||homeOwnerPresented?'owner':'requester'),...scope,...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
@@ -4292,7 +4267,6 @@ const adminServer=http.createServer(async(req,res)=>{
         const targetId=replacedId,waiter=waiters.get(targetId);
         if(waiter) { waiters.delete(targetId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,targetId); }
       }
-      if(workerPushAsk&&!result.duplicate&&!dryRequested) store.recordWorkerPushAsk(payload.request_id,workerPushAsk.asked_by); // same synchronous step as the admission
       if(attachPrepared) log({kind:'tools_attached',request_id:payload.request_id,tools:attachPrepared.map(t=>t.name)});
       log({kind:'submit_admitted',...rejected,duplicate:result.duplicate,attempt_latency_ms:Date.now()-requestStartedAt,bytes:logSubmissionBytes(order?.bytes)});
       // A retry validates nothing, so the narrowing it reports comes from the stored assignment.
@@ -4840,23 +4814,10 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/untell'&&req.method==='POST') return json(res,200,store.untell(id(body.message_id,'message_id'),body.worker===undefined?null:assertTarget(workers,body.worker)));
     if(url.pathname==='/workers/modes'&&req.method==='GET') { adminOperator(req); return json(res,200,{modes:Object.fromEntries([...workers.workers.keys()].sort().map(name=>[name,store.workerMode(name)]))}); }
-    // R-25c: the worker push setting as the push decision reads it now (the same currentRepoPolicy reload
-    // the store's publication guidance uses), so `dalan worker push` can confirm a change took effect.
-    if(url.pathname==='/workers/push'&&req.method==='GET') {
-      adminOperator(req);
-      const name=str(url.searchParams.get('worker')??undefined,'worker',128);
-      try { const profile=currentRepoPolicy(); return json(res,200,{worker:name,loaded:true,known:profile.workers.has(name),worker_push:profile.workers.get(name)?.workerSelfPush===true}); }
-      catch(error) { return json(res,200,{worker:name,loaded:false,error:String(error?.message??error).slice(0,200)}); }
-    }
     if(url.pathname==='/relationships'&&req.method==='GET') { adminOperator(req); return json(res,200,{relationships:store.db.prepare('SELECT * FROM relationships ORDER BY created_at, rowid').all()}); }
     if(url.pathname==='/relationships/publish'&&req.method==='POST') {
       adminOperator(req);
       return json(res,200,{relationship:store.setPublishGrant(str(body.relationship_id,'relationship_id',128),parsePublishGrant(body.grant===undefined?null:body.grant))});
-    }
-    // v3 Amendment 12 item 2: the owner's grant that lets this requester's jobs ask a worker to push under its own access.
-    if(url.pathname==='/relationships/worker-push'&&req.method==='POST') {
-      adminOperator(req);
-      return json(res,200,{relationship:store.setWorkerPushGrant(str(body.relationship_id,'relationship_id',128),parsePublishGrant(body.grant===undefined?null:body.grant))});
     }
     if(url.pathname==='/relationships/end'&&req.method==='POST') {
       adminOperator(req);
@@ -5232,7 +5193,6 @@ const adminServer=http.createServer(async(req,res)=>{
         ...(ownerAction.code.startsWith('confirmation_')&&e.confirmation!==undefined?{confirmation:e.confirmation}:{}),
         request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
     }
-    if(!rejected&&typeof e.code==='string'&&e.code.startsWith('worker_push_'))return json(res,400,{code:e.code,error:e.message,request_certainty:'declined'});
 
     // A pin the worker mirror cannot materialize is the requester's input to fix: a typed refusal, not a bridge outage.
     const pinRefusal=e.pinnedSourceUnavailable===true&&rejected;

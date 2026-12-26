@@ -1,5 +1,6 @@
 // `dalan try`: the one-command first job. These tests run the real CLI, a real bridge process and the real OAuth flow.
 // The "own worker" is a second stand-in client that uses the same demo-worker module. Nothing here touches the real HOME.
+import { trustWorker } from './lib/trust-worker.mjs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -926,7 +927,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     const env = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(port) };
     const dalan = (...args) => { const out = spawnSync(process.execPath, [dalanBin, ...args], { env, cwd: runCwd, encoding: 'utf8' }); assert.equal(out.status, 0, out.stderr); return out.stdout; };
     assert.match(run.stdout, /A program on a computer wants to be your worker "local"\.[\s\S]*no tool to send, approve or publish a job\.\nIt can reach Dalan only while this trial runs\.\nUndo: stop the trial \(Ctrl-C\)\.\nCode [-A-Z0-9]+\. Approve only if you see this code on the page you opened or in the terminal where you started "dalan worker run", or your teammate read it to you\.\n\ncode /);
-    dalan('worker', 'push', 'local', 'on');
+    trustWorker(home, 'local');
     const asked = run.stdout.length;
     run.child.stdin.write('y\n');
     await run.until(/What this worker may do changed while you were reading[\s\S]*may also push its own branch[\s\S]*\[y\/N\] /);
