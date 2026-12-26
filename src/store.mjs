@@ -7180,7 +7180,9 @@ export class Store {
     return !isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
   }
   // W4.3: a job blocked on a revoked or unavailable input is never a queue head, so it cannot hold up later jobs.
-  pendingBlocked(a,blocked,batch=false) { return !!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)||this.inputAuthority.isBlocked(a.request_id)||batch&&this.unpreparedJobs.get(a.request_id)?.until>this.nowMs(); }
+  // A job that has moved to another worker since is not held back for what the worker before could not prepare.
+  unprepared(a) { const entry=this.unpreparedJobs.get(a.request_id); return !!entry&&entry.worker===a.target_worker&&entry.until>this.nowMs(); }
+  pendingBlocked(a,blocked,batch=false) { return !!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)||this.inputAuthority.isBlocked(a.request_id)||batch&&this.unprepared(a); }
   // W1 v3-silent: the chooser orders queued assignments. Native protocol jobs pass it in their own profile (w1DomainOf);
   // a pull-queue child is chosen among its orders (w1PullGateInTransaction), not here.
   w1Chooses(a) { return w1Live()&&!this.pullQueue.row(a.request_id); }

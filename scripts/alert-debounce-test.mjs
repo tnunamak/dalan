@@ -139,8 +139,12 @@ await test('a backup check that a restart ended says so, not that no backup is p
   await h.configure(true);
   h.recoveryPoint({state:'held',interrupted:true,next_check_at:'2026-12-25T23:15:00.000Z',message:'unused'});
   await h.tick();h.advance(30*MIN);await h.tick();
-  assert.match(h.accepted.at(-1).body,/has not checked its backup since it was restarted\. Next check at 2026-12-25T23:15:00\.000Z\./);
-  assert.doesNotMatch(h.accepted.at(-1).body,/no backup that it has proved/);
+  assert.match(h.accepted.at(-1).body,/^backup_check_interrupted: .* tries again by itself/);
+  assert.equal(h.count('attention','backup_unproved'),0);
+  // The next check really fails: that is news, although the owner heard about the interruption before.
+  h.recoveryPoint({state:'held',message:'The backup contents could not be verified.'});
+  await h.tick();h.advance(30*MIN);await h.tick();
+  assert.equal(h.count('attention','backup_unproved'),1);
 }));
 
 await test('a delivered wake keeps its deadline through a second wake and restart',()=>fixture(async h=>{

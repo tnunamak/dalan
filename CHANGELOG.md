@@ -19,12 +19,12 @@ Dalan is quieter and quicker when it runs for weeks, and your last note reaches 
 - **The sign that Dalan is watching its workers is saved every third minute instead of every minute.**
 - **The hourly and per-minute looks no longer slow down as fast as your history grows.** The looks for results without a decision, for results that expire soon and for repeated wake-ups take a fraction of the time, and the comparison of a worker's results no longer makes anybody wait.
 - **No false backup warning after a restart.** When a restart stopped a backup check, Dalan said for six hours that it had no backup it can restore. It now says that the check was interrupted and when the next one comes, which is within 15 minutes.
-- **In a trial, an agent cannot pass as Muse or Claude with a name that only looks alike.**
+- **In a trial, an agent can no longer pass so easily as Muse or Claude with a name that only looks alike.** Digits and signs in the place of letters are now recognised.
 - **Someone who comes back to an old trial whose only place is still taken reads how to get a worker again.**
 - **`dalan status` says when the disk is almost full,** how much is free, and that you have to free space. Until now only `dalan doctor` said it.
 - **A job that an agent handed back is offered again,** also when Dalan's first call about it did not get through.
 - **A review that had to leave out a file says so first when your brief named that file.**
-- **The trial says how to go on.** When an agent meets its usage limit, the agent that sent the job now tells you to look at the other terminal, which has the command to go on. The first terminal says when its command would use your own Claude plan. The page names Git and bubblewrap, and says to close Claude Code before you remove the trial.
+- **The trial says how to go on.** When an agent meets its usage limit right at the start, the agent that sent the job now tells you to look at the other terminal, which has the command to go on. The first terminal says when its command would use your own Claude plan. The page names Git and bubblewrap, and says to close Claude Code before you remove the trial.
 - **Automatic updates that are off stay off.** Switching them off no longer writes two unused files, and it also stops a timer whose files were deleted by hand.
 
 ## 0.9.129
