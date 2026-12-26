@@ -9,6 +9,7 @@
 - **A script that fetches a result no longer counts as somebody who read it.** `dalan get` and `dalan wait` in a program without a name now only look: the result stays on the list of what nobody took, and one line on standard error says so. To say who read it, add `--consumer owner-digest` for yourself, or close it with `dalan inbox --mark-read ID`. In a terminal, in an agent's session and through the MCP tools a read counts as before.
 - **`dalan status` gives only advice that fits.** When just questions wait, it no longer tells you to mark them as read, which did nothing.
 - **The first look after a restart stays fast.** It read every report since Dalan was set up, so it took longer each month. It now begins at the oldest result that is still open.
+- **Backups take less space.** `dalan backup` kept two copies of its own, one more from the last update, and each copy that Dalan's own backup check had made, for good. It now keeps the newest two in all, once the newest is proved. `--keep N` still changes the number, and a copy that you named with `--out` always stays.
 
 ## 0.9.131
 
