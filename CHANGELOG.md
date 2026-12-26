@@ -3,6 +3,8 @@
 ## 0.9.133 (not released)
 
 - **In a trial on Linux, the coding agent reaches less of your system.** With bubblewrap 0.8 or newer it can no longer open a small Linux of its own inside the folder it is kept in. Nothing changes with an older one.
+- **A job is no longer refused because its text mentions an odd path.** A name such as `../README.md` in the brief now gives a warning and no access. The fields that decide what a worker may read, such as `scope_paths`, are as strict as before.
+- **Many files named in a brief give one warning** with their names. Before, each file had its own.
 
 ## 0.9.132
 

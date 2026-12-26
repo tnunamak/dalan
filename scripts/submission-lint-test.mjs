@@ -169,9 +169,20 @@ for(const scope of [['a/../b'],['a/[..]/b'],['x/$(id)/y'],['a/[id'],['a/(x/y)'],
 
 // 9. Names in the text are advisory, also behind a parent step.
 { const w=warned('Edit src/app.js; do not touch web/index.html or gateway/main.go.',/web\/index\.html/);
-  assert.equal(w.length,2);
+  assert.equal(w.length,1);
+  assert.match(w[0],/web\/index\.html.*gateway\/main\.go|gateway\/main\.go.*web\/index\.html/);
+  const brief='Edit src/app.js; do not touch web/index.html or gateway/main.go.';
+  const worker=validateSubmission(task(brief),{scanInput:scan,warnings:[]});
+  assert.equal(worker.brief,validateSubmission(task(brief),{scanInput:scan}).brief);
+  assert.ok(worker.brief.startsWith(brief));
+  assert.deepEqual(worker.scope_paths,['src']);
   for(const brief of ['Edit src/app.js; also read web/index.html and apps/../web/index.html.','Edit src/app.js; also read web/index.html and /etc/../README.md.']) {
     warned(brief,/is not a path in the repository/); }
+  const fictionalPassword='hunter2' + 'pass';
+  const fictionalAddress=['https', '://', 'bob', ':', fictionalPassword, '@', 'api.acme.io', '/v1'].join('');
+  assert.throws(()=>validateSubmission(task(
+    'Edit src/app.js; see web/index.html.\nUse '+fictionalAddress
+  ),{scanInput:scan}),error=>/hard sensitive content exclusion/.test(error.message)&&!error.message.includes(fictionalPassword));
   kept('Edit src/app.js; do not touch web/index.html or .env.production','.env.production');
   assert.deepEqual(ok('Edit src/app.js and read src/app.js.'),[]); }
 

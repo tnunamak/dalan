@@ -946,7 +946,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     // submitter asked for them, each still passes inspectPath, and the workspace enforces the result. Implementation work,
     // structured briefs and explicit read lists keep the scope exactly as declared.
     const growable=!pagedReadPrior&&(rendered.execution_scope==='read-only'||review)&&rendered.objective===undefined&&rendered.read_paths===undefined&&rendered.read_list===undefined&&!scope.includes('.');
-    const added=[];
+    const added=[],outsideScope=new Set();
     // The text writes a name that is no repository path: a parent step (a/../b) or a segment such as $(id). It gives nothing, so it
     // only warns. When the parent steps lead to a file that is protected, that file's refusal stands.
     const warnNoPath=file=>{
@@ -956,7 +956,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     };
     // Review mode cannot write (apply_patch refuses review submissions), so growing a review assignment's scope adds read access only.
     const maxGrowth=200;
-    const want=file=>{ if(within(file,scope)) return; if(growable) { if(added.length>=maxGrowth) throw new Error(`scope growth limit: the brief names more than ${maxGrowth} files outside scope_paths; list them in scope_paths`); scope.push(file);added.push(file); } else warn(`the brief names ${file}, outside scope_paths. ${namingGivesNoAccess} If the job needs the file, add it to scope_paths.`); };
+    const want=file=>{ if(within(file,scope)) return; if(growable) { if(added.length>=maxGrowth) throw new Error(`scope growth limit: the brief names more than ${maxGrowth} files outside scope_paths; list them in scope_paths`); scope.push(file);added.push(file); } else outsideScope.add(file); };
     const treeFiles=new Set(scan.files),treeDirs=new Set();
     validateNamedCheckTargets(namedPaths,scan,outputSet);
     const treePass=mentionedPaths(mentionText,[...scope,...scan.files],nonRepositoryNames);
@@ -1044,6 +1044,11 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       else if(sourceExtension.test(file)||treeFiles.has(rest)||isTreeDir(rest)) warnOutside(file,treeFiles.has(rest)?rest:null);
     }
     for(const file of scan.diffFiles) { inspectPath(file);if(!within(file,scope)) { if(growable&&input.head_sha) { scope.push(file);added.push(file); } else throw new Error(`diff outside scope_paths: ${file}`); } }
+    // One warning for all ordinary files that the text names outside the scope.
+    if(outsideScope.size) {
+      const names=[...outsideScope],more=names.length>20?` and ${names.length-20} more`:'';
+      warn(`the brief names ${names.slice(0,20).join(', ')}${more}, outside scope_paths. ${namingGivesNoAccess} If the job needs ${names.length===1?'the file, add it':'these files, add them'} to scope_paths.`);
+    }
     if(added.length) { warn(`scope_paths grew by ${added.length} path(s) the brief names or the PR changes: ${added.slice(0,10).join(', ')}${added.length>10?', ...':''}`);rendered={...rendered,scope_paths:[...scope]}; }
     const taken=[];
     // Case-insensitive and Unicode-normalizing filesystems (macOS) hold one file under several spellings. An output path that matches
