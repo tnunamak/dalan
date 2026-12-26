@@ -176,6 +176,7 @@ test('deadline attention re-pages only after material growth and only for a witn
   const owner={alert:async (_title,message,key,options)=>{
     if(key.startsWith('alert:dispatch_deadline:w1:')) {
       assert.equal(options?.routine,false,'missed pickup or start deadline is a critical alert');
+      assert.equal(options?.deadline,true,'and it never takes all of the places kept for faults');
       attempted.push({key,message});
       if(accept)pages.push({key,message});
     }

@@ -21,6 +21,8 @@ const infrastructureError=message=>Object.assign(new Error(message),{code:'DOT_B
 // No worker has been seen to cut an answer. The largest one confirmed whole, to its last line, held 33,351 bytes (ChatGPT,
 // 26 December 2026); longer ones are not proven. If a worker's client cuts one, set the numbers just below that size.
 export const submissionLimits = Object.freeze({brief:65536,instructions:73728,note:4096,notes:16384});
+// Above this size the sender gets a warning, because nobody has seen a much longer text arrive whole.
+export const longBriefBytes=32768;
 export const malformedSubmissionBytes=invalid_fields=>({brief:null,instructions:null,after_expansion:null,limits:{...submissionLimits},over_by:null,invalid_fields});
 function bytes(value) { return Buffer.byteLength(value,'utf8'); }
 // What the worker is told besides the brief: the instruction total that submissionLimits.instructions caps.
@@ -741,6 +743,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     excludedPaths:p.sensitive_paths,credentialPathTerms:denyTerms,
   });
   const briefBytes=cap(rendered.brief,submissionLimits.brief,'brief');
+  if(briefBytes>longBriefBytes) warn(`the brief has ${briefBytes} bytes. No worker has confirmed that a text much longer than ${longBriefBytes} bytes reaches it whole. Dalan tells the worker the size; ask it to quote the last sentence before it starts.`);
   const outputBytes=cap(rendered.expected_output,submissionLimits.instructions,'expected output');
   if(rendered.scope_text!==undefined&&typeof rendered.scope_text!=='string') throw new Error('invalid scope_text');
   const scopeText=typeof rendered.scope_text==='string'?rendered.scope_text:'';

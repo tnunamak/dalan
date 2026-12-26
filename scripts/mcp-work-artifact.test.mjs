@@ -234,6 +234,12 @@ test('the line that marks a worker\'s words does not use up the room of the repo
     const over=await read(RESULT_CAP_BYTES+1);
     assert.ok(over.startsWith(REPORT_NOTICE_LINE+'\n'));
     assert.match(over,/\n\[truncated: output was 32769 bytes, cap is 32768\./);
+    payload={request_id:'fixture-long',status:'queued',assignment:{request_id:'fixture-long',brief:'word '.repeat(10_000),expected_output:'A list.'},how_it_starts:'It waits.'};
+    const long=await callTool('dalan_result',{request_id:'fixture-long'}), {brief_left_out,...rest}=long.structuredContent.assignment;
+    assert.deepEqual(rest,{request_id:'fixture-long',expected_output:'A list.'},'a queued job with a long brief arrives as values, without the brief');
+    assert.match(brief_left_out,/50000 bytes.*dalan get fixture-long --json/);
+    assert.equal(long.structuredContent.status,'queued');
+    assert.deepEqual(JSON.parse(long.content[0].text),long.structuredContent);
   } finally { childProcess.spawn=original;syncBuiltinESMExports(); }
 });
 

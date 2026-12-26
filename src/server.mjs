@@ -1857,10 +1857,13 @@ function withPullRequestReminder(reply,requestId,claimId,worker) {
 }
 // A grant stays under 600 bytes, so the base commit and the approval are only in get.
 const shortPullRequest=({opened_by,branch,target})=>({opened_by,branch,target});
+// The size of the task as Dalan holds it, in front of the task itself: a client that cuts an answer cuts the end, so the
+// worker still sees that something is missing.
+const briefSize=assignment=>typeof assignment?.brief==='string'?{brief_bytes:Buffer.byteLength(assignment.brief)}:{};
 function compactClaimGrant(grant) {
   if(!grant.claim_id||grant.error) return grant;
   const fields=['request_id','claim_id','epoch','lease_ms','lease_expires_at','heartbeat_interval_ms','run_deadline_at','run_cap_deadline_at',
-    'queued_after_claim','free_lanes','duplicate','resumed','previous_epoch','idle_seconds','status','terminal','parked_answer'];
+    'queued_after_claim','free_lanes','duplicate','resumed','previous_epoch','idle_seconds','status','terminal','parked_answer','brief_bytes'];
   return {...Object.fromEntries(fields.filter(field=>Object.hasOwn(grant,field)).map(field=>[field,grant[field]])),
     ...(grant.assignment?{assignment:{request_id:grant.request_id}}:{}),
     ...(grant.recovery?.handback_note?{recovery:{handback_note:grant.recovery.handback_note}}:{}),
@@ -2932,7 +2935,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             {releaseId:workerRelease.metadata.release_id,connectionId:principal.connection_id}:null,createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
         const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal));
         const recovery=store.workerRecovery(requestId,claimed.claim_id,subject,worker,principal.builtin?(principal.connection_id??''):null);
-        return withAvailableChecks({...claimed,...(recovery?.checkpoint||recovery?.predecessor||recovery?.handback_note?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
+        return withAvailableChecks({...briefSize(claimed.assignment),...claimed,...(recovery?.checkpoint||recovery?.predecessor||recovery?.handback_note?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
           heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
           run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
         }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null,generation:hintGeneration(principal)}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}${checkpointHint(strictJob)}`},true,worker,subject,workspaceAllowed,connectionId);
@@ -2963,7 +2966,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND claim_id=? ORDER BY started_at DESC LIMIT 1").get(requestId,grant.claim_id);
         const inputView=store.requesterTextForWorker(row,{worker,subject,connection:connectionId,claim_id:grant.claim_id});
         const quiet=strictJob?[]:store.quietHeldJobs(subject,worker,connectionId,requestId);
-        return {...withAvailableChecks(inputView,true,worker,subject,null,connectionId),
+        return {...briefSize(inputView.assignment),...withAvailableChecks(inputView,true,worker,subject,null,connectionId),
           ...visibleAdmission(row,grant),holds_your_slot:true,uses_your_lane:true,...(recovery?{recovery}:{}),
           ...(!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),
           ...store.workerGetHeartbeat(row,worker,subject,grant.claim_id),

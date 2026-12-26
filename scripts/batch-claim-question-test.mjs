@@ -61,9 +61,14 @@ try {
   const grant = batch.value.claims[0];
   assert.equal(grant.request_id, id);
   assert.ok(Buffer.byteLength(JSON.stringify(grant)) < 600, 'the compact grant fits below 600 bytes');
+  const briefBytes = Buffer.byteLength('Batch question fixture');
+  assert.equal(grant.brief_bytes, briefBytes, 'the grant says how long the task is');
   assert.doesNotMatch(JSON.stringify(grant), /ask_question|release your claim/i, 'the compact grant carries no question guidance');
   // The compact grant stays small and points at get; the get reply for the claim names the direct question tool.
   const read = await adapter.mcp('W1', 'get', { request_id: id, claim_id: grant.claim_id });
+  assert.equal(read.value?.brief_bytes, briefBytes, 'get says how long the task is');
+  assert.equal(Buffer.byteLength(read.value.assignment.brief), briefBytes);
+  assert.ok(Object.keys(read.value).indexOf('brief_bytes') < Object.keys(read.value).indexOf('assignment'), 'the size stands before the task, where a cut answer still shows it');
   assert.match(read.value?.guidance ?? '', /ask the owner with ask_question/, JSON.stringify(read.value?.guidance));
   assert.doesNotMatch(read.value?.guidance ?? '', /list_tools and call_tool_write to ask/);
   const asked = await adapter.mcp('W1', 'ask_question', { request_id: id, claim_id: grant.claim_id, question_id: 'Q', text: 'Which option?' });

@@ -24,6 +24,12 @@ const kept=(brief,name,scope=['src'],scanInput=scan)=>{
 const refused=(brief,pattern,scope)=>assert.throws(()=>validateSubmission(task(brief,scope),{scanInput:scan}),pattern,brief);
 
 
+await test('a brief above 32 KiB is accepted with a warning, a shorter one without',()=>{
+  const sent=length=>{const warnings=[];validateSubmission({...task('x',['src']),brief:'word '.repeat(20_000).slice(0,length)},{scanInput:scan,warnings});return warnings.filter(w=>/bytes reaches it whole/.test(w));};
+  assert.deepEqual(sent(32_768),[]);
+  assert.equal(sent(40_000).length,1);
+  assert.match(sent(40_000)[0],/ask it to quote the last sentence/);
+});
 await test('quoting a heading does not replace a declared read or output block',()=>{
   const brief=`Update src/app.js. The labels "${allowListHeading}" and "${outputPathsHeading}" describe this request.`;
   const declared={...task(brief,['src/app.js']),output_paths:['docs/new-notes.md']};

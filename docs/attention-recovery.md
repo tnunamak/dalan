@@ -24,14 +24,17 @@ The owner thread gets at most 50 bridge alerts in 24 hours, and all threads
 together also 50. Alerts that repeat by themselves (jobs that wait for pickup, a
 used-up estimate, a job that an unknown delivery blocks) are sent only while
 fewer than 40 of these places are used, so ten stay free for real faults, among
-them a missed pickup or start deadline. Change the two limits with
-`dalan wake policy --max-attention-per-binding-24h N --max-attention-per-owner-24h N`;
-the share for repeating alerts is always four fifths. A held-back alert has the reason
-`suppressed:attention_cap_...` in `owner_attention.suppressed`, and goes out
-later if it still holds. A message whose arrival is unknown is never an alert:
-it is a line in the log, and `uncertain_terminal_deliveries` in the status.
-Only when it keeps a queued job from every worker does an alert
-(`delivery_blocks_job`) name that job. The end of a routine alert is not announced.
+them a missed pickup or start deadline. Missed deadlines take at most five of
+those ten, so that many at once can't hide another fault. Notes from your agents
+to you count as repeating alerts, and there are at most six a day for a thread.
+Change the two limits with `dalan wake policy --max-attention-per-binding-24h N
+--max-attention-per-owner-24h N`; the share for repeating alerts is always four
+fifths. A held-back alert has the reason `suppressed:attention_cap_...` in
+`owner_attention.suppressed`, and goes out later if it still holds. A message
+whose arrival is unknown is never an alert: it is a line in the log, and
+`uncertain_terminal_deliveries` in the status. Only when it keeps a queued job
+from every worker does an alert (`delivery_blocks_job`) name that job. The end
+of a routine alert is not announced.
 
 In `owner_attention.budget`, `accepted_alerts_24h` counts notices the host
 accepted, not people who saw them. An unconfirmed send doesn't count as accepted

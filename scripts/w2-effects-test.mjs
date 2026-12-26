@@ -202,6 +202,29 @@ test('attention reserves forty routine places across threads and leaves ten for 
   assert.equal(alert(51,'t3:thread-a',false).reason,'suppressed:attention_cap_owner');
 });
 
+test('missed deadlines take at most five of the last ten places, and worker notes none of them', t => {
+  const {effects,tx}=ledger(t);
+  for(const route of ['t3:thread-a','t3:thread-b','t3-notes:thread-a']) effects.bind({owner:'o',kind:'attention',route,enabled:true,maxUnitCost:0});
+  let n=0;
+  const alert=(options={},route='t3:thread-a')=>{n+=1;return tx(()=>effects.reserve({owner:'o',requestId:'job-'+n,eventId:'alert-'+n,kind:'attention',route,caller:'receiver',bodyDigest:digest('x'),cost:0,...options}));};
+  const note=()=>alert({},'t3-notes:thread-a');
+  assert.equal(note().state,'reserved','a note is sent while there is room for routine alerts');
+  for(let i=0;i<39;i++) assert.equal(alert({routine:true}).state,'reserved');
+  assert.equal(note().reason,'suppressed:attention_cap_routine','a note takes no place kept for faults');
+  for(let i=0;i<5;i++) assert.equal(alert({deadline:true},i%2?'t3:thread-a':'t3:thread-b').state,'reserved');
+  assert.equal(alert({deadline:true},'t3:thread-b').reason,'suppressed:attention_cap_deadline');
+  for(let i=0;i<5;i++) assert.equal(alert().state,'reserved','five places are left for other faults');
+  assert.equal(alert().reason,'suppressed:attention_cap_owner');
+});
+
+test('a missed deadline still gets through when the owner allows one alert a day', t => {
+  const {db,effects,tx}=ledger(t);
+  migrateW2OwnerPolicy(db);
+  assert.equal(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps:{attentionBinding24h:1,attentionOwner24h:1},now:T0})).ok,true);
+  effects.bind({owner:'o',kind:'attention',route:'t3:thread-a',enabled:true,maxUnitCost:0});
+  assert.equal(tx(()=>effects.reserve({owner:'o',requestId:'job-1',eventId:'alert-1',kind:'attention',route:'t3:thread-a',caller:'receiver',bodyDigest:digest('x'),cost:0,deadline:true})).state,'reserved');
+});
+
 test('attention owner policy names binding and owner caps independently of continuation', t => {
   const {db,effects,tx}=ledger(t);
   migrateW2OwnerPolicy(db);

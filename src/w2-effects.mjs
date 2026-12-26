@@ -12,7 +12,8 @@ import {inObligationTransaction,openW2EffectReconcile} from './w4-obligation-kin
 export const W2_LIMITS=Object.freeze({
   continue:Object.freeze({chain:2,binding24h:4,owner24h:8,windowMs:15*60*1000}),
   // A routine alert may take a place only while fewer than four fifths are taken, so the others are kept for real faults.
-  // notes24h: the notes of a running job to the thread that asked for it.
+  // Missed deadlines are real faults, but many can come at once: they take at most half of those kept places (attentionCaps).
+  // notes24h: the notes of a running job to the thread that asked for it. Beside it, a note counts as a routine alert.
   attention:Object.freeze({chain24h:2,binding24h:50,routine24h:40,owner24h:50,notes24h:6}),
 });
 /** v3 "Finite autonomous cost" (~476) and W2.4 P1-4: the summed worst-case cost the ledger lets one chain, one binding and one owner
@@ -47,6 +48,9 @@ export function attentionCaps(db,owner) {
   const fourFifths=n=>n-Math.ceil(n/5);
   out.routine24h=fourFifths(out.binding24h);
   out.routineOwner24h=fourFifths(out.owner24h);
+  const halfOfKept=(all,routine)=>all-Math.floor((all-routine)/2);
+  out.deadline24h=halfOfKept(out.binding24h,out.routine24h);
+  out.deadlineOwner24h=halfOfKept(out.owner24h,out.routineOwner24h);
   return out;
 }
 /** The bridge has one owner (v3 one-owner bridge); every ledger row names it. */
@@ -364,7 +368,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       AND binding_id=? AND generation=?`).get(written.owner_ref,purpose,binding.binding_id,binding.generation);
   }
   /** The caps of v3:360/362, counted from the ledger. A typed reason, or null when there is room. */
-  function capRefusal({owner,kind,binding,rootRef,now,cost=0,routine=false}) {
+  function capRefusal({owner,kind,binding,rootRef,now,cost=0,routine=false,deadline=false}) {
     const limits=kind==='continue'?continuationCaps(db,owner):attentionCaps(db,owner);
     const count=(where,args)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
       .get(owner,kind,...args).n;
@@ -383,10 +387,14 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       if(spent('reserved_ms>?',[since])+cost>ceilings.owner24h) return 'inbox_only:budget_exhausted:cost_owner';
     } else {
       if(count('root_ref=? AND reserved_ms>?',[rootRef,since])>=limits.chain24h) return 'suppressed:attention_cap_chain';
-      if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=(binding.route.startsWith('t3-notes:')?limits.notes24h:limits.binding24h)) return 'suppressed:attention_cap_binding';
-      if(routine&&count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.routine24h) return 'suppressed:attention_cap_routine';
-      if(count('reserved_ms>?',[since])>=limits.owner24h) return 'suppressed:attention_cap_owner';
-      if(routine&&count('reserved_ms>?',[since])>=limits.routineOwner24h) return 'suppressed:attention_cap_routine';
+      const note=binding.route.startsWith('t3-notes:'), low=routine||note;
+      const onBinding=count('binding_id=? AND reserved_ms>?',[binding.binding_id,since]), onOwner=count('reserved_ms>?',[since]);
+      if(onBinding>=(note?limits.notes24h:limits.binding24h)) return 'suppressed:attention_cap_binding';
+      if(low&&onBinding>=limits.routine24h) return 'suppressed:attention_cap_routine';
+      if(deadline&&onBinding>=limits.deadline24h) return 'suppressed:attention_cap_deadline';
+      if(onOwner>=limits.owner24h) return 'suppressed:attention_cap_owner';
+      if(low&&onOwner>=limits.routineOwner24h) return 'suppressed:attention_cap_routine';
+      if(deadline&&onOwner>=limits.deadlineOwner24h) return 'suppressed:attention_cap_deadline';
     }
     return null;
   }
@@ -410,7 +418,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
 
   /** `fenced` (v3:404 "reject heartbeat-only takeover"): the first reserve of the occurrence gets a fence token, returned once as
    *  `fence` and never to a replay. markSending then needs that token (and the binding generation it was reserved under). */
-  function reserve({owner,requestId,revision=0,eventId,kind,route,caller,bodyDigest,cost,installationId=null,incarnation=null,credential=null,sessionId=null,stopGeneration=null,fenced=false,routine=false}) {
+  function reserve({owner,requestId,revision=0,eventId,kind,route,caller,bodyDigest,cost,installationId=null,incarnation=null,credential=null,sessionId=null,stopGeneration=null,fenced=false,routine=false,deadline=false}) {
     requireTransaction(db);
     if(typeof owner!=='string'||!NAME.test(owner)||typeof requestId!=='string'||(requestId===''&&kind!=='attention')||
       typeof eventId!=='string'||!NAME.test(eventId)||!['continue','attention'].includes(kind)||typeof route!=='string'||
@@ -467,7 +475,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       // again as the next revision. While the cap still binds, the existing suppressed row is the answer and nothing is written.
       const capSuppressed=kind==='attention'&&written.state==='suppressed'&&String(written.reason).startsWith('suppressed:attention_cap');
       if(capSuppressed) {
-        if(binding?.enabled===1&&capRefusal({owner,kind,binding,rootRef:written.root_ref,now,routine})) return view(written,true);
+        if(binding?.enabled===1&&capRefusal({owner,kind,binding,rootRef:written.root_ref,now,routine,deadline})) return view(written,true);
       } else {
         const refusal=retryRefusal(written,now);
         if(refusal) return {state:'refused',reason:refusal,replayed:false};
@@ -508,7 +516,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     const refused=gates?.check?.(db,{binding,installationId,incarnation,credential,wallNow:wallClock()});
     if(refused) return write(refused.state==='suppressed'?'suppressed':'held',refused.reason);
     // 6. caps, counted in this transaction. Attention windows are rolling 24 h; the continuation chain cap is for the whole chain.
-    const capped=capRefusal({owner,kind,binding,rootRef,now,cost,routine});
+    const capped=capRefusal({owner,kind,binding,rootRef,now,cost,routine,deadline});
     if(capped) return write('suppressed',capped);
     // 7.
     return write('reserved',null);

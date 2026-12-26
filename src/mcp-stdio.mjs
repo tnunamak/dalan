@@ -428,6 +428,12 @@ function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=fals
     const hint={error:'Owner report exceeds the MCP frame limit. Use the verified owner CLI or the sealed owner report artifact.'};
     return {text:JSON.stringify(hint),structured:hint};
   }
+  // The sender knows its own brief. Without it the rest of a job still arrives whole, as values and not as cut text.
+  if(!rowHistory&&typeof value?.assignment?.brief==='string') {
+    const {brief,...assignment}=value.assignment;
+    const short=encodeRequesterResult({...value,assignment:{...assignment,brief_left_out:`The brief has ${Buffer.byteLength(brief)} bytes and does not fit here. Read it with dalan get ${value.request_id??'REQUEST_ID'} --json.`}});
+    if(Buffer.byteLength(short)<=cap) return {text:prefix+short,structured:JSON.parse(short)};
+  }
   const cut = Buffer.from(text).subarray(0, RESULT_CAP_BYTES).toString('utf8').replace(/�$/, '');
   // The note is part of the frame the client sees, so it is redacted too.
   return { text: `${prefix}${cut}\n${redactSinkText(`[truncated: output was ${Buffer.byteLength(text)} bytes, cap is ${RESULT_CAP_BYTES}. Read the rest with \`dalan get ${value.request_id ?? 'REQUEST_ID'} --json\` or fetch artifacts with \`dalan artifact\`.]`)}` };

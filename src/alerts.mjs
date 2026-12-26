@@ -179,7 +179,7 @@ async function dispatchDeadlineAlerts(store,status,send) {
       const pending=growth.pending??count;
       if(growth.pending===undefined)writeGrowth({...growth,pending});
       if(await send('Dalan attention',`${worker}: this lapse reached ${pending} missed pickup or start deadlines, up from the previous alert at ${growth.sent}. Inspect with dalan status --json for the current count.`,
-        `alert:${condition}:${started}:growth:${growth.sent}`,{routine:false})) {
+        `alert:${condition}:${started}:growth:${growth.sent}`,{routine:false,deadline:true})) {
         writeGrowth({started,sent:pending});
       }
       continue;
@@ -188,7 +188,7 @@ async function dispatchDeadlineAlerts(store,status,send) {
     if(!items.length)continue;
     const details=items.map(row=>`${row.request_id} (${row.deadline}, ${minutes(Date.parse(now)-Date.parse(row.opened_at))} min)`).join(', ');
     if(await send('Dalan attention',`${worker}: ${count} missed pickup or start deadline(s): ${details}${count>items.length?` (+${count-items.length} more)`:''}.`,
-      `alert:${condition}:${started}`,{routine:false}))store.inTransaction(()=>{ // a missed deadline is a critical fault
+      `alert:${condition}:${started}`,{routine:false,deadline:true}))store.inTransaction(()=>{ // a fault, but never all of the places kept for faults
         const changed=store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND started_at=? AND active=1').run(store.stamp(),condition,started).changes;
         if(changed)writeGrowth({started,sent:count});
       });
