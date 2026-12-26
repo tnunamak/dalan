@@ -99,7 +99,9 @@ import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailure
 import { workerWakeBodyRefusal } from './webhook-events.mjs';
 import { pauseLength } from './operator-pause.mjs';
 import { stewardHealth, stewardStatus } from './steward-health.mjs';
-import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf, trustsWorkerAnywhere } from './steward-policy.mjs';
+import { openRecord, stewardDir } from './steward-record.mjs';
+import { noPullRequestLine, stewardWord } from './no-pull-request.mjs';
+import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf, repoPolicy, trustsWorkerAnywhere } from './steward-policy.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
@@ -1453,6 +1455,21 @@ function hostCheckSummary(requestId,report) {
 function needsDecision(requestId) {
   return !store.latestDecision(requestId)&&!store.newerRevision(requestId)&&!store.acceptedOnReading(requestId);
 }
+// Why a finished change has no pull request, for its sender. The steward's record is read only for a job that has none.
+function missingPullRequest(job) {
+  try {
+    if(!noPullRequestLine(job)||store.publication.latestForRequest(job.request_id)?.pr_url) return {};
+    const repo=job.assignment.inputs[0].github_repo, policy=loadStewardPolicy(path.join(configDir,'steward.json'));
+    const publishes=stewardHealth({home}).enabled===true&&!!policy&&repoPolicy(policy,repo)?.publish===true;
+    let word=null;
+    if(fs.existsSync(path.join(stewardDir(home),'steward.sqlite'))) {
+      const record=openRecord(stewardDir(home),{readOnly:true});
+      try { word=stewardWord(record,job.request_id); } finally { record.close(); }
+    }
+    const line=noPullRequestLine(job,{steward:{word,publishes}});
+    return line?{no_pull_request:line}:{};
+  } catch { return {}; } // a line of advice never costs the sender the result
+}
 function waitSummary(requestId, attention=null) {
   if(store.requesterRelationshipEnded?.(requestId))return publicOwnerDenial();
   if(store.verificationSettling(requestId)) return {status:'checking',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[],...verificationFields(requestId)};
@@ -1465,7 +1482,7 @@ function waitSummary(requestId, attention=null) {
   const refusal = report?.refusal_notice ? {...(report.outcome===PROVIDER_REFUSAL?{outcome:PROVIDER_REFUSAL}:{}),refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,report,...failure,status,note});
   const testSummary=report?buildTestSummary(row):null;
-  return {status,request_id:requestId,timing:row.timing,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&status==='cancelled'?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...hostCheckSummary(requestId,report),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  return {status,request_id:requestId,timing:row.timing,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&status==='cancelled'?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...missingPullRequest(row),...hostCheckSummary(requestId,report),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -4415,6 +4432,7 @@ const adminServer=http.createServer(async(req,res)=>{
         const op=store.publication.latestForRequest(requestId);
         if(op?.pr_url&&op.stage==='observed_draft') got.published_draft={url:op.pr_url,target_branch:op.intent_fields?.[6]?.replace('refs/heads/','')??null};
       }
+      if(!got.published_draft) Object.assign(got,missingPullRequest(got));
       if(!operatorPeek) {
         Object.assign(got,store.ownerQuestionFields(requestId));
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);

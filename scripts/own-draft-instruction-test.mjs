@@ -7,7 +7,7 @@ import path from 'node:path';
 import { draftBridge, draftBridgeMissing, REPO } from './lib/draft-bridge-fixture.mjs';
 
 if (draftBridgeMissing) { console.log('SKIP own draft instruction: this computer cannot run the bridge of this test'); process.exit(0); }
-const { config, data, work, base, json, dalan, task, db, worker, close } = await draftBridge({ env: { DALAN_CATALOG_PROFILE: 'batch-claim-v1' } });
+const { config, work, base, json, dalan, task, db, worker, close } = await draftBridge({ env: { DALAN_CATALOG_PROFILE: 'batch-claim-v1' } });
 try {
   const trust = (...names) => json('steward.json', { schema_version: 1, publish_since: '2026-01-01T00:00:00Z', repos: { [REPO]: { clone: work, publish: true, auto_draft: { branches: ['main'], max_open: 50, ...(names.length ? { trusted_workers: names } : {}) } } } });
   const receiptFile = path.join(config, 'service-install.json'), installed = fs.existsSync(receiptFile) ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')) : {};
@@ -24,8 +24,8 @@ try {
   const claimNext = async () => { const reply = await worker('claim', { next: 1, claimant: 'dot', acquisition_id: `batch-${++batch}` }); assert.equal(reply.claims.length, 1, JSON.stringify(reply)); return reply.claims[0]; };
   const patch = 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+after\n';
   const finish = (grant, result = 'Done.') => worker('finish', { request_id: grant.request_id, claim_id: grant.claim_id, outcome: 'completed', summary: 'Changed a.txt', result });
-  const opposite = /do not push|owner publishes/i, NO_PUSH = /do not push a branch or open a pull request/;
-  const own = (id, run = 1) => ({ opened_by: 'you', branch: `worker/dot/${id}${run > 1 ? `-run${run}` : ''}`, target: 'main', base_sha: base, approved_by: 'owner' });
+  const WORKER = 'dot', opposite = /do not push|owner publishes/i, NO_PUSH = /do not push a branch or open a pull request/;
+  const own = (id, run = 1) => ({ opened_by: 'you', branch: `worker/${WORKER}/${id}${run > 1 ? `-run${run}` : ''}`, target: 'main', base_sha: base, approved_by: 'owner' });
 
   // Silence and an explicit draft against a branch of the setting mean the same. Each answer names the same branch and target, in the job
   // itself, where the worker reads what to do.
@@ -53,6 +53,17 @@ try {
   }
   console.log('PASS the job itself says which draft the worker opens, after a batch claim and in each get');
 
+  // A finished change without a pull request says why, in the sender's own read and in the answer to a wait.
+  const why = id => { const got = dalan('get', id, '--peek'), wait = dalan('wait', id, '--timeout', '5'); assert.equal(got.code, 0, got.err); assert.equal(JSON.parse(wait.out).no_pull_request, JSON.parse(got.out).no_pull_request); return JSON.parse(got.out).no_pull_request; };
+  for (const [result, line] of [['No PR: main moved past the pinned commit\nThe patch is sealed.', `No pull request: the worker's reason: "main moved past the pinned commit"; Dalan opens the draft at its next pass.`],
+    ['Done.', 'No pull request: the worker gave no reason; Dalan opens the draft at its next pass.']]) {
+    const id = await submit(), grant = await claimNext();
+    await worker('get', { request_id: id, claim_id: grant.claim_id });
+    await worker('apply_patch', { request_id: id, claim_id: grant.claim_id, patch }); await finish(grant, result);
+    assert.equal(why(id), line);
+  }
+  console.log('PASS a finished change without a pull request says why');
+
   // Where the worker opens nothing, it is told so, and no field says otherwise.
   const patchOnly = async (what, id) => {
     const grant = await claimNext(); assert.equal(grant.request_id, id, what); assert.equal(grant.pull_request, undefined, what);
@@ -62,7 +73,8 @@ try {
     }
     return grant;
   };
-  await finish(await patchOnly('patch only', await submit('patch_only')));
+  const only = await submit('patch_only'); await finish(await patchOnly('patch only', only));
+  assert.equal(why(only), 'No pull request: patch only was asked for.');
   trust('muse');
   await finish(await patchOnly('silent, a worker that is not trusted', await submit()));
   await finish(await patchOnly('explicit draft, a worker that is not trusted', await submit('draft')));

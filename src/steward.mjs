@@ -7,6 +7,7 @@ import { OWNER_STATE_INVALID_RESPONSE } from './steward-receipts.mjs';
 import { OWNER_SETTING } from './delegated-frozen-requirements.mjs';
 import { dealtWith } from './publication-proof.mjs';
 import { openedByWorker } from './worker-self-push.mjs';
+import { pullRequestFacts } from './no-pull-request.mjs';
 import { sha256 } from './steward-record.mjs';
 import { encodePublicationRef, legacyRequestId } from './publication-ref.mjs';
 
@@ -435,6 +436,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const input = got?.assignment?.inputs?.[0], art = got?.report?.workspace_evidence?.patch_artifact;
     const entry = input?.github_repo ? repoPolicy(policy, input.github_repo) : null;
     if (got?.status !== 'finished') return;
+    if (art?.artifact_id && !record.get(`no_pull_request:${id}`)) write(() => record.note(`no_pull_request:${id}`, id, 'no_pull_request', JSON.stringify(pullRequestFacts(got))));
     if (!entry?.publish) { ineligible(id, 'repository_not_published', { policyBound: true, evidence: { repo: input?.github_repo } }); return; }
     if (got.revised_by) { ineligible(id, 'revised'); return; }
     if (got.cancellation_requested === true) { ineligible(id, 'cancelled'); return; }

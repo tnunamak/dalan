@@ -47,6 +47,22 @@ export const WORKER_PUBLISHED_LABEL='worker_published: the worker pushed this un
 // Whether the finished report names a pull request. Only then does Dalan open none of its own: a worker that was told to push and could
 // not hands in the patch alone, and that patch still has to become the draft.
 export const openedByWorker=job=>job?.worker_published?.some(item=>item.kind==='pull_request')===true;
+// Why the worker opened none, in its own words: the line `No PR: <reason>` among the leading lines of its report. A report without the
+// line is as good as one with it.
+const NO_PR=/^No PR: *(\S.*)$/i;
+export function workerNoPullRequestReason(result) {
+  for(const line of typeof result==='string'?result.split(/\r?\n/,10):[]) {
+    const reason=NO_PR.exec(line)?.[1].trim();
+    if(reason) return reason.length>300?`${reason.slice(0,300)}...`:reason;
+    if(!/^(Branch|PR): \S/.test(line)) return null;
+  }
+  return null;
+}
+// Whether the run that finished the job was told to open its draft. A run after it that was not told leaves the earlier branch on record.
+export function toldToOpen(job) {
+  const branch=job?.worker_push?.branch, claim=job?.claim;
+  return !!branch&&(!claim?.worker||branch===workerPushBranch(claim.worker,job.request_id,claim.epoch));
+}
 const PR_URL=/^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\/pull\/[1-9]\d{0,9}$/;
 // repo is the repository of this job. A pull request elsewhere is not recorded for this job. Another branch name than the one that the
 // worker was told is recorded as it is: the change is the worker's either way, and refusing the report over a name would lose the result.
@@ -54,6 +70,7 @@ export function parseWorkerPublished(result,repo=null) {
   if(typeof result!=='string') return [];
   const out=[];
   for(const line of result.split(/\r?\n/)) {
+    if(NO_PR.test(line)) continue; // says why there is no pull request; workerNoPullRequestReason reads it
     const match=/^(Branch|PR): (\S.*)$/.exec(line);
     if(!match) break; // only the leading lines are a report of published work
     const value=match[2].trim();

@@ -115,7 +115,7 @@ export function openRecord(dir, { now = () => new Date(), dryRun = false, readOn
       }
       return ids;
     },
-    stateCounts: () => Object.fromEntries(db.prepare("SELECT state, count(*) n FROM actions WHERE action<>'pr_state' GROUP BY state").all().map(row => [row.state, row.n])),
+    stateCounts: () => Object.fromEntries(db.prepare("SELECT state, count(*) n FROM actions WHERE action NOT IN ('pr_state','no_pull_request') GROUP BY state").all().map(row => [row.state, row.n])),
     close() { db.close(); },
   };
 }

@@ -11,12 +11,14 @@ import { baseAdvanceOf, loadStewardPolicy, repoPolicy } from './steward-policy.m
 export { baseAdvanceOf };
 import { acquirePassLock, openRecord, readLastPass, sha256, stewardDir, writeLastPass } from './steward-record.mjs';
 import { runStewardPass } from './steward.mjs';
+import { recordedWithoutPullRequest } from './no-pull-request.mjs';
 import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal, remoteForRepo } from './steward-git.mjs';
 import { ownerStatuses, scanOwnerReceipts } from './steward-receipts.mjs';
 import * as github from './steward-github.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
 import { PUBLISHER_ATTESTATION_FIELDS, publisherAttestationProblem, readPublisherCredential } from './publisher-credential.mjs';
 import { readEnv } from './env.mjs';
+import { terminalSafeLine } from './terminal-safe.mjs';
 
 const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const usage = 'usage: dalan steward tick [--dry-run] [--json] | check [--json] | status [--json] | adopt OWNER/REPO#N [--json]';
@@ -193,14 +195,18 @@ function status(dir, policy, json) {
     const record = db?.stateCounts() ?? {};
     // Jobs the bridge could not give a state for, and the reason, so they are not lost in the record.
     const unreadable = rows.filter(row => row.action === 'ineligible' && /^owner_state_error/.test(parseDetail(row.detail).reason ?? '')).map(row => ({ job: row.object, reason: parseDetail(row.detail).reason, since: row.updated_at }));
-    const summary = { policy: policy ? { sha256: policy.policy_sha256, repos: Object.keys(policy.repos) } : null, last_pass: last, record, pull_requests: pulls, owner_state_errors: unreadable };
+    // Every finished change of the last week without a pull request, and why.
+    const without = db ? recordedWithoutPullRequest(db, rows) : [];
+    const summary = { policy: policy ? { sha256: policy.policy_sha256, repos: Object.keys(policy.repos) } : null, last_pass: last, record, pull_requests: pulls, owner_state_errors: unreadable, without_pull_request: without };
     if (json) return { result: summary, plain: false, exitCode: 0 };
     const lines = [policy ? `policy: ${Object.keys(policy.repos).join(', ')}` : 'policy: none (no steward.json)',
       last ? `last pass: ${last.finished_at} ${last.ok ? 'ok' : 'with errors'}; ${Object.entries(last.counts).map(([key, value]) => `${key.replaceAll('_', ' ')} ${value}`).join(', ')}` : 'last pass: none yet',
       ...(last?.errors ?? []).map(error => `  error ${error.object}: ${error.message}`),
       `record: ${Object.entries(record).map(([key, value]) => `${key} ${value}`).join(', ') || 'empty'}`,
       ...pulls.map(pr => `${pr.pull_request}  ${pr.state.replaceAll('_', ' ')}`),
-      ...unreadable.map(item => `${item.job}  ${item.reason}`)];
+      ...unreadable.map(item => `${item.job}  ${item.reason}`),
+      ...without.slice(0, 20).map(item => terminalSafeLine(`${item.job}  no pull request: ${item.reason}`)),
+      ...(without.length > 20 ? [`and ${without.length - 20} more; all of them: dalan steward status --json`] : [])];
     return { result: lines.join('\n'), plain: true, exitCode: 0 };
   } finally { db?.close(); }
 }

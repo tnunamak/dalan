@@ -2,6 +2,8 @@
 
 ## 0.9.133 (not released)
 
+- **A remote agent that you trust opens its own draft pull request, without a word from you.** With `trusted_workers` set, it often handed back only a patch, because the job named the branch in a long text beside the task and a later look at the job left it out. The job itself now names the branch and the target each time. Asking for `draft` by name means the same as asking for nothing; before, it made Dalan tell the agent not to push.
+- **A finished change without a pull request says why.** `dalan get`, `dalan wait`, `dalan steward status` and the message to your thread carry one line: the agent's own reason, that Dalan opens the draft at its next pass, that Dalan's GitHub token may not write to the repository (the message to your thread comes before Dalan can know that), or that only a patch was asked for.
 - **In a trial on Linux, the coding agent reaches less of your system.** With bubblewrap 0.8 or newer it can no longer open a small Linux of its own inside the folder it is kept in. Nothing changes with an older one.
 
 ## 0.9.132
