@@ -178,8 +178,8 @@ def line(flow, spec):
     out += [f'{v} {100*score([x for x in rs if x["tags"][1]==v]):.0f}' for v in ('pic', 'first', 'skim', 'full')]
     v, _, r = spec.partition(':'); lo, _, hi = r.partition('-')
     ss = [s for s in load(pathlib.Path(flow) / v / 'sheets.jsonl') if not r or int(lo) <= s['rep'] <= int(hi or lo)]
-    t = [int(m.group()) for s in ss if s.get('try_') and (m := re.search(r'\d+', s['try_']))]; w = [mean(s['hit']) for s in ss if s['view'] == 'walk']
-    return ' | '.join(out + [f'would try {mean(t):.1f} of 10', f'steps {100*mean(w):.0f}%', f'{len(visible((pathlib.Path(flow)/v/"README.md").read_text()).split())} words'])
+    t = [int(m.group(1)) for s in ss if s.get('try_') and (m := re.match(r'\W*(?:score\W*)?(10|\d)(?!\d)', s['try_'], re.I))]; w = [mean(s['hit']) for s in ss if s['view'] == 'walk']
+    return ' | '.join(out + [f'would try {mean(t):.1f} of 10 ({len(t)} said a number)', f'steps {100*mean(w):.0f}%', f'{len(visible((pathlib.Path(flow)/v/"README.md").read_text()).split())} words'])
 def compare(flow, a, b, split=None, n=4000):
     """Difference b - a with a 95% range: questions are drawn again as whole groups, because answers to one question are alike."""
     def cell(rs):
