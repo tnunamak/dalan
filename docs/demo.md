@@ -6,7 +6,7 @@ Each recording is one real run with a released Dalan. No text in the windows was
 
 This is the picture on the [front page](../README.md).
 
-- **When:** 26 December 2026. **Versions:** Dalan 0.9.131 with the Claude Code plugin of 0.9.132, Claude Code 2.1.358. The agent in the cloud was Dot.
+- **When:** 26 December 2026. **Versions:** Dalan 0.9.131 with the Claude Code plugin of 0.9.132, Claude Code 2.1.358. The name in the film is the one that the agent in the cloud has on the computer of the recording.
 - **Real time:** a little over five minutes from the request to the end. Claude Code handed out one feature after 26 seconds and finished its own part after less than a minute. The other part was back after four minutes. The picture tells it in ten seconds.
 - **The project** is [lukeed/mri](https://github.com/lukeed/mri), a small public library that has nothing to do with Dalan. Nothing was sent to it.
 - **The request,** in full: "Add two things to this library, with tests: a 'number' option for flags that must always be numbers, and a strict mode that reports all unknown flags at once." A script typed it. It names neither Dalan nor another agent.
