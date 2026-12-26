@@ -42,7 +42,7 @@ Dalan holds a result for **one name** and then waits for that name to act. An ag
 
 **What is not promised.**
 - For a job that 0.9.130 sent, Dalan may not know the sender or the agent above it. Then the person comes earlier. While 0.9.130 runs, its own rules apply.
-- Dalan knows that a result was handed over, not that it was understood. An agent that is killed directly after it read an *answer*, or a script that fetched it, leaves a closed result. A patch stays open until it is decided.
+- Dalan knows that a result was handed over, not that it was understood. An agent that is killed directly after a named read of an *answer* leaves a closed result. A script without a named reader sees the result without closing it; name the reader with --consumer or mark it read when done. A patch stays open until it is decided.
 - An agent that works for hours without a new turn and without the `dalan` command hears nothing. The replies of the MCP tools do not say it yet.
 - Two agents can both read one answer. A person who looks at no list sees nothing.
 - An editor client names no sending agent, because a person sits in front of it. What it does not take stands before the person at once.

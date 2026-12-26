@@ -27,7 +27,9 @@ export function migrateWorkOwner(db,nowMs) {
     CREATE TABLE IF NOT EXISTS thread_parents(thread_id TEXT PRIMARY KEY, parent TEXT) WITHOUT ROWID; -- null: no agent started this thread
     -- One of the line read it (closed 0), and it counts from "at", when it was its turn. Or its owner marked it as read (closed 1).
     CREATE TABLE IF NOT EXISTS work_reads(request_id TEXT PRIMARY KEY, at TEXT NOT NULL, closed INTEGER NOT NULL) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS work_owner_since(one INTEGER PRIMARY KEY CHECK(one=1), at TEXT NOT NULL)`);
+    CREATE TABLE IF NOT EXISTS work_owner_since(one INTEGER PRIMARY KEY CHECK(one=1), at TEXT NOT NULL);
+    -- Nothing older than this was open at the last look, so the first look after a start begins here. Without it that look begins at work_owner_since.
+    CREATE TABLE IF NOT EXISTS work_owner_scan(one INTEGER PRIMARY KEY CHECK(one=1), at TEXT NOT NULL)`);
   db.prepare('INSERT OR IGNORE INTO work_owner_since VALUES(1,?)').run(new Date(nowMs-BACK_MS).toISOString());
 }
 
@@ -79,15 +81,24 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
   const same=(one,who)=>one!==null&&(one.session!==null&&one.session===who.consumer||one.thread!==null&&one.thread===who.thread);
   // A result that is open stays known. One that was closed opens again only when its correction is cancelled. So each look reads the last day of
   // reports and cancellations, and what was open before.
+  // The first look after a start begins at the oldest result that was open, at least a day back. A date later than that comes from a clock that was
+  // ahead, and does not count.
   let known=null, lookedAt=0;
   function results(now) {
-    const since=db.prepare('SELECT at FROM work_owner_since WHERE one=1').get().at, from=known===null?since:new Date(Math.min(now-DAY_MS,lookedAt-DAY_MS)).toISOString();
+    const since=db.prepare('SELECT at FROM work_owner_since WHERE one=1').get().at, scan=db.prepare('SELECT at FROM work_owner_scan WHERE one=1').get()?.at;
+    const first=scan>since&&Date.parse(scan)<=now-DAY_MS?scan:since, from=known===null?first:new Date(Math.min(now-DAY_MS,lookedAt-DAY_MS)).toISOString();
     const query=(sql,...args)=>db.prepare(sql).all(...args);
     const start=new Date(Date.parse(since)+BACK_MS).toISOString(), ids=JSON.stringify([...known??[]]);
     const rows=[...query(OPEN_SQL.reports,from),...query(OPEN_SQL.ended,from,start).filter(row=>![null,'owner'].includes(store.w2CancellationActor(row.request_id))),
       ...query(OPEN_SQL.uncorrected,from),...query(OPEN_SQL.known,ids),...query(OPEN_SQL.known_ended,ids,start)].filter(row=>row.patch||row.read_at===null||Date.parse(row.read_at)>now);
     const found=new Map(rows.map(row=>[row.request_id,row])); known=new Set(found.keys()); lookedAt=now;
+    keepScan(scan,rows.reduce((least,row)=>Math.min(least,Date.parse(row.at)),now-DAY_MS));
     return [...found.values()];
+  }
+  /** Back at once, because a cancelled correction opens an old original again; forward once a day. Without the write the next first look only reads more. */
+  function keepScan(scan,oldest) {
+    if(db.isTransaction||scan!==undefined&&oldest>=Date.parse(scan)&&oldest-Date.parse(scan)<DAY_MS) return;
+    try { db.prepare('INSERT INTO work_owner_scan VALUES(1,?) ON CONFLICT(one) DO UPDATE SET at=excluded.at').run(new Date(oldest).toISOString()); } catch { /* the store is busy or closing */ }
   }
   /** How far an item has gone along its line: 1 the sender, 2 the agent above it, 3 the person. It never goes back: from a read on, time only
    *  counts more slowly, for the decision. */

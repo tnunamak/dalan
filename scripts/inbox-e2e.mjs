@@ -263,7 +263,7 @@ try {
   box=await inbox(); assert.deepEqual(ids(box,'finished_unread'),[r.request_id]); assert.deepEqual(ids(box,'cancelled_unread'),[expiring]); assert.deepEqual(ids(box,'question'),[q.request_id]);
   assert.equal(consumed(),3,'restart or inbox changed the consumed count');
   // 6. Reading the cancelled item clears it.
-  await cli('get',expiring,'--json'); box=await inbox(); assert.deepEqual(ids(box,'cancelled_unread'),[]);
+  await cli('get',expiring,'--consumer','owner-digest','--json'); box=await inbox(); assert.deepEqual(ids(box,'cancelled_unread'),[]);
   // 7. Window: an old unread result is hidden and counted; --since all shows it; a bad --since fails.
   const writeDb=fn=>{ const db=new DatabaseSync(join(home,'.local/share/dot-bridge/bridge.db')); db.exec('PRAGMA busy_timeout=5000'); try { return fn(db); } finally { db.close(); } };
   const [oldA,oldB,oldC,fresh]=[await claim(await submit()),await claim(await submit()),await claim(await submit()),await claim(await submit())];
@@ -326,7 +326,7 @@ try {
   // A terminal with no session name reads as owner-digest. That is this job's reader, so a completed read-only answer is
   // accepted by rule and the inbox does not ask about it.
   const owned=await claim(await submit()); await finish(owned);
-  assert.equal((await cli('get',owned.request_id,'--json')).code,0);
+  assert.equal((await cli('get',owned.request_id,'--consumer','owner-digest','--json')).code,0);
   box=await rawInbox('--all','--since','all'); assert.ok(!box.items.some(i=>i.request_id===owned.request_id),'a result its reader received is not asked about');
   // Synthetic receipts expose only recovery labels, never capability or body.
   const bodySecret='SYNTHETIC_BODY_SECRET_RECOVERY_1026', tokenSecret='SYNTHETIC_TOKEN_SECRET_RECOVERY_1026';
@@ -373,8 +373,8 @@ try {
     assert.notEqual(conflict.code,0);noLeak(conflict);assert.equal(await readFile(receiptFile,'utf8'),bytes);
     const invalid=await recoverySubmit(bodyBytes,['--producer-thread',bodySecret+' invalid']);
     assert.notEqual(invalid.code,0);noLeak(invalid);
-    await cli('get',id,'--json');assert.equal(consumed(),beforeRead+1);
-    await cli('get',id,'--json');assert.equal(consumed(),beforeRead+1);
+    await cli('get',id,'--consumer','owner-digest','--json');assert.equal(consumed(),beforeRead+1);
+    await cli('get',id,'--consumer','owner-digest','--json');assert.equal(consumed(),beforeRead+1);
     assert.equal(writeDb(db=>db.prepare('SELECT owner_read_at FROM assignments WHERE request_id=?').get(id).owner_read_at),null);
     const waited=await recoverySubmit(bodyBytes,['--json','--wait','--producer-thread',other]);noLeak(waited);
     assert.equal(waited.code,0,waited.stderr);assert.equal(json(waited).status,'finished');
@@ -382,7 +382,7 @@ try {
     assert.equal(json(waited).recovery.wake,'wait_returned');assert.equal(json(waited).recovery.producer,bound);
     assert.equal(await readFile(receiptFile,'utf8'),bytes);assert.equal(consumed(),beforeRead+1);
   }
-  await cli('get',wrongOwner.request_id,'--json');
+  await cli('get',wrongOwner.request_id,'--consumer','owner-digest','--json');
   assert.equal((await cli('decide',wrongOwner.request_id,'useful_no_change')).code,0);
 
   // An admitted native task can lose its facade before a result exists.

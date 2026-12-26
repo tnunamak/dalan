@@ -116,12 +116,58 @@ test('a caller that names nobody closes nothing',t=>{
   const w=world(t), id=w.finish({session:S}); w.at(STEP); w.read(id); assert.equal(w.person(id),true);
 });
 
+test('an inspection leaves an answer and patch open; named read closes only the answer',t=>{
+  const w=world(t), answer=w.finish({consumer:'owner-digest'}), change=w.finish({consumer:'owner-digest'},patch);
+  w.store.get(answer); w.store.get(change); // the peek routes do not call consumeOnce
+  assert.equal(w.person(answer),true); assert.equal(w.person(change),true);
+  w.read(answer,'owner-digest'); w.read(change,'owner-digest');
+  assert.equal(w.person(answer),false);
+  assert.equal(w.owner.forPerson().undecided,1);
+});
+
 test('an original stands again when its correction is cancelled, also after days',t=>{
   const w=world(t), id=w.finish({session:S}), next=w.submit({session:S}), db=w.store.db;
   db.prepare('INSERT INTO job_revisions(request_id,prior_id,input_revision,at) VALUES(?,?,1,?)').run(next,id,w.store.stamp());
   db.prepare("INSERT INTO decisions(request_id,decision,actor,via,at,actor_kind) VALUES(?,'stale','system','revises',?,'policy')").run(id,w.store.stamp());
   assert.equal(w.hears(session(S),id),false); w.at(3*DAY); assert.equal(w.hears(session(S),id),false);
   db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='x' WHERE request_id=?").run(w.store.stamp(),next); assert.equal(w.hears(session(S),id),true);
+});
+
+test('the first look after a start begins later as time passes, and still finds an old open result',t=>{
+  const w=world(t), db=w.store.db;
+  const original=db.prepare('SELECT at FROM work_owner_since WHERE one=1').get().at;
+  for(let day=0;day<90;day++) {
+    const id=w.finish({consumer:'owner-digest'});
+    w.store.markInboxRead(id,'inbox-mark-read');
+    w.at(DAY);
+    if(day===30) w.finish({consumer:'owner-digest'}); // open for sixty days
+  }
+  const before=w.owner.forPerson();
+  assert.equal(before.count,1);
+  const scan=db.prepare('SELECT at FROM work_owner_scan WHERE one=1').get().at;
+  assert.ok(scan>original);
+  assert.equal(db.prepare('SELECT at FROM work_owner_since WHERE one=1').get().at,original);
+  w.restart(); assert.deepEqual(w.owner.forPerson(),before);
+});
+
+test('a cancelled correction reopens an old result before the first look after a start',t=>{
+  const w=world(t), db=w.store.db, id=w.finish({consumer:'owner-digest'}), next=w.submit({consumer:'owner-digest'});
+  db.prepare('INSERT INTO job_revisions(request_id,prior_id,input_revision,at) VALUES(?,?,1,?)').run(next,id,w.store.stamp());
+  db.prepare("INSERT INTO decisions(request_id,decision,actor,via,at,actor_kind) VALUES(?,'stale','system','revises',?,'policy')").run(id,w.store.stamp());
+  w.at(90*DAY); assert.equal(w.owner.forPerson().count,0);
+  const moved=db.prepare('SELECT at FROM work_owner_scan WHERE one=1').get().at;
+  w.at(DAY); db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='x' WHERE request_id=?").run(w.store.stamp(),next);
+  w.restart(); assert.equal(w.person(id),true);
+  const reopened=db.prepare('SELECT at FROM work_owner_scan WHERE one=1').get().at;
+  assert.ok(reopened<moved);
+  w.restart(); assert.equal(w.person(id),true);
+});
+
+test('a clock that was far ahead hides nothing after it is set right',t=>{
+  const w=world(t); w.at(400*DAY); assert.equal(w.owner.forPerson().count,0);
+  w.at(-400*DAY); const id=w.finish({consumer:'owner-digest'});
+  w.restart(); assert.equal(w.person(id),true);
+  w.restart(); assert.equal(w.person(id),true);
 });
 
 test('what a look remembers is what a fresh look finds, after any steps',t=>{
@@ -141,7 +187,8 @@ test('what a look remembers is what a fresh look finds, after any steps',t=>{
       case 7: end(w.submit({session:S})); break;
       default: w.at([MIN,STEP,DAY/2,3*DAY][pick(4)]);
     }
-    if(!pick(4)) { const kept=seen(); w.restart(); assert.equal(seen(),kept,`step ${step}`); }
+    if(!pick(4)) { const kept=seen(); w.restart(); assert.equal(seen(),kept,`step ${step}`);
+      db.prepare('DELETE FROM work_owner_scan').run(); w.restart(); assert.equal(seen(),kept,`full scan step ${step}`); }
   }
 });
 
@@ -191,11 +238,24 @@ test('the line of words is short, names no word of a worker, and says how to end
   assert.equal(w.owner.replyLine(session(S)),null,'a reply waits ten minutes: the agent may be on its way'); w.at(10*MIN); assert.ok(w.owner.replyLine(session(S)));
 });
 
+test('person status gives only useful action instructions',()=>{
+  const q={request_id:'req_question123',question_id:'q',since:'2026-01-05T00:00:00Z'};
+  const r={request_id:'req_result123',outcome:'completed',since:q.since};
+  const onlyQuestions=noAgentTookLine({count:1,items:[q]});
+  assert.match(onlyQuestions,/dalan questions ID/); assert.doesNotMatch(onlyQuestions,/dalan get|--mark-read/);
+  const onlyResults=noAgentTookLine({count:1,items:[r]});
+  assert.match(onlyResults,/dalan get ID/); assert.match(onlyResults,/--mark-read/); assert.doesNotMatch(onlyResults,/dalan questions/);
+  const long=noAgentTookLine({count:6,items:Array.from({length:6},(_,i)=>({...q,request_id:'q'+i}))});
+  assert.doesNotMatch(long,/--mark-read|dalan get/); assert.match(long,/dalan questions ID/);
+  const truncated=noAgentTookLine({count:60,items:Array.from({length:50},(_,i)=>({...q,request_id:'q'+i}))});
+  assert.match(truncated,/--mark-read/);
+});
+
 test('a few are named, many are one line, and what only a person may decide keeps its name',async t=>{
   const w=world(t), first=w.finish({session:S}); w.at(STEP); assert.match(noAgentTookLine(w.owner.forPerson()),new RegExp(`^No agent took: ${first} \\(completed\\)`));
   for(let n=0;n<6;n++) w.finish({session:S}); w.at(STEP); const many=w.owner.forPerson(); assert.equal(many.count,7);
-  assert.equal(noAgentTookLine(many),'No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json. Done with one: dalan inbox --mark-read ID');
+  assert.equal(noAgentTookLine(many),'No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
   const mine={request_id:'fixture_question',question_id:'q',only_a_person:true,since:'2026-01-05T12:00:00.000Z'}, line=noAgentTookLine({count:8,items:[mine,...many.items]});
-  assert.equal(line,'Only you may decide: dalan questions fixture_question. No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json. Done with one: dalan inbox --mark-read ID');
+  assert.equal(line,'Only you may decide: dalan questions fixture_question. No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
   assert.equal(noAgentTookLine({count:0,items:[]}),null);
 });

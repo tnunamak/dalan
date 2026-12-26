@@ -66,7 +66,7 @@ function passes(id) {
   const db=new DatabaseSync(join(home,'.local','share','dot-bridge','bridge.db')), older=at=>new Date(Date.parse(at)-HAND_ON_MS-1000).toISOString();
   try { db.exec('PRAGMA busy_timeout=5000');
     db.prepare('UPDATE reports SET created_at=? WHERE request_id=?').run(older(db.prepare('SELECT created_at at FROM reports WHERE request_id=?').get(id).at),id);
-    db.prepare('UPDATE work_owner_since SET at=?').run(older(db.prepare('SELECT at FROM work_owner_since').get().at)); } finally { db.close(); }
+    db.prepare('UPDATE work_owner_since SET at=?').run(older(db.prepare('SELECT at FROM work_owner_since').get().at)); db.exec('DELETE FROM work_owner_scan'); } finally { db.close(); }
 }
 const ask=async(id,purpose)=>{ const {claim_id,epoch}=await rpc('claim',{request_id:id,claimant:'fixture'}); await rpc('call_tool_write',{tool:'ask_question',idempotency_key:id,arguments:{request_id:id,claim_id,question_id:'Q1',text:'Which one?',...(purpose?{purpose}:{})},schema_hash:(await rpc('list_tools',{})).tools.find(tool=>tool.name==='ask_question').schema_hash}); return id; };
 const read=async(as,id)=>{ const got=await cli(as,'get',id,'--json'); assert.equal(got.code,0,got.err); return JSON.parse(got.out); };
@@ -75,7 +75,7 @@ const scenarios={
   // Each of these happened.
   async 'a helper ended its turn, and the agent that started it hears of the result'() { const parent=session(), id=await finish(await offer(parent,'sent by a helper')); passes(id); await told(parent,id); await notBeforePerson(id); },
   async 'the session that waited has ended, and the result stands before the person'() { const id=await finish(await submit(session(),'its session ends')); await notBeforePerson(id); passes(id); await beforePerson(id);
-    const words=await cli({},'status'); assert.match(words.out,new RegExp(`No agent took: .*${id}`)); await read({},id); await notBeforePerson(id); },
+    const words=await cli({},'status'); assert.match(words.out,new RegExp(`No agent took: .*${id}`)); await read({},id); await beforePerson(id); await read({DALAN_CONSUMER:'owner-digest'},id); await notBeforePerson(id); },
   async 'the sender named another reader, and hears of it all the same'() { const me=session(), id=await finish(await submit(me,'for the digest','--consumer','owner-digest','--action','Read it.')); await told(me,id); await read(me,id); await silent(me,id); },
   async 'nobody knows who sent it'() { const id=await finish(await submit({},'from a terminal','--consumer','owner-digest','--action','Read it.')); await beforePerson(id); },
   async 'the sender works on, and each turn says what waits until it is read'() { const me=session(randomUUID()), id=await finish(await submit(me,'works on')); await told(me,id); await told(me,id); await read(me,id); await silent(me,id); passes(id); passes(id); await notBeforePerson(id); },
