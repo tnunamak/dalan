@@ -1788,12 +1788,12 @@ const EVERY_ATTEMPT={
     ['service-recovery-custody','SELECT path,size,sha256,sealed FROM artifacts'],['workspace-reclaim','SELECT 1 FROM job_input_bindings'],
     ['workspace-reclaim','SELECT 1 FROM w2_return_terminal'],['workspace-reclaim','SELECT path,claim_id FROM workspaces'],
     ['workspace','SELECT count(*) count,total(bytes) bytes',2],['workspace','SELECT request_id,path FROM workspaces'],['workspace','SELECT 1 FROM workspaces WHERE request_id=?',2],
-    ['workspace','SELECT path FROM workspaces'],['workspace','SELECT id FROM artifacts WHERE retention_until'],['workspace','SELECT 1 FROM artifacts WHERE id=? OR path=?'],
+    ['workspace','SELECT id FROM artifacts WHERE retention_until'],['workspace','SELECT 1 FROM artifacts WHERE id=? OR path=?'],
     ['workspace','SELECT w.request_id,w.path,a.payload']],
   'the job has one checkout; an ended attempt\'s is set aside before the next claim':[
     ['owner-use','SELECT fetched_at FROM workspaces'],['owner-use','SELECT count(*) finished'],['workspace','SELECT claim_id,base_sha,path,initial_patch_applied'],
     ['workspace','SELECT claim_id,path FROM workspaces'],['workspace','SELECT * FROM workspaces WHERE request_id=?',2],['workspace','SELECT * FROM workspaces WHERE path=?'],
-    ['workspace','SELECT path,base_sha FROM workspaces'],['workspace','SELECT r.claim_id,r.workspace_evidence,rr.body']],
+    ['workspace','SELECT path,base_sha FROM workspaces'],['workspace','SELECT path,claim_id,base_sha FROM workspaces'],['workspace','SELECT r.claim_id,r.workspace_evidence,rr.body']],
   'reads only the named worker\'s or epoch\'s own rows; no worker has two attempts of a job':[
     ['store','SELECT 1 FROM progress WHERE request_id=? AND worker=?'],['store','SELECT 1 FROM work_checkpoints'],['store','SELECT accepted_at FROM work_checkpoints'],['w2-question-park','SELECT seq,intent FROM work_checkpoints'],
     ['w2-question-park','SELECT intent,summary,artifact_refs'],['work-recovery','SELECT seq,intent,accepted_at'],['work-recovery','SELECT * FROM work_checkpoints']],
