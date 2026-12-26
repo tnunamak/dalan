@@ -105,19 +105,23 @@ const macRows = text => text.trim().split('\n').map(line => {
 // (`parent`) after that one has ended, and it stays in the coalition of the terminal or service that it was started from, as a
 // Linux process stays in its control group. libproc gives both (PROC_PIDUNIQIDENTIFIERINFO, PROC_PIDCOALITIONINFO), and Perl,
 // which is part of macOS, can ask without a compiled helper. Null when it cannot be asked.
-const MAC_IDENTITY = `for my $pid (split(' ', <STDIN> // ''), $$) {
+// One that lost its parent and then becomes another program (exec) names launchd, process 1, as its parent. Its first parent's
+// version stays, so that `parent` is null then: it has ended, and nobody knows which one it was.
+const MAC_IDENTITY = `for my $pid (split(' ', <STDIN> // ''), 1, $$) {
   my ($who, $where) = ("\\0" x 56, "\\0" x 40);
   my $ok = syscall(336, 2, $pid + 0, 17, 0, $who, 56) == 56 && syscall(336, 2, $pid + 0, 20, 0, $where, 40) == 40;
-  print join(' ', $pid, $ok ? (unpack('x16 Q Q', $who), unpack('Q', $where)) : $!{ESRCH} ? 'gone' : 'closed'), "\\n";
+  print join(' ', $pid, $ok ? (unpack('x16 Q Q', $who), unpack('Q', $where), unpack('x32 l l', $who)) : $!{ESRCH} ? 'gone' : 'closed'), "\\n";
 }`;
 export function macIdentities(pids = []) {
   const out = spawnSync('/usr/bin/perl', ['-MErrno', '-e', MAC_IDENTITY], { input: `${pids.join(' ')}\n`, encoding: 'utf8', timeout: 5000, maxBuffer: 16 * 1024 * 1024 });
   if (out.status !== 0) return null;
   const rows = out.stdout.trim().split('\n').map(line => {
-    const [pid, serial, parent, coalition] = line.split(' ');
-    return coalition ? { pid: Number(pid), serial: Number(serial), parent: Number(parent), coalition: Number(coalition) } : { pid: Number(pid), [serial]: true };
+    const [pid, serial, parent, coalition, version, parentVersion] = line.split(' ');
+    return coalition ? { pid: Number(pid), serial: Number(serial), parent: Number(parent), coalition: Number(coalition), version, parentVersion } : { pid: Number(pid), [serial]: true };
   });
-  return rows.length === pids.length + 1 && rows.at(-1).serial ? rows : null;
+  const [launchd] = rows.splice(-2, 1);
+  if (rows.length !== pids.length + 1 || !rows.at(-1).serial || !launchd.serial) return null;
+  return rows.map(({ version, parentVersion, ...id }) => id.parent === launchd.serial && parentVersion !== '0' && parentVersion !== launchd.version ? { ...id, parent: null } : id);
 }
 // macOS: the living processes that hid their mark and can still be the command's: { hidden: pids }, or null when they cannot
 // be read, or { again: true } when `table` was out of date. The second list, without environments, tells which processes show
@@ -129,10 +133,15 @@ function macLeftovers(record, table, { plain = macPlain, identities = macIdentit
   const ids = identities(now.map(row => row.pid));
   if (!ids) return null;
   if (ids.some(id => id.gone)) return { again: true };
-  const shows = new Set(now.filter(row => before.has(row.pid) && before.get(row.pid).text !== row.text).map(row => row.pid));
+  const shows = new Set();
+  for (const { pid, text } of now) {
+    const first = before.get(pid)?.text;
+    if (first === undefined || first === text) continue;
+    if (first.startsWith(`${text} `)) shows.add(pid); else before.delete(pid); // it became another program between the lists
+  }
   const bySerial = new Map(ids.filter(id => id.serial).map(id => [id.serial, id]));
   const possible = id => {
-    if (id.coalition !== record.coalition || id.pid === process.pid || id.parent <= record.serial) return false;
+    if (id.coalition !== record.coalition || id.pid === process.pid || id.parent !== null && id.parent <= record.serial) return false;
     // Up through the parents that still live. One that is older than the command, or that shows an environment without the
     // mark, is not the command's, and neither is what it started. Where a parent has ended, nothing speaks against it.
     for (let at = id; at; at = bySerial.get(at.parent)) if (at.serial <= record.serial || shows.has(at.pid)) return false;

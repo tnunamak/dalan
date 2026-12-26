@@ -1,7 +1,7 @@
 // What a later run finds on a Mac of a command whose runner crashed, when a program of it shows no environment (Apple's own
 // programs never do). The first tests give the lists by hand and run everywhere; the last ones crash a real one on a Mac.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { macIdentities, startCommand, whatIsLeft } from './worker-command.mjs';
@@ -19,6 +19,7 @@ const state = (look, of = over) => { const left = whatIsLeft(of, look); return [
 test('a program without its mark holds the job when its parent ended after the command began', () => {
   assert.deepEqual(state(world([11, 105, 101, 7])), ['unknown', [11]]);
   assert.deepEqual(state(world([11, 105, 101, 7], [12, 106, 105, 7])), ['unknown', [11, 12]], 'and what it started');
+  assert.deepEqual(state(world([11, 105, null, 7], [12, 106, 105, 7])), ['unknown', [11, 12]], 'also when it became another program after that');
 });
 
 test('what cannot be the command\'s does not hold the job', () => {
@@ -35,6 +36,10 @@ test('a list that is out of date is read again, and one that cannot be read prov
   const late = world([11, 105, 101, 7]); let turns = 0;
   assert.deepEqual(state({ ...late, ps: () => turns++ ? late.ps() : { status: 0, stdout: '1 1 S x' } }), ['unknown', [11]]);
   assert.equal(turns, 2);
+  // It became another program between the two lists: that is not an environment.
+  const other = world([11, 105, 101, 7]); let looks = 0;
+  assert.deepEqual(state({ ...other, ps: () => looks++ ? other.ps() : { status: 0, stdout: '11 11 S /bin/sh -c other' } }), ['unknown', [11]]);
+  assert.equal(looks, 2);
   let asked = 0;
   assert.deepEqual(state({ ...late, identities: pids => asked++ ? late.identities(pids) : [{ pid: 11, gone: true }, { pid: 1, serial: 999 }] }), ['unknown', [11]]);
   assert.equal(asked, 2);
@@ -50,6 +55,21 @@ const ends = pid => { try { process.kill(pid, 'SIGKILL'); } catch { /* it has en
 test('a Mac says who a process is, also after its parent ended', { skip: macOnly }, () => {
   const [me, asked] = macIdentities([process.pid]);
   assert.equal(asked.parent, me.serial); assert.equal(asked.coalition, me.coalition); assert.ok(asked.serial > me.serial);
+});
+
+test('after a crash a program that becomes another one after its parent ended holds the job until it ends', { skip: macOnly }, async t => {
+  // Job control (set -m) gives it a group of its own. It waits until the command has ended, and then becomes `tail`.
+  const { child, record: saved } = startCommand(['/bin/sh', '-c', `set -m; /bin/zsh -c 'while kill -0 '$$' 2>/dev/null; do :; done; exec /usr/bin/tail -f /dev/null' >/dev/null 2>&1 & echo $!; wait`], { env: process.env, marker: randomUUID() });
+  t.after(() => child.kill('SIGKILL'));
+  const pid = Number(await new Promise(resolve => child.stdout.once('data', resolve)));
+  t.after(() => ends(pid));
+  const closed = new Promise(resolve => child.once('close', resolve));
+  child.kill('SIGKILL'); await closed;
+  let program = '';
+  for (let look = 0; look < 500 && !program.startsWith('/usr/bin/tail'); look++) program = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).stdout;
+  assert.match(program, /^\/usr\/bin\/tail/);
+  const left = whatIsLeft(JSON.parse(JSON.stringify(saved)));
+  assert.match(left.state, /^(unknown|running)$/); assert.deepEqual(left.pids, [pid]);
 });
 
 for (const [how, env] of [['one of Apple\'s programs', ''], ['a program with an empty environment', ',env:{}']]) {
