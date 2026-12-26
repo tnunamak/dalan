@@ -5,7 +5,6 @@
 // This file only says who hears of what. It starts nobody (src/thread-messages.mjs does) and gives nobody a right to read.
 import {isSessionNoticeConsumer} from './consumer.mjs';
 import {isThreadId} from './requester-thread.mjs';
-import {decidedSql} from './consumption.mjs';
 import {correctedSql} from './open-results.mjs';
 import {hasHeldFollowup} from './held-followups.mjs';
 
@@ -44,10 +43,24 @@ export function recordSender(store,requestId,{session=null,thread=null}) {
 const PATCH="json_extract(r.workspace_evidence,'$.patch_artifact') IS NOT NULL";
 const READ_AT='coalesce((SELECT min(c.at) FROM consumption_receipts c WHERE c.request_id=a.request_id),(SELECT w.at FROM work_reads w WHERE w.request_id=a.request_id))';
 // A patch is closed when it is decided, an answer also when one of its line reads it (`results`), both by a mark. A filing by Dalan's own sweep
-// closes nothing (decidedSql), and neither does the look of any other agent.
-const SETTLED=`(${decidedSql('a.request_id')} OR ${correctedSql('a.request_id')} OR EXISTS(SELECT 1 FROM job_deletions x WHERE x.request_id=a.request_id)
-  OR EXISTS(SELECT 1 FROM work_reads w WHERE w.request_id=a.request_id AND w.closed=1))`;
+// closes nothing, and neither does the look of any other agent.
+// The mark that a correction leaves on its original counts as long as the correction does.
+const DECIDED=`EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND NOT (d.decision='stale' AND d.via IN ('sweep','revises')))`;
+const SETTLED=`(${DECIDED} OR ${correctedSql('a.request_id')} OR EXISTS(SELECT 1 FROM job_deletions x WHERE x.request_id=a.request_id)
+  OR EXISTS(SELECT 1 FROM work_reads w WHERE w.request_id=a.request_id AND w.closed=1)
+  OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND +e.type='consumed' AND e.reason='inbox-mark-read'))`; // a mark set in an older version
 const FIELDS=`a.request_id,a.consumer,s.session,coalesce((SELECT thread_id FROM thread_returns t WHERE t.request_id=a.request_id),s.thread) thread`;
+
+const RESULT=`SELECT ${FIELDS},'' question_id,r.outcome,r.created_at at,${READ_AT} read_at,${PATCH} patch
+  FROM reports r CROSS JOIN assignments a USING(request_id) LEFT JOIN job_senders s USING(request_id) WHERE a.status='finished' AND NOT ${SETTLED} AND`;
+// A job that Dalan itself ended, because no worker began it in time, is an outcome too. A read before this version leaves its mark in owner_read_at.
+const ENDED=`SELECT ${FIELDS},'' question_id,'ended' outcome,a.cancelled_at at,${READ_AT} read_at,0 patch FROM assignments a LEFT JOIN job_senders s USING(request_id)
+  WHERE +a.status='cancelled' AND NOT EXISTS(SELECT 1 FROM work_reads w WHERE w.request_id=a.request_id AND w.closed=1)
+    AND NOT EXISTS(SELECT 1 FROM job_deletions x WHERE x.request_id=a.request_id) AND`, UNREAD_BEFORE='AND (a.owner_read_at IS NULL OR a.owner_read_at>=?)';
+/** What a look reads: by a time, at most a day back once it has looked before, or by the IDs of what was open. */
+export const OPEN_SQL={reports:`${RESULT} r.created_at>=?`,ended:`${ENDED} a.cancelled_at>=? ${UNREAD_BEFORE}`,
+  uncorrected:`${RESULT} r.request_id IN (SELECT v.prior_id FROM assignments n CROSS JOIN job_revisions v ON v.request_id=n.request_id WHERE n.cancelled_at>=? AND +n.status='cancelled')`,
+  known:`${RESULT} r.request_id IN (SELECT value FROM json_each(?))`,known_ended:`${ENDED} a.request_id IN (SELECT value FROM json_each(?)) ${UNREAD_BEFORE}`};
 
 export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Math.min(REPLY_AFTER_MS,handOnMs)}) {
   const db=store.db;
@@ -64,21 +77,17 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
     return {sender:own||from?{session:own,thread:from}:null,above:parent!==null&&!excluded(parent)?{session:null,thread:parent}:null};
   }
   const same=(one,who)=>one!==null&&(one.session!==null&&one.session===who.consumer||one.thread!==null&&one.thread===who.thread);
-  // A result that is open stays known, and one that was closed never opens again. So each look reads the last day and what was open before.
+  // A result that is open stays known. One that was closed opens again only when its correction is cancelled. So each look reads the last day of
+  // reports and cancellations, and what was open before.
   let known=null, lookedAt=0;
   function results(now) {
-    const since=db.prepare('SELECT at FROM work_owner_since').get().at, from=known===null?since:new Date(Math.min(now-DAY_MS,lookedAt-DAY_MS)).toISOString();
-    const query=where=>db.prepare(`SELECT ${FIELDS},'' question_id,r.outcome,r.created_at at,${READ_AT} read_at,${PATCH} patch
-      FROM reports r CROSS JOIN assignments a USING(request_id) LEFT JOIN job_senders s USING(request_id) WHERE ${where} AND a.status='finished' AND NOT ${SETTLED}`);
-    // A job that Dalan itself ended, because no worker began it in time, is an outcome too. A read before this version leaves its mark in owner_read_at.
-    const ended=where=>db.prepare(`SELECT ${FIELDS},'' question_id,'ended' outcome,a.cancelled_at at,${READ_AT} read_at,0 patch FROM assignments a LEFT JOIN job_senders s USING(request_id)
-      WHERE ${where} AND +a.status='cancelled' AND (a.owner_read_at IS NULL OR a.owner_read_at>=?) AND NOT EXISTS(SELECT 1 FROM work_reads w WHERE w.request_id=a.request_id AND w.closed=1)
-        AND NOT EXISTS(SELECT 1 FROM job_deletions x WHERE x.request_id=a.request_id)`);
-    const start=new Date(Date.parse(since)+BACK_MS).toISOString(), ids=JSON.stringify([...known??[]]), listed='IN (SELECT value FROM json_each(?))';
-    const rows=[...query('r.created_at>=?').all(from),...ended('a.cancelled_at>=?').all(from,start).filter(row=>store.w2CancellationActor(row.request_id)!=='owner'),
-      ...known===null?[]:[...query(`r.request_id ${listed}`).all(ids),...ended(`a.request_id ${listed}`).all(ids,start)]].filter(row=>row.patch||row.read_at===null||Date.parse(row.read_at)>now);
+    const since=db.prepare('SELECT at FROM work_owner_since WHERE one=1').get().at, from=known===null?since:new Date(Math.min(now-DAY_MS,lookedAt-DAY_MS)).toISOString();
+    const query=(sql,...args)=>db.prepare(sql).all(...args);
+    const start=new Date(Date.parse(since)+BACK_MS).toISOString(), ids=JSON.stringify([...known??[]]);
+    const rows=[...query(OPEN_SQL.reports,from),...query(OPEN_SQL.ended,from,start).filter(row=>![null,'owner'].includes(store.w2CancellationActor(row.request_id))),
+      ...query(OPEN_SQL.uncorrected,from),...query(OPEN_SQL.known,ids),...query(OPEN_SQL.known_ended,ids,start)].filter(row=>row.patch||row.read_at===null||Date.parse(row.read_at)>now);
     const found=new Map(rows.map(row=>[row.request_id,row])); known=new Set(found.keys()); lookedAt=now;
-    return [...found.values()].filter(row=>!store.verificationSettling(row.request_id));
+    return [...found.values()];
   }
   /** How far an item has gone along its line: 1 the sender, 2 the agent above it, 3 the person. It never goes back: from a read on, time only
    *  counts more slowly, for the decision. */
@@ -92,28 +101,30 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
   function open() {
     const now=store.nowMs();
     // A question that nobody answers in time ends its job, and then the end of the job is a result like any other.
-    const questions=db.prepare(`SELECT DISTINCT ${FIELDS} FROM job_questions q JOIN assignments a USING(request_id) LEFT JOIN job_senders s USING(request_id)
+    const questions=db.prepare(`SELECT DISTINCT ${FIELDS} FROM assignments a CROSS JOIN job_questions q USING(request_id) LEFT JOIN job_senders s USING(request_id)
       WHERE a.status IN ('queued','claimed') AND q.answered_at IS NULL`).all()
       .flatMap(row=>store.waitingOnOwnerAnswers(row.request_id).map(q=>({...row,read_at:null,question_id:q.question_id,human:q.human_only===true,at:q.since})));
     return [...results(now),...questions].map(row=>placed(row,now)).sort((a,b)=>a.at<b.at?-1:a.at>b.at?1:0);
   }
+  /** While Dalan still checks a result it is nobody's yet. This may write, so it is asked only about what is going to be said. */
+  const ready=rows=>rows.filter(row=>row.question_id!==''||!store.verificationSettling(row.request_id));
   const asWho=({consumer=null,thread=null})=>({consumer:isSessionNoticeConsumer(consumer)?consumer:null,thread:isThreadId(thread)?thread:null});
   /** What one agent hears of, for seven days. `consumer` is its session, `thread` its T3 thread. */
   function forAgent(asked) {
     const who=asWho(asked); if(who.consumer===null&&who.thread===null) return [];
-    return open().filter(row=>row.age<BACK_MS).flatMap(row=>same(row.sender,who)?[{...row,helper:false}]:row.reached>=2&&same(row.above,who)?[{...row,helper:true}]:[]);
+    return ready(open().filter(row=>row.age<BACK_MS).flatMap(row=>same(row.sender,who)?[{...row,helper:false}]:row.reached>=2&&same(row.above,who)?[{...row,helper:true}]:[]));
   }
   const brief=row=>row.question_id?`${row.request_id} (${row.human?'a question that only a person may decide: show it to them':'the worker asks something'}: dalan questions ${row.request_id})`
     :`${row.request_id} (${row.outcome==='ended'?'no worker finished it, and it was ended':['completed','blocked','failed'].includes(row.outcome)?row.outcome:'finished'}${row.read?', read but not decided: dalan decide':': dalan get'} ${row.request_id}${row.helper?'; a helper of yours sent it':''})`;
   const words=(rows,said=SAID)=>`Dalan: ${rows.length} waiting for you, the oldest first: ${rows.slice(0,said).map(brief).join('; ')}${rows.length>said?`; and ${rows.length-said} more: dalan inbox --turn --all`:''}. `+
-    'Said until each is read, answered or decided. Used it already: dalan inbox --mark-read ID.';
+    `Said until each is read, answered or decided.${rows.some(row=>!row.question_id)?' Used a result already: dalan inbox --mark-read ID.':''}`;
   /** What an agent hears as its turn begins. It names jobs, states and commands only, never a word that a worker wrote. */
   const turnLine=(who,{all=false}={})=>{ const rows=forAgent(who); return rows.length?words(rows,all?rows.length:SAID):null; };
   /** The same with a reply of Dalan, for a long turn and for agents without a hook. Only what has waited a while. */
   const replyLine=who=>{ const rows=forAgent(who).filter(row=>row.age>=replyAfterMs&&!row.read); return rows.length?words(rows):null; };
   /** What stands before the person until somebody closes it. A patch that was read and never decided is a number of its own. */
   function forPerson() {
-    const rows=open().filter(row=>row.reached===PERSON), unread=rows.filter(row=>!row.read);
+    const rows=ready(open().filter(row=>row.reached===PERSON)), unread=rows.filter(row=>!row.read);
     return {count:unread.length,undecided:rows.length-unread.length,items:unread.slice(0,LISTED).map(row=>({request_id:row.request_id,...(row.question_id?{question_id:row.question_id,...(row.human?{only_a_person:true}:{})}:{outcome:row.outcome}),
       since:row.at,...(row.sender??row.above?{sent_by:(row.sender??row.above).thread??(row.sender??row.above).session}:{})}))};
   }
@@ -131,19 +142,19 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
   }
   /** Somebody who proved the owner key reads a result, by these names. For one of the line it counts from its turn on, so
    *  an early look by the agent above takes nothing from the sender, and nobody is told later of what they read. The look of anyone else changes
-   *  nothing. True: it counts now, and the reader is an agent. Runs in the transaction of the read. */
+   *  nothing. Runs in the transaction of the read. */
   function took(requestId,names) {
     const row=db.prepare(`SELECT ${FIELDS},a.status,coalesce(r.created_at,a.cancelled_at) at FROM assignments a LEFT JOIN reports r USING(request_id) LEFT JOIN job_senders s USING(request_id)
-      WHERE a.request_id=? AND a.status IN ('finished','cancelled')`).get(requestId); if(!row?.at) return false;
-    const now=store.nowMs(), {sender,above}=line(row), person=names.every(name=>name===PERSONS_NAME), is=one=>one!==null&&(one.session!==null&&names.includes(one.session)||one.thread!==null&&names.includes(`t3:${one.thread}`));
-    const turn=names.includes(row.consumer)||is(sender)?0:is(above)?1:!person?null:sender===null&&above===null?0:above===null?1:2; if(turn===null) return false;
-    const counts=Math.max(now,Date.parse(row.at)+turn*handOnMs);
-    db.prepare('INSERT INTO work_reads VALUES(?,?,0) ON CONFLICT(request_id) DO UPDATE SET at=min(at,excluded.at)').run(requestId,new Date(counts).toISOString());
-    return counts<=now&&!person;
+      WHERE a.request_id=? AND a.status IN ('finished','cancelled')`).get(requestId); if(!row?.at) return;
+    const now=store.nowMs(), {sender,above}=line(row), person=names.length>0&&names.every(name=>name===PERSONS_NAME), is=one=>one!==null&&(one.session!==null&&names.includes(one.session)||one.thread!==null&&names.includes(`t3:${one.thread}`));
+    const turn=names.includes(row.consumer)||is(sender)?0:is(above)?1:!person?null:sender===null&&above===null?0:above===null?1:2; if(turn===null) return;
+    db.prepare('INSERT INTO work_reads VALUES(?,?,0) ON CONFLICT(request_id) DO UPDATE SET at=min(at,excluded.at)').run(requestId,new Date(Math.max(now,Date.parse(row.at)+turn*handOnMs)).toISOString());
   }
+  /** One of the line has read it, or it was marked: nobody needs to be started for it. */
+  const taken=requestId=>!!db.prepare('SELECT 1 FROM work_reads WHERE request_id=? AND (closed=1 OR at<=?)').get(requestId,store.stamp());
   /** `dalan inbox --mark-read`: its owner says that it is done with, whether or not somebody read it before. */
   const mark=requestId=>db.prepare('INSERT INTO work_reads VALUES(?,?,1) ON CONFLICT(request_id) DO UPDATE SET closed=1').run(requestId,store.stamp());
   /** A deleted job leaves nothing here; job_deletions closes it. */
   const forget=requestId=>{ for(const table of ['job_senders','work_reads']) db.prepare(`DELETE FROM ${table} WHERE request_id=?`).run(requestId); };
-  return {turnLine,replyLine,forPerson,learnParents,took,mark,forget};
+  return {turnLine,replyLine,forPerson,learnParents,took,taken,mark,forget};
 }

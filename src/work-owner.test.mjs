@@ -101,14 +101,53 @@ test('the look of an agent outside the line closes nothing, now or later',t=>{
 
 test('an early look by the agent above, or by the person, takes nothing from the sender, and counts from their turn on',async t=>{
   const w=world(t), old=w.finish({consumer:`t3:${CHILD}`,thread:CHILD}); w.at(STEP); await w.owner.learnParents(); w.read(old,`t3:${PARENT}`);
-  const id=w.finish({consumer:`t3:${CHILD}`,thread:CHILD}), own=w.finish({session:S}); w.read(id,`t3:${PARENT}`); w.read(own);
-  assert.equal(w.hears(thread(CHILD),id),true); assert.equal(w.store.consumptionFor(id).length,0,'no receipt, so the sender is still started'); assert.equal(w.hears(session(S),own),true);
+  const id=w.finish({consumer:`t3:${CHILD}`,thread:CHILD}), own=w.finish({session:S}); w.read(id,`t3:${PARENT}`); w.read(own,'owner-digest');
+  assert.equal(w.hears(thread(CHILD),id),true); assert.equal(w.store.workOwner.taken(id),false,'the sender is still started'); assert.equal(w.hears(session(S),own),true);
   w.at(STEP); assert.equal(w.hears(thread(PARENT),id),false,'it is not told of what it read'); assert.equal(w.person(id),false); assert.equal(w.person(own),false);
+});
+
+test('a mark on a job that still works hides nothing that comes later',t=>{
+  const w=world(t), id=w.submit({session:S}), claim=w.store.claim(id,'fixture-run',subject,40,null,'dot',`acq-${id}`,60000);
+  assert.equal(w.store.markInboxRead(id,'inbox-mark-read'),false); w.store.finish(id,claim.claim_id,'completed','WORKER WORDS','WORKER WORDS',subject); assert.equal(w.hears(session(S),id),true);
+});
+
+test('a caller that names nobody closes nothing',t=>{
+  const w=world(t), id=w.finish({session:S}); w.at(STEP); w.read(id); assert.equal(w.person(id),true);
+});
+
+test('an original stands again when its correction is cancelled, also after days',t=>{
+  const w=world(t), id=w.finish({session:S}), next=w.submit({session:S}), db=w.store.db;
+  db.prepare('INSERT INTO job_revisions(request_id,prior_id,input_revision,at) VALUES(?,?,1,?)').run(next,id,w.store.stamp());
+  db.prepare("INSERT INTO decisions(request_id,decision,actor,via,at,actor_kind) VALUES(?,'stale','system','revises',?,'policy')").run(id,w.store.stamp());
+  assert.equal(w.hears(session(S),id),false); w.at(3*DAY); assert.equal(w.hears(session(S),id),false);
+  db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='x' WHERE request_id=?").run(w.store.stamp(),next); assert.equal(w.hears(session(S),id),true);
+});
+
+test('what a look remembers is what a fresh look finds, after any steps',t=>{
+  const w=world(t), ids=[]; let seed=7; const pick=n=>{ seed=(seed*1103515245+12345)%2147483648; return seed%n; };
+  const names=[S,T,`t3:${CHILD}`,`t3:${PARENT}`,'owner-digest'], seen=()=>JSON.stringify([w.owner.forPerson(),w.owner.turnLine(session(S),{all:true}),w.owner.turnLine(thread(CHILD),{all:true})]);
+  for(let step=0;step<150;step++) {
+    const id=ids[pick(ids.length||1)];
+    switch(pick(6)) {
+      case 0: case 1: ids.push(w.finish(pick(2)?{session:S}:{consumer:`t3:${CHILD}`,thread:CHILD},pick(3)?null:patch)); break;
+      case 2: if(id) w.read(id,names[pick(names.length)]); break;
+      case 3: if(id&&!pick(3)) w.store.markInboxRead(id,'inbox-mark-read'); break;
+      case 4: if(id&&!pick(3)) w.store.transaction(()=>w.store.recordDecision(id,'accepted',{actor:'owner',via:'fixture'})); break;
+      default: w.at([MIN,STEP,DAY/2,3*DAY][pick(4)]);
+    }
+    if(!pick(4)) { const kept=seen(); w.restart(); assert.equal(seen(),kept,`step ${step}`); }
+  }
 });
 
 test('a mark closes it, whoever looked before, and also a patch that was read',t=>{
   const w=world(t), change=w.finish({session:S},patch), answer=w.finish({session:S}); w.read(change,S); w.read(answer,T);
   for(const id of [change,answer]) { assert.equal(w.hears(session(S),id),true); w.store.markInboxRead(id,'inbox-mark-read'); assert.equal(w.hears(session(S),id),false); }
+});
+
+test('a mark or a read that an older version recorded counts, and its record of a look by anybody does not',t=>{
+  const w=world(t), marked=w.finish({session:S}), taken=w.finish({session:S}), looked=w.finish({session:S}); w.store.workOwner=undefined;
+  w.store.markInboxRead(marked,'inbox-mark-read'); w.read(taken,S); w.read(looked,T); w.restart();
+  assert.deepEqual([marked,taken,looked].map(id=>w.hears(session(S),id)),[false,false,true]);
 });
 
 test('a read never takes a patch back from the one it had reached',t=>{
@@ -124,7 +163,7 @@ test('what was unread at the update is in it, and what was open stays known for 
 test('a job that no worker began in time is told like a result, and a cancel by its owner is not',t=>{
   const w=world(t), late=w.submit({session:S}), own=w.submit({session:S}), at=w.store.stamp();
   for(const id of [late,own]) w.store.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='expired' WHERE request_id=?").run(at,id);
-  w.store.w2CancellationActor=id=>id===own?'owner':'system';
+  w.store.w2CancellationActor=id=>id===own?'owner':'bridge';
   assert.match(w.owner.turnLine(session(S)),new RegExp(`1 waiting.*${late} \\(no worker finished it`)); w.at(STEP); assert.equal(w.person(late),true); assert.equal(w.person(own),false);
   w.read(late,S); assert.equal(w.hears(session(S),late),false); assert.equal(w.person(late),false);
 });

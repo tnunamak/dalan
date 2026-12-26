@@ -31,7 +31,7 @@ const holds=async options=>{ const {code,result}=await check(options); assert.eq
 const breaks=async(options,rule)=>{ const {code,result}=await check({...options,promises:[rule]}); assert.ok(code===12||code===13,`exit ${code}, expected ${rule} to fail`); assert.equal(result.name,rule); };
 
 // What holds in 0.9.130, and what the design adds. first-word: a patch is applied behind a reservation (reserveApply in src/store.mjs).
-const today=['one-record','keep-unknown','first-word'], added=['turn-tells','work-address','pass-on','person-list','cancel-tells','reads-count','sender-stored','filing-closes-nothing','own-reads','keeps-place'], all=[...today,...added];
+const today=['one-record','keep-unknown','first-word'], added=['turn-tells','work-address','pass-on','person-list','cancel-tells','reads-count','sender-stored','filing-closes-nothing','own-reads','keeps-place','marks-results','stands-again'], all=[...today,...added];
 // Each one happened. [what happened, what the model allows, the rule that ends it, the promise that it broke]
 const causes=[
   ['a helper ended its turn before its result came, and nobody told the agent that started it',{events:['rest']},'pass-on','ParentTakes'],
@@ -55,6 +55,9 @@ for(const [name,scenario,rule,promise] of causes) {
 test('a compacted context is told again at its next turn',()=>holds({kind:'patch',events:['compact','new-session'],rules:all}));
 test('a look by someone else closes a result when anybody\'s read counts',()=>breaks({events:['rest','look'],rules:all.filter(x=>x!=='own-reads')},'NotDropped'));
 test('a patch leaves the person\'s list when a read starts the time anew',()=>breaks({kind:'patch',rules:all.filter(x=>x!=='keeps-place')},'StaysThere'));
+test('a mark on a job that still works hides its result when it is kept',()=>breaks({events:['mark'],rules:all.filter(x=>x!=='marks-results')},'NotDropped'));
+test('an original stays hidden when its correction is cancelled and nobody looks again',()=>breaks({events:['correct'],rules:all.filter(x=>x!=='stands-again')},'NotDropped'));
+for(const kind of ['answer','patch']) test(`marks and corrections, with looks, moves and ends: ${kind}`,()=>holds({kind,events:['mark','correct','look','rest','end','move','person-acts','no-parent'],rules:all}));
 test('looks by others and early reads, with starts: no promise breaks',()=>holds({events:['rest','look','start','limit','person-acts'],rules:all}));
 test('a start whose answer was lost and that is sent anew starts two turns',()=>breaks({events:['start','answer-lost'],rules:all.filter(x=>x!=='keep-unknown')},'StartedOnce'));
 test('two versions with a record of their own start two turns after a downgrade',()=>breaks({events:['start','version'],switches:1,rules:all.filter(x=>x!=='one-record')},'StartedOnce'));

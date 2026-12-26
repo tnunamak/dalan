@@ -92,7 +92,7 @@ import {assertSameConsumer,consumerRequiredError,shownDecision,UNNAMED_LEGACY} f
 import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
 import {correctedSql,decisionCounts} from './open-results.mjs';
 import {OWNER_UNSEEN_SLOW_CACHE_KEY,SLOW_KINDS,unseenCounts} from './owner-unseen.mjs';
-import {migrateConsumption,consumptionOf,readsAsNamed,recordReceipt,settleConsumedWaitNotices,settleDecidedHeldNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
+import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,settleDecidedHeldNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {migrateQuestionParks,registerParkSettlement,openPark,parkFor,PARK_HOLD_REASON,PARKED_SQL,OPEN_PARK_SQL,jobParkedRefusal,runFencedRefusal,parkedHolderRefusal,answerNotConsumedRefusal,parkQuestionInTransaction,answerParkedInTransaction,consumeParkedInTransaction,assertParkedAnswerReady,parkedAnswerForClaim,endParkedJobInTransaction,retireParksInTransaction} from './w2-question-park.mjs';
 import {createSettlement,limitsSettlement,migrateSettlement,RESERVED_TRANSITIONS_PER_JOB,SETTLEMENT_DEFAULTS} from './w4-settlement.mjs';
@@ -10433,7 +10433,8 @@ export class Store {
     const status=this.requesterResultStatus(id,this.assignmentMetadata(id).status), v=this.ownerInbox(id);
     const unread=status==='finished'?!v.consumed:status==='cancelled'?!v.read:false;
     // Marking read moves the inbox marker only. It fetches no result, so it is not a consumption receipt.
-    this.consumeOnce(id,via); this.workOwner?.mark(id); return unread;
+    // A job that still works has nothing to mark: its result comes later and is told then.
+    this.consumeOnce(id,via); if(['finished','cancelled'].includes(status)) this.workOwner?.mark(id); return unread;
   }); }
   recordConsumed(id,via,readers=[]) { return this.transaction(() => { const first=this.consumeOnce(id,via); this.receiveInTransaction(id,readers,via); return first; }); }
   // The named consumer of a job takes in its result by one of the read paths. Only a caller that speaks as the stored
@@ -10518,14 +10519,12 @@ export class Store {
   consumptionFor(id) { return consumptionOf(this.db,id); }
   receiveInTransaction(id,readers,path) {
     if(this.verificationSettling(id)) return null;
-    const took=this.workOwner?.took(id,readers??[])===true;
+    this.workOwner?.took(id,readers??[]);
     if(!readers?.length) return null;
-    const named=readsAsNamed(this.db,id,readers);
     // A report that names no patch, although its job left one, has no exact digest. It was read all the same, so the words of the report count.
-    const receipt=recordReceipt(this.db,{id,readers,path,at:this.stamp(),digest:()=>this.exactResultDigest(id)??this.reportDigest(id),took});
+    const receipt=recordReceipt(this.db,{id,readers,path,at:this.stamp(),digest:()=>this.exactResultDigest(id)??this.reportDigest(id)});
     if(receipt) settleConsumedWaitNotices(this.db,this.stamp(),id);
-    // Kept by reading: only when the reader that the job names took it, not another one of its line.
-    if(receipt&&named&&this.acceptedOnReading(id)) this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
+    if(receipt&&this.acceptedOnReading(id)) this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
     return receipt;
   }
   // DD5 and v3 Amendment 5, line 61: only an ordinary completed answer that nobody decided defaults to kept when its consumer

@@ -183,7 +183,7 @@ import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import {createRegistryArchiveRead, createToolRegistry, createT3PostHandler, RegistryError, registryMcpErrorResult, projectToolGrants} from './tool-registry.mjs';
 import { assertReachableWithDisposition, selectReachabilityDisposition } from './reachability-disposition.mjs';
 import {SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion, workContractDiscovery} from './contract-versions.mjs';
-import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision, CONSUMER_CONTRACT_VERSION, OFFER_ACTION } from './consumer.mjs';
+import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision, CONSUMER_CONTRACT_VERSION, OFFER_ACTION, SENT_BY_HEADER, readSentBy } from './consumer.mjs';
 import { w1LegacyAdmissionClosed, w1Live } from './w1-chooser.mjs';
 import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 // A contract-version-1 submit with no consumer stays admitted as unnamed-legacy until the W1 cutover release, then is refused.
@@ -1601,7 +1601,7 @@ const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 // A finished job or a worker's question reaches the T3 thread that sent the job (src/thread-messages.mjs). A test may shorten the times.
 const threadMessages=createThreadMessages({store,log,stopping:()=>sealing()||t3DeliveryDryRun(),
   rules:{...THREAD_MESSAGE_RULES,...JSON.parse(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_RULES')||'{}')}});
-// Who hears of a result that its sender does not take. A test may shorten the time.
+// Who hears of a result that its sender does not take.
 const workOwner=createWorkOwner({store,visit:visitThread});
 store.workOwner=workOwner;
 const w2Wake=createW2Wake({store,threadTold:threadMessages.owns,
@@ -3668,9 +3668,9 @@ const adminServer=http.createServer(async(req,res)=>{
     // a program of this user reaches this socket; the A2A requester writes its own body for another party and names no thread.
     const requesterThread=url.pathname==='/submit'&&isThreadId(body?.requester_thread)?body.requester_thread:null;
     if(body?.requester_thread!==undefined) delete body.requester_thread;
-    // The agent that sends the job, whoever is to read it, in the same way and under the same limits (src/work-owner.mjs).
-    const sentBy=url.pathname==='/submit'&&typeof body?.sent_by==='object'&&body.sent_by!==null?{session:body.sent_by.session,thread:body.sent_by.thread}:{};
-    if(body?.sent_by!==undefined) delete body.sent_by;
+    // The agent that sends the job, whoever is to read it, under the same limits (src/work-owner.mjs). In a header: a bridge that does not know
+    // it would count it to the job's identity in the body, and a recovery of that offer would then look like another job.
+    const sentBy=url.pathname==='/submit'?readSentBy(req.headers[SENT_BY_HEADER]):{};
     // How long the sender judges the job to be. It chooses a worker for a new job and is taken out here: never stored, no part of the job's identity.
     const submitting=url.pathname==='/submit'||url.pathname==='/submit-preview';
     if(submitting) validateSubmitControls({minutes:body?.minutes},{checkWaiting:false});

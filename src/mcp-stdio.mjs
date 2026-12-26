@@ -47,7 +47,7 @@ import { assertPortableRequesterMetadata, assertRequesterContextSelector, captur
 import { isLiteralScopePath, secretTextPlace, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
 import { returnThread } from './requester-thread.mjs';
-import { consumerCandidates, sentBy, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
+import { consumerCandidates, sentByHeader, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 import { programFile } from './follow-current.mjs';
 import { RUN_MARKER } from './worker-command.mjs';
@@ -1359,9 +1359,9 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         pendingOffer={subagent_id:handle,request_id:a.request_id,offer_fingerprint:workOfferFingerprint(payload,token)};
         mutationSent=true;
         // Outside the offer's fingerprint: the thread says where the result is awaited, not what the work is.
-        const thread=returnThread({consumer:payload.consumer,delivery,optedOut:rawArgs.return_to==='none'}), wire=()=>({...payload,...(thread?{requester_thread:thread}:{}),sent_by:sentBy(),...(args.minutes===undefined?{}:{minutes:args.minutes})});
+        const thread=returnThread({consumer:payload.consumer,delivery,optedOut:rawArgs.return_to==='none'}), wire=()=>({...payload,...(thread?{requester_thread:thread}:{}),...(args.minutes===undefined?{}:{minutes:args.minutes})});
         let reply, instead={};
-        try { reply=await sendAfterClockStop(()=>send('/submit',token,'POST',wire())); }
+        try { reply=await sendAfterClockStop(()=>call('/submit',{method:'POST',token,payload:wire(),headers:sentByHeader()})); }
         catch(e) {
           // The same offer sent again: the bridge already holds it, as the patch it became the first time.
           const repeated=sealed!==undefined&&['branch','draft'].includes(a.publication)&&e?.request_certainty==='declined';
@@ -1369,7 +1369,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           instead=patchInstead(a.publication,e);
           payload.assignment=a={...a,publication:'patch_only'};
           pendingOffer.offer_fingerprint=workOfferFingerprint(payload,token);
-          try { reply=await sendAfterClockStop(()=>send('/submit',token,'POST',wire())); }
+          try { reply=await sendAfterClockStop(()=>call('/submit',{method:'POST',token,payload:wire(),headers:sentByHeader()})); }
           catch(second) { throw repeated?e:second; }
         }
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id||

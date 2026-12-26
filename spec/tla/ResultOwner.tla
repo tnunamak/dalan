@@ -15,7 +15,7 @@ CONSTANTS Rules, Events, Kind, Address, MaxSwitches
 Agents == 1..2
 May(e) == e \in Events
 VARIABLES
-  job,      \* working | ready | done | dropped : done is a read answer, a decided patch or an answered question; dropped was closed and nobody of the line had seen it
+  job,      \* working | ready | corrected | done | dropped : corrected is closed as long as a newer job replaces it; done is a read answer, a decided patch or an answered question; dropped was closed and nobody of the line had seen it
   waited,   \* how many of the two times to take it have passed since it was ready
   live,     \* each agent: busy | idle | gone
   moved,    \* agents that go on as another session than the one that the job names
@@ -35,7 +35,7 @@ VARIABLES
   switches,
   above,    \* Dalan knows an agent above the sender. It never changes: there is one, or there is none, or T3 cannot say
   sentold,  \* an older version stored the job
-  early     \* who read it before it was their turn: 0 nobody, 2 the agent above the sender, 3 the person
+  early     \* who read it before it was their turn: 0 nobody, 2 the agent above the sender, 3 the person; 4: somebody marked the job as read while it still worked
 vars == <<job,waited,live,moved,told,second,announced,taken,receipt,acts,repeated,start,whom,begun,full,old,shadow,switches,above,sentold,early>>
 
 On(r) == r \in Rules
@@ -60,7 +60,7 @@ MayTell(a) == Sent /\ a <= Owner /\ (a = 2 => above /\ Has("pass-on"))
 (* The thread that sent the job is stored with it, by 0.9.130 too. So a moved agent is recognized whenever it moved. *)
 Known(a) == a \notin moved \/ Has("work-address")
 
-Finish == job = "working" /\ job' = "ready"
+Finish == job = "working" /\ job' = (IF early = 4 THEN "dropped" ELSE "ready")
           /\ UNCHANGED <<acts,waited,live,moved,told,second,announced,taken,receipt,repeated,start,whom,begun,full,old,shadow,switches,above,sentold,early>>
 (* An early read by one of the line counts from its turn on. Until then it takes nothing from those before it. *)
 Wait == job = "ready" /\ waited < 2 /\ waited' = waited + 1
@@ -128,6 +128,14 @@ Look == /\ May("look") /\ job = "ready" /\ ~taken /\ early = 0 /\ Owner # 3
            /\ job' = (IF Has("own-reads") THEN job ELSE "dropped")
            /\ early' \in (IF Has("own-reads") /\ Has("person-list") THEN {0,3} \cup (IF above THEN {2} ELSE {}) ELSE {0})
            /\ UNCHANGED <<acts,waited,live,moved,told,second,announced,taken,receipt,repeated,start,whom,begun,full,old,shadow,switches,above,sentold>>
+(* Somebody marks the job as read, because of its question, before its result is there. *)
+MarkEarly == /\ May("mark") /\ job = "working" /\ early = 0 /\ early' = (IF Has("marks-results") THEN 0 ELSE 4)
+           /\ UNCHANGED <<acts,job,waited,live,moved,told,second,announced,taken,receipt,repeated,start,whom,begun,full,old,shadow,switches,above,sentold>>
+(* A newer job corrects it: what counts is the correction. When that one is cancelled, the original counts again. *)
+Correct == /\ May("correct") /\ job = "ready" /\ job' = "corrected"
+           /\ UNCHANGED <<acts,waited,live,moved,told,second,announced,taken,receipt,repeated,start,whom,begun,full,old,shadow,switches,above,sentold,early>>
+Uncorrect == /\ May("correct") /\ job = "corrected" /\ job' = (IF Has("stands-again") THEN "ready" ELSE "dropped")
+           /\ UNCHANGED <<acts,waited,live,moved,told,second,announced,taken,receipt,repeated,start,whom,begun,full,old,shadow,switches,above,sentold,early>>
 (* The person closes what stands before them. *)
 Closes == /\ May("person-acts") /\ BeforePerson /\ job' = "done" /\ acts' = acts + 1
            /\ UNCHANGED <<waited,live,moved,told,second,announced,taken,receipt,repeated,start,whom,begun,full,old,shadow,switches,above,sentold,early>>
@@ -142,14 +150,14 @@ File == /\ May("filed") /\ job = "ready" /\ ~taken /\ waited = 2 /\ ~Has("filing
 Switch == /\ May("version") /\ switches < MaxSwitches /\ switches' = switches + 1 /\ old' = ~old
           /\ UNCHANGED <<acts,job,waited,live,moved,told,second,announced,taken,receipt,repeated,start,whom,begun,full,shadow,above,sentold,early>>
 
-Next == Finish \/ Wait \/ Fill \/ Send \/ NotSent \/ Arrive(TRUE) \/ Arrive(FALSE) \/ Vanish \/ Cancel \/ Look \/ Closes \/ Remember \/ File \/ Switch
+Next == Finish \/ Wait \/ Fill \/ Send \/ NotSent \/ Arrive(TRUE) \/ Arrive(FALSE) \/ Vanish \/ Cancel \/ Look \/ MarkEarly \/ Correct \/ Uncorrect \/ Closes \/ Remember \/ File \/ Switch
         \/ \E a \in Agents : Turn(a) \/ Session(a) \/ Compact(a) \/ Move(a) \/ Rest(a) \/ Wake(a) \/ End(a) \/ Store(a) \/ Read(a) \/ Decide(a)
 (* Time passes, and an agent that stays busy goes on: it begins turns, and reads and decides what it was told. Nothing is assumed about an
    idle agent, a new session or a start. *)
 Fair == WF_vars(Finish) /\ WF_vars(Wait) /\ \A a \in Agents : SF_vars(Turn(a)) /\ SF_vars(Read(a)) /\ SF_vars(Decide(a))
 Spec == Init /\ [][Next]_vars /\ Fair
 
-TypeOK == /\ job \in {"working","ready","done","dropped"} /\ waited \in 0..2 /\ begun \in 0..3 /\ acts \in 0..2 /\ whom \in 0..2
+TypeOK == /\ job \in {"working","ready","corrected","done","dropped"} /\ waited \in 0..2 /\ begun \in 0..3 /\ acts \in 0..2 /\ whom \in 0..2
           /\ start \in {"none","stored","sent","arrived","unknown"} /\ live \in [Agents -> {"busy","idle","gone"}]
 StartedOnce == begun <= 1
 UsedOnce == acts <= 1
@@ -161,11 +169,11 @@ NotDropped == job = "dropped" => Before
 OneOwner == (job = "ready" /\ On("person-list") /\ On("pass-on") /\ ~old) =>
                Owner \in 1..3 /\ (Owner = 3 <=> BeforePerson) /\ (Owner = 2 => above) /\ (Owner = 3 => ~Sent \/ waited = 2 \/ (waited = 1 /\ ~above))
 (* What stands before the person stays there until it is done. *)
-StaysThere == [][(BeforePerson /\ ~old') => (BeforePerson' \/ job' = "done")]_vars
+StaysThere == [][(BeforePerson /\ ~old') => (BeforePerson' \/ job' \in {"done","corrected"})]_vars
 (* No result is lost: it is taken, or it stands before the person. *)
-NotLost == <>[](~old) => ((job = "ready") ~> (job \in {"done","dropped"} \/ BeforePerson))
+NotLost == <>[](~old) => ((job = "ready") ~> (job \in {"done","dropped","corrected"} \/ BeforePerson))
 (* The person is not the crutch: while an agent of the line stays at work, an agent takes it, however often it is compacted or moved. *)
-AgentTakes(a) == (<>[](~old) /\ (Address = "agent" \/ (Address = "digest" /\ ~sentold)) /\ (a = 2 => above) /\ <>[](live[a] = "busy")) => <>(job \in {"done","dropped"})
+AgentTakes(a) == (<>[](~old) /\ (Address = "agent" \/ (Address = "digest" /\ ~sentold)) /\ (a = 2 => above) /\ <>[](live[a] = "busy")) => <>(job \in {"done","dropped","corrected"})
 SenderTakes == AgentTakes(1)
 ParentTakes == AgentTakes(2)
 =============================================================================
