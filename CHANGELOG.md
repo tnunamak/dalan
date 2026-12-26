@@ -2,6 +2,7 @@
 
 ## 0.9.132 (not released)
 
+- **Claude Code hands out work by itself after one command.** `claude plugin install dalan --marketplace tnunamak/dalan` installs the plugin for good; before, there was nothing to install it from. When you open a repository that one of your remote agents may use, and that agent is there, a normal request for a feature or a review goes out without naming Dalan. Small edits stay with Claude Code. A handed-out change is no longer refused because it names no worker when you have only one.
 - **On a Mac, a job is not done twice at the same time after a crash.** When `dalan worker run` was cut off, it could start the job again while a program of the first run was still working. It now names that program and waits with the job until you start it again after the program has ended.
 - **A turn of Claude Code never waits more than about a second for Dalan.** The line about waiting results could hold the start of a turn for up to four seconds when Dalan did not answer. Now the line is left out, and comes at the next turn.
 - **Work that nobody handed in is kept when Dalan ends a job.** When Dalan gave a job up after too many tries, or because it expired, it deleted the folder with what the last worker had changed. It now keeps those changes for 14 days, as a patch or as the files themselves, and `dalan get` says how to read them. Such a patch holds only what the worker changed, not what you had sent along.

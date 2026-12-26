@@ -1,0 +1,12 @@
+{
+  "name": "dalan",
+  "description": "Remote subagents for your coding agent.",
+  "owner": { "name": "Dalan" },
+  "plugins": [
+    {
+      "name": "dalan",
+      "source": "./integrations/harnesses/claude",
+      "description": "Lets Claude Code hand whole tasks to remote subagents by itself."
+    }
+  ]
+}

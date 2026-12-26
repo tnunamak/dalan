@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {readdirSync,readFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {mkdirSync,mkdtempSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {claudeFiles} from './generate-claude.mjs';
 import {portableFiles} from './generate-portable.mjs';
@@ -199,4 +201,43 @@ test('continuing requester keeps a closed malformed acceptance check verdict',as
   const unknown=requesterErrorFields({...error,http_status:503,request_certainty:'unconfirmed'},{mutationSent:true});
   assert.equal(unknown.request_certainty,'unconfirmed');
   assert.equal(unknown.acceptance_check,undefined);
+});
+
+test('the start of a session names the remote subagents that are there for this repository, and nothing else',{skip:process.platform==='win32'},()=>{
+  const dir=mkdtempSync(join(tmpdir(),'dalan-session-start-')), bin=join(dir,'bin'), script=join(root,'claude','session-start-inbox.mjs');
+  try {
+    mkdirSync(bin); spawnSync('git',['init','-q',dir]); spawnSync('git',['-C',dir,'remote','add','origin','git@github.com:Fixture/Shop.git']);
+    // A stand-in for the command: FIXTURE holds its answers; a missing answer never comes.
+    writeFileSync(join(bin,'dalan'),`#!${process.execPath}
+const f=JSON.parse(process.env.FIXTURE),[a]=process.argv.slice(2);
+if(a==='wake') process.exit(0);
+if(f[a]===undefined) setTimeout(()=>{},60_000); else if(f[a]===null) process.exit(1); else console.log(JSON.stringify(f[a]));
+`,{mode:0o755});
+    const ago=ms=>new Date(Date.now()-ms).toISOString(), called=ms=>({last_call_at:ago(ms)});
+    const start=(seen,{repos=['fixture/shop'],answers={},env={}}={})=>{
+      const from=Date.now(), fixture={inbox:{notice:null,items:[]},worker:{workers:Object.keys(seen).map(worker=>({worker,repos}))},status:{by_worker:seen},...answers};
+      const run=spawnSync(process.execPath,[script],{cwd:dir,encoding:'utf8',input:JSON.stringify({session_id:'11111111-1111-4111-8111-111111111111'}),
+        env:{PATH:bin+':'+process.env.PATH,HOME:dir,FIXTURE:JSON.stringify(fixture),...env}});
+      assert.equal(run.status,0,run.stderr); assert.equal(run.stderr,'');
+      return {ms:Date.now()-from,said:run.stdout?JSON.parse(run.stdout).hookSpecificOutput.additionalContext:''};
+    };
+    const DAY=86_400_000, names=text=>/\((?:worker|workers): ([^)]*)\)/.exec(text)?.[1];
+    assert.equal(names(start({near:called(60_000),away:called(4*DAY),never:{}}).said),'near','one is there, the others are away');
+    assert.equal(names(start({a:called(60_000),b:{...called(4*DAY),event_subscription:{verified_live_subscriptions:1}},c:{...called(4*DAY),wake_mode:{runner:'running'}}}).said),'a, b, c');
+    assert.equal(start({away:called(4*DAY),closed:{...called(60_000),wake_mode:{runner:'stopped'}}}).said,'','nobody is there');
+    assert.equal(start({near:called(60_000)},{repos:['fixture/other']}).said,'','another repository');
+    assert.equal(start({near:called(60_000)},{env:{DALAN_WORKER_RUN:'1'}}).said,'','inside a job');
+    const unread=start({near:called(60_000)},{answers:{inbox:{notice:'Dalan: 1 finished job.',items:[]}}}).said;
+    assert.match(unread,/^Dalan: 1 finished job\. Tell the user/); assert.equal(names(unread),'near');
+    const late=start({near:called(60_000)},{answers:{status:undefined}});
+    assert.equal(late.said,'','no answer in time'); assert.ok(late.ms<4000,`waited ${late.ms} ms`);
+    const down=start({near:called(60_000)},{answers:{inbox:null,status:undefined,worker:undefined}});
+    assert.equal(down.said,'','Dalan does not answer'); assert.ok(down.ms<950,`waited ${down.ms} ms although Dalan had refused at once`);
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('the marketplace of this repository offers the plugin from its folder',()=>{
+  const repo=join(root,'..','..'), market=JSON.parse(readFileSync(join(repo,'.claude-plugin','marketplace.json'),'utf8'));
+  assert.equal(market.name,'dalan'); assert.deepEqual(market.plugins.map(p=>p.name),['dalan']);
+  assert.equal(JSON.parse(readFileSync(join(repo,market.plugins[0].source,'.claude-plugin','plugin.json'),'utf8')).name,'dalan');
 });
