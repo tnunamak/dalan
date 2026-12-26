@@ -38,6 +38,7 @@ import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pa
 import { PENDING_WAIT_MAX_MS } from './workers.mjs';
 import { pendingWaitGate } from './pending-wait-gate.mjs';
 import { handoffSkipMarks } from './handoff-skip.mjs';
+import { CONNECTING_METHODS, restartHoldReply } from './restart-hold.mjs';
 import { updateWindowOpen, refuseDuringUpdate, pendingUpdate, pendingBackupMigration } from './service-update-gate.mjs';
 import { createAcceptedRecoveryReplay, createRecoveryPointGate, MANAGED_RECOVERY_POINT_ENFORCED, RECOVERY_POINT_REQUIRED, stopRecoveryChecks } from './service-recovery-point.mjs';
 import {createSubmitTurns} from './submit-turns.mjs';
@@ -2474,7 +2475,7 @@ let admittedInFlight=0;
 const restartQuiesceText='bridge_quiescing: bridge paused for a restart; retry after it reopens.';
 const drainingHeldTools=new Set(['progress','release','finish','ask_question','consume_answer','checkpoint','renew_claim']);
 const quiesceProblem=()=>({code:'bridge_quiescing',error:restartQuiesceText,retryable:true});
-const quiesceRpcRefusal=()=>({content:[{type:'text',text:restartQuiesceText}],structuredContent:quiesceProblem(),isError:true});
+const quiesceRpcRefusal=()=>restartHoldReply('bridge_quiescing');
 function assertNewWorkOpen() {
   if(quiescing())throw Object.assign(new Error(restartQuiesceText),{code:'bridge_quiescing'});
 }
@@ -3343,13 +3344,35 @@ if(requesterRoute.code&&requesterRoute.code!=='a2a_requester_not_configured'){
   log({kind:'a2a_requester_startup',state:requesterRoute.state,code:requesterRoute.code});
   console.error('dalan: A2A requester '+requesterRoute.state+' ('+requesterRoute.code+')');
 }
+const refuseInHold=(res,hold)=>hold==='service_updating'?refuseDuringUpdate(res):json(res,503,quiesceProblem());
+// Nothing is stored or changed here. A tool call is answered before its sign-in is looked at: the answer says nothing about any
+// job, and a 401 would send the client to a token endpoint that is closed for the same moment.
+async function answerInHold(req,res,outcome,hold) {
+  if(oauth&&!(req.headers.authorization??'').startsWith('Bearer ')) return refuseInHold(res,hold);
+  let rpc=null;
+  try { rpc=JSON.parse(decodeMcpRequestBody(await readBodyBytes(req,outcome.state))); } catch { /* refused below */ }
+  if(!rpc||typeof rpc!=='object'||rpc.jsonrpc!=='2.0'||typeof rpc.method!=='string') return refuseInHold(res,hold);
+  outcome.identify(rpc);
+  log({kind:'mcp_held',call_id:outcome.state.call_id,rpc_method:outcome.state.rpc_method,tool:outcome.state.tool,reason:hold,ua:uaToken(req)});
+  if(!Object.hasOwn(rpc,'id')) { res.writeHead(202); res.end(); return; }
+  const answer=result=>json(res,200,{jsonrpc:'2.0',id:rpc.id,result:workerHttpResult(rpc,req.headers,result)});
+  if(rpc.method==='tools/call') return answer(restartHoldReply(hold));
+  if(!CONNECTING_METHODS.has(rpc.method)) return refuseInHold(res,hold);
+  let principal={local:true,subject:'local-principal',scopes:new Set(offeredScopes(t3ToolsEnabled))};
+  try {
+    if(oauth) principal=as?await as.verifyBearer(req.headers.authorization,outcome.state):await verifyBearer(req.headers.authorization,oauth,outcome.state);
+    principal.worker=resolveWorker(workers,principal,{requesterOnly,requesterConnections});
+  } catch { return refuseInHold(res,hold); }
+  return answer(await dispatch(rpc,principal));
+}
 const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)=>{
   const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
   if(req.url.includes(`/${secret}/`)) keepConnection(req); // the MCP path, sign-in and discovery
   try {
     // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
-    if(updateWindowOpen()) return refuseDuringUpdate(res);
-    if(sealing()&&req.url!==publicPath)return json(res,503,quiesceProblem());
+    // A worker's call gets its answer below, after the checks of the route.
+    const hold=updateWindowOpen()?'service_updating':sealing()?'bridge_quiescing':null;
+    if(hold&&(req.url!==publicPath||req.method!=='POST')) return refuseInHold(res,hold);
     if(loopback && !loopbackRequestAllowed(req, `http://127.0.0.1:${port}`)) { log({kind:'mcp_inbound',status:403,route:'loopback',ua:uaToken(req)}); res.writeHead(403); res.end(); return; }
     // Both authentication modes serve only the configured public Host, including discovery and verifier routes.
     if(as||oauth) normalizeRequestHost(req,new URL(as?as.publicUrl:oauth.OAUTH_AUDIENCE).origin); // a route may send the default port written out (name:443)
@@ -3382,6 +3405,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       return res.writeHead(405).end();
     }
     if(signal&&signal.handle(req,res)) return;
+    if(hold) return await answerInHold(req,res,outcome,hold);
     if(as&&req.url!==publicPath&&await trackRestartEffect(()=>as.handle(req,res))) return;
     if(req.url!==publicPath) { log({kind:'mcp_inbound',status:404,route:'other',http_method:req.method,path_shape:pathShape(req.url),auth_header_present:(req.headers.authorization??'').startsWith('Bearer '),ua:uaToken(req)}); res.writeHead(404); res.end(); return; }
     let principal={local:true,subject:'local-principal',scopes:new Set(offeredScopes(t3ToolsEnabled))};

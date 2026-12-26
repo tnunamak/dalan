@@ -38,8 +38,7 @@ let call=0,secret;
 async function rpc(name,args={}) {
   const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name,arguments:args}})});
   const b=await r.json();
-  // A sealed bridge refuses at the front door with a typed 503 problem; a draining one answers with a tool error.
-  if(r.status===503&&b.code==='bridge_quiescing')return {isError:true,structuredContent:{code:b.code}};
+  // Draining or sealed, the answer is a tool result, never an HTTP error that reads like a lost connection.
   assert.equal(r.status,200,JSON.stringify(b));return b.result;
 }
 const parse=r=>{assert.equal(r.isError,false,JSON.stringify(r));return JSON.parse(r.content[0].text);};
@@ -74,6 +73,12 @@ try {
   assert.equal((await admin('/quiesce')).phase,'sealed','the drain leaves the snapshot barrier sealed');
   const sealedGet=await rpc('get',{request_id:'req_restart_1',claim_id:claim.claim_id});
   assert.equal(sealedGet.structuredContent?.code,'bridge_quiescing','a lease-touching read is refused until reopen');
+  assert.equal(sealedGet.structuredContent.retry_after_seconds,60,'the worker is told when to repeat the call');
+  assert.equal(sealedGet.structuredContent.carried_out,false);
+  const opened=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({jsonrpc:'2.0',id:'open',method:'initialize',params:{protocolVersion:'2025-11-25'}})});
+  assert.equal(opened.status,200,'a client can open its connection while the bridge is sealed');
+  assert.equal((await opened.json()).result.protocolVersion,'2025-11-25');
 
   await stop();
   start();
