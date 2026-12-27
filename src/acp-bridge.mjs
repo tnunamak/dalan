@@ -642,7 +642,7 @@ export function buildIneligible(repo, files, env = process.env) {
   return buildRepositoryPolicy(repo, env).reason ?? null;
 }
 const BUILD_OUTPUT = 'A patch: make the change with apply_patch, run the named check with run_check, then finish with a short summary, the check result and anything you could not do. ' +
-  "If the owner's computer cannot run the check, run the tests on your own computer if you have one, hand in the patch anyway, and say what was not tested.";
+  "If the owner's computer cannot run the check, run the tests on your own computer if you have one and the brief allows it, hand in the patch anyway, and say what was not tested.";
 
 // Where a build runs its checks. The bridge applies the patch and runs the repo's named checks only on host execution
 // (run_check, and the default check it runs itself before finish); the profile default is often none, which leaves a
