@@ -9,7 +9,7 @@ const now = Date.parse('2026-12-15T00:00:00Z');
 function fixture(t) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT); CREATE TABLE reports(request_id TEXT PRIMARY KEY,outcome TEXT); CREATE TABLE job_follows(request_id TEXT PRIMARY KEY,prior_id TEXT)');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,target_worker TEXT); CREATE TABLE reports(request_id TEXT PRIMARY KEY,outcome TEXT); CREATE TABLE job_follows(request_id TEXT PRIMARY KEY,prior_id TEXT)');
   migrateHeldFollowups(db);
   migratePullQueue(db);
   const addOrder = (id, deadline, state = 'queued', child = null) => {
@@ -39,12 +39,12 @@ test('routing deadline and preallocation cancellation settle held predecessors l
 
 test('an acquired routed predecessor always uses its actual assignment outcome',t=>{
   const {db,addOrder}=fixture(t);
-  db.prepare('INSERT INTO assignments VALUES (?,?)').run('acquired-job','claimed');
+  db.prepare('INSERT INTO assignments(request_id,status,target_worker) VALUES (?,?,?)').run('acquired-job','claimed','fern');
   addOrder('acquired-job',now-1000,'acquired','acquired-job');
   assert.equal(priorOutcome(db,'acquired-job',now),null);
   assert.deepEqual(dueFollowups(db,20,now),[]);
   db.prepare("UPDATE assignments SET status='finished' WHERE request_id='acquired-job'").run();
-  db.prepare('INSERT INTO reports VALUES (?,?)').run('acquired-job','failed');
+  db.prepare('INSERT INTO reports(request_id,outcome) VALUES (?,?)').run('acquired-job','failed');
   assert.equal(priorOutcome(db,'acquired-job',now),'failed');
   const due=dueFollowups(db,20,now);
   assert.equal(due.length,1);
@@ -53,7 +53,7 @@ test('an acquired routed predecessor always uses its actual assignment outcome',
 
 test('a held assignment only duplicates its original retained content',t=>{
   const {db}=fixture(t);
-  db.prepare('INSERT INTO assignments VALUES (?,?)').run('prior-job-1','queued');
+  db.prepare('INSERT INTO assignments(request_id,status,target_worker) VALUES (?,?,?)').run('prior-job-1','queued','fern');
   const store={
     db, nowMs:()=>now, stamp:()=>new Date(now).toISOString(), owner:()=>({}),
     transaction: fn=>fn(),
