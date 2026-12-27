@@ -9,6 +9,7 @@
 - **You are told once when a job that changes code goes on three times without a new patch or file.** The message says when its last note was saved. Dalan does not stop the job for this.
 - **`dalan steward status` says why a repair of your pull request is still waiting.** Before, it only said that it was waiting.
 - **A repair that the worker may not do any more asks for you.** After you took a repository away from a worker, Dalan tried to send the repair every hour and said nothing. Now the list shows the reason, and after three refusals it says that it needs you.
+- **An agent's patch is no longer refused because one line of Git's own is missing.** A plain diff without the line `diff --git` was refused, and the finished work could come back empty. Dalan now adds the line and then checks the patch like any other.
 - **The warning about a held-back file now says when it is a link,** and how to get the tests on your computer back.
 
 ## 0.9.137

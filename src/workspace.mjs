@@ -456,6 +456,32 @@ function hunkCountError(file,hunk,lines,index) {
   const right=hunk[0].replace(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/,(_,a,b)=>`@@ -${a},${old} +${b},${added} @@`);
   return coded('patch_hunk_count',`${file}: the hunk ${hunk[0]} has more lines than its header says, and git would leave them out without a message, from ${JSON.stringify(lines[index].slice(0,80))} on. Nothing was applied. Send the patch again with the header ${right}`);
 }
+// A plain diff (---, +++, hunks) without Git's own first line names its files just as clearly: give it that line instead of refusing
+// it. Only for a changed or a new file, and only when the whole text is such a diff; anything else goes on unchanged to patchPaths,
+// which judges the completed text like any other patch.
+export function withGitHeaders(patch) {
+  if(typeof patch!=='string'||!patch.trimStart().startsWith('--- ')||/^diff --git /m.test(patch)) return patch;
+  const lines=patch.split('\n'),out=[];
+  let hunkOld=0,hunkNew=0;
+  for(const [index,line] of lines.entries()) {
+    if(hunkOld>0||hunkNew>0) {
+      out.push(line);
+      if(line.startsWith('-')) hunkOld--;
+      else if(line.startsWith('+')) hunkNew--;
+      else if(line.startsWith(' ')||line==='') {hunkOld--;hunkNew--;}
+      continue;
+    }
+    const hunk=/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if(hunk) {hunkOld=hunk[1]===undefined?1:Number(hunk[1]);hunkNew=hunk[2]===undefined?1:Number(hunk[2]);}
+    else if(line.startsWith('--- ')) {
+      const file=/^\+\+\+ b\/([^\t]+)\t?$/.exec(lines[index+1]??'')?.[1];
+      if(!file||line!=='--- /dev/null'&&!namesPath(line,`--- a/${file}`)) return patch;
+      out.push(`diff --git a/${file} b/${file}`,...(line==='--- /dev/null'?['new file mode 100644']:[]));
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
 // Git ends a ---/+++ line with a tab when the name has a space in it.
 const namesPath=(line,expected)=>line===expected||expected.indexOf(' ',4)>0&&line===`${expected}\t`;
 function patchPaths(patch) {
@@ -477,7 +503,7 @@ function patchPaths(patch) {
       current=relative(match[1]);found.push(current);inHeader=true;oldHeader=false;newHeader=false;hunkOld=0;hunkNew=0;counted=null;
       continue;
     }
-    if(!current) {if(line.trim()) throw new Error('patch must start with diff --git');continue;}
+    if(!current) {if(line.trim()) throw new Error('patch must start with diff --git. Nothing was applied, and this patch is not part of your result. Put the line diff --git a/FILE b/FILE above the --- line of each file and send it again');continue;}
     const hunk=/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
     // git leaves out body lines beyond the counts of the header, and says nothing. A mail signature ('-- ') is no body line.
     if(!hunk&&counted&&/^[-+ ]/.test(line)&&line.trim()&&!/^(?:-- ?$|--- |\+\+\+ )/.test(line)) throw hunkCountError(current,counted,lines,index);
@@ -1451,6 +1477,7 @@ export class Workspace {
       if(!prepared) return false;
       const {dir,input}=prepared;
       if(patch!==undefined) {
+        patch=withGitHeaders(patch);
         assertAssignedPatchPaths(requestId,dir,assignment,patch);
         checkPatchToTree(dir,patch,scopeOf(assignment,trackedAtHead(dir)),assignment.execution_scope==='implementation');
         return true;
@@ -1870,6 +1897,7 @@ export class Workspace {
   }
 
   apply(requestId,claimId,subject,patch,worker='dot',connectionId=undefined) { this.context(requestId,claimId,subject,true,worker,true);if(this.store.assignmentMetadata(requestId).review) throw new Error(JSON.stringify({error:'review_mode_read_only',message:'apply_patch is disabled for review submissions; read files, run_check, and report findings with finish.'}));const {dir,input,a}=this.ensure(requestId,claimId,subject,false,worker);
+    patch=withGitHeaders(patch);
     assertAssignedPatchPaths(requestId,dir,a.assignment,patch);
     const applied=this.store.transaction(()=>{
       const current=this.store.assignmentMetadata(requestId);
