@@ -36,12 +36,13 @@ test('what the worker says it ran: plain commands as its own word, the rest only
   const plain = lines(['npm test', 'node --test src/a.test.mjs && npm run lint']);
   assert.match(plain, /says it ran[\s\S]*worker's own word\. Dalan did not run or check it\.[\s\S]*- `npm test`: exit 0\n- `node --test src\/a\.test\.mjs && npm run lint`: exit 1$/);
   for (const hidden of ['cat /home/x/notes', 'ls ~/code/app', 'curl 192.168.1.4', 'ssh heron', 'grep "the secret plan" a', "echo 'words'", 'a `b`', 'one\ntwo', 'npm test job-abc-1', 'mail jane@example.com', 'x'.repeat(201), '<b>x</b>', 'say #12',
-    'SETTING=fixture npm test', 'env SETTING=fixture npm test', 'npm test --setting=fixture', 'npm test --setting fixture', 'npm test -s fixture', 'node run.mjs Fixture12', 'node a.mjs https://example.test/x',
+    'SETTING=fixture npm test', 'env SETTING=fixture npm test', 'npm test --setting=fixture', 'npm test --setting fixture', 'npm test -s fixture', 'npm test -- fixture', 'npm test -- src/a.mjs fixture', 'npm run start fixture', 'git log name:fixture', 'npm test -pfixture',
+    'npm test --server fixture.rs', 'node a.mjs *.fixture.sh', 'pytest -q fixture', 'node -n fixture.sh', 'git fetch -q fixture.rs', 'npm test --server fixture.py', 'npm test --server fixture.sh', 'npm test --setting fixture/', 'node -m pytest', 'python3 -m fixture', 'uv run pytest -k fixture', 'node run.mjs Fixture12', 'node a.mjs https://example.test/x',
     'curl example.test/x', 'npx example.test/x', 'npx example.test', 'node a.mjs example.corp', 'node a.mjs example.corp/b.mjs', 'git fetch /srv/x', 'git clone git@example.test:x', 'node lib/a1b2c3d4e5f6a7b8c9d0e1f2.mjs', 'npm test; fixture', 'npm test | fixture', 'npm test &&  fixture', 'npm\ttest']) {
     const text = lines(['npm test', hidden]); assert.match(text, /- 1 more, not shown here$/, hidden); assert.ok(!text.includes(hidden), hidden);
   }
-  const common = ['npm ci', 'npm run lint:fix', 'npm test -- src/a.test.mjs', 'python3 -m', 'pytest tests/', 'cargo test --release', 'go test ./...', 'npx tsc --noEmit', 'git diff --check'];
-  assert.equal(lines(common).includes('not shown'), false); for (const command of common) assert.ok(lines(common).includes('`' + command + '`'), command);
+  const common = ['npm ci', 'npm run lint:fix', 'npm test -- src/a.test.mjs', 'python3 -m', 'python3 -m pytest', 'python3 -m pytest tests/', 'uv run pytest -q', 'ruff check .', 'npx eslint .', 'node --test test/*.test.mjs', 'npx tsc -p tsconfig.json', 'pytest tests/', 'cargo test --release', 'pytest -q tests/', 'pytest -v tests/', 'node --test tests/', 'node --test a.test.mjs', 'node --test *.test.mjs', 'bash -n a.sh', 'go test -race ./...', 'go test ./...', 'npx tsc --noEmit', 'git diff --check'];
+  for (const command of common) assert.ok(lines([command]).includes('`' + command + '`'), command);
   assert.match(lines(['npm run keylike'], { clean: text => text.replace('keylike', '[redacted]') }), /- 1 more, not shown here$/);
   assert.match(workerRunLines([]).join(' '), /named no command.*did not test/); assert.match(workerRunLines(undefined).join(' '), /named no command/);
 });

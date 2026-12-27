@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.135 (not released)
+
+- **The advice after a held-back patch now works.** When Dalan holds back a worker's patch because it seems to hold a password, it says to ask for a correction. That correction was refused, and you had to send the whole job again. Now the worker gets it, once for each job. A patch that you can apply is still protected from being replaced.
+- **A draft pull request lists more of the usual test commands.** `python3 -m pytest`, `ruff check .` and `node --test test/*.test.mjs` were only counted.
+
 ## 0.9.134 (not released)
 
 - **You get up to 50 alerts a day instead of six,** and ten of those places are kept for missed deadlines and other faults. Before, a missed deadline could be held back because ordinary alerts had used up the day. Change the numbers with `dalan wake policy --max-attention-per-binding-24h N --max-attention-per-owner-24h N`. Missed deadlines take at most five of the ten, and notes from your agents none. If you go back to 0.9.133, alerts can stay silent for up to a day, because it counts the alerts of that day against its old limit of six: look at `dalan status` that day.
