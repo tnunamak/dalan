@@ -13,6 +13,7 @@
 | [When it goes wrong](when-it-goes-wrong.md) | A refusal that says what happened and what to do |
 | [An agent asks](an-agent-asks.md) | The same work through a coding agent |
 | [On a slow computer](on-a-slow-computer.md) | A start that explains the wait, and a prompt that never waits |
+| [A notice when a result is ready](a-notice-when-a-result-is-ready.md) | A short notice on their computer, also when their coding agent is closed |
 
 ## Every way in, and what isn't covered
 
@@ -24,6 +25,7 @@
 | `status`, `inbox` | The screens tell what matters | Situations that `situations.py` doesn't list |
 | `cancel`, `correct`, `note`, `tell`, `untell`, `decide` | Change your mind | `questions`, `answer`, `approve`: the stand-in worker asks nothing |
 | `dalan mcp` | An agent asks | Publishing and tool calls: need GitHub or a registered tool |
+| `desktop-notices` | A notice when a result is ready | macOS: the walks run on Linux only |
 | Message hook for Claude Code | On a slow computer | Hooks of other agents |
 | A newer version in the same home | An update keeps the jobs | `service install`, `service update`: they change the computer's own services |
 | `publication`, `steward`, `relationships publish` | From patch to pull request | `materialize` by hand, `steward adopt`, `forge`: no journey yet. GitHub is a stand-in |
