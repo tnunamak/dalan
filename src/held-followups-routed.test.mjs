@@ -186,7 +186,7 @@ test('a restart in the middle of the wait keeps the pause and the refusal count'
   assert.equal(deferHeldFollowup(store2,'next-job','service_unavailable').refusals,3);
 });
 
-test('a start is given up only for a refusal that no waiting can end',()=>{
+test('a start is given up only for a known fault of the job or a chat that is gone',()=>{
   const waits=(status,body)=>startWaitsFor({status,body});
   assert.equal(waits(503,{code:'t3_metadata_timeout'}),'t3_metadata_timeout');
   assert.equal(waits(500,{error:'something broke'}),'service_unavailable');
@@ -195,7 +195,13 @@ test('a start is given up only for a refusal that no waiting can end',()=>{
   assert.equal(waits(400,{error:'worker queue is full (3 queued, in-flight cap 3)',code:'worker_queue_full'}),'queue_full');
   assert.equal(waits(400,{error:'background_capacity_full'}),'background_capacity_full');
   assert.equal(waits(409,{code:'admission_deferred',verdict:'defer',error:'deferred: paused'}),'admission_deferred');
-  assert.equal(waits(400,{error:'chat not found'}),null);
+  assert.equal(waits(400,{error:'clock_unverified: The bridge cannot bound the current time (boot_changed).'}),'clock_unverified');
+  assert.equal(waits(400,{error:'delivery t3:... needs T3 Code, but the t3 command was not found on PATH'}),'start_refused');
+  assert.equal(waits(400,{code:'w1_configuration_unverified',error:'settings cannot be read'}),'w1_configuration_unverified');
+  assert.equal(waits(400,{code:'relationship_ended',error:'this worker was removed'}),'relationship_ended');
+  assert.equal(waits(400,{error:'a refusal that nobody has seen before'}),'start_refused');
+  assert.equal(waits(400,undefined),'start_refused');
+  assert.equal(waits(400,{error:'thread unavailable'}),null);
+  assert.equal(waits(400,{error:'unknown scope path: src/gone.mjs'}),null);
   assert.equal(waits(400,{error:'valid_until has expired'}),null);
-  assert.equal(waits(400,undefined),null);
 });

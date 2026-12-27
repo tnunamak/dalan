@@ -110,6 +110,7 @@ export function callT3(args,input='',options={}) {
         err.exitCode=code;
         if(signal) err.signal=signal;
         if(parsed?.error?.code) err.t3ErrorCode=parsed.error.code;
+        if(typeof parsed?.error?.message==='string') err.t3Message=parsed.error.message;
         // The command's own word that it stopped before the hand-over. A command that was killed has no say.
         if(parsed?.error?.not_sent===true&&!signal) err.notSent=true;
         return refuse(err);
@@ -231,10 +232,11 @@ export function waitArgs({ thread, timeout, detail, max_chars } = {}) {
 export async function inspectMetadata(threadId, invoke=callT3, options) {
   try { return await invoke(['threads','inspect','--thread',threadId],'',options); }
   catch(error) {
+    if(error?.t3ErrorCode==='THREAD_NOT_FOUND') throw new Error('thread unavailable',{cause:error});
     // Too slow, killed, not running, or its sign-in is being renewed: all of it passes, so the caller tries again: a job that waits for its start must not be cancelled for this.
     const notAsked=['T3_PRE_DISPATCH','T3_PRE_DISPATCH_AUTH'].includes(error?.t3ErrorCode);
     if(notAsked||error?.code==='DALAN_T3_TIMEOUT'||error?.signal||error?.t3ErrorCode==='ETIMEDOUT')
-      throw Object.assign(new Error('T3 did not answer; the destination was not verified.'+(notAsked?' Reason: '+safeDiagnostic(error.message,2000):''),{cause:error}),{code:'t3_metadata_timeout',destinationMetadataTimeout:true});
+      throw Object.assign(new Error('T3 did not answer; the destination was not verified.'+(notAsked?` Reason: ${safeDiagnostic(error.t3Message??error.message,2000).replace(/\.?$/,'.')}`:''),{cause:error}),{code:'t3_metadata_timeout',destinationMetadataTimeout:true});
     throw new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error});
   }
 }
