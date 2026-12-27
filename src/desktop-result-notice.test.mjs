@@ -11,7 +11,7 @@ function fixture(t) {
   const folder=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-desktop-notice-')), file=path.join(folder,'db.sqlite');
   let db=new DatabaseSync(file), now=Date.UTC(2026,0,1), calls=[];
   db.exec(`CREATE TABLE reports(request_id TEXT,receipt_id TEXT,created_at TEXT);
-    CREATE TABLE assignments(request_id TEXT,status TEXT,consumer TEXT);
+    CREATE TABLE assignments(request_id TEXT,status TEXT,consumer TEXT,target_worker TEXT);
     CREATE TABLE job_deletions(request_id TEXT);
     CREATE TABLE decisions(request_id TEXT);
     CREATE TABLE consumption_receipts(request_id TEXT,consumer TEXT);
@@ -20,7 +20,7 @@ function fixture(t) {
     CREATE TABLE attention_daily(count INTEGER);
     INSERT INTO attention_daily(count) VALUES (17);`);
   const advance=secs=>now+=secs*SECOND;
-  const finish=id=>{db.prepare("INSERT INTO assignments(request_id,status,consumer) VALUES (?,'finished','owner-digest')").run(id);db.prepare('INSERT INTO reports(request_id,receipt_id,created_at) VALUES (?,?,?)').run(id,'receipt-'+id,new Date(now).toISOString());};
+  const finish=id=>{db.prepare("INSERT INTO assignments(request_id,status,consumer,target_worker) VALUES (?,'finished','owner-digest','dot')").run(id);db.prepare('INSERT INTO reports(request_id,receipt_id,created_at) VALUES (?,?,?)').run(id,'receipt-'+id,new Date(now).toISOString());};
   const consume=id=>db.prepare("INSERT INTO consumption_receipts(request_id,consumer) VALUES (?,'owner-digest')").run(id);
   const controller=({platform='linux',discover,run,schedule,held}={})=>createDesktopResultNotice({db,configDir:folder,held,now:()=>now,transact:fn=>{db.exec('BEGIN');try {const result=fn();db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}},
     discover:discover??(()=>desktopCommand({platform,env:{DISPLAY:':1'},uid:123,consoleUid:()=>123,executable:()=>true})),
