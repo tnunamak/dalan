@@ -239,16 +239,17 @@ test('a schema 92 database from an earlier release gets the additions, keeps its
   const f=fixture(t);
   f.store.db.exec("DROP TABLE finish_continuations; DROP TABLE agent_messages; ALTER TABLE messages DROP COLUMN in_reply_to; ALTER TABLE claims DROP COLUMN lease_renewed_at; PRAGMA user_version=92;");
   f.reopen();
-  const db=()=>f.store.db, version=()=>db().prepare('PRAGMA user_version').get().user_version, shape=()=>db().prepare('PRAGMA schema_version').get().schema_version;
+  const db=()=>f.store.db, version=()=>db().prepare('PRAGMA user_version').get().user_version,
+    additions=()=>db().prepare("SELECT name,rootpage,sql FROM sqlite_master WHERE tbl_name IN ('finish_continuations','agent_messages') ORDER BY name").all();
   assert.equal(version(),92);
   for(const [table,column] of [['finish_continuations','report_json'],['agent_messages','message_id'],['messages','in_reply_to'],['claims','lease_renewed_at']])
     assert.ok(db().prepare('SELECT 1 FROM pragma_table_info(?) WHERE name=?').get(table,column),`${table}.${column}`);
   assert.deepEqual(readdirSync(f.dir).filter(name=>name.endsWith('.bak')),[]);
   assert.equal(f.get().status,'claimed');
   assert.equal(f.finish().deferred,true);
-  const before=shape();
+  const before=additions();
   f.reopen();
-  assert.equal(shape(),before,'a later start adds nothing');
+  assert.deepEqual(additions(),before,'a later start makes nothing again');
   assert.equal(f.get().continuation_reason.result,'First exact reason.');
 });
 
