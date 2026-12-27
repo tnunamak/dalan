@@ -60,6 +60,8 @@ export const ALERT_GROUP_WINDOW_MS=10*60*1000;
 const ALERT_GROUP_NAMES=20;
 /** How long a sent group still answers for its members, so that an alert raised in every pass stays one alert. */
 const ALERT_GROUP_KEEP_MS=30*24*60*60*1000;
+// Bound index/pointer housekeeping separately from the actual group delivery pass.
+const ALERT_GROUP_SWEEP_ROWS=128;
 /** Opt-in: an owner thread in limits.json is the owner's choice to receive attention there. Anything else stays disabled (default zero).
  *  `notesThreadId` is where the messages of agents go; the owner may choose another thread for them, or none. */
 export function bindOwnerAttention(db,effects,threadId,owner=ATTENTION_OWNER,notesThreadId=threadId) {
@@ -260,13 +262,25 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
   }
   // Group only explicit owner-alert occurrences, not requester messages, existing digest pages or worker notes.
   // The state lives in existing durable bridge_state records; the transport/quiet-hours and all daily caps remain in effect().
-  const readState=key=>{const value=db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key)?.value;return value?JSON.parse(value):null;};
+  // Every read of a group or of a member's record goes through readState, so one of another shape is as unreadable as broken JSON.
+  // Only a closed group is without the words of its members.
+  const isGroup=g=>[g?.eventId,g?.route,g?.kind].every(v=>typeof v==='string')&&Number.isFinite(g.due)&&Array.isArray(g.members)
+    &&g.members.every(m=>typeof m?.index==='string'&&(g.closed===true||typeof m.line==='string'))&&(g.selected===undefined||Array.isArray(g.selected));
+  const isMember=m=>typeof m?.group==='string'&&(m.sent===undefined||typeof m.sent==='string');
+  const shapes=[['attention:group-window:',isGroup],['attention:group-index:',isMember]];
+  const readState=key=>{
+    const value=db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key)?.value;
+    if(!value)return null;
+    const record=JSON.parse(value), shape=shapes.find(([prefix])=>key.startsWith(prefix))?.[1];
+    if(shape&&!shape(record))throw new Error('an alert group record has another shape');
+    return record;
+  };
   // An unreadable record counts as absent where one alert is decided: that alert joins its group again or goes alone. A group that
   // was sent is named in both records (`selected` in its own, `sent` in each member's), so one damaged record repeats nothing.
   const readable=key=>{try{return readState(key);}catch{return null;}};
   const saveState=(key,value)=>db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,JSON.stringify(value));
   const dropState=key=>db.prepare('DELETE FROM bridge_state WHERE key=?').run(key);
-  const latest=eventId=>db.prepare(`SELECT effect_key,state FROM w2_effects WHERE owner_ref=? AND request_id=''
+  const latest=eventId=>db.prepare(`SELECT effect_key,state,updated_ms FROM w2_effects WHERE owner_ref=? AND request_id=''
     AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1`).get(owner,eventId);
   // effect() starts a reservation in the same step or never, so a row found `reserved` later proves that no send began.
   const unknown=new Set(['sending','uncertain']);
@@ -331,26 +345,77 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     return decision??alone();
   }
   const closeGroup=(key,group)=>transact(()=>{group.closed=true;group.members=group.members.map(({line,...receipt})=>receipt);saveState(key,group);});
+  // Where the next clean-up pass goes on. In memory only: it decides nothing, and a stored copy would count as a fact that a backup lacks.
+  // After a restart the pass begins at the front again.
+  const sweepFrom={index:'',current:''};
+  function sweepGroupRecords(kind,visit) {
+    const rows=db.prepare('SELECT key,value FROM bridge_state WHERE key GLOB ? AND key>? ORDER BY key LIMIT ?')
+      .all('attention:group-'+kind+':*',sweepFrom[kind],ALERT_GROUP_SWEEP_ROWS);
+    for(const {key,value} of rows) {
+      let record;
+      try {record=JSON.parse(value);} catch {continue;}
+      visit(key,record);
+    }
+    sweepFrom[kind]=rows.length===ALERT_GROUP_SWEEP_ROWS?rows.at(-1).key:'';
+  }
   async function flushGroups(){
     const route=routeKey(), observed=seen;seen=null;
     if(!route||!observed||!available()||paused())return;
     const now=Date.parse(stamp());
     // One group that cannot be read or sent must not hold back the others. Its error is reported when they are through.
-    const failed=[];
-    for(const {key} of db.prepare("SELECT key FROM bridge_state WHERE key GLOB 'attention:group-window:*' ORDER BY key").all()){
-      try{await flushGroup(key,route,observed,now);}catch(error){failed.push(error);}
+    const failed=[],refs=new Map();
+    const windows=db.prepare("SELECT key FROM bridge_state WHERE key GLOB 'attention:group-window:*' ORDER BY key").all();
+    let allReadable=true;
+    for(const {key} of windows){
+      const group=readable(key);
+      if(!group){allReadable=false;continue;}
+      for(const index of new Set([...group.members.map(m=>m.index),...(group.selected??[])])){
+        const keys=refs.get(index)??new Set();keys.add(key);refs.set(index,keys);
+      }
     }
+    for(const {key} of windows){
+      try{await flushGroup(key,route,observed,now,refs,allReadable);}catch(error){failed.push(error);}
+    }
+    // Sweep once after the group pass, in a transaction. A surviving member's
+    // sent event and the ledger's last transition are sufficient proof for
+    // an orphan only when the send is confirmed and its quiet time elapsed.
+    transact(()=>{
+      const exists=db.prepare('SELECT 1 FROM bridge_state WHERE key=?');
+      sweepGroupRecords('index',(key,member)=>{
+        if(member&&typeof member.group==='string'&&!exists.get(member.group)&&typeof member.sent==='string'){
+          const row=latest(member.sent);
+          if(accepted.has(row?.state)&&now-row.updated_ms>ALERT_GROUP_KEEP_MS)dropState(key);
+        }
+      });
+      sweepGroupRecords('current',(key,group)=>{
+        if(typeof group==='string'&&!exists.get(group))dropState(key);
+      });
+    });
     if(failed.length)throw failed[0];
   }
-  async function flushGroup(key,route,observed,now){
+  async function flushGroup(key,route,observed,now,refs,allReadable){
     let group;
     // Reported once, then gone: a member that was sent with it still knows that send, and any other goes alone.
     try{group=readState(key);}catch(error){dropState(key);throw error;}
     if(!group)return;
     // A group of an earlier owner thread is never sent any more, so it goes after the same time, closed or not.
-    if((group.closed||group.route!==route)&&now-group.due>ALERT_GROUP_KEEP_MS&&!unknown.has(latest(group.eventId)?.state)) {
+    const last=latest(group.eventId);
+    const keepFrom=Math.max(group.due,accepted.has(last?.state)?last.updated_ms:group.due);
+    if((group.closed||group.route!==route)&&now-keepFrom>ALERT_GROUP_KEEP_MS&&!unknown.has(last?.state)) {
       const pointer=`attention:group-current:attention:group-window:${group.route}:${digest(group.kind)}:`;
-      transact(()=>{for(const m of group.members)if(readable(m.index)?.group===key)dropState(m.index);if(readable(pointer)===key)dropState(pointer);dropState(key);});return;
+      transact(()=>{
+        for(const m of group.members){
+          const member=readable(m.index);
+          if(member?.group===key)dropState(m.index);
+          // A malformed index can be removed in the same transaction only
+          // when this readable, expiring group was its sole known reference.
+          // A concurrent reassignment must have replaced the malformed value.
+          else if(!member&&allReadable&&refs.get(m.index)?.size===1&&refs.get(m.index).has(key))dropState(m.index);
+          refs.get(m.index)?.delete(key);
+        }
+        if(readable(pointer)===key)dropState(pointer);
+        dropState(key);
+      });return;
     }
     if(group.route!==route||group.closed||group.due>now)return;
     const prior=latest(group.eventId);

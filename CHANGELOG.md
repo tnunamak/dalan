@@ -1,9 +1,19 @@
 # Changelog
 
-## 0.9.135 (not released)
+## 0.9.136
 
-- **An agent can write to you at any time, and no message is lost.** It needs no job and no special right for it. Dalan saves the message first and then brings it to your thread; what cannot be brought now goes out later. `dalan inbox` lists every message until you have read it, and `dalan tell --reply ID "TEXT"` answers it. Before, an agent without a job could not reach you, and a message over the day's number was gone. To get these messages in a thread of their own, set `worker_notes_thread_id` in `limits.json`.
+What an agent writes to you reaches your chat also on a day with many alerts.
+
+- **A day full of alerts no longer holds back what an agent writes to you.** Alerts and messages shared one number of 50 in 24 hours. When alerts had used it up, a message was saved in your inbox but came to your chat hours later. Now alerts and messages are counted apart; each agent still gets six messages a day through, all together 40. A message that 0.9.135 held back for this reason goes out soon after the new version starts, if none of these numbers is used up. A total that you set yourself with `dalan wake policy --max-attention-per-owner-24h` still counts both together.
+- **A damaged record no longer silences an alert for good.** When the stored record of a group of alerts could not be read, an alert that belonged to it could stay silent for ever. Old records of alerts that can be read are now also cleared away, a few at a time.
+
+## 0.9.135
+
+Your agents can write to you at any time and no message is lost, alerts of the same kind arrive together, and a job that only ran out of time goes on.
+
+- **An agent can write to you at any time, and no message is lost.** It needs no job and no special right for it. Dalan saves the message first and then brings it to your thread; what cannot be brought now goes out later. `dalan inbox` lists the newest 20 messages that you have not read and says how many older ones there are, and `dalan tell --reply ID "TEXT"` answers it. Before, an agent without a job could not reach you, and a message over the day's number was gone. To get these messages in a thread of their own, set `worker_notes_thread_id` in `limits.json`.
 - **An alert that was held back by the daily limit is still true when it arrives.** Dalan could tell you a day late that jobs were waiting for an agent, although they had ended long before. It now looks again before it sends: it says nothing when no job waits any more, and otherwise names only those that still do. An agent that builds on its own machine is no longer reported as not started after it has saved its first progress.
+- **A repair no longer comes back empty only because your computer cannot run its tests.** The agent is now told what to do then: run the tests on its own computer if it has one, hand in the change anyway, and say what was not tested.
 - **Alerts of the same kind arrive together.** The first one comes at once, as before. Those of the next ten minutes come in one message that lists up to twenty of them. Before, ten jobs that stood still for the same reason were ten messages.
 - **You hear about a message that a remote agent does not read.** When it has waited for half an hour and the agent has asked for work since, you get one alert with its first words. Before, only `dalan status` showed it.
 - **The advice after a held-back patch now works.** When Dalan holds back a worker's patch because it seems to hold a password, it says to ask for a correction. That correction was refused, and you had to send the whole job again. Now the worker gets it, once for each job. A patch that you can apply is still protected from being replaced.

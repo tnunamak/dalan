@@ -195,7 +195,7 @@ export function requireRecoveryReadback(data,config) {
 // A database-only package cannot carry an artifact body. In-place use is possible only
 // when each indexed immutable body still exists with the exact recorded bytes at the
 // owner Store's local workspace; anything else remains a read-only archive.
-// `maintenance` (the automatic check and a real restore of a version 3 or 4 backup, schemas 90 to 93 only) adds two exceptions, and no others:
+// `maintenance` (the automatic check and a real restore of a version 3 or 4 backup, schemas 90 to 92 only) adds two exceptions, and no others:
 //  1. An upload that was never sealed (kind 'upload', sealed 0) was never accepted: every reader and the finish path use sealed uploads only,
 //     so its file is not checked.
 //  2. A sealed body whose file is gone (ENOENT only) because the hourly clean-up (workspace.mjs sweepExpired) removed it after the backup was
@@ -211,7 +211,7 @@ export function verifyRecoveryArtifacts(candidate,dbFile,{maintenance=false,cloc
   const buffer=Buffer.alloc(65536);
   try {
     if(!db.prepare("SELECT 1 FROM sqlite_master WHERE name='artifacts' AND type='table'").get())return;
-    const sweepable=maintenance&&[90,91,92,93].includes(db.prepare('PRAGMA user_version').get().user_version);
+    const sweepable=maintenance&&[90,91,92].includes(db.prepare('PRAGMA user_version').get().user_version);
     const rows=db.prepare(sweepable?'SELECT id,path,size,sha256,sealed,kind,retention_until FROM artifacts':'SELECT path,size,sha256,sealed FROM artifacts');
     // True only when the clean-up could have removed this row's file after the backup was made.
     const sweptAway=row=>{

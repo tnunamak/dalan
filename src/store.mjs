@@ -168,7 +168,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-export const SUPPORTED_SCHEMA_VERSION = 93;
+export const SUPPORTED_SCHEMA_VERSION = 92;
 const ADMISSION_RESERVATION_MS = 15_000;
 // W1-20 v3-silent: a held-job notice the owner channel did not take is retried after ten minutes (src/alerts.mjs).
 const HELD_NOTICE_RETRY_MS = 600_000;
@@ -2155,14 +2155,13 @@ export class Store {
         migrateStatusAssignmentCounts(this.db);
         this.db.exec('PRAGMA user_version=92;');
       }
-      if(version<93) {
-        // The last real renewal of a lease, not a look at it or time given back after a restart.
-        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='lease_renewed_at'").get())
-          this.db.exec('ALTER TABLE claims ADD COLUMN lease_renewed_at TEXT');
-        migrateFinishContinuations(this.db);
-        migrateAgentMessages(this.db);
-        this.db.exec('PRAGMA user_version=93;');
-      }
+      // Additions that a release before them never reads and never has to fill, so the format keeps its number: a change of number
+      // makes a sealed copy of the whole database first, and going back would drop later work. Each looks before it adds.
+      // The last real renewal of a lease, not a look at it or time given back after a restart.
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='lease_renewed_at'").get())
+        this.db.exec('ALTER TABLE claims ADD COLUMN lease_renewed_at TEXT');
+      migrateFinishContinuations(this.db);
+      migrateAgentMessages(this.db);
     });
   }
   sealSubscription(id, field, value) { return this.subscriptionCodec.seal(value, `subscriptions:${id}:${field}`); }

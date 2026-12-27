@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Store, loadRedeliveryLimits } from '../src/store.mjs';
 import { stopChild } from '../src/test-support/process.mjs';
+import { assertExpiredGrantRefused } from '../src/test-support/grant-lease-oracle.mjs';
 
 const root=path.resolve(new URL('..',import.meta.url).pathname);
 const home=fs.mkdtempSync(path.join(process.env.TMPDIR??os.tmpdir(),'dalan-bridge-grant-lease-http-'));
@@ -47,7 +48,7 @@ try {
   assert.equal(short.lease_expires_at,new Date(deadline).toISOString(),'claim response used a different lease deadline');
   await sleep(Math.max(0,deadline-Date.now()+3));
   const refused=await tool('progress',{request_id:shortId,claim_id:short.claim_id,note:'must be expired'});
-  assert.match(refused.error,/lease_expired/,'old grant remained authoritative at its deadline');
+  assertExpiredGrantRefused(refused,{id:shortId,claimId:short.claim_id,epoch:short.epoch,deadline:short.lease_expires_at,row:grant()});
   const successor=await tool('claim',{request_id:shortId,claimant:'successor',lease_ms:100});
   assert.equal(successor.epoch,2,'claim after expiry did not create the next epoch');
   assert.equal(grant().lease_ms,100,'new grant did not persist its requested duration');
@@ -79,7 +80,7 @@ try {
   side.submit(payload(defaultId),{mode:'none'},null,'owner');
   await tool('claim',{request_id:defaultId,claimant:'default-holder'});
   assert.equal(side.db.prepare('SELECT lease_ms FROM claims WHERE request_id=?').get(defaultId).lease_ms,60000,'omitted duration did not use configured default');
-  assert.equal(side.db.prepare('PRAGMA user_version').get().user_version,93);
+  assert.equal(side.db.prepare('PRAGMA user_version').get().user_version,92);
   console.log('grant-lease-http-e2e ok: real HTTP expiry, invalid requests, shorter rival, retry retention, default and cap');
 } finally {
   try { side?.db.close(); } catch {}

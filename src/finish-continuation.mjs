@@ -14,6 +14,9 @@ export function migrateFinishContinuations(db) {
     report_json TEXT NOT NULL,
     PRIMARY KEY(request_id,claim_id)
   )`);
+  // A release from before this table can end a job and leave its row; a finished job must not show an old reason as still open.
+  const ended="request_id IN (SELECT f.request_id FROM finish_continuations f JOIN assignments a USING(request_id) WHERE a.status NOT IN ('queued','claimed'))";
+  if(db.prepare(`SELECT 1 FROM finish_continuations WHERE ${ended} LIMIT 1`).get())db.exec(`DELETE FROM finish_continuations WHERE ${ended}`);
 }
 
 const checkpointSeq=(db,id)=>db.prepare('SELECT COALESCE(max(seq),0) seq FROM work_checkpoints WHERE request_id=?').get(id).seq;

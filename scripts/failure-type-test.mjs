@@ -51,7 +51,7 @@ try {
   store.db.exec('ALTER TABLE late_evidence DROP COLUMN full_fields_v2_sha256');
   store.db.close();
   store=new Store(file);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,93);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,92);
   assert.equal(store.get(legacy).failure_type,'usage_break');
   assert.equal(store.get(legacy).report.failure_type,undefined);
   assert.equal(lifecycleAdvice(store.get(legacy)).length,0);

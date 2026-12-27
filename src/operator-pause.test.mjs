@@ -88,7 +88,7 @@ test('an older version still sees the pause: the column is set, and the database
   store.setPause('fixture', 30 * MIN);
   assert.equal(c.stored(), `${iso(START)}/${iso(START + 30 * MIN)}`);
   assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, SUPPORTED_SCHEMA_VERSION);
-  assert.equal(SUPPORTED_SCHEMA_VERSION, 93);
+  assert.equal(SUPPORTED_SCHEMA_VERSION, 92);
 });
 
 test('a computer that sleeps, or a clock that is put back, does not make a pause longer', t => {

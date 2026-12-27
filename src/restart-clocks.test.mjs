@@ -172,7 +172,7 @@ test('a schema 92 database gets the renewal column empty and keeps its restart c
   store.db.exec('DROP TABLE IF EXISTS finish_continuations');
   store.db.exec('PRAGMA user_version=92');
   store=open();
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,93);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,92);
   assert.ok(store.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='lease_renewed_at'").get());
   assert.equal(row(store,id).lease_renewed_at,null);
   // Legacy rows keep the existing one-full-lease lifetime allowance.

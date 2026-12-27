@@ -127,6 +127,7 @@ try {
     const approved=await unnamed();
     assert.equal(approved.execution,'host');
     assert.deepEqual(approved.claimed.available_checks,['default'],'only the approved check is offered');
+    assert.equal(approved.claimed.host_execution_unavailable_reason,null,'a usable check brings no word about testing elsewhere');
     const other=await approved.run('extra');
     assert.equal(other.status,'capability_not_available',JSON.stringify(other));assert.match(other.reason,/host_check_not_allowlisted/);
     assert.deepEqual(approved.started(),[],'the check without approval did not start');
@@ -158,7 +159,8 @@ try {
     assert(wsClaim.claim_id,JSON.stringify(wsClaim));
     assert.deepEqual(wsClaim.available_checks,[],'a workspace lockfile offers no runnable check');
     assert.equal(wsClaim.host_execution_available,false);
-    assert.match(wsClaim.host_execution_unavailable_reason,/dependencies_unsupported: only root npm lockfiles with their workspaces/);
+    assert.match(wsClaim.host_execution_unavailable_reason,/^dependencies_unsupported: only root npm lockfiles with their workspaces/);
+    assert.match(wsClaim.host_execution_unavailable_reason,/run the tests on your own computer if you have one, hand in the patch anyway, and say what was not tested$/);
     assert.equal(Object.hasOwn(wsClaim,'available_check_details'),false);
     console.log('PASS authenticated HTTP prepared run_check: on-demand preparation of the pinned lockfile, read-only real backend and persisted identity');
   }
