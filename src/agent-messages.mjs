@@ -75,8 +75,10 @@ export function agentMessages(db) {
     /** What is still to go out for one agent, oldest first. A message the owner has read needs no delivery. */
     waiting:worker=>db.prepare(`SELECT * FROM agent_messages WHERE worker=? AND read_at IS NULL AND state<>'delivered' AND state IN ('stored','held')
       ORDER BY created_at,rowid LIMIT ${BATCH_MAX}`).all(worker),
-    dueWorkers:now=>db.prepare(`SELECT DISTINCT worker FROM agent_messages WHERE read_at IS NULL AND state<>'delivered' AND state IN ('stored','held') AND next_try_ms<=?
-      ORDER BY worker`).all(now).map(row=>row.worker),
+    /** An agent's oldest waiting message is in every group that goes out, so its time decides. A later one that is not in the group
+     *  yet, and so was never tried, must not make the group go out each minute. */
+    dueWorkers:now=>db.prepare(`SELECT worker FROM (SELECT worker,next_try_ms,row_number() OVER (PARTITION BY worker ORDER BY created_at,rowid) place
+      FROM agent_messages WHERE read_at IS NULL AND state<>'delivered' AND state IN ('stored','held')) WHERE place=1 AND next_try_ms<=? ORDER BY worker`).all(now).map(row=>row.worker),
     /** Dalan started, perhaps with another thread or other limits: whatever waits may go at once. */
     tryAllNow() { db.prepare("UPDATE agent_messages SET next_try_ms=0 WHERE read_at IS NULL AND state IN ('stored','held') AND next_try_ms>0").run(); },
     begun:()=>db.prepare("SELECT DISTINCT delivery_event event FROM agent_messages WHERE state='sending'").all().map(row=>row.event),

@@ -370,9 +370,10 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
   /** The caps of v3:360/362, counted from the ledger. A typed reason, or null when there is room. */
   // A note counts against the agent that wrote it: its event ID is notify:AGENT:KEY (src/agent-messages.mjs).
   const noteAuthor=eventId=>String(eventId).slice(0,String(eventId).lastIndexOf(':')+1);
-  // Over all threads for messages, so a new thread brings no new places.
+  // Over all threads for messages, so a new thread brings no new places; an alert is never counted as a message.
   const notesOf=(owner,author,since)=>db.prepare(`SELECT count(*) n,min(reserved_ms) oldest FROM w2_effects WHERE owner_ref=? AND action_kind='attention'
-    AND state IN (${COUNTING_SQL}) AND reserved_ms>? AND substr(event_id,1,?)=?`).get(owner,since,author.length,author);
+    AND state IN (${COUNTING_SQL}) AND reserved_ms>? AND substr(event_id,1,?)=?
+    AND binding_id IN (SELECT binding_id FROM w2_bindings WHERE owner_ref=? AND kind='attention' AND route GLOB 't3-notes:*')`).get(owner,since,author.length,author,owner);
   /** When the author of this note may have one delivered again. Null when its own number is not what is used up. */
   function noteRoomAt(owner,eventId,now=clock()) {
     const used=notesOf(owner,noteAuthor(eventId),now-DAY_MS);

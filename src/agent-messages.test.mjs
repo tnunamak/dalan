@@ -17,6 +17,7 @@ function bench(t,{alerts='thread_alerts',notes=alerts}={}) {
   const at={sent:[],up:true,paused:false,answer:()=>({accepted:true}),pass:ms=>{now+=ms;}};
   const open=()=>{
     at.store=new Store(file,{workers,now:()=>now});
+    at.store.db.exec('PRAGMA synchronous=OFF'); // a test database: no wait for the disk
     at.store.transaction(()=>bindOwnerAttention(at.store.db,at.store.w2Effects,alerts,undefined,notes));
     at.owner=ownerAttention({db:at.store.db,threadId:alerts,notesThreadId:notes,log(){},sanitize:sanitizeAlertFields,stamp:()=>at.store.stamp(),
       effects:at.store.w2Effects,transact:fn=>at.store.inTransaction(fn),available:()=>at.up,paused:()=>at.paused,
@@ -95,6 +96,49 @@ test('a message for a closed thread is tried ever more rarely, for days, and arr
   assert.equal(b.unread().messages[0].state,'stored');
   accept(b);const before=b.sent.length;await minutes(b,180);
   assert.equal(b.sent.length,before+1);assert.equal(b.unread().messages[0].state,'delivered');
+});
+
+/** The words of the messages in the sends from the given one on, in the order in which they went out. */
+const words=(b,from)=>b.sent.slice(from).flatMap(s=>[...s.message.matchAll(/^> (note \d+)$/gm)].map(m=>m[1]));
+const notes=n=>Array.from({length:n},(_,i)=>`note ${i}`);
+for(const n of [21,50]) {
+  test(`${n} messages for a closed thread are tried as rarely as one, and arrive once and in order when it is open`,async t=>{
+    const b=bench(t);refuse(b);
+    for(const text of notes(n)) await b.owner.notify('fern',text);
+    await minutes(b,60);let before=b.sent.length;
+    await minutes(b,24*60);
+    assert.ok(b.sent.length-before<=24,`${b.sent.length-before} tries in a day`);
+    accept(b);before=b.sent.length;await minutes(b,70);
+    assert.deepEqual(words(b,before),notes(n));assert.equal(b.sent.length-before,Math.ceil(n/20));
+    assert.ok(b.unread().messages.every(m=>m.state==='delivered'));
+  });
+  test(`${n} messages over the daily number wait for room, and arrive once and in order`,async t=>{
+    const b=bench(t);
+    for(let i=0;i<6;i++) await b.owner.notify('fern',`first ${i}`);
+    for(const text of notes(n)) await b.owner.notify('fern',text);
+    let looks=0;const reserve=b.store.w2Effects.reserve;
+    b.store.w2Effects.reserve=(...args)=>{looks++;return reserve(...args);};
+    await minutes(b,23*60);
+    assert.equal(b.sent.length,6);assert.ok(looks<=24,`${looks} tries in a day`);
+    await minutes(b,70);
+    assert.deepEqual(words(b,6),notes(n));assert.equal(b.sent.length-6,Math.ceil(n/20));
+  });
+}
+
+test('a message that waits for a closed thread does not show as a refused alert, also when the last sends are all such tries',async t=>{
+  const b=bench(t);refuse(b);
+  await b.owner.notify('fern','later');await minutes(b,24*60);
+  assert.ok(b.sent.length>20);
+  const {state,reason}=b.owner.status();assert.deepEqual({state,reason},{state:'ready',reason:null});
+});
+
+test('a held message is still held after a restart',async t=>{
+  const b=bench(t);
+  for(let i=0;i<6;i++) await b.owner.notify('fern',`note ${i}`);
+  await b.owner.notify('fern','seventh');
+  b.restart();await b.owner.flushNotes();
+  const {state,tries}=b.store.db.prepare("SELECT state,tries FROM agent_messages WHERE text='seventh'").get();
+  assert.deepEqual({state,tries},{state:'held',tries:0});assert.equal(b.sent.length,6);
 });
 
 test('a try that did not arrive takes no place of the daily number',async t=>{
