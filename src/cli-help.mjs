@@ -200,12 +200,12 @@ export const COMMANDS = [
       'Example: dalan cancel-if-queued WORK_ID --command-key withdraw-WORK_ID --json'] },
   { name: 'accept', summary: 'same as: dalan decide REQUEST_ID accepted', usage: 'dalan accept ID [--note TEXT]' },
   { name: 'reject', summary: 'same as: dalan decide REQUEST_ID not_useful', usage: 'dalan reject ID [--note TEXT]' },
-  { name: 'note', summary: 'Add a note to a job', usage: 'dalan note ID TEXT [--json]' },
+  { name: 'note', summary: 'Add a note to a job', usage: 'dalan note ID (TEXT | --stdin) [--json]' },
   { name: 'questions', summary: 'List a job\'s open worker questions', usage: 'dalan questions ID [--json]' },
-  { name: 'answer', summary: 'Answer a worker question', usage: 'dalan answer ID QUESTION_ID TEXT [--json]' },
+  { name: 'answer', summary: 'Answer a worker question', usage: 'dalan answer ID QUESTION_ID (TEXT | --stdin) [--json]' },
   { name: 'decline', summary: 'Decline a worker question so it is no longer asked', usage: 'dalan decline ID QUESTION_ID [--json]',
     detail: ['Ends an open clarification without an answer. A running worker sees the decline and can report what it has; a job parked on the question ends blocked as question_declined.', 'Example: dalan decline REQUEST_ID QUESTION_ID'] },
-  { name: 'tell', summary: 'Send a worker-inbox message, optionally linked to open work', usage: 'dalan tell [--worker NAME] [--work ID] TEXT [--json]' },
+  { name: 'tell', summary: 'Send a worker-inbox message, optionally linked to open work', usage: 'dalan tell [--worker NAME] [--work ID] (TEXT | --stdin) [--json]' },
   { name: 'untell', summary: 'Withdraw a message', usage: 'dalan untell MESSAGE_ID [--worker NAME] [--json]' },
   { name: 'audit', summary: 'Show the audit trail', usage: 'dalan audit [--since RFC3339]' },
   { name: 'claims', summary: 'List active worker claims', usage: 'dalan claims [--json]' },
@@ -305,9 +305,9 @@ export function suggest(name) {
 }
 
 const FREE_TEXT = new Map([
-  ['note', {flags:['--json'], values:[]}],
+  ['note', {flags:['--json','--stdin'], values:[]}],
   ['answer', {flags:['--json','--stdin'], values:[]}],
-  ['tell', {flags:['--json'], values:['--worker','--work']}],
+  ['tell', {flags:['--json','--stdin'], values:['--worker','--work']}],
 ]);
 
 function wantsHelp(command, rest, freeTextCommandHelp) {
