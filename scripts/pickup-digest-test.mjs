@@ -458,6 +458,43 @@ test('A3: a pending attempt whose members all closed is abandoned without sendin
   assert.equal(h.attempts().find(a=>a.stage==='180s').state,'abandoned');
 });
 
+// The daily limit holds the first page back; the jobs change; a restart follows and the limit has room again.
+async function heldBack(t,count,change) {
+  const h=fixture(t);
+  const ids=h.add(count);
+  h.sender.mode=()=>'suppressed:attention_cap_binding';
+  await h.tick(4);
+  assert.equal(h.sender.accepted.size,0);
+  await change(h,ids);
+  h.advance(24*60*MIN);h.reopen();
+  h.sender.mode=()=>'ok';
+  await h.tick(1);
+  return {h,ids};
+}
+test('a held-back page is not sent when its jobs no longer wait, also when their notices stayed open',async t=>{
+  const {h}=await heldBack(t,3,(h,[first,...others])=>{
+    h.grant(first);
+    const close=h.store.db.prepare("UPDATE pickup_deadlines SET closed_at=?,closed_reason='not_eligible' WHERE request_id=?");
+    for(const id of others) close.run(h.at(),id);
+    assert.ok(h.rows('e.closed_at IS NULL').length,'the notices themselves are still open');
+  });
+  assert.deepEqual(h.sender.pages(),[]);
+});
+test('a held-back page of which a part still holds names only that part, with its present time and number',async t=>{
+  const {h,ids}=await heldBack(t,DIGEST_CHUNK_IDS+5,(h,ids)=>{for(const id of ids.slice(2)) h.grant(id);});
+  const pages=h.sender.pages(stage180);
+  assert.equal(pages.length,1);
+  assert.deepEqual(pages[0].ids,ids.slice(0,2));
+  assert.match(pages[0].text,new RegExp(`: 2 jobs waiting .*Waiting at ${h.at()}`));
+  await h.tick(3);
+  assert.equal(h.sender.pages(stage180).length,1,'told once');
+});
+test('a held-back page whose jobs all still wait goes out under its first key',async t=>{
+  const {h,ids}=await heldBack(t,2,()=>{});
+  assert.deepEqual(h.sender.pages(stage180).map(p=>p.ids),[ids]);
+  assert.equal(h.attempts().filter(a=>a.stage==='180s').length,1);
+});
+
 test('A5: a notice whose pickup row is gone is shown as orphan_unsent and never silently dropped',async t=>{
   const h=fixture(t);
   const [id]=h.add(1);
