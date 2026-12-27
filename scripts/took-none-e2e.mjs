@@ -13,6 +13,8 @@ try {
   const names={idle:'W1',busy:'W2',open:'W3',refused:'W4',quiet:'W5'};
   fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:Object.fromEntries(Object.entries(names).map(([name,subject])=>
     [name,{connections:[{issuer,subject,client_id:'pull-test'}],repos:[]}]))}),{mode:0o600});
+  const limits=path.join(config,'limits.json');
+  fs.writeFileSync(limits,JSON.stringify({...JSON.parse(fs.readFileSync(limits,'utf8')),claim_lease_ms:6*3600_000}),{mode:0o600});
   const oauth=path.join(config,'oauth.env');
   fs.writeFileSync(oauth,fs.readFileSync(oauth,'utf8').replace(/^OAUTH_ALLOWED_SUBJECTS=.*$/m,`OAUTH_ALLOWED_SUBJECTS=${Object.values(names).join(',')}`));
   a.token=subject=>{const head=Buffer.from(JSON.stringify({alg:'RS256',kid:'conf',typ:'JWT'})).toString('base64url'),
@@ -28,9 +30,12 @@ try {
   const look=async(name,args={})=>{const reply=await a.mcp(names[name],'list_pending',args);assert(reply.value,JSON.stringify(reply));return reply.value;};
   const named=async()=>(await a.admin('GET','/status')).value.worker_unclaimed_ready_looks.map(row=>row.worker).sort();
   const jobs={};for(const name of ['idle','busy','open','refused'])jobs[name]=[await send(name),await send(name)];
-  for(const name of ['busy','open']){const got=await a.mcp(names[name],'claim',{request_id:jobs[name][0],claimant:name,acquisition_id:`take-${name}`});assert(got.value?.claim_id,JSON.stringify(got));}
+  const claims={};
+  for(const name of ['busy','open']){const got=await a.mcp(names[name],'claim',{request_id:jobs[name][0],claimant:name,acquisition_id:`take-${name}`,lease_ms:6*3600_000});claims[name]=got.value?.claim_id;assert(claims[name],JSON.stringify(got));}
+  const working=async name=>{const said=await a.mcp(names[name],'progress',{request_id:jobs[name][0],claim_id:claims[name],note:'still at it'});assert(said.value,JSON.stringify(said));};
 
   for(let i=0;i<8;i++){
+    for(const name of ['busy','open'])await working(name);
     await look('idle');
     await look('busy');                 // works on its job and says nothing about free places
     await look('open',{free_slots:2});  // works on its job and says that it could do more
@@ -42,7 +47,7 @@ try {
   assert.deepEqual(await named(),['idle','open']);
 
   // The jobs go, a look finds nothing, and days later a new job is there: no agent is blamed for it at once.
-  for(const id of jobs.idle)assert((await a.admin('POST','/cancel',{request_id:id,owner_token:'a'.repeat(64)})).value);
+  for(const id of jobs.idle){const gone=await a.admin('POST','/cancel',{id,owner_token:'a'.repeat(64)});assert(gone.value,JSON.stringify(gone));}
   await look('idle');await send('idle');
   assert.deepEqual(await named(),['open']);
   later(3*24*60*minute);await send('open');
