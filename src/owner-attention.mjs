@@ -57,6 +57,8 @@ export const ALERT_GROUP_WINDOW_MS=10*60*1000;
 const ALERT_GROUP_NAMES=20;
 /** How long a sent group still answers for its members, so that an alert raised in every pass stays one alert. */
 const ALERT_GROUP_KEEP_MS=30*24*60*60*1000;
+// Bound index/pointer housekeeping separately from the actual group delivery pass.
+const ALERT_GROUP_SWEEP_ROWS=128;
 /** Opt-in: an owner thread in limits.json is the owner's choice to receive attention there. Anything else stays disabled (default zero). */
 export function bindOwnerAttention(db,effects,threadId,owner=ATTENTION_OWNER) {
   if(!db.isTransaction) {
@@ -328,6 +330,23 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     return decision??alone();
   }
   const closeGroup=(key,group)=>transact(()=>{group.closed=true;group.members=group.members.map(({line,...receipt})=>receipt);saveState(key,group);});
+  // The cursor and removals share the transaction. Keeping it outside the
+  // group-key namespace makes it survive controller restarts without looking
+  // like an alert or becoming part of any group's retention.
+  function sweepGroupRecords(kind,visit) {
+    const cursorKey='attention:sweep-cursor:'+kind;
+    const pattern='attention:group-'+kind+':*';
+    const saved=readable(cursorKey), after=typeof saved==='string'?saved:'';
+    const rows=db.prepare('SELECT key,value FROM bridge_state WHERE key GLOB ? AND key>? ORDER BY key LIMIT ?')
+      .all(pattern,after,ALERT_GROUP_SWEEP_ROWS);
+    for(const {key,value} of rows) {
+      let record;
+      try {record=JSON.parse(value);} catch {continue;}
+      visit(key,record);
+    }
+    if(rows.length===ALERT_GROUP_SWEEP_ROWS)saveState(cursorKey,rows.at(-1).key);
+    else dropState(cursorKey);
+  }
   async function flushGroups(){
     const route=routeKey(), observed=seen;seen=null;
     if(!route||!observed||!available()||paused())return;
@@ -351,17 +370,15 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     // an orphan only when the send is confirmed and its quiet time elapsed.
     transact(()=>{
       const exists=db.prepare('SELECT 1 FROM bridge_state WHERE key=?');
-      for(const {key} of db.prepare("SELECT key FROM bridge_state WHERE key GLOB 'attention:group-index:*'").all()){
-        const member=readable(key);
+      sweepGroupRecords('index',(key,member)=>{
         if(member&&typeof member.group==='string'&&!exists.get(member.group)&&typeof member.sent==='string'){
           const row=latest(member.sent);
           if(accepted.has(row?.state)&&now-row.updated_ms>ALERT_GROUP_KEEP_MS)dropState(key);
         }
-      }
-      for(const {key} of db.prepare("SELECT key FROM bridge_state WHERE key GLOB 'attention:group-current:*'").all()){
-        const group=readable(key);
+      });
+      sweepGroupRecords('current',(key,group)=>{
         if(typeof group==='string'&&!exists.get(group))dropState(key);
-      }
+      });
     });
     if(failed.length)throw failed[0];
   }

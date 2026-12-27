@@ -492,3 +492,31 @@ test('the quiet period begins no earlier than a delayed confirmed send',async t=
   b.now+=5*24*60*60_000;await b.pass(b.to(),[]);
   await b.pass(b.to(),ids);assert.equal(b.times('second'),2);
 });
+
+test('an intact group keeps thirty days from the delayed confirmed send, not from its due time',async t=>{
+  const b=groupBench(t),ids=['first','second'];
+  await b.pass(b.to(),ids);
+  b.now+=5*24*60*60_000;await b.pass(b.to(),ids);
+  assert.equal(b.times('second'),1);
+  b.now+=26*24*60*60_000;await b.pass(b.to(),[]);
+  assert.equal(b.db.prepare("SELECT count(*) n FROM bridge_state WHERE key GLOB 'attention:group-window:*'").get().n,1,'intact group stays for the younger confirmed send');
+  await b.pass(b.to(),ids);assert.equal(b.times('second'),1);
+  b.now+=5*24*60*60_000;await b.pass(b.to(),[]);
+  await b.pass(b.to(),ids);assert.equal(b.times('second'),2);
+});
+
+test('orphan member cleanup stays bounded, advances across restarts and keeps younger receipts',async t=>{
+  const b=groupBench(t),ids=['one','two'];
+  await b.pass(b.to(),ids);b.now+=11*60_000;await b.pass(b.to(),ids);
+  const read=b.db.prepare("SELECT value FROM bridge_state WHERE key GLOB 'attention:group-index:*'").get().value;
+  const group=JSON.parse(read).group;
+  b.db.prepare('DELETE FROM bridge_state WHERE key=?').run(group);
+  const insert=b.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)');
+  for(let n=0;n<300;n++)insert.run('attention:group-index:fixture-'+String(n).padStart(4,'0'),read);
+  const count=()=>b.db.prepare("SELECT count(*) n FROM bridge_state WHERE key GLOB 'attention:group-index:*'").get().n;
+  b.now+=31*24*60*60_000;
+  const first=count();await b.pass(b.to(),[]);assert.ok(first-count()<=128,'one pass visits at most 128 members');assert.ok(count()>0,'leftovers remain for other passes');
+  for(let n=0;n<6&&count();n++)await b.pass(b.to(),[]);
+  assert.equal(count(),0,'persisted cursor visits every old orphan even if controller is recreated');
+  assert.equal(b.sent.length,2,'cleaning has no send side effect');
+});
