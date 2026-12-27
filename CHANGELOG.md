@@ -8,6 +8,8 @@
 - **You see when a remote agent does not read your message.** `dalan status` names a message that is unread after 30 minutes although the agent asked for jobs or took one since. `dalan tell` says how many messages to that agent are still unread.
 - **Many files named in a brief give one warning** with their names. Before, each file had its own.
 - **`dalan steward status` says when a repair could not be sent, and why.** It only said "waiting", as if another pull request had its turn. After three equal refusals it asks you to look. Refused pull requests that were later merged or closed leave the list.
+- **A trusted remote agent opens its draft also when Git on its machine has no sign-in.** The job now tells it to use its own GitHub connector then. Before, it could hand back only a patch.
+- **A job that nobody began is not held for hours when Dalan crashes again and again.** The agent that it was handed to gets the usual start time and no more; then somebody else can take it.
 
 ## 0.9.133
 
