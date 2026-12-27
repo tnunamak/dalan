@@ -1056,15 +1056,20 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     try { await ops.submit({ payload: row.payload, worker: original.target_worker, execution: original.execution }); }
     catch (error) {
       const message=first(error.message);
-      // A transport break, timeout, or upstream error is not a refusal.
-      if (definiteAnswer(error)) {
-        const previous=parse(row.detail);
+      // A clear refusal counts, unless the answer itself says it is not sure. The ordinary and the
+      // full-queue counts are kept apart and survive an unsure answer in between.
+      const previous=parse(row.detail);
+      const legacyCapacity=previous.reason==='fix_not_sent'&&
+        typeof previous.refusal==='string'&&previous.refusal.startsWith('settlement_capacity_full:')&&
+        previous.refusal!=='settlement_capacity_full:repair_held_capacity';
+      let refusals=previous.ordinary_refusals??(legacyCapacity?0:previous.refusals??0);
+      let capacityRefusals=previous.capacity_refusals??(legacyCapacity?previous.refusals??0:0);
+      if (definiteAnswer(error) && error.request_certainty!=='unconfirmed') {
         const capacity=waitsForRoom(error);
-        // The same refusal again: by its code when it has one, because its text can hold a number that changes from hour to hour.
+        const count=capacity?++capacityRefusals:++refusals;
         const refusal=error.code?`${error.code}:${error.subreason??''}`:message;
-        const refusals=previous.reason==='fix_not_sent'&&(previous.refusal??previous.message)===refusal?(previous.refusals??0)+1:1;
-        const detail={message,refusal,refusals};
-        if (refusals>=(capacity?FIX_CAPACITY_MAX:3)) {
+        const detail={message,refusal,refusals:count,ordinary_refusals:refusals,capacity_refusals:capacityRefusals};
+        if (count>=(capacity?FIX_CAPACITY_MAX:3)) {
           record.settle(key,'terminal',JSON.stringify({reason:'fix_not_sent',...detail}));
           state('needs_owner'); act(obj,'needs_owner',key,message,'needs_owner');
         } else {
@@ -1073,7 +1078,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         }
         throw error;
       }
-      settleRetry(key,'repair_readback_unverified',{message});
+      settleRetry(key,'repair_readback_unverified',{message,ordinary_refusals:refusals,capacity_refusals:capacityRefusals});
       const found=await repairReadback();
       if (found==='same') {
         if (!(await reprove(repo,pull))) return;

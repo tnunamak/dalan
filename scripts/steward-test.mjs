@@ -616,11 +616,32 @@ test('after a day of too many open jobs the owner is asked', async () => {
 
 test('any other refusal, and room held for repair, still ends after three tries', async () => {
   for (const [id, said] of [['job-other-code', { error: 'too many open jobs', code: 'scope_denied' }],
-    ['job-room-held', { subreason: 'repair_held_capacity' }], ['job-room-unsure', { request_certainty: 'unconfirmed' }]]) {
+    ['job-room-held', { subreason: 'repair_held_capacity' }], ['job-not-sent', { code: 'deleted', request_certainty: 'not_sent' }],
+    ['job-no-mark', { code: 'forbidden', request_certainty: undefined }]]) {
     const { w, state } = await refusedSends(id, () => tooManyOpenJobs(said));
     for (let i = 0; i < 3; i++) { await w.pass(); w.advance(3600_000); }
     assert.equal(state(), 'terminal', id);
   }
+});
+
+test('clear refusal count survives alternating codes, doubtful and lost answers', async () => {
+  const errors = [tooManyOpenJobs({code:'scope_denied'}), tooManyOpenJobs({request_certainty:'unconfirmed'}),
+    tooManyOpenJobs({code:'other_refusal'}), new Error('transport lost'), tooManyOpenJobs({code:'scope_denied'})];
+  const {w,payloads,state}=await refusedSends('job-refusal-count', n=>errors[n-1]);
+  for (let i=0;i<errors.length;i++) {
+    await w.pass();
+    assert.equal(state(), i===errors.length-1?'terminal':'retry');
+    w.advance(3600_000);
+  }
+  await w.pass();
+  assert.equal(payloads.length,errors.length);
+});
+
+test('doubtful replies never spend the definite refusal budget', async () => {
+  const {w,state}=await refusedSends('job-room-unsure', n=>n<5&&tooManyOpenJobs({request_certainty:'unconfirmed'}));
+  for(let i=0;i<4;i++){await w.pass();assert.equal(state(),'retry');w.advance(3600_000);}
+  await w.pass();
+  assert.equal(state(),'done');
 });
 
 test('a fix job is never sent without failure evidence', async () => {

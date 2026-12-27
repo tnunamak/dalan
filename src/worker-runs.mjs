@@ -11,7 +11,7 @@ export function parseWorkerRuns(runs, runLimit, redact = value => value) {
   if (runs !== undefined && (!Array.isArray(runs) || runs.length > WORKER_RUNS_MAX)) throw new Error(`invalid runs: expected at most ${WORKER_RUNS_MAX} entries`);
   const parsed = (runs ?? []).map(run => {
     if (!run || typeof run !== 'object' || Array.isArray(run) || Object.keys(run).some(key => !['command', 'exit_code', 'output_tail', 'source_pin', 'kind'].includes(key))) throw new Error('invalid runs: each run is {command, exit_code, output_tail, source_pin?, kind?}');
-    if (!Number.isInteger(run.exit_code)) throw new Error('invalid runs: exit_code must be an integer');
+    if (!Number.isInteger(run.exit_code) || run.exit_code < 0 || run.exit_code > 255) throw new Error('invalid runs: exit_code must be an integer from 0 to 255');
     if (run.kind !== undefined && !['check','source_validation'].includes(run.kind)) throw new Error('invalid runs: kind must be check or source_validation');
     const kind=run.kind===undefined?{}:{kind:run.kind};
     const command=text(run.command, 'command', RUN_COMMAND_MAX, false);
