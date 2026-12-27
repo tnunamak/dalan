@@ -27,7 +27,7 @@ import {heldIntentFields} from './held-followups.mjs';
 const fieldGroups = Object.values(heldIntentFields);
 const classified = new Set(fieldGroups.flat());
 
-// Collect direct body reads (dot, optional, literal bracket), and the named
+// Collect direct body reads (plain, optional, literal bracket), and the named
 // keys of a destructuring read or presence check. A dynamic key at this
 // boundary has no auditable field name and must be classified explicitly.
 function readBodyFields(source,{from=0,to=source.length}={}) {
