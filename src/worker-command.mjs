@@ -170,7 +170,8 @@ const groupIsEmpty = group => { try { process.kill(-group, 0); return false; } c
 // what is in it is still that start's. A later process must prove it, and must also rule out what hides its mark.
 export function whatIsLeft(record, look = {}) {
   // A process that hid its mark can end, and start the next one, after the list was read. Then the list is read again.
-  // After strangers that ended, one more list is enough: it shows what they started. Those that end during that one do not count.
+  // After the first look in which strangers ended, one more list shows what those started. Strangers that end in a later look are
+  // passed over without another list, because on a busy computer some end during every look: what they started can be missed.
   let strangersSeen = false;
   for (let turn = 0; turn < 100; turn++) {
     if (turn) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); // lets a busy computer finish what ends
