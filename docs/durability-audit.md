@@ -2,7 +2,7 @@
 
 This page lists what Dalan guarantees across a crash or restart, and what an operator must settle by hand: notification delivery, claim leases, dead-man alerts, fenced waiters and protocol retention.
 
-The notification ledger commits a pending reservation before publishing. A process that restarts with a pending reservation treats the notification as uncertain and does not publish it again without reconciliation. An operator can inspect pending hashes through `GET /notify-pending` and settle one through `POST /notify-reconcile` after checking the receiver. Definite rejections become retryable without manual intervention. Delivered keys are retained, so a wall-clock jump cannot prune them and permit a duplicate send.
+A message that an agent writes to its owner is stored before it is sent, and the send is recorded before it begins. A process that restarts in the middle of a send treats the message as uncertain and does not send it again; the owner still has it in the inbox. The notification ledger of versions before 0.9.135 is kept for what it left open. An operator can inspect pending hashes through `GET /notify-pending` and settle one through `POST /notify-reconcile` after checking the receiver. Definite rejections become retryable without manual intervention. Delivered keys are retained, so a wall-clock jump cannot prune them and permit a duplicate send.
 
 Owner cancellation waits when a result notification is sending or uncertain. The owner can reconcile the delivery before deciding whether to cancel.
 

@@ -412,6 +412,21 @@ test('a bridge that does not start prints its log, a retry and a concrete new-ho
   } finally { blocker.close(); }
 });
 
+test('local trial recovery commands keep local mode', async () => {
+  const home = path.join(tmp, 'local-trial-file');
+  fs.writeFileSync(home, 'not a directory');
+  const errorContext = { started: false, shellCli: `'${path.resolve(dalanBin)}'` };
+  try {
+    let failure;
+    try { await runTry({ argv: ['--local', '--home', home], input: new PassThrough(), out: { write() {} }, errorContext }); } catch (error) { failure = error; }
+    assert.ok(failure, 'the trial cannot use a file as its home');
+    const text = await describeTryError(failure, errorContext);
+    const commands = commandLines(text).map(argvOf);
+    assert.ok(commands.length > 0, text);
+    assert.equal(commands[0][3], '--local', text);
+  } finally { fs.rmSync(home, { force: true }); }
+});
+
 test('pending output is read as data, and a changed shape stops the command instead of skipping an attempt', () => {
   const ok = parsePending({ window: { worker: 'local', expires_at: 'x' }, pending: [attempt({ superseded: true }), attempt({ code: 'WXYZ-9876' })] });
   assert.deepEqual(ok.pending.map(p => [p.code, p.superseded, p.resource]), [['ABCD-1234', undefined, ''], ['WXYZ-9876', undefined, '']], 'every waiting code is kept, and none is marked as replaced');

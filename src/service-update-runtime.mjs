@@ -307,12 +307,13 @@ function prepareProbeConfig(from, to) {
     const stat = fs.lstatSync(a); if (!stat.isFile() || stat.isSymbolicLink()) continue;
     const b = path.join(target, name);
     if (name === 'limits.json') {
-      // The candidate must not bind owner attention to the owner's real thread: the copy drops owner_thread_id.
+      // The candidate must not bind owner attention to the owner's real thread: the copy drops both thread settings.
       // A file that is not valid JSON is copied as is, so the candidate fails on it exactly as the live service would.
       let value = null;
       try { value = JSON.parse(fs.readFileSync(a, 'utf8')); } catch { /* copied unchanged below */ }
       if (value && typeof value === 'object' && !Array.isArray(value)) {
         delete value.owner_thread_id;
+        delete value.worker_notes_thread_id;
         fs.writeFileSync(b, JSON.stringify(value), { mode: stat.mode & 0o777, flag: 'wx' }); fs.chmodSync(b, stat.mode & 0o777);
         continue;
       }

@@ -69,6 +69,8 @@ export function removeJobBytesInTransaction(db,id,{root=null,io=fs}={}) {
   db.prepare('UPDATE notifications SET body=NULL,argv=NULL WHERE request_id=?').run(id);
   // Output a worker filed after cancellation is stored here; it is result text too.
   db.prepare('DELETE FROM late_evidence WHERE request_id=?').run(id);
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='finish_continuations'").get())
+    db.prepare('DELETE FROM finish_continuations WHERE request_id=?').run(id);
   db.prepare("UPDATE integration_candidates SET patch=X'' WHERE request_id=? AND patch IS NOT X''").run(id);
   // The candidate directory is named only in the result fields blanked below: record it first, in this transaction, so a
   // crash before the caller removes the directory leaves a pending record for startup and the cleanup retry.

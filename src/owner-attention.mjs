@@ -2,6 +2,7 @@ import { localAlertEvent } from './diagnostic-events.mjs';
 // An alert is not delivered until the one approved transport returns a receipt.
 import { createHash } from 'node:crypto';
 import { unseenView, statusUnseenCounts } from './owner-unseen.mjs';
+import { agentMessages, agentReceipt, deliveryText, noteEvent } from './agent-messages.mjs';
 
 const prefix='attention:receipt:';
 const digest=text=>createHash('sha256').update(text).digest('hex');
@@ -48,23 +49,26 @@ const publicReceipt=item=>{
 export const ATTENTION_OWNER='owner';
 export const attentionRoute=threadId=>'t3:'+threadId;
 /** Worker notes (notify_owner) draw on their own binding, so a chatty worker cannot use up the bridge's own alert budget.
- *  v3 is silent on worker notes; the default is the same 6 per binding per 24 h that the ledger applies to any attention binding. */
+ *  v3 is silent on worker notes; the default is 6 deliveries for each agent in 24 h. */
 export const workerNotesRoute=threadId=>'t3-notes:'+threadId;
 /** v3-silent default (named): identical keyless worker text is one note inside this window, then a new note. */
 export const NOTE_DEDUPE_WINDOW_MS=10*60*1000;
+/** When the places for all agents together are used up, a held message is tried again after this long. */
+const NOTE_HELD_RETRY_MS=60*60*1000;
 /** Alerts of one kind to one thread: the first goes out at once, those of the next ten minutes go out together. */
 export const ALERT_GROUP_WINDOW_MS=10*60*1000;
 const ALERT_GROUP_NAMES=20;
 /** How long a sent group still answers for its members, so that an alert raised in every pass stays one alert. */
 const ALERT_GROUP_KEEP_MS=30*24*60*60*1000;
-/** Opt-in: an owner thread in limits.json is the owner's choice to receive attention there. Anything else stays disabled (default zero). */
-export function bindOwnerAttention(db,effects,threadId,owner=ATTENTION_OWNER) {
+/** Opt-in: an owner thread in limits.json is the owner's choice to receive attention there. Anything else stays disabled (default zero).
+ *  `notesThreadId` is where the messages of agents go; the owner may choose another thread for them, or none. */
+export function bindOwnerAttention(db,effects,threadId,owner=ATTENTION_OWNER,notesThreadId=threadId) {
   if(!db.isTransaction) {
     db.exec('BEGIN IMMEDIATE');
-    try { const result=bindOwnerAttention(db,effects,threadId,owner);db.exec('COMMIT');return result; }
+    try { const result=bindOwnerAttention(db,effects,threadId,owner,notesThreadId);db.exec('COMMIT');return result; }
     catch(error) { if(db.isTransaction)db.exec('ROLLBACK');throw error; }
   }
-  const route=threadId?attentionRoute(threadId):null, notes=threadId?workerNotesRoute(threadId):null;
+  const route=threadId?attentionRoute(threadId):null, notes=notesThreadId?workerNotesRoute(notesThreadId):null;
   // A changed or removed owner thread disables every other attention route, so a stale route never sends.
   for(const b of db.prepare("SELECT route FROM w2_bindings WHERE owner_ref=? AND kind='attention' AND enabled=1").all(owner))
     if(b.route!==route&&b.route!==notes) effects.bind({owner,kind:'attention',route:b.route,enabled:false,maxUnitCost:0});
@@ -123,14 +127,17 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
   } catch { rows=[]; }
   const items=rows.map(itemOf);
   let stuckRow;
+  // A group of agent messages that did not arrive is no refused alert: each message itself says that it still waits.
+  const waitingNote=row=>row.state==='rejected_before_accept'&&/^notify:.*:batch-/s.test(row.event_id);
   try {
     stuckRow=db?.prepare(`SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
       WHERE e.action_kind='attention' AND e.state IN ('reserved','sending','uncertain','rejected_before_accept')
+        AND NOT (e.state='rejected_before_accept' AND e.event_id GLOB 'notify:*:batch-*')
       ORDER BY e.updated_ms DESC,e.effect_key LIMIT 1`).get();
   } catch { stuckRow=undefined; }
   const stuck=stuckRow&&itemOf(stuckRow);
   // Suppression is visible in items and counters; it never reads as a failed or delivered send.
-  const statusItem=stuck??items.find(item=>item.state!=='suppressed');
+  const statusItem=stuck??items.find((item,i)=>item.state!=='suppressed'&&!waitingNote(rows[i]));
   // A group is charged once in the effect ledger. Its member receipts are displayed separately,
   // so suppressing or acknowledging the group cannot fabricate individual sends or multiply the day debit.
   let grouped=[];
@@ -178,16 +185,12 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
  * must run in one. A send is reserved, marked `sending` before the T3 call, then settled from the T3 outcome. An unconfirmed
  * send stays `uncertain` and is never retried. With no enabled attention binding nothing is sent (default zero).
  */
-export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>false,ledger,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER,statusRead=exactRead}) {
+export function ownerAttention({db,threadId,notesThreadId=threadId,send,available=()=>true,paused=()=>false,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER,statusRead=exactRead}) {
   if(!effects) throw new Error('owner attention requires the W2 action ledger');
   const status=()=>attentionStatus(db,threadId,available(),effects,statusRead);
-  function destination() {
-    if(!threadId) throw noReceipt('no owner thread configured','no_owner_thread');
+  async function sendToOwner(message,id) {
+    if(!id) throw noReceipt('no owner thread configured','no_owner_thread');
     if(!available()) throw noReceipt('owner thread transport unavailable','t3_unavailable');
-    return threadId;
-  }
-  async function sendToOwner(message) {
-    const id=destination();
     // This is the last synchronous boundary before the transport accepts work.
     if(paused()) throw noReceipt('owner notification not sent while delivery is paused',DELIVERY_PAUSED);
     const receipt=await send({threadId:id,message,mode:'queue'});
@@ -205,7 +208,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
   const unresolved=new Set(['reserved','sending','uncertain']);
   // One effect: reserve (Store transaction) -> sending (durable, before the call) -> settle from the outcome.
   // Returns {ok,disposition}. Never sends twice for one key: any existing row other than a fresh reservation means no send here.
-  async function effect(eventId,body,route=attentionRoute(threadId),requestId='',routine=false,deadline=false,prepareGroup=null) {
+  async function effect(eventId,body,route=attentionRoute(threadId),requestId='',routine=false,deadline=false,prepareGroup=null,destination=threadId) {
     const eid=attentionEventId(eventId);
     const reservation=transact(()=>{
       // A definite non-send (rejected_before_accept) may be tried again as the next revision of the same occurrence; any other
@@ -243,7 +246,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     const lost=()=>({ok:false,disposition:effects.get(key)?.state==='uncertain'?'uncertain':'conflict'});
     let outcome;
     try {
-      outcome=await sendToOwner(body);
+      outcome=await sendToOwner(body,destination);
     } catch(error) {
       if(error?.notifyOutcome==='not_accepted') {
         if(!commit('rejected_before_accept',error.notifyReason??'not_accepted')) return lost();
@@ -388,18 +391,63 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     return groupKind&&!requestId&&!deadline?groupedAlert(fields,idempotencyKey,{routine,groupKind}):effect(idempotencyKey,`${fields.title}\n${fields.message}`,attentionRoute(threadId),requestId,routine,deadline);
   }
   async function alert(title,text,idempotencyKey,options) { return (await alertResult(title,text,idempotencyKey,options)).ok; }
-  async function notify(worker,text,key) {
-    const id=destination();
-    const fields=sanitize('Dalan message',text);
-    // Do not mistake a cached receipt for an old destination (including ntfy) for delivery here.
-    // Without a caller key, identical text is one note per window, not one note forever.
-    const dedupe=key??`text:${digest(fields.message)}:${Math.floor(Date.parse(stamp())/NOTE_DEDUPE_WINDOW_MS)}`;
-    return ledger.send(`owner-thread:${id}:${worker}`,fields.message,dedupe,async()=>{
-      const result=await effect(`notify:${worker}:${digest(dedupe)}`,`${fields.title}\n${fields.message}`,workerNotesRoute(id));
-      if(result.ok) return true;
-      if(unresolved.has(result.disposition)||result.disposition==='conflict') throw result.error??new Error('uncertain notification: owner thread did not confirm the send');
-      throw noReceipt(`owner notification not sent (${result.disposition})`,result.disposition===DELIVERY_PAUSED?DELIVERY_PAUSED:undefined);
+  // The messages of agents: saved in one step, delivered in the next. src/agent-messages.mjs has the rows and the words.
+  const messages=agentMessages(db), inFlight=new Map(), nowMs=()=>Date.parse(stamp());
+  const ledgerState=event=>{
+    const row=db.prepare(`SELECT state FROM w2_effects WHERE owner_ref=? AND request_id='' AND event_id=? AND action_kind='attention'
+      ORDER BY revision DESC LIMIT 1`).get(owner,attentionEventId(event));
+    return accepted.has(row?.state)?'delivered':row?.state==='suppressed'?'held':!row||['reserved','retired','rejected_before_accept','held'].includes(row.state)?'stored':'uncertain';
+  };
+  function settleNotes(event,state) {
+    const now=nowMs(), roomAt=state==='held'?effects.noteRoomAt(owner,attentionEventId(event),now)??now+NOTE_HELD_RETRY_MS:null;
+    transact(()=>{
+      // A send that was prepared and never began gives its place of the day back.
+      const sent=latest(attentionEventId(event));
+      if(state==='stored'&&sent?.state==='reserved') retire(sent);
+      messages.settle(event,state,now,roomAt);
     });
   }
-  return {status,alert,alertResult,notify,beginGroupPass,flushGroups};
+  async function deliverNotes(worker) {
+    // Nothing is tried without a way out, so nothing is counted and the messages go out as soon as there is one.
+    if(!notesThreadId||!available()||paused()) return;
+    let event,rows;
+    transact(()=>{
+      rows=messages.waiting(worker);
+      event=noteEvent(worker,notesThreadId,rows);
+      messages.begin(rows,event);
+    });
+    if(!rows.length) return;
+    const work=(async()=>{
+      let state;
+      try {
+        const result=await effect(event,deliveryText(worker,rows),workerNotesRoute(notesThreadId),'',false,false,null,notesThreadId);
+        state=result.ok?'delivered':unresolved.has(result.disposition)||result.disposition==='conflict'?'uncertain':
+          // Only a daily number suppresses. A repeated answer of the ledger says so without the reason.
+          result.disposition==='suppressed'||result.disposition.startsWith('suppressed:suppressed:attention_cap')?'held':'stored';
+      } catch(error) { log?.({kind:'agent_message_delivery_error',reason:String(error?.message).slice(0,200)}); state=ledgerState(event); }
+      settleNotes(event,state);
+    })();
+    inFlight.set(event,work);
+    try { await work; } finally { inFlight.delete(event); }
+  }
+  /** Saves the message and tries to deliver it. Every return means that it is saved. */
+  async function notify(worker,text,key) {
+    const {message}=sanitize('Dalan message',text), at=stamp();
+    // Without a caller key, identical text is one message per window, not one message forever.
+    const dedupe=digest(key??`text:${digest(message)}:${Math.floor(Date.parse(at)/NOTE_DEDUPE_WINDOW_MS)}`);
+    const {row,added}=transact(()=>messages.store(worker,message,dedupe,at));
+    if(added) await deliverNotes(worker);
+    else if(row.state==='sending') await inFlight.get(row.delivery_event);
+    return agentReceipt(messages.get(row.message_id));
+  }
+  let started=false;
+  /** Each minute: what waited goes out, once there is a route and room and its time has come. */
+  async function flushNotes() {
+    // A send that an earlier process began: the ledger says whether it can have arrived.
+    for(const event of messages.begun()) if(!inFlight.has(event)) settleNotes(event,ledgerState(event));
+    if(!notesThreadId||!available()||paused()) return;
+    if(!started) { transact(()=>messages.tryAllNow()); started=true; }
+    for(const worker of messages.dueWorkers(nowMs())) await deliverNotes(worker);
+  }
+  return {status,alert,alertResult,notify,flushNotes,beginGroupPass,flushGroups};
 }

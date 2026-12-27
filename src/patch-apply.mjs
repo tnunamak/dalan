@@ -172,6 +172,7 @@ export function publicationFailureText(error) {
   if(error?.publicationCode==='authority') return 'publication authority changed';
   if(error?.publicationCode==='selection') return 'sealed publication inputs changed';
   if(error?.publicationCode==='content_unqualified') return 'prepared file types could not be verified for publication';
+  if(error?.publicationCode==='object_read_failed') return 'local Git object read failed; try again after Git is available';
   if(error?.publicationCode==='draft_unconfirmed') return 'draft pull request not confirmed; look on GitHub for a draft of this branch before publishing again';
   if(error?.publicationCode==='attribution') return 'a pull request for this branch was not opened by the publisher login; not adopted, no second one opened';
   return 'could not verify publication';
@@ -568,6 +569,13 @@ function scanPublicationText(bytes, budget) {
 
 const localObjectReadEnvironment=env=>({...env,GIT_NO_LAZY_FETCH:'1',GIT_ALLOW_PROTOCOL:''});
 
+// A failed read is not proof that an object is absent. Both fail closed; only a
+// successful read with unqualified content is a permanent content refusal.
+function objectReadFailed(result) {
+  if(result.error || result.status!==0)
+    throw publicationError('object_read_failed','materialize local Git object read failed; try again after Git is available');
+}
+
 // Inspect the actual new-side blobs, not diff text or working-tree files. This
 // rejects standard LFS declarations and scans these exact changed bytes only.
 function verifyPreparedBlobs(worktree, objects, budget, env) {
@@ -580,7 +588,8 @@ function verifyPreparedBlobs(worktree, objects, budget, env) {
   const localRead=localObjectReadEnvironment(env);
   const localBatch=option=>{
     const result=budget.git(worktree,['cat-file',option],input,localRead,'buffer');
-    if(result.error || result.status!==0 || !Buffer.isBuffer(result.stdout)) throw refuse();
+    objectReadFailed(result);
+    if(!Buffer.isBuffer(result.stdout)) throw refuse();
     return result.stdout;
   };
   const metadata=localBatch('--batch-check').toString('latin1').split('\n');
@@ -623,7 +632,8 @@ export function verifyDisclosedObjects(worktree,{head,parent,expectedBlobs,budge
   const refuse=()=>publicationError('content_unqualified','materialize cannot qualify every object this push would disclose');
   const local=localObjectReadEnvironment(env);
   const listed=budget.git(worktree,['rev-list','--objects',head,'--not',parent],undefined,local);
-  if(listed.error || listed.status!==0 || typeof listed.stdout!=='string') throw refuse();
+  objectReadFailed(listed);
+  if(typeof listed.stdout!=='string') throw refuse();
   const ids=[];
   for(const line of listed.stdout.split('\n')) {
     if(!line) continue;
@@ -633,7 +643,8 @@ export function verifyDisclosedObjects(worktree,{head,parent,expectedBlobs,budge
   }
   if(ids.length>8192 || new Set(ids).size!==ids.length) throw refuse();
   const checked=budget.git(worktree,['cat-file','--batch-check'],Buffer.from(ids.join('\n')+'\n'),local,'buffer');
-  if(checked.error || checked.status!==0 || !Buffer.isBuffer(checked.stdout)) throw refuse();
+  objectReadFailed(checked);
+  if(!Buffer.isBuffer(checked.stdout)) throw refuse();
   const rows=checked.stdout.toString('latin1').split('\n');
   if(rows.pop()!=='' || rows.length!==ids.length) throw refuse();
   const known=new Set(expectedBlobs), extraBlobs=[];
@@ -644,7 +655,8 @@ export function verifyDisclosedObjects(worktree,{head,parent,expectedBlobs,budge
       if(ids[i]!==head) throw refuse();
     } else if(match[2]==='tree') {
       const names=budget.git(worktree,['ls-tree','-z','--name-only',ids[i]],undefined,local,'buffer');
-      if(names.error || names.status!==0 || !Buffer.isBuffer(names.stdout)) throw refuse();
+      objectReadFailed(names);
+      if(!Buffer.isBuffer(names.stdout)) throw refuse();
       const entries=names.stdout.toString('latin1').split('\0');
       if(entries.pop()!=='') throw refuse();
       for(let at=0,n=0;n<entries.length;n++) {

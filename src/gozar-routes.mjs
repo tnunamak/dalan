@@ -167,7 +167,7 @@ const EXPLAIN = {
   setup_required: 'A route needs one setup step first.', consent_required: 'This route needs your approval first.', consent_unknown: 'The approval was already used or is unknown. Ask for the choices again.',
   consent_expired: 'The approval expired. Ask for the choices again.', consent_mismatch: 'The approval was for a different request. Ask for the choices again.', candidate_stale: 'The route choice changed while you decided. Ask again.',
   preference_conflict: 'Your route preferences changed meanwhile. Try again.', route_not_found: 'Gozar has no route with that name.', route_conflict: 'Another owner or a newer route replaced this one; it was left untouched.',
-  address_changed: 'The public address changed.', stopped_by_user: 'This route was stopped by you; approve it again to start it.', handing_back: 'The route is being handed back to its previous owner.',
+  address_changed: 'The public address changed.', stopped_by_user: 'This public address was closed. It opens again only after a person approves it.', handing_back: 'The route is being handed back to its previous owner.',
   verification_failed: 'The route did not pass Gozar\'s check.', provider_unavailable: 'The route provider is unavailable right now.', cleanup_debt: 'Gozar reports cleanup debt for this route.',
   unsupported: 'This computer or request is not supported by any route.', ambiguous_route: 'Gozar cannot tell which existing route this is, so it changed nothing.',
   busy: 'Gozar is busy. Wait a moment and try again.', internal_error: 'Gozar had an unexpected fault.', runtime_missing: 'Gozar is not available.',
@@ -444,11 +444,15 @@ function noCandidateError(catalog) {
 
 // ---- durable routes and external services ----------------------------------------------------------------------------------------------
 // A durable route is never closed by an app exit. The first allocation asks once (the pin keeps the consent); a later call reuses it.
-export async function ensureDurableRoute({ gozar, query, consent, reconsent = false, pick = pickCandidate, setup, remember, recovery, external = false }) {
+export async function ensureDurableRoute({ gozar, query, consent, reconsent = false, pick = pickCandidate, setup, remember, recovery, external = false, askAgain = null }) {
   const options = reconsent ? { reconsent: true } : {};
   if (!recovery && !external) {
     try { return await gozar.ensureRoute({ ...query, ...options }); }
-    catch (error) { if (!['consent_required', 'setup_required'].includes(error?.code)) throw error; }
+    catch (error) {
+      // `askAgain`: the caller has the person at hand. It says that the address was closed, and the usual question follows.
+      if (askAgain && error?.code === 'stopped_by_user') { askAgain(); options.reconsent = true; }
+      else if (!['consent_required', 'setup_required'].includes(error?.code)) throw error;
+    }
   }
   const match = external ? candidate => candidate.ownership === 'external-owned' &&
     candidate.consent?.disclosures?.ownership === 'external-owned' &&

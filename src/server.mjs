@@ -1,3 +1,4 @@
+import {createReadyLookWatch,formatReadyLook} from './ready-look-watch.mjs';
 import { questionReminderInterval } from './w2-question-park.mjs';
 import { unreadInRepository } from './unread-in-repository.mjs';
 import { STATED_MINUTES_TOO_LONG, statedMinutesRefusal, tooLongFor } from './stated-minutes.mjs';
@@ -105,6 +106,7 @@ import { noPullRequestLine, stewardWord } from './no-pull-request.mjs';
 import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf, repoPolicy, trustsWorkerAnywhere } from './steward-policy.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
+import { agentMessages } from './agent-messages.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
@@ -122,6 +124,7 @@ import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import { loadMainThreadIds, t3ReadToolsOff, detachedQuestionRouteStatus, detachedQuestionRouteChange } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
+import { createOwnerLimitObservations, limitForSubmitRefusal } from './owner-limit-observations.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
 import {openResultsNote} from './open-results.mjs';
 import {movedFinishReplay,allowedNow,finishEnds,preferredWorkers,workerRecord as sameJobWorkerRecord,takeWaiting,handOverNote} from './same-job-attempts.mjs';
@@ -396,7 +399,9 @@ const bridgeWitness=witnessRootFor(home,{adopt:true});
 // a missing database beside other initialized files or restore leftovers refuses. A managed install never creates one here.
 if(!managedInstall)provisionEmptyBridgeDatabase(bridgeDb,{managedHome:home});
 assertBridgeDatabaseOpen(bridgeDb,{managedHome:home});
+const ownerLimitObservations=createOwnerLimitObservations({now:()=>store.nowMs()});
 const store = new Store(bridgeDb,{
+  observeOwnerLimit: event=>ownerLimitObservations.record(event),
   managedHome:home,
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
@@ -419,6 +424,35 @@ const store = new Store(bridgeDb,{
   ownerIssuer:ownerIssuerFingerprint(operatorKey)
 });
 ensureRecentOwnerInboxIndexes(store.db);
+function ownerLimitStatus(status) {
+  let allowance;
+  const currentAllowance=()=>{if(allowance===undefined)allowance=loadRequesterAllowance();return allowance;};
+  const entries=ownerLimitObservations.status((setting,worker)=>{
+    switch(setting) {
+      case 'requester_allowance.max_live': return currentAllowance()?.maxLive??'off';
+      case 'requester_allowance.max_per_window': return currentAllowance()?.maxPerWindow??'off';
+      case 'settlement_capacity': return status.settlement?.capacity;
+      case 'settlement_relationship_capacity': return redeliveryLimits.settlementRelationshipCapacity??'automatic';
+      case 'max_unstarted_claims': return redeliveryLimits.maxUnstartedClaims;
+      case 'claim_lease_ms': return redeliveryLimits.leaseMs;
+      case 'claim_silence_ms': return redeliveryLimits.claimSilenceMs;
+      case 'question_limit': return redeliveryLimits.questionLimit??2;
+      case 'worker_lane_capacity': return redeliveryLimits.laneCapacity;
+      case 'max_claimed_outer_assignments': return claimCapacity;
+      case 'max_claim_expiries_per_job': return redeliveryLimits.maxClaimExpiriesPerJob;
+      case 'max_fenced_claim_drops_per_job': return store.maxFencedClaimDrops();
+      default: {
+        const names={worker_longest_stated_minutes:'workerLongestStatedMinutes',worker_max_claims:'workerMaxClaims',
+          worker_caller_reserve:'workerCallerReserve',worker_max_unstarted_claims:'workerMaxUnstartedClaims',
+          worker_run_cap_ms:'workerRunCapMs',worker_start_window_ms:'workerStartWindowMs',
+          worker_claim_silence_ms:'workerClaimSilenceMs',worker_claim_lease_ms:'workerClaimLeaseMs',worker_claim_min_gap_ms:'workerClaimMinGapMs'};
+        return redeliveryLimits[names[setting]]?.[worker];
+      }
+    }
+  });
+  return entries.length?{owner_limit_observation_window:'last 24 hours since the service started',owner_limit_observations:entries}:{};
+}
+
 // Start backup observation before either listener. The independent updater
 // window still protects rollback, even when backup observation is report-only.
 const managedRecoveryPoint=['service-install.json','service-catalog.json'].some(name=>
@@ -494,16 +528,20 @@ successorGate.announce([...workers.workers].filter(([,w])=>w.finishHandoff).map(
 const successorSetting=(worker,requestId)=>successorGate.offered(worker,requesterRouteOf(requestId))?workers.workers.get(worker)?.finishHandoff:undefined;
 { const declared=backfillOrdinaryRetention(store); if(declared)log({kind:'ordinary_retention_backfill',declared}); }
 // Load the thread transport only when an owner thread is configured, so a bridge without one never loads it.
-const ownerT3=redeliveryLimits.ownerThreadId?await import('./t3.mjs'):null;
+const ownerT3=redeliveryLimits.ownerThreadId||redeliveryLimits.workerNotesThreadId?await import('./t3.mjs'):null;
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
-store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId));
-const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
+store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId,undefined,redeliveryLimits.workerNotesThreadId));
+const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,notesThreadId:redeliveryLimits.workerNotesThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
   statusRead:(key,compute,options)=>store.cachedStatusRead(key,compute,options),
-  available:()=>ownerT3?.t3Available()===true,ledger:notifyLedger,sanitize:sanitizeAlertFields,
+  available:()=>ownerT3?.t3Available()===true,sanitize:sanitizeAlertFields,
   paused:()=>store.paused(),
   // callT3 resolves only on the thread command's own ok:true reply (it throws on a non-zero exit or ok:false), so a resolved
   // send is the thread service's acceptance of the message; its data has no state field of its own.
-  send:async({threadId,message,mode})=>({accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)})});
+  // One that ended before the hand-over (error.notSent) certainly did not arrive; after any other error nobody knows.
+  send:async({threadId,message,mode})=>{
+    try { return {accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)}; }
+    catch(error) { if(error?.notSent===true) return {state:'not_accepted'}; throw error; }
+  }});
 if(bootRevokedSettled.length) log({kind:'worker_authority_revoked',count:bootRevokedSettled.length,request_ids:bootRevokedSettled.slice(0,20)});
 if(bootRevokedFenced.length) log({kind:'worker_authority_revoked_fenced',count:bootRevokedFenced.length,request_ids:bootRevokedFenced.slice(0,20)});
 for(const item of bootRevokedHeld) log(startupHeldLogEvent(item));
@@ -1017,7 +1055,7 @@ function projectedOwnerRead(response,exactOwner=false) {
   return out;
 }
 function crashAt(point, requestId) { return readFixtureEnv('DALAN_CRASH_AT')===point && (!readFixtureEnv('DALAN_CRASH_REQUEST_ID') || readFixtureEnv('DALAN_CRASH_REQUEST_ID')===requestId); }
-const T3_READ_TOOLS_OFF={off:true,message:'T3 thread tools are off; the needed context is inlined in your assignment.'};
+const T3_READ_TOOLS_OFF={off:true,message:'T3 thread tools are off; your job holds the context. To tell your owner something, use notify_owner.'};
 // The final boundary for every HTTP response: error text and error data pass the redactor whatever path built them.
 function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(res,status,value))return; if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of ['error', 'reason', 'check_metadata_error']) if (value[key] !== undefined) value = { ...value, [key]: redactOutput(value[key]) };
   const problem = !eventStream && isProblemCandidate(status,value); if(problem) value = problemDocument(status,value);
@@ -1497,7 +1535,7 @@ function waitSummary(requestId, attention=null) {
   const refusal = report?.refusal_notice ? {...(report.outcome===PROVIDER_REFUSAL?{outcome:PROVIDER_REFUSAL}:{}),refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,report,...failure,status,note});
   const testSummary=report?buildTestSummary(row):null;
-  return {status,request_id:requestId,timing:row.timing,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&status==='cancelled'?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...missingPullRequest(row),...hostCheckSummary(requestId,report),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  return {status,request_id:requestId,timing:row.timing,...requesterReadyLook(row),...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&(status==='cancelled'||row.continuation_reason)?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...missingPullRequest(row),...hostCheckSummary(requestId,report),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -1697,7 +1735,7 @@ function terminalWaitReply(res,requestId,consume) {
 }
 function waitDeadlineReply(res,requestId,blocker=null) {
   return json(res,200,{status:blocker?'blocker':'timeout',report_summary:null,blocker_text:blocker?.message??null,artifact_ids:[],
-    ...(blocker?{queue_blocker:blocker}:{}),request_id:requestId,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...verificationFields(requestId)});
+    ...(blocker?{queue_blocker:blocker}:{}),request_id:requestId,...requesterReadyLook(store.get(requestId)),...(store.get(requestId)?.continuation_reason?.state==='continued'?{dalan_notice:'The job goes on in a later turn.'}:{}),...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...verificationFields(requestId)});
 }
 function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
   const count=terminalWaiters.get(requestId)??0;
@@ -1807,6 +1845,13 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
 // Stored only for this process and only for the currently verified grant.
 const lastOwnerOffer=new Map();
 const emptyLooks=createEmptyLookTracker({knownWorker:worker=>workers.workers.has(worker),now:()=>store.nowMs()});
+const readyLookWatch=createReadyLookWatch({knownWorker:worker=>workers.workers.has(worker),now:()=>store.nowMs()});
+function requesterReadyLook(row){
+  if(!row||row.status!=='queued'||row.waiting_for_question||store.paused()||quiescing())return {};
+  const observed=readyLookWatch.forJob(row.target_worker,row.request_id);
+  return observed?{worker_unclaimed_ready_look:{...observed,message:formatReadyLook(observed,{job:true})}}:{};
+}
+
 const offerKey=({worker,connection_id})=>JSON.stringify([worker,connection_id]);
 const ownerBoundOffer=principal=>Boolean(as&&ownerBoundPullWorker(principal,releaseTargets()));
 // Measure the same admission intersection we advertise, never learned/hosted
@@ -1893,6 +1938,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const handoffs=handoff_claims??(reply.next_job?.claim_id?[{
     request_id:reply.next_job.request_id,claim_id:reply.next_job.claim_id,lease_expires_at:reply.next_job.lease_expires_at,...runCapFields(reply.next_job),
   }]:[]);
+  if(handoffs.some(claim=>claim.claim_id&&!claim.duplicate))readyLookWatch.claimed(worker);
   const reserved=handoffs.length+(name==='list_pending'?(reply.handoff_replays?.length??0):0);
   const {free_lanes,ready,ready_queued,available,desired,next,evidence,gap_wait_ms,unstarted_claim_limited}=batchRoom(principal,freeSlots,reserved);
   const demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
@@ -1935,6 +1981,11 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   }
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
+    // An agent that holds a job and does not say how many places are free may simply be busy.
+    if(principal.scopes?.has('dalan.work') && workers.workers.has(worker) && !reserved && (freeSlots!==undefined||!store.liveWorkerClaims(worker))) {
+      try {readyLookWatch.observe({worker,callId,accepted:response.claims_accepted===true,
+        recommended:recommended_claims,readyCount:ready_queued,readyIds:ready.map(item=>item.request_id).filter(id=>response.assignments?.some(item=>item.kind==='assignment'&&item.request_id===id&&!item.blocked))});} catch { /* never alter dispatch */ }
+    }
     recordStarvation(()=>workerStarvation.observe(principal,freeSlots===undefined?undefined:Math.max(0,freeSlots-reserved)));
     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
     if(ownerBoundOffer(principal)) {
@@ -2009,6 +2060,8 @@ const pendingWaitsInFlight=new Map();
 const PENDING_WAIT_RESCAN_MS=5000, PENDING_WAITERS_PER_WORKER=4;
 const pendingGate=pendingWaitGate({scan:worker=>store.signalPendingCount(worker)>0,stamp:()=>store.changeStamp(),
   rescanMs:PENDING_WAIT_RESCAN_MS,maxWaiters:PENDING_WAITERS_PER_WORKER,now:()=>performance.now()});
+const tellOwnerGuidance='To tell your owner something, call notify_owner; you need no job for it.';
+const notifyAdvertised=availableWorkerTools.some(tool=>tool.name==='notify_owner');
 const emptyWaitGuidance='Nothing arrived during the wait: end your turn now. On a later turn, poll again after a short random pause, and keep the waiting in one turn within a small budget, such as two waits.';
 async function waitForPending(principal,a,signal) {
   if(!Number.isInteger(a.wait_ms)||a.wait_ms<=0) return null;
@@ -2416,7 +2469,7 @@ function linkedSubmitTarget(requested,{follows,revises,supersedes},payload) {
 function refuseStatedMinutes(worker,minutes,payload) {
   const longest=redeliveryLimits.workerLongestStatedMinutes;
   if(worker===null||!tooLongFor(longest,worker,minutes)) return;
-  throw statedMinutesRefusal(longest,worker,minutes,payload===null?undefined:otherWorkersFor(worker,minutes,payload));
+  throw Object.assign(statedMinutesRefusal(longest,worker,minutes,payload===null?undefined:otherWorkersFor(worker,minutes,payload)),{observedLimitWorker:worker});
 }
 function otherWorkersFor(worker,minutes,payload) {
   return ownWorkers(workers).filter(name=>{
@@ -2670,7 +2723,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     // an argument-bearing audit until capability, scope and schema all pass.
     let denial='worker_capability_denied',notificationKey;
     try {
-      if(!hasCapability(workers,principal.worker,'t3')) throw new Error(denial);
+      // Every agent may write to its owner: joining the bridge is the consent. The threads of the owner need the t3 right.
+      if(t3Tools.has(name)&&!hasCapability(workers,principal.worker,'t3')) throw new Error(denial);
+      denial='sign_in_not_allowed';
+      if(notifyTools.has(name)&&principal.lender) throw new Error(`${name} is not available to this sign-in.`);
       denial='insufficient_scope';
       if(oauth) needScope(principal,scopeFor(name));
       denial='invalid_arguments';
@@ -2854,7 +2910,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
       const resumeGuidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
       // R-33: a long poll that came back empty is the end of a chat worker's turn, not a reason to poll again at once.
-      const guidance=waited_ms>0&&!assignments.length?`${resumeGuidance} ${emptyWaitGuidance}`:resumeGuidance;
+      const waitGuidance=waited_ms>0&&!assignments.length?`${resumeGuidance} ${emptyWaitGuidance}`:resumeGuidance;
+      // Said when the agent has nothing else to read here, and beside an answer from its owner.
+      const guidance=notifyAdvertised&&!principal.lender&&(!assignments.length||assignments.some(item=>item.in_reply_to))?`${waitGuidance} ${tellOwnerGuidance}`:waitGuidance;
       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
       const claims_accepted=!quiescing()&&!store.paused();
       if(!departed) store.recordPickupPoll({worker,freeSlots:a.free_slots});
@@ -3301,6 +3359,8 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
       }
       const args=p.arguments??{};
       let claimsReturned=0;
+      // Also a claim that Dalan refuses: the agent did try to take a job.
+      if(p.name==='claim') readyLookWatch.claimed(principal.worker);
       try {
         const claimed=p._meta?.[releaseMetadataKey];
         const incompatible=workerRelease.refusal(principal,claimed,p.name);
@@ -3326,6 +3386,13 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         }
         return {content:[{type:'text',text:JSON.stringify(redactOutput(result))}],isError:false};
       } catch(e) {
+        try {
+          const setting=p.name==='claim'?e.observedOwnerLimit:
+            p.name==='ask_question'&&e.code==='question_limit_reached'?'question_limit':null;
+          if(setting&&typeof args.request_id==='string')
+            ownerLimitObservations.record({sender:principal.subject,worker:principal.worker,
+              setting,kind:e.observedOwnerKind??e.code,requestId:args.request_id});
+        } catch { /* the refusal stands */ }
         traceBridge('refuse',p.arguments?.request_id,p.name);
         if(p.name==='call_tool_read'||p.name==='call_tool_write'){
           const registryRefusal=registryMcpErrorResult(e);
@@ -3614,7 +3681,7 @@ const sendsInPreparation=createSendsInPreparation();
 const adminServer=http.createServer(async(req,res)=>{
   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
   const requestStartedAt=Date.now();
-  let controlRequestId=null, rejected=null, sentId=null, preparing=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false, ownerActionPath=null, endTurn=null;
+  let controlRequestId=null, rejected=null, sentId=null, preparing=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false, ownerActionPath=null, endTurn=null, limitContext=null;
   try {
     const url=new URL(req.url,'http://localhost'), operation=ownerOperation(url.pathname,req.method);
     if(operation){
@@ -3732,6 +3799,13 @@ const adminServer=http.createServer(async(req,res)=>{
       controlRequestId=typeof requestId==='string'&&/^[-\w]{8,128}$/.test(requestId)?requestId:null;
       // Before anything reads whether the job is stored. The owner is part of the key: nobody waits for somebody else's send.
       if(!dryRequested&&controlRequestId) endTurn=await submitTurns.take(JSON.stringify([controlRequestId,String(body.owner_token)]));
+      // Retain only the minimal diagnostic context; never the submitted payload.
+      if(!dryRequested&&controlRequestId) try {
+        let sender='unattributed';
+        try { adminOperator(req); sender='local-owner'; } catch {}
+        limitContext={sender,requestId:controlRequestId,worker:body.routing!==undefined||body.continuing_worker_selection===true&&body.worker===undefined?'unassigned':namedWorker(body.worker)};
+      } catch { /* diagnostics must not affect submit */ }
+
     }
     // The T3 thread that waits for this job's result. It is not part of the job or of the offer's identity, so it leaves the body here. Only
     // a program of this user reaches this socket; the A2A requester writes its own body for another party and names no thread.
@@ -3982,7 +4056,11 @@ const adminServer=http.createServer(async(req,res)=>{
       // confirmation of this exact preview, never admitted silently and never left without a way forward. A home with no
       // workers.json has no standing scope yet, so its deny-by-default repository policy stays a refusal.
       const operatorPresented=(()=>{try{adminOperator(req);return true;}catch{return false;}})();
-      const homeOwnerPresented=resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)})!==ROUTE_UNLABELLED||store.homeOwnerSubmitting(body.assignment.request_id,owner,body.subagent_id);
+      const requesterRouteAtSubmit=resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)});
+      const homeOwnerPresented=requesterRouteAtSubmit!==ROUTE_UNLABELLED||store.homeOwnerSubmitting(body.assignment.request_id,owner,body.subagent_id);
+      if(limitContext&&limitContext.sender!=='local-owner')try {
+        limitContext.sender=requesterRouteAtSubmit==='work_offer'?'work-offer:'+createHash('sha256').update(body.subagent_id).digest('hex'):requesterRouteAtSubmit;
+      } catch {}
       const requesterScope=url.pathname==='/submit'&&!retry&&!operatorPresented&&!Object.hasOwn(payload,'protocol')&&supersedes===null&&revises===null&&follows===null;
       let scopeApproval=null;
       const scopePreview=(payload, worker, exceeds)=>{
@@ -4291,6 +4369,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // A concurrent exact submission may have committed while preflight ran.
       // Reuse that owner-authorized row; capacity is not immutable identity.
       let commitTarget=target;
+      if(limitContext)limitContext.worker=target??limitContext.worker;
       if((routed||unnamed)&&store.hasAssignment(payload.request_id)){
         store.owner(payload.request_id,owner);
         commitTarget=undefined;
@@ -4492,6 +4571,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       if(!got.published_draft) Object.assign(got,missingPullRequest(got));
       if(!operatorPeek) {
+        Object.assign(got,requesterReadyLook(row));
         Object.assign(got,store.ownerQuestionFields(requestId));
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
         if(recovery) got.w2_return=recovery;
@@ -4701,7 +4781,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...(publicAddress()?{public_address:publicAddress()}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),worker_unclaimed_ready_looks:(store.paused()||quiescing()?[]:readyLookWatch.status([...workers.workers.keys()]).filter(row=>(storeStatus.by_worker?.[row.worker]?.queued_live??0)>0)),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,...ownerLimitStatus(storeStatus),recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -4892,11 +4972,21 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,{request_id:requestId,bridge_time:store.stamp(),questions:store.ownerQuestions(requestId),...(store.advertisedQuestionLimit(requestId)?{question_limit:store.advertisedQuestionLimit(requestId)}:{}),...store.continuingAttribution(requestId)}); }
     if(url.pathname==='/tell'&&req.method==='POST') {
       const text=str(body.text,'text',4096);
+      if(body.in_reply_to!==undefined) {
+        if(body.request_id!==undefined||body.worker!==undefined) throw new Error('an answer goes to the agent that wrote the message; leave out the worker and the job');
+        return json(res,200,store.ownerTellReceipt(store.answerAgentMessage(id(body.in_reply_to,'in_reply_to'),text)));
+      }
       if(body.request_id!==undefined) {
         const worker=body.worker===undefined?null:assertTarget(workers,body.worker);
         return json(res,200,store.ownerTellReceipt(store.tell(text,worker,{requestId:id(body.request_id),capability:req.headers['x-owner-capability']})));
       }
       return json(res,200,store.ownerTellReceipt(store.tell(text,body.worker===undefined&&workers.workers.has('dot')?'dot':submitTarget(workers,body.worker)??assertTarget(workers,'dot'))));
+    }
+    if(url.pathname==='/agent-messages'&&req.method==='GET') { // what agents wrote to the owner with notify_owner
+      adminOperator(req);
+      const message=url.searchParams.get('id');
+      return json(res,200,message===null?agentMessages(store.db).unread():
+        store.transaction(()=>agentMessages(store.db).open(id(message,'message_id'),store.stamp(),{peek:url.searchParams.get('peek')==='1'})));
     }
     if(url.pathname==='/untell'&&req.method==='POST') return json(res,200,store.untell(id(body.message_id,'message_id'),body.worker===undefined?null:assertTarget(workers,body.worker)));
     if(url.pathname==='/workers/modes'&&req.method==='GET') { adminOperator(req); return json(res,200,{modes:Object.fromEntries([...workers.workers.keys()].sort().map(name=>[name,store.workerMode(name)]))}); }
@@ -5234,6 +5324,14 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     json(res,404,{error:'not found'});
   } catch(e) {
+    // Observe the final actual refusal only, never a dry-run or a candidate probe.
+    try {
+      const setting=limitForSubmitRefusal(e);
+      if(setting&&limitContext&&!dryRequested&&!mutationMayHaveCommitted) {
+        const worker=e.observedLimitWorker??limitContext.worker;
+        if(worker)res.once('finish',()=>ownerLimitObservations.record({...limitContext,worker,setting,kind:e.code}));
+      }
+    } catch { /* the original response is authoritative */ }
     if(e.code==='confined_workspace_unavailable')return json(res,503,{code:e.code,error:e.message});
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
     if(e.code===RECOVERY_POINT_REQUIRED)return json(res,503,recoveryPoint.problem());
@@ -5583,10 +5681,11 @@ if(!Number.isInteger(loopbackProbeMs)||loopbackProbeMs<0||(loopbackProbeMs>0&&lo
 let loopbackProbe=null;
 // Every background writer starts only when no update window is open, so a candidate restarted inside the window changes no state
 // the rollback snapshot would discard. Outside a window this runs at once, in the same order as before.
+let publicAddress=()=>null;
 function startBackground() {
-  if (verifyService && as && readEnv('DALAN_TRIAL_SSE') !== '1') void publicListening.then(() => watchServicePublication({
+  if (verifyService && as && readEnv('DALAN_TRIAL_SSE') !== '1') void publicListening.then(() => { publicAddress = watchServicePublication({
     home, configDir, origin: new URL(as.publicUrl).origin, secret, canWrite: () => !sealing()&&!updateWindowOpen(),
-  }));
+  }); });
   store.recoverSends();
   // Runs lent to workers survive this process: adopt the live ones and settle the rest from kept evidence.
   try { lentTools.dropOrphans(toolRegistry,id=>store.hasAssignment(id)); } catch(error) { log({kind:'lent_orphan_sweep_failed',error:String(error?.message).slice(0,200)}); }
@@ -5650,7 +5749,9 @@ sweepW2Notices(); setInterval(sweepW2Notices,3600000).unref();
 // A crash between a delete's commit and its unlinks leaves tombstoned files; retry at start and hourly, inside the artifact directory only.
 const retryDeletedFiles=()=>{if(sealing())return;try{const r=store.retryDeletedFileUnlinks(path.join(workspaceRoot(home),'artifacts'));if(r.removed||r.refused.length||r.failed.length)log({kind:'deleted_file_retry',removed:r.removed,refused:r.refused.length,failed:r.failed.length});}catch(error){log({kind:'deleted_file_retry_error',reason:error.message});}};
 retryDeletedFiles(); setInterval(retryDeletedFiles,3600000).unref();
-setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log,ownerNotices,{recoveryPoint:recoveryPoint.status()})).catch(e=>log({kind:'alert_error',error_class:'attention_unconfirmed'}));},60000).unref();
+const deliverAgentMessages=()=>{if(!sealing())void trackRestartEffect(()=>ownerNotices.flushNotes()).catch(error=>log({kind:'agent_message_delivery_error',reason:String(error?.message).slice(0,200)}));};
+deliverAgentMessages(); setInterval(deliverAgentMessages,60000).unref();
+setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log,ownerNotices,{recoveryPoint:recoveryPoint.status(),publicAddress:publicAddress(),home})).catch(e=>log({kind:'alert_error',error_class:'attention_unconfirmed'}));},60000).unref();
 setInterval(()=>{
   if(sealing())return;
   try {

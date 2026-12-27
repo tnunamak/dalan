@@ -122,8 +122,25 @@ class Digests {
     });
   }
   liveMember(key) {
-    return !!this.db.prepare(`SELECT 1 FROM pickup_notice_episodes WHERE pickup_id=? AND audience=? AND family=? AND stage=? AND episode=?
-      AND closed_at IS NULL AND alerted_at IS NULL`).get(...key);
+    return !!this.db.prepare(`SELECT 1 ${OPEN_UNSENT} AND e.pickup_id=? AND e.audience=? AND e.family=? AND e.stage=? AND e.episode=?`).get(...key);
+  }
+  // The owner's daily limit can hold a page back for a day. Pages that surely never went out are dropped together once one of the
+  // jobs they name no longer waits: the next page then names the jobs that wait now. 'unconfirmed' proves nothing about a send.
+  dropOutdated(pending) {
+    const groups=new Map();
+    for(const attempt of pending) {
+      if(!attempt.disposition||attempt.disposition==='unconfirmed') continue;
+      const key=JSON.stringify([attempt.worker,attempt.stage]);
+      groups.set(key,[...(groups.get(key)??[]),attempt]);
+    }
+    const dropped=new Set();
+    for(const pages of groups.values()) {
+      if(pages.every(page=>JSON.parse(page.members).every(key=>this.liveMember(key)))) continue;
+      // All pages or none: one page left alone would hold back the jobs of the others.
+      this.store.inTransaction(()=>{for(const page of pages) this.settle(page,{ok:false,disposition:'closed_before_send'});});
+      for(const page of pages) dropped.add(page.id);
+    }
+    return pending.filter(attempt=>!dropped.has(attempt.id));
   }
   settle(attempt,result) {
     const kind=classifyDisposition(result), disposition=String(result.disposition??'');
@@ -156,6 +173,8 @@ class Digests {
     }
     // A valid past miss remains open; never send its page while that worker's places are all held.
     if(this.store.allDeadlineLanesStarted(attempt.worker)) return 'held';
+    // What the last try found says nothing about this one: after a crash during the send the page may have arrived.
+    if(attempt.disposition) this.db.prepare("UPDATE pickup_digest_attempts SET disposition=NULL WHERE id=? AND state='pending'").run(attempt.id);
     return this.settle(attempt,await this.send('Dalan attention',attempt.text,`alert:pickup-digest:${attempt.id}`,{routine:true}));
   }
   async run() {
@@ -163,7 +182,7 @@ class Digests {
     this.db.prepare("DELETE FROM pickup_digest_attempts WHERE state!='pending' AND settled_at<?").run(new Date(now-RETENTION_MS).toISOString());
     // While the owner has paused handing out jobs nobody can take one: a notice opened before the pause waits for its end.
     if(this.store.paused()) return;
-    for(const attempt of this.db.prepare("SELECT * FROM pickup_digest_attempts WHERE state='pending' ORDER BY id").all()) {
+    for(const attempt of this.dropOutdated(this.db.prepare("SELECT * FROM pickup_digest_attempts WHERE state='pending' ORDER BY id").all())) {
       try { await this.deliver(attempt); }
       catch(error) { this.log({kind:'pickup_digest_error',attempt:attempt.id,reason:String(error?.message??error)}); }
     }

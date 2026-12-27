@@ -18,6 +18,8 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   if (job.moved_notice) lines.push(job.moved_notice);
   // Dalan's own word on a job that waits or that it stopped. A message can fail to arrive; this stays with the job.
   if (job.dalan_notice) lines.push(job.dalan_notice);
+  if(job.continuation_reason) lines.push('Kept first reason (not a final report). '+REPORT_NOTICE_LINE,workerLines(job.continuation_reason.summary),workerLines(job.continuation_reason.result));
+  if(job.worker_unclaimed_ready_look?.message)lines.push(job.worker_unclaimed_ready_look.message);
   if (job.runs?.length) {
     lines.push(`${job.runs.length} attempt${job.runs.length === 1 ? '' : 's'} so far:`);
     for (const [i, run] of job.runs.entries()) lines.push(`  ${i + 1}. ${run.worker}: ${run.words}`, ...(run.note ? [`     ${run.note}`] : []),
@@ -180,7 +182,7 @@ export function formatGetEndNote(job, { id, cli }) {
 export function formatWaitLine(result, { id, cli, seconds }) {
   const state = result?.status ?? 'unknown';
   if (state === 'timeout' && result.verification_evidence?.state==='pending') return `Job ${id}: ${verificationSummary(result.verification_evidence)}. Check with: ${cli} get ${id}`;
-  if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600${result.how_it_starts ? `\n${result.how_it_starts}` : ''}`;
+  if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600${result.how_it_starts ? `\n${result.how_it_starts}` : ''}${result.worker_unclaimed_ready_look?.message ? `\n${result.worker_unclaimed_ready_look.message}` : ''}${result.dalan_notice ? `\n${result.dalan_notice}` : ''}`;
   // Who had the job before, in a line of its own.
   const moved = result?.moved_notice ? `\n${result.moved_notice}` : '';
   if (result?.refusal_notice) return `Job ${id}: ${result.refusal_notice} Read the report with: ${cli} get ${id}${moved}`;
@@ -191,5 +193,5 @@ export function formatWaitLine(result, { id, cli, seconds }) {
   const label=state==='finished'&&settled&&Object.hasOwn(EVIDENCE_WORDS,verified.evidence)
     ? ` (owner check ${verified.state}; ${verified.evidence})` : '';
   const evidence=verificationSummary(result?.verification_evidence);
-  return `Job ${id}: ${state}${label}${evidence?` (${evidence})`:''}${tail}${result?.no_pull_request ? `\n${result.no_pull_request}` : ''}${moved}`;
+  return `Job ${id}: ${state}${label}${evidence?` (${evidence})`:''}${tail}${result?.no_pull_request ? `\n${result.no_pull_request}` : ''}${result?.worker_unclaimed_ready_look?.message ? `\n${result.worker_unclaimed_ready_look.message}` : ''}${state!=='cancelled'&&result?.dalan_notice ? `\n${result.dalan_notice}` : ''}${moved}`;
 }

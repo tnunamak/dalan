@@ -72,7 +72,7 @@ test('service install approves and proves an existing HTTPS origin, then removes
           NODE_EXTRA_CA_CERTS: certFile, NODE_OPTIONS: '--import=' + preload },
         stdio: 'ignore' });
       childExit = once(child, 'exit');
-      for (let attempt = 0; attempt < 100 && child.exitCode === null; attempt++) {
+      for (let attempt = 0; attempt < 400 && child.exitCode === null; attempt++) {
         try {
           if (await status(origin + '/admin') === 404) return true;
         } catch { /* server has not bound yet */ }

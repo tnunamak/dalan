@@ -11,7 +11,7 @@ export class LimitsPolicyError extends Error {
 const LIMITS_MAX_BYTES = 1024 * 1024;
 
 // The settings of limits.json where an empty value is a stated choice: no limit, no owner thread, no detached route.
-const mayBeEmpty=new Set(['max_claim_expiries_per_job','owner_thread_id','detached_question_route']);
+const mayBeEmpty=new Set(['max_claim_expiries_per_job','owner_thread_id','worker_notes_thread_id','detached_question_route']);
 // Taken as "not set", an empty value would give the default without a word, and so could undo a limit that the owner meant to set.
 export function refuseEmptyLimits(value) {
   const refuse=name=>{throw new LimitsPolicyError(`invalid ${name}: it is empty (null). Give it a value, or remove it from limits.json to use the default`);};

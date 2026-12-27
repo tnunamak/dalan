@@ -348,10 +348,9 @@ try {
     const names = async bearer => (await main.rpc(bearer, 'tools/list')).body.result.tools.map(t => t.name);
     const larkNames = await names(lark.access), duetNames = await names(duet.access);
     assert.deepEqual(duetNames, larkNames, 'worker capability must not change the process-wide catalog');
-    assert.ok(larkNames.includes('notify_owner'), 'advertising a tool does not grant its capability');
-    const notifyDenied = await main.tool(lark.access, 'notify_owner', { text: 'synthetic denied call' });
-    assert.equal(notifyDenied.ok, false);
-    assert.match(notifyDenied.error, /worker_capability_denied/);
+    assert.ok(larkNames.includes('notify_owner'), 'the tool that writes to the owner is there without T3');
+    const note = await main.tool(lark.access, 'notify_owner', { text: 'synthetic message' });
+    assert.equal(note.ok, true, 'a message to one\'s own owner needs no T3 right');
     const refreshed = await vendor.refresh(lark.refresh);
     assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
     assert.notEqual(refreshed.body.refresh_token, lark.refresh); lark.refresh = refreshed.body.refresh_token; lark.access = refreshed.body.access_token;
