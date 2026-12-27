@@ -211,14 +211,14 @@ export const TOOLS = [
     inputSchema: { type: 'object', additionalProperties: false, required: ['id', 'question_id', 'text'], properties: {
       id: existingRequestId,
       question_id: { type: 'string', pattern: '^(?!-)[A-Za-z0-9_.:-]{1,128}$' },
-      text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes. Passed to the CLI on standard input; leading dashes are literal text.` } } },
+      text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes.` } } },
     annotations: { title: 'Answer a job question', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_note', title: 'Add an owner note to a job',
     description: 'Add context to a job you submitted using its saved owner receipt in this bridge home. The reply carries a receipt (state queued). dalan_result shows owner_notes[].receipt turn delivered, with time and claim epoch, once the worker’s response carried it, or superseded if the job ended first; a worker can mark seen, applied, or not_applied (with reason) on its exact claim and epoch. A note on a finished or cancelled job is refused; use dalan_correct. A note is not an answer to an identified question; use dalan_answer for that.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'text'], properties: {
       request_id: existingRequestId,
       text: { type: 'string', minLength: 1, maxLength: submissionLimits.note,
-        description: `Nonblank note, at most ${submissionLimits.note} UTF-8 bytes. Passed to the CLI on standard input; leading dashes are literal text.` } } },
+        description: `Nonblank note, at most ${submissionLimits.note} UTF-8 bytes.` } } },
     annotations: { title: 'Add an owner note to a job', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
   { name: 'dalan_tools', title: 'List saved host tools',
     description: 'List the host tools the owner saved with `dalan tool save` (`dalan tool saved --json`): name, class and description. Attach one to a job by passing its name in dalan_submit tools.',
@@ -340,7 +340,8 @@ function validate(tool, args) {
     if (spec.type === 'array' && value.some(item => typeof item !== 'string' || !item || item.includes(',') || item.includes('\u0000'))) throw fail(`argument "${key}" must contain nonempty capability names`);
     if (spec.enum && !spec.enum.includes(value)) throw fail(`argument "${key}" must be one of ${spec.enum.join(', ')}`);
     if (spec.pattern && !new RegExp(spec.pattern).test(value)) throw fail(`argument "${key}" ${patternMessages.get(spec) ?? 'is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash)'}`);
-    if (spec.type === 'string' && value.startsWith('--')) throw fail(`argument "${key}" must not start with --`);
+    // `text` goes to the CLI on standard input, so there it is only text.
+    if (spec.type === 'string' && key !== 'text' && value.startsWith('--')) throw fail(`argument "${key}" must not start with --`);
   }
   if (args.assignment && Object.hasOwn(args.assignment,'attempts')) {
     try { validateAssignmentAttempts(args.assignment.attempts); }

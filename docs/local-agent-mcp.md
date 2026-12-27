@@ -73,7 +73,7 @@ To continue a finished job, use `dalan_result` to read the predecessor, then sub
 
 ## Notes and messages
 
-Note and message text cannot start with a dash, as with the CLI. If a tell call loses its reply, check before sending it again; tell is not idempotent.
+Note and message text may start with a dash. If a tell call loses its reply, check before sending it again; tell is not idempotent.
 
 ## Delegate with MCP Tasks
 
@@ -89,7 +89,7 @@ If `dalan_wait` reports a waiting question, call `dalan_questions` with the job'
 
 If the question is marked human-only, stop and ask the person to take the required operator action instead. Owner authority alone cannot answer it. After the person confirms the action, call `dalan_wait` again. If there is only a blocker and no identified question, use `dalan_result` to show it and wait for its resolution. Questions and blockers do not authorize scope changes, spending, access grants or new result destinations.
 
-Answers starting with a dash are refused; ask the person to rephrase so the answer does not start with a dash. Answers are journaled before sending. Resending the exact same answer to the same question is safe: it reuses the saved attempt rather than sending a second answer. After a lost reply, the same envelope may be retried; a different second answer is refused. Keep the same `DALAN_HOME` and journal. On an error, read `dalan_questions`/`dalan_result` to reconcile before retrying; do not change the text or delete the journal to bypass a refusal.
+An answer may start with a dash. Answers are journaled before sending. Resending the exact same answer to the same question is safe: it reuses the saved attempt rather than sending a second answer. After a lost reply, the same envelope may be retried; a different second answer is refused. Keep the same `DALAN_HOME` and journal. On an error, read `dalan_questions`/`dalan_result` to reconcile before retrying; do not change the text or delete the journal to bypass a refusal.
 
 ## Access
 
