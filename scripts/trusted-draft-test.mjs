@@ -102,11 +102,21 @@ try {
   assert.equal(said(ticked(), byName.request_id), ''); count(4, 'nor by the steward');
   console.log('PASS a worker that was told to push and could not still gets its draft');
 
+  // Git fails once while the text of the draft is written: nothing is pushed, and the next pass opens the draft with its whole text.
+  const flaky = await adds('new/flaky'); await add(flaky.request_id, 'new/flaky', 'new', { runs: [{ command: 'node --check a.txt', exit_code: 0, output_tail: '' }] });
+  fs.writeFileSync(moment, JSON.stringify({ when: 'base file', fail: true }));
+  const failed = JSON.parse(dalan('steward', 'tick').out); assert.ok(!fs.existsSync(moment)); count(4, 'Git failed');
+  assert.match(JSON.stringify(failed.errors), /look for a file at the base commit failed/); assert.doesNotMatch(said(failed, flaky.request_id), /refused|stays a patch/, JSON.stringify(failed));
+  json('steward.json', steward({ trusted_workers: ['dot'], max_open: 49 })); // a changed policy ends the hour that a failed draft waits
+  assert.match(said(ticked(), flaky.request_id), /published/); count(6, 'the pass after it, with the one that waited for GitHub');
+  assert.match(body(drafts().find(draft => title(draft) === 'Change new/flaky')), /- `node --check a\.txt`: exit 0/);
+  console.log('PASS a Git that fails once delays a draft and changes nothing in it');
+
   // Trust taken back while the pass runs, right before the first write; and before the pass.
   const late = await adds('new/late'); await add(late.request_id, 'new/late');
   fs.writeFileSync(moment, JSON.stringify({ when: 'read', file: path.join(config, 'steward.json'), text: JSON.stringify(steward({})) }));
-  dalan('steward', 'tick'); assert.ok(!fs.existsSync(moment)); count(4, 'trust taken back during the pass');
-  ticked(); count(4, 'and later');
+  dalan('steward', 'tick'); assert.ok(!fs.existsSync(moment)); count(6, 'trust taken back during the pass');
+  ticked(); count(6, 'and later');
   console.log('PASS trust taken back stops the next write');
 
   // The issuer alone: only the worker that filed the report counts, and only when no check judged the result.

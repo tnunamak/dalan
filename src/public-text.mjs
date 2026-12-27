@@ -41,7 +41,11 @@ const SCRIPT_RUNNER=/^(?:npm|pnpm|yarn|bun)$/, SCRIPTS=known('test test:unit tes
 // The program that a word starts: `npx tsc`, `uv run pytest`, `python3 -m pytest`. Its own words follow.
 const startsProgram=(words)=>words[0]==='npx'?1:words[0]==='uv'&&words[1]==='run'||/^python3?$/.test(words[0])&&words[1]==='-m'?2:0;
 const PATH_WORD=/^[\w.][\w./-]{0,99}$/;
-const pathAtBase=(word,atBase)=>PATH_WORD.test(word)&&!word.split('/').includes('..')&&atBase(word.replace(/^(?:\.\/)+/,'').replace(/\/+$/,''));
+// The name that git is asked for is judged, not the word it was cut from: git refuses `/a`, which `.//a` would leave.
+const pathAtBase=(word,atBase)=>{
+  const name=word.replace(/^(?:\.\/)+/,'').replace(/\/$/,'');
+  return PATH_WORD.test(name)&&!name.split('/').some(part=>['','.','..'].includes(part))&&atBase(name);
+};
 const knownStep=(words,atBase)=>{
   const inner=startsProgram(words);
   if(inner) return words.length>inner&&knownStep(words.slice(inner),atBase);

@@ -48,7 +48,7 @@ test('what the worker says it ran: known commands as its own word, the rest only
   for (const command of common) assert.ok(lines([command]).includes('`' + command + '`'), command);
   assert.match(lines(['npm test'], { clean: text => text.replace('test', '[redacted]') }), /- 1 more, not shown here$/);
   // Only a plain path is ever asked for: with a repository that says yes to all, these are still only counted.
-  for (const odd of ['node src/a.mjs\0', 'node ../src/a.mjs', 'node src/a.mjs;x', 'node /src/a.mjs', 'node -x']) assert.match(lines(['npm test', odd], { atBase: () => true }), /- 1 more, not shown here$/, JSON.stringify(odd));
+  for (const odd of ['node src/a.mjs\0', 'node ../src/a.mjs', 'node src/a.mjs;x', 'node /src/a.mjs', 'node .//src/a.mjs', 'node src//a.mjs', 'node src/.', 'node ./', 'node src/a.mjs//', 'node -x']) assert.match(lines(['npm test', odd], { atBase: () => true }), /- 1 more, not shown here$/, JSON.stringify(odd));
   assert.match(lines(['npm test', 'node src/a.mjs'], { atBase: undefined }), /`npm test`: exit 0\n- 1 more, not shown here$/, 'nobody could ask the repository');
   assert.match(workerRunLines([]).join(' '), /named no command.*did not test/); assert.match(workerRunLines(undefined).join(' '), /named no command/);
 });
