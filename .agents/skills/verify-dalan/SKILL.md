@@ -1,0 +1,36 @@
+---
+name: verify-dalan
+description: Prove Dalan's main user journeys through the real command on throwaway data. A first start, connecting a worker, sending a job and getting its patch, and keeping jobs over an update. Use when a change affects one of these journeys.
+---
+
+## Launch
+
+From the repository root, with Node.js 24 or newer, npm, Git and Python 3:
+
+```sh
+python3 .agents/skills/verify-dalan/scripts/verify.py all --evidence-dir artifacts/verify-dalan
+```
+
+Each journey packs this checkout, installs the package into a new folder and starts `dalan try --local` with its own home, state and port. No account, model or public address is used, and your own Dalan isn't read or changed. Only `update-keeps-jobs` needs the network: it gets the last released package from npm.
+
+## Doctor
+
+- The folder for temporary files must have a short path, because Dalan's socket lies in it. Set `TMPDIR` to a short folder when the start fails with `EINVAL` or `home fits the Unix socket path limit`.
+- `BLOCKED` means that the journey couldn't be driven to its claim. It is not a pass. The command exits with 2, and with 1 after a `FAIL`.
+- `offline` checks only the script's own comparisons. It doesn't start Dalan, so it proves nothing about the product.
+
+## Drive
+
+See [the feature map](features/README.md). Each journey runs alone, with its name in place of `all`. Allow about a minute for each, and two for the update.
+
+Don't add `--unconfined`: the worker must run in its normal confinement. The script approves a connection only when both of its own terminals show the same code.
+
+## What this doesn't prove
+
+The worker is a small program, not a model. Hosted workers, a public address, publishing a pull request, and the installed background service with its own update command aren't driven.
+
+## Evidence & cleanup
+
+Each journey writes the arguments, exit code and output of its commands into a new folder below the evidence folder. Connection addresses and codes are left out. The script stops only its own processes and removes its own folder. The evidence stays.
+
+When a user journey changes, change its feature file and its claims in the same commit, and break the journey once to see the claim fail.
