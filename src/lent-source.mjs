@@ -75,7 +75,7 @@ export function createLentSource({ mirrorFor, fetchEnv = () => undefined, cloneU
 
 // A mirror this module owns for repositories no worker mirrors: bare, with origin set, fetched by commit. `env` carries the
 // bridge's credential helper. An existing mirror that already holds the commit is used without touching the network.
-export function createMirrorProvider({ root, candidates = () => [], env, cloneUrl = repo => `https://github.com/${repo}.git` }) {
+export function createMirrorProvider({ root, candidates = () => [], used = () => {}, env, cloneUrl = repo => `https://github.com/${repo}.git` }) {
   const has = async (dir, sha) => { try { await git(['-C', dir, 'cat-file', '-e', `${sha}^{commit}`], { env: env?.() }); return true; } catch { return false; } };
   // Serialize per mirror dir, not per dir@sha: two shas of a new repo must not both init the same dir,
   // and each queued caller still fetches its own sha before returning.
@@ -85,7 +85,7 @@ export function createMirrorProvider({ root, candidates = () => [], env, cloneUr
     catch { await git(['-C', dir, 'remote', 'add', 'origin', cloneUrl(repo)], { env: env?.() }); }
   };
   return async function mirrorFor(repo, sha, { worker } = {}) {
-    for (const dir of candidates(repo, { worker })) if (fs.existsSync(dir) && await has(dir, sha)) return dir;
+    for (const dir of candidates(repo, { worker })) if (fs.existsSync(dir) && await has(dir, sha)) { used(dir); return dir; }
     const [owner, name] = repo.split('/');
     const dir = path.join(root, owner, `${name}.git`);
     const run = async () => {

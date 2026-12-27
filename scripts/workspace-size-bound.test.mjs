@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { directoryChanges, every, until } from '../src/test-support/until.mjs';
 
 const scratch = path.join(os.homedir(), '.tmp'); fs.mkdirSync(scratch, { recursive: true });
 const home = fs.mkdtempSync(path.join(scratch, 'dalan-size-bound-')), root = path.join(home, 'work');
@@ -28,14 +29,17 @@ test.after(() => { store.db.close(); fs.rmSync(home, { recursive: true, force: t
 const mirrorOf = name => mirrorPath(repos[name].full, { worker: 'dot' }), folderOf = id => path.join(root, 'worktrees', id);
 const row = id => store.db.prepare('SELECT 1 FROM workspaces WHERE request_id=?').get(id);
 const ago = (file, days) => { const t = new Date(Date.now() - days * DAY); fs.utimesSync(file, t, t); };
+// Who ended the job, as the live server records it ('system' is Dalan itself).
+const endedBy = (id, actor) => store.db.prepare("INSERT INTO lifecycle_events(request_id,claim_id,epoch,type,at,actor,source,reason,worker) VALUES(?,NULL,NULL,'completed',?,?,'live','fixture','dot')").run(id, new Date().toISOString(), actor);
 let made = 0;
-function job(name, { finished = true } = {}) {
+function job(name, { finished = true, by = 'worker:subject' } = {}) {
   const id = `req_size_${++made}`, payload = { schema_version: 1, request_id: id, brief: 'size', inputs: [{ github_repo: repos[name].full, base_sha: repos[name].base }], expected_output: 'patch', execution_scope: 'implementation' };
   store.submit(payload, 'thread', 'env', 'owner', false, null, 'normal', null, payload, null, 'dot');
   const claim = store.claim(id, 'dot', 'subject', 99, null, 'dot').claim_id; ws.ensure(id, claim, 'subject', false, 'dot');
   if (finished) {
     store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
     store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,'completed','s','r',?,?)").run(id, claim, `report_${id}`, new Date(Date.now() - DAY).toISOString());
+    if (by) endedBy(id, by);
   }
   return id;
 }
@@ -53,10 +57,57 @@ test('a finished job whose folder lost its .git goes, and the unused repository 
 
 test('what Dalan itself ended stays without its .git, and stops nothing else', async () => {
   await idleCopy();
-  const id = job('one'); store.transaction(() => store.lifecycle(id, 'completed', 'system', 'ended')); fs.rmSync(path.join(folderOf(id), '.git'));
-  await sweep();
-  assert.ok(fs.existsSync(folderOf(id)) && row(id)); assert.equal(fs.existsSync(mirrorOf('two')), false);
-  store.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(id); fs.rmSync(folderOf(id), { recursive: true });
+  // The event goes after 90 days. Without it nobody knows who ended the job, so the folder stays then too.
+  const kept = [job('one', { by: 'system' }), job('one', { by: null })]; for (const id of kept) fs.rmSync(path.join(folderOf(id), '.git'));
+  await sweep(); await sweep();
+  for (const id of kept) assert.ok(fs.existsSync(folderOf(id)) && row(id));
+  assert.equal(fs.existsSync(mirrorOf('two')), false);
+  for (const id of kept) { store.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(id); fs.rmSync(folderOf(id), { recursive: true }); }
+});
+
+test('a record that points to a folder which is not there stops nothing', async () => {
+  await idleCopy();
+  const id = job('one'); store.db.prepare('UPDATE workspaces SET path=? WHERE request_id=?').run(path.join(root, 'elsewhere', id), id);
+  const { log } = await sweep();
+  assert.deepEqual(log, []); assert.ok(row(id)); assert.equal(fs.existsSync(mirrorOf('two')), false);
+  store.db.prepare('UPDATE workspaces SET path=? WHERE request_id=?').run(folderOf(id), id); await sweep();
+  assert.equal(row(id), undefined);
+});
+
+test('a copy that cannot be removed is named, and holds the rest back for one more sweep only', async t => {
+  await idleCopy();
+  const id = job('one'), copy = mirrorOf('two'), name = `${['dot', repos.two.full].join('/')}.git`, rename = fs.renameSync; fs.rmSync(path.join(folderOf(id), '.git'));
+  fs.renameSync = function (from, ...rest) { if (from === copy) throw Object.assign(new Error('injected'), { code: 'EACCES' }); return rename.call(this, from, ...rest); };
+  t.after(() => { fs.renameSync = rename; });
+  const started = new Workspace(store, true, { freeBytes: async () => 500 * GIB }), log = [], next = () => started.sweepExpired(entry => log.push(entry));
+  assert.equal((await next()).workspaces_removed, 0); assert.deepEqual(started.stuckCopies, [name]); assert.match(log[0].reason, /could not be removed: injected/);
+  assert.equal(damagedFolderLines({ stuck_repository_copies: started.stuckCopies })[0], `Dalan cannot read or remove 1 unused repository copy: ${name}. Its log says why; everything else is cleaned as usual.`);
+  assert.equal((await next()).workspaces_removed, 0); assert.equal((await next()).workspaces_removed, 1, 'the third sweep goes on although the copy is still stuck'); assert.equal(row(id), undefined);
+  fs.renameSync = rename; await next(); assert.deepEqual([started.stuckCopies, fs.existsSync(copy)], [[], false]);
+});
+
+test('low disk does not remove the private folder of a running fetch', async () => {
+  job('two'); await sweep();
+  const fetching = path.join(`${mirrorOf('one')}.fetch-lock`, 'repo.git'); fs.mkdirSync(fetching, { recursive: true }); fs.writeFileSync(path.join(fetching, 'HEAD'), 'ref: refs/heads/main\n');
+  const low = new Workspace(store, true, { freeBytes: async () => 0 });
+  await low.sweepExpired(() => {});
+  assert.ok(fs.existsSync(fetching)); assert.equal(fs.existsSync(mirrorOf('two')), false, 'an unused copy goes at once when the disk is low');
+  fs.rmSync(path.dirname(fetching), { recursive: true });
+});
+
+test('a pack run that is stopped for a restart ends with everything it started', async () => {
+  const live = job('one', { finished: false }), copy = mirrorOf('one'), bin = path.join(home, 'bin'), pid = path.join(home, 'pack-child'); fs.mkdirSync(bin);
+  // In place of git repack: a command that starts another one and waits for it.
+  fs.writeFileSync(path.join(bin, 'nice'), `#!/bin/sh\nsleep 60 &\necho $! > ${pid}\nwait\n`, { mode: 0o755 });
+  for (let i = 0; i < 21; i++) fs.writeFileSync(path.join(copy, 'objects/pack', `pack-fixture-${i}.pack`), '');
+  const PATH = process.env.PATH; process.env.PATH = `${bin}:${PATH}`;
+  try {
+    const run = ws.packMirrors(1); await until(() => fs.existsSync(pid) && fs.readFileSync(pid, 'utf8').trim(), directoryChanges(home), { timeoutMs: 20_000, label: 'the started command' });
+    ws.stopChecksForRestart(); assert.equal(await run, 0);
+    const child = fs.readFileSync(pid, 'utf8').trim(), state = () => spawnSync('ps', ['-o', 'stat=', '-p', child], { encoding: 'utf8' }).stdout.trim();
+    await until(() => !state() || state().startsWith('Z'), every(50), { timeoutMs: 10_000, label: 'the end of the started command' });
+  } finally { process.env.PATH = PATH; ws.restartCalledOff(); for (let i = 0; i < 21; i++) fs.rmSync(path.join(copy, 'objects/pack', `pack-fixture-${i}.pack`)); }
+  store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(live);
 });
 
 test('a folder whose .git cannot be read keeps its own copy only, and the status names it', async () => {

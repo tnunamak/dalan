@@ -175,6 +175,19 @@ function pathExistsOrThrow(file) {
   catch(error) { if(error.code==='ENOENT'||error.code==='ENOTDIR') return false; throw error; }
 }
 function spawnAsync(cmd,args,timeout=60000,env=process.env) { return new Promise(resolve=>{ let stderr='';const child=spawn(cmd,args,{stdio:['ignore','ignore','pipe'],timeout,env});child.stderr.on('data',b=>{if(stderr.length<300)stderr+=b;});child.on('error',error=>resolve({status:null,stderr:error.message}));child.on('close',status=>resolve({status,stderr})); }); }
+// The same for a command that starts others (git repack starts pack-objects, which outlives it): a stop reaches the whole group. The
+// group is that of a child which has not ended yet, so its number cannot belong to anyone else.
+function spawnGroup(cmd,args,timeout,env) {
+  let stderr='';const child=spawn(cmd,args,{stdio:['ignore','ignore','pipe'],env,detached:true});
+  const stop=()=>{ if(child.pid&&child.exitCode===null&&child.signalCode===null) try{process.kill(-child.pid,'SIGTERM');}catch{} };
+  const timer=setTimeout(stop,timeout);
+  child.stderr.on('data',b=>{if(stderr.length<300)stderr+=b;});
+  const done=new Promise(resolve=>{
+    child.on('error',error=>{clearTimeout(timer);resolve({status:null,stderr:error.message});});
+    child.on('close',status=>{clearTimeout(timer);resolve({status,stderr:stderr||(status===null?'it was stopped':'')});});
+  });
+  return {done,stop};
+}
 async function gitAsync(args) { const r=await spawnAsync('git',args,10000,gitEnv()); if(r.status!==0) throw new Error(`git failed: ${r.stderr.slice(0,300)}`); }
 // Go and uv write their module caches read-only, so make the tree writable before removing it.
 // A cache left behind costs disk space only, so a failure must not stop the rest of the cleanup.
@@ -186,7 +199,8 @@ async function removeCache(dir) {
 // A check of a finished result that never got an answer is not tried again (only an open one is), so its folder is kept a week for the owner.
 const UNANSWERED_CHECK_MS=7*86400000;
 // Each fetch leaves a pack or loose files. Past these counts a mirror is packed into one: 447 MB became 53, with every object kept.
-const MIRROR_PACKS=20, MIRROR_LOOSE=2000, PACK_SWEEP_MS=60000, PACK_ONE_MS=5*60000;
+// A copy that takes longer than PACK_ONE_MS is left alone for a day, so that it cannot take the turn of the others each hour.
+const MIRROR_PACKS=20, MIRROR_LOOSE=2000, PACK_SWEEP_MS=60000, PACK_ONE_MS=3*60000, PACK_AGAIN_MS=86400000;
 const IDLE_CACHE_MS=7*86400000, MIRROR_IDLE_MS=7*86400000, mirrors=path.join(root,'mirrors');
 // The commit a job's checkout starts at: a review and a read-only job look at the head, any other job starts from the base.
 const checkoutShaOf=(a,input)=>(a.assignment.execution_scope==='read-only'||a.review)&&input.head_sha?input.head_sha:input.base_sha;
@@ -212,6 +226,8 @@ export function hasNoGitPointer(workspaceDir) {
 const keptFolderMirror=dir=>{ try { return savedWorkspaceMirror(dir,path.basename(fs.readFileSync(path.join(dir,'.git'),'utf8').trim())); } catch { return null; } };
 // Last-use clocks are file mtimes (no schema); touched at most once a minute.
 function touch(file) { try { const t=new Date();if(t-fs.statSync(file).mtime<60000) return;fs.utimesSync(file,t,t); } catch { try{fs.closeSync(fs.openSync(file,'a'));}catch{} } }
+// A run that borrows from a mirror without a job of its own keeps it in use this way.
+export const noteMirrorUse=dir=>{ if(dir.startsWith(mirrors+path.sep)) touch(path.join(dir,'dot-last-used')); };
 // Remove a directory that a concurrent check or submit may want next: the rename is atomic and sync, so no one can start using it after
 // the caller decided it was idle, and the slow delete runs on the tombstone.
 async function evictDir(dir) { const tomb=`${dir}.evicting-${randomUUID().slice(0,8)}`;fs.renameSync(dir,tomb);await removeCache(tomb); }
@@ -1309,7 +1325,7 @@ export class Workspace {
   // A restart cannot carry a running check over: its process belongs to this one. Near the end of the drain every check still at work
   // is stopped through the same host stop, with the same proof, as one whose claim ended. It is recorded as interrupted, never as
   // failed, and Dalan starts it again by itself (resumeInterruptedChecks), after the restart or at once when that is called off.
-  stopChecksForRestart() { this.restarting=true; }
+  stopChecksForRestart() { this.restarting=true;this.packing?.stop(); }
   restartCalledOff() { this.restarting=false;this.resumeDue=true; }
   // Checks of finished reports: they belong to no claim, so the store cannot count them.
   verificationsAtWork() { return new Set([...(this.materializationInFlight??[]),...(this.verificationInFlight??[])]).size; }
@@ -1579,6 +1595,11 @@ export class Workspace {
   // A worker's own finish hands its changes in, and a person who cancels gives them up. When Dalan ends a job, nobody did either.
   endedByDalan(requestId) {
     return this.store.db.prepare("SELECT actor FROM lifecycle_events WHERE request_id=? AND type IN ('completed','cancelled') ORDER BY id DESC LIMIT 1").get(requestId)?.actor==='system';
+  }
+  // Certain only while the event is there: it is kept for 90 days.
+  endedByOthers(requestId) {
+    const actor=this.store.db.prepare("SELECT actor FROM lifecycle_events WHERE request_id=? AND type IN ('completed','cancelled') ORDER BY id DESC LIMIT 1").get(requestId)?.actor;
+    return !!actor&&actor!=='system';
   }
   // What the worker was given: the checked-out commit, and on top of it the change that its sender sent along. Only what differs
   // from that is the worker's own.
@@ -1962,7 +1983,7 @@ export class Workspace {
   }
   // A bare mirror goes when no active assignment or live workspace uses it and it was unused for 7 days, or the disk is low
   // (oldest first, until space is back). A mirror without a marker was last used when it last changed. A mirror that cannot be removed
-  // or read stays, is named in the log, and stops no other.
+  // or read stays, is named in the log and in `dalan status`, and stops no other.
   async sweepMirrors(pressure,minFree,failed=()=>{}) {
     const db=this.store.db;
     // Git keeps in the mirror itself which checkouts depend on it, so a job folder whose own .git is damaged still protects its mirror.
@@ -1996,7 +2017,11 @@ export class Workspace {
     const found=[];
     const visit=async dir=>{
       if(path.basename(dir).includes('.evicting-')) { await removeCache(dir);return; }
-      let entries;try{entries=await fs.promises.readdir(dir,{withFileTypes:true});}catch{return;}
+      // The private folder of a running fetch. The next fetch of that mirror removes one that was left behind.
+      if(path.basename(dir).endsWith('.fetch-lock')) return;
+      let entries;
+      try{entries=await fs.promises.readdir(dir,{withFileTypes:true});}
+      catch(error){if(error.code!=='ENOENT') failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be read: ${error.message}`));return;}
       if(path.basename(dir).endsWith('.git')&&entries.some(entry=>entry.name==='HEAD')) {
         const marker=path.join(dir,'dot-last-used');let used;
         try{used=fs.statSync(marker).mtimeMs;}
@@ -2034,7 +2059,9 @@ export class Workspace {
   // that no branch names are kept too (-k). Jobs can read and fetch meanwhile. The most scattered go first, for a minute in each sweep.
   async packMirrors(minFree,failed=()=>{},budgetMs=PACK_SWEEP_MS) {
     const found=[],until=performance.now()+budgetMs;
+    this.packLater??=new Map();
     const visit=async dir=>{
+      if(path.basename(dir).endsWith('.fetch-lock')) return;
       let entries;try{entries=await fs.promises.readdir(dir,{withFileTypes:true});}catch{return;}
       if(!path.basename(dir).endsWith('.git')||!entries.some(entry=>entry.name==='HEAD')) {
         for(const entry of entries) if(entry.isDirectory()) await visit(path.join(dir,entry.name));
@@ -2044,12 +2071,12 @@ export class Workspace {
       for(const name of await fs.promises.readdir(packDir).catch(()=>[])) {
         let stat;try{stat=fs.statSync(path.join(packDir,name));}catch{continue;}
         // The unfinished pack of a run that was stopped serves nobody.
-        if(name.startsWith('tmp_')&&Date.now()-stat.mtimeMs>=86400000) { try{fs.unlinkSync(path.join(packDir,name));}catch{}continue; }
+        if(/^(?:tmp_|\.tmp-)/.test(name)&&Date.now()-stat.mtimeMs>=86400000) { try{fs.unlinkSync(path.join(packDir,name));}catch{}continue; }
         if(name.endsWith('.pack')) { packs++;bytes+=stat.size; }
       }
       // Object names are spread evenly, so one of the 256 folders tells how many there are (Git counts the same way).
       const loose=(await fs.promises.readdir(path.join(dir,'objects','17')).catch(()=>[])).length*256;
-      if(packs>MIRROR_PACKS||loose>MIRROR_LOOSE) found.push({dir,packs,bytes,weight:packs/MIRROR_PACKS+loose/MIRROR_LOOSE});
+      if((packs>MIRROR_PACKS||loose>MIRROR_LOOSE)&&!(this.packLater.get(dir)>Date.now())) found.push({dir,packs,bytes,weight:packs/MIRROR_PACKS+loose/MIRROR_LOOSE});
     };
     await visit(mirrors);
     let packed=0;
@@ -2057,10 +2084,14 @@ export class Workspace {
       if(this.restarting||performance.now()>=until) break;
       // The old packs go only after the new one is complete, so both need room for a while.
       if(fs.existsSync(dir+'.fetch-lock')||await this.freeBytes()<minFree+2*bytes+2**30) continue;
-      const run=await spawnAsync('nice',['-n','19','git','-C',dir,'-c','pack.threads=2','-c','pack.windowMemory=100m','-c','pack.deltaCacheSize=64m',
+      this.packing=spawnGroup('nice',['-n','19','git','-C',dir,'-c','pack.threads=2','-c','pack.windowMemory=100m','-c','pack.deltaCacheSize=64m',
         'repack','-a','-d','-k','-q'],PACK_ONE_MS,gitEnv());
-      if(run.status===0) packed++;
-      else failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be packed: ${run.stderr.slice(0,200)}`));
+      if(this.restarting) this.packing.stop();
+      const run=await this.packing.done;this.packing=null;
+      if(run.status===0) { packed++;continue; }
+      if(this.restarting) break;
+      this.packLater.set(dir,Date.now()+PACK_AGAIN_MS);
+      failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be packed: ${run.stderr.slice(0,200)}`));
     }
     return packed;
   }
@@ -2120,8 +2151,9 @@ export class Workspace {
         catch(error) { treeAbsent=error.code==='ENOENT'&&fs.lstatSync(worktrees,{throwIfNoEntry:false})?.isDirectory()===true; }
       }
       const mirror=treeAbsent?null:savedWorkspaceMirror(row.path,requestId);
-      // A checkout that lost its .git has no way back to a mirror. What Dalan itself ended stays: nobody can tell any more what changed in it.
-      const lostGit=!treeAbsent&&!mirror&&this.copiesSwept===true&&hasNoGitPointer(row.path)&&!this.endedByDalan(requestId);
+      // A checkout that lost its .git has no way back to a mirror. It goes only when somebody else than Dalan surely ended the job:
+      // what Dalan itself ended stays, because nobody can tell any more what changed in it. A record of another path is not touched.
+      const lostGit=!treeAbsent&&!mirror&&row.path===expectedPath&&this.copiesSwept===true&&hasNoGitPointer(row.path)&&this.endedByOthers(requestId);
       if(!treeAbsent&&!mirror&&!lostGit) return null;
       const cache=path.join(caches,requestId);
       if(fs.existsSync(cache)) { await removeCache(cache); if(!fs.existsSync(cache)&&cacheOnly) return 'cache'; }
@@ -2288,12 +2320,13 @@ export class Workspace {
     summary.workspaces_removed+=await this.sweepSetAside(failed);
     summary.caches_removed+=await this.sweepOrphanCaches();
     if(!pressure) summary.shared_caches_removed+=await this.sweepSharedCaches(false);
-    let copyFault=false;
-    summary.mirrors_removed=await this.sweepMirrors(pressure,minFree,(entry,error)=>{copyFault=true;failed(entry,error);});
-    // One kind of removal at a time: the first sweep after a start removes unused repository copies only. When that went well, the next
-    // ones also pack copies and remove the folders that no earlier version could give up.
+    const stuck=[];
+    summary.mirrors_removed=await this.sweepMirrors(pressure,minFree,(entry,error)=>{stuck.push(path.relative(path.join(mirrors,'workers'),entry.path));failed(entry,error);});
+    // One kind of removal at a time: the first sweep after a start removes unused repository copies only. The next ones also pack copies
+    // and remove the folders that no earlier version could give up. A copy that cannot be removed or read holds that back for one more
+    // sweep, not for ever; `dalan status` names it.
     summary.mirrors_packed=pressure||!this.copiesSwept?0:await this.packMirrors(minFree,failed);
-    this.copiesSwept=!copyFault;
+    this.copiesSwept=!stuck.length||this.sweptBefore===true;this.sweptBefore=true;this.stuckCopies=stuck;
     this.damagedJobFolders=this.damagedFolders();
     summary.prepared_tombstones_removed=this.sweepPreparedTombstones(failed);
     return summary;
