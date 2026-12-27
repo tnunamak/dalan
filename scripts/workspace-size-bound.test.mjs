@@ -53,7 +53,7 @@ test('a finished job whose folder lost its .git goes, and the unused repository 
 
 test('what Dalan itself ended stays without its .git, and stops nothing else', async () => {
   await idleCopy();
-  const id = job('one'); store.lifecycle(id, 'completed', 'system', 'ended'); fs.rmSync(path.join(folderOf(id), '.git'));
+  const id = job('one'); store.transaction(() => store.lifecycle(id, 'completed', 'system', 'ended')); fs.rmSync(path.join(folderOf(id), '.git'));
   await sweep();
   assert.ok(fs.existsSync(folderOf(id)) && row(id)); assert.equal(fs.existsSync(mirrorOf('two')), false);
   store.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(id); fs.rmSync(folderOf(id), { recursive: true });

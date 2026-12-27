@@ -1862,7 +1862,7 @@ const EVERY_ATTEMPT={
     ['workspace-reclaim','SELECT 1 FROM w2_return_terminal'],['workspace-reclaim','SELECT path,claim_id FROM workspaces'],
     ['workspace','SELECT count(*) count,total(bytes) bytes',2],['workspace','SELECT request_id,path FROM workspaces'],['workspace','SELECT 1 FROM workspaces WHERE request_id=?',2],
     ['workspace','SELECT id FROM artifacts WHERE retention_until'],['workspace','SELECT 1 FROM artifacts WHERE id=? OR path=?'],
-    ['workspace','SELECT w.request_id,w.path,a.payload']],
+    ['workspace','SELECT w.request_id,w.path,a.payload'],['workspace','SELECT w.request_id,w.path FROM workspaces w']],
   'the job has one checkout; an ended attempt\'s is set aside before the next claim':[
     ['owner-use','SELECT fetched_at FROM workspaces'],['owner-use','SELECT count(*) finished'],['workspace','SELECT claim_id,base_sha,path,initial_patch_applied'],
     ['workspace','SELECT claim_id,path FROM workspaces'],['workspace','SELECT * FROM workspaces WHERE request_id=?',3],['workspace','SELECT * FROM workspaces WHERE path=?'],
