@@ -171,6 +171,26 @@ test('a held message goes to a newly chosen thread once there is room; the new t
   assert.equal(b.unread().messages[0].state,'delivered');
 });
 
+test('the daily number of an agent goes on when its messages get another thread',async t=>{
+  const b=bench(t,{alerts:'thread_alerts',notes:'thread_notes'});
+  for(let i=0;i<4;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
+  b.restart('thread_other');
+  for(let i=4;i<6;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
+  assert.equal((await b.owner.notify('fern','note 6')).state,'held','four in the first thread and two in the second are six');
+  assert.equal((await b.owner.notify('moss','mine')).state,'delivered','another agent has its own number');
+  assert.deepEqual(b.sent.map(s=>s.threadId),[...Array(4).fill('thread_notes'),...Array(3).fill('thread_other')]);
+});
+
+test('with one thread for both, an alert takes no place of the daily number of an agent, and a message none of the alerts',async t=>{
+  const b=bench(t);
+  // The key of an alert may look like the event of a message; only the thread for messages counts.
+  for(let i=0;i<7;i++) assert.equal(await b.owner.alert('Dalan attention',`fault ${i}`,`notify:fern:fault-${i}`),true);
+  for(let i=0;i<6;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
+  assert.equal((await b.owner.notify('fern','note 6')).state,'held');
+  assert.equal(await b.owner.alert('Dalan attention','one more fault','alert-8'),true);
+  assert.deepEqual([...new Set(b.sent.map(s=>s.threadId))],['thread_alerts']);
+});
+
 test('Dalan stops after it prepared a send and before it began: the message is sent once and the place is free again',async t=>{
   const b=bench(t);
   // The process ends here: nothing after this line reaches the database.
