@@ -44,7 +44,7 @@ const rules = [
     const field = m[1] === 'brief' ? 'brief' : m[1] === 'expected output' ? 'expected_output' : 'instructions';
     const cut = Number(m[2]) - Number(m[3]);
     return { verdict: 'reject', code: `${field}_too_large`, field, message: `${m[1]} is ${fmt(m[2])} UTF-8 bytes; the limit is ${fmt(m[3])}`,
-      fix: `cut at least ${fmt(cut)} bytes${field === 'instructions' ? ' from the brief, expected_output or scope lists' : ''}${field === 'brief' ? ' (the bridge may append a scope allow-list; the count already includes it where it was added)' : ''}` };
+      fix: `cut at least ${fmt(cut)} bytes, or put the long part in a file of the repository and name that file in the brief${field === 'instructions' ? '; the brief, expected_output and scope lists count together' : ''}${field === 'brief' ? ' (the bridge may append a scope allow-list; the count already includes it where it was added)' : ''}` };
   }],
   [/^(?:aggregate )?owner note/, m => ({ verdict: 'reject', code: 'note_too_large', field: 'note', message: m.input, fix: 'shorten the note' })],
   [/^hard sensitive path exclusion: (.+)$/, (m, error) => { const field = refusedPathField(error);

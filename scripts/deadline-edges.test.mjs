@@ -51,7 +51,7 @@ test('status limits live pickup obligations after the closure filter',t=>{
 });
 
 test('pickup and claim-denial episodes deliver once through a fake owner thread after a missing route',async t=>{
-  const {store,advance}=fixture(t);
+  const {store,advance,now}=fixture(t);
   let lapse=1,denied=1;
   const actual=store.status.bind(store);
   store.status=options=>{
@@ -88,7 +88,11 @@ test('pickup and claim-denial episodes deliver once through a fake owner thread 
   await tick('fixture-thread');
   await tick('fixture-thread');
   assert.equal(sent.filter(row=>row.message.includes('claim_denied resolved')).length,1);
-  // Three of the day's six places are used: the next late job waits for a place, a real fault still goes out.
+  // Late jobs may use the day's places up to the 45th of 50. Once those are taken, the next late job waits for a place and a
+  // real fault still goes out.
+  const used=()=>store.w2Effects.status('owner',now()).attention.owner_24h.used;
+  for(let i=0;used()<45&&i<50;i++)assert.equal(await attention('fixture-thread').alert('Fixture fault',`another fault ${i}`,`fixture-fill:${i}`),true);
+  assert.equal(used(),45);
   lapse=1;denied=1;advance(MIN);await tick('fixture-thread');
   advance(31*MIN);await tick('fixture-thread');
   assert.equal(sent.filter(row=>row.message.includes('missed pickup or start deadline')).length,1);

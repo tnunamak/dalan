@@ -50,7 +50,7 @@ const facts = new Map(Object.entries({
   invalid_path:['admission','A scope path is not repository-relative.','Use explicit repository-relative file or directory paths.'],
   invalid_output_paths:['admission','The requested output paths are invalid.','Name each new file by its path in the repository, and only new files.'],
   unknown_scope_path:['admission','A requested scope path is not at the pinned revision.','Check the revision. A file the job must create is not a scope path: list it in output_paths (exact new files, builds only). To review a head that adds files, give the base and the head in inputs [{github_repo,base_sha,head_sha}].'],
-  // The next two come only from an older Dalan: a name in the text no longer stops a job.
+  // The next three come only from an older Dalan: a name in the text no longer stops a job.
   ambiguous_path:['admission','A path reference is ambiguous.','Use the full repository-relative path.'],
   unknown_path:['admission','A referenced file could not be located at the pin.','Check the pinned revision and use the full repository-relative path.'],
   undeclared_path:['admission','The brief contains an invalid path, or one with `..`.','Remove the reference or use a permitted repository-relative path.'],

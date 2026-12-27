@@ -28,6 +28,8 @@ try {
   const patch = 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+after\n';
   const finish = (grant, result = 'Done.') => worker('finish', { request_id: grant.request_id, claim_id: grant.claim_id, outcome: 'completed', summary: 'Changed a.txt', result });
   const WORKER = 'dot', opposite = /do not push|owner publishes/i, NO_PUSH = /do not push a branch or open a pull request/;
+  // What to do when `git push` has no sign-in: said in the job itself, and once more when the patch is there.
+  const CONNECTOR = 'If git push has no sign-in on your machine, use your own GitHub connector: tree, commit, the same new branch, then the draft pull request. Compare the files on the branch with your patch before you report. If GitHub refuses the connector too, hand in the patch and start the report with No PR: <reason>.';
   const short = (id, target = 'main') => ({ opened_by: 'you', branch: `worker/${WORKER}/${id}`, target });
   const own = (id, target) => ({ ...short(id, target), base_sha: base, approved_by: 'owner' });
   git(work, 'push', '-q', bare, `main:refs/heads/${NEXT}`);
@@ -42,15 +44,15 @@ try {
     const held = activity(id);
     const byRequest = await worker('get', { request_id: id }); assert.deepEqual(activity(id), held, 'a read by request ID alone records no activity');
     for (const [how, got] of [['without claim_id', byRequest], ['with claim_id', await worker('get', { request_id: id, claim_id: grant.claim_id })]]) {
-      const { added_by, workflows, ...said } = got.assignment.pull_request;
-      assert.deepEqual(said, own(id, target), `${what}, get ${how}`); assert.equal(added_by, 'Dalan'); assert.match(workflows, /you may read \.github\/workflows/);
+      const { added_by, workflows, without_sign_in, ...said } = got.assignment.pull_request;
+      assert.deepEqual(said, own(id, target), `${what}, get ${how}`); assert.equal(added_by, 'Dalan'); assert.match(workflows, /you may read \.github\/workflows/); assert.equal(without_sign_in, CONNECTOR);
       assert.equal(got.assignment.publication, 'draft'); assert.deepEqual(Object.keys(got.assignment).slice(0, 4), ['schema_version', 'request_id', 'publication', 'pull_request']);
       assert.ok(got.guidance.startsWith('The owner wants you to push this change and to open its pull request yourself'), `${what}, get ${how}: first in the guidance`);
       assert.ok(got.guidance.includes(`named ${own(id).branch},`)); assert.doesNotMatch(JSON.stringify(got), opposite, `${what}, get ${how}`);
     }
     assert.equal(byRequest.claim_lease.mode, 'request_only');
     const applied = await worker('apply_patch', { request_id: id, claim_id: grant.claim_id, patch });
-    assert.equal(applied.next, `Next: push this to ${own(id).branch} and open the draft pull request against ${target}, then finish with its link.`); assert.deepEqual(applied.pull_request, short(id, target));
+    assert.equal(applied.next, `Next: push this to ${own(id).branch} and open the draft pull request against ${target}, then finish with its link. ${CONNECTOR}`); assert.deepEqual(applied.pull_request, short(id, target));
     const saved = await worker('checkpoint', { request_id: id, claim_id: grant.claim_id, key: 'half', summary: 'Half done' });
     assert.equal(saved.next, undefined, 'a checkpoint without a patch says nothing more');
     // Uploaded files: a log says nothing new, the patch itself does.

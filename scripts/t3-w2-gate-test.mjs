@@ -313,6 +313,23 @@ test('a cap that is not a positive whole number is refused, by the bridge and by
     {per_chain:3,per_session_24h:5,per_owner_24h:12,event_window_minutes:15,source:{chain:'policy',binding24h:'policy',owner24h:'policy'}});
 });
 
+test('attention-specific policy flags and view do not change continuation limits', async t => {
+  const f=fixture(t);
+  const asked=[];
+  const request=async(route,method,body)=>{asked.push([route,method,body]);return {ok:true};};
+  await wakeCommand(['policy','--max-attention-per-binding-24h','17','--max-attention-per-owner-24h','23'],{dataDir:'/unused',request});
+  assert.deepEqual(asked,[['/w2/wake/policy','POST',{caps:{attentionBinding24h:17,attentionOwner24h:23}}]]);
+  assert.equal(f.wake.policy({timeZone:'UTC',caps:{attentionBinding24h:17,attentionOwner24h:23}}).ok,true);
+  const p=f.wake.status().policy;
+  assert.equal(p.attention_caps.per_binding_24h,17);
+  assert.equal(p.attention_caps.per_owner_24h,23);
+  assert.equal(p.attention_caps.routine_per_binding_24h,13);
+  assert.equal(p.attention_caps.routine_per_owner_24h,18);
+  assert.equal(p.attention_caps.source.owner24h,'policy');
+  assert.equal(p.caps.per_owner_24h,W2_LIMITS.continue.owner24h);
+  assert.equal(f.wake.policy({timeZone:'UTC',caps:{attentionOwner24h:0}}).reason,'invalid_cap');
+});
+
 test('R-070: T3 took the turn but the W2 write failed: the exact retry repairs that one occurrence and sends nothing', async t => {
   const f=fixture(t);
   const item=f.job();

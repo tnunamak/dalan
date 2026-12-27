@@ -4,14 +4,15 @@ import { DatabaseSync } from 'node:sqlite';
 import { migrateScopeConfirmations, scopeSnapshot, requireConfirmation, settleConfirmation, repoConfirmed, consumeConfirmation } from '../src/scope-confirmation.mjs';
 import { entryRouteHeader } from '../src/requester-route.mjs';
 import * as scope from '../src/scope-confirmation.mjs';
+import { submissionLimits } from '../src/submission-policy.mjs';
 
 const secret='fixture independent home owner secret';
 const nowMs=1_800_000_000_000, stamp=()=>new Date(nowMs).toISOString();
-function fixture() {
+function fixture(brief='inert label') {
   const db=new DatabaseSync(':memory:');
   migrateScopeConfirmations(db);
   db.exec('CREATE TABLE assignments(request_id TEXT, owner_hash TEXT)');
-  const snapshot=scopeSnapshot({payload:{request_id:'req_fixture',brief:'inert label',inputs:[{github_repo:'example/fixture'}],execution_scope:'read-only'},
+  const snapshot=scopeSnapshot({payload:{request_id:'req_fixture',brief,inputs:[{github_repo:'example/fixture'}],execution_scope:'read-only'},
     worker:'sample-worker',delivery:'none',disclosure:null,execution:'none',exceeds:['repo'],relationship:'rel_fixture'});
   const hold={snapshot,ownerHash:'requester-fixture',nowMs,stamp};
   const preview=requireConfirmation(db,hold).error.confirmation;
@@ -30,6 +31,21 @@ test('only the exact interactive home-owner proof settles a held preview',()=>{
   const confirmed=settleConfirmation(db,{...commit,evidence:{role:'owner',secret,proof}});
   assert.equal(confirmed.state,'confirmed');
   assert.equal(repoConfirmed(db,commit.requestId,'sample-worker','example/fixture'),false);
+});
+
+test('the owner can read and approve a held job whose brief has the full allowed length',()=>{
+  // Quotes and line breaks double in JSON, so the stored preview is far larger than the brief.
+  const line='Read "docs/a.md" and say what it "means".\n', end='The last sentence.';
+  const brief=line.repeat(Math.ceil(submissionLimits.brief/line.length)).slice(0,submissionLimits.brief-end.length)+end;
+  assert.equal(Buffer.byteLength(brief),submissionLimits.brief);
+  const {db,snapshot,hold,preview,commit}=fixture(brief);
+  assert.equal(snapshot.task?.brief,brief,'the whole brief is held');
+  const review=scope.reviewConfirmation(db,{requestId:commit.requestId,nowMs,operatorAuthenticated:true,
+    headers:entryRouteHeader(secret,'cli',commit.requestId),secret});
+  assert.ok(scope.renderScopeConfirmation(review).includes(end),'the owner sees it to the last sentence');
+  const proof=scope.scopeConfirmationProof(secret,preview,'confirm');
+  assert.equal(settleConfirmation(db,{...commit,evidence:{role:'owner',secret,proof}}).state,'confirmed');
+  assert.equal(requireConfirmation(db,hold).admitted,true);
 });
 
 test('consumption binds exact requester, revision, current scope and time; only then does the job gain the repo',()=>{

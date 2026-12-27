@@ -421,9 +421,9 @@ assert.equal(validateSubmission(cleanOut, { scanInput: scan, excludeSensitive: t
 assert.match(out.brief, /Read allow-list \(scope_paths[^\n]*\n(?:[^\n]+\n)*[^\n]+$/, 'narrowed scope also listed');
 assert.ok(out.brief.indexOf('Bridge scope note') < out.brief.indexOf('Read allow-list (scope_paths'), 'note, then list');
 // a long list is cut to fit the brief limit and says the rest stays readable
-{ const many = Array.from({ length: 300 }, (_, i) => `docs/f${i}-${'x'.repeat(40)}.md`), big = task(['docs'], { brief: 'y'.repeat(6000) });
+{ const many = Array.from({ length: 300 }, (_, i) => `docs/f${i}-${'x'.repeat(120)}.md`), big = task(['docs'], { brief: 'y'.repeat(6000) });
   const r = validateSubmission({ ...big, scope_paths: many }, { scanInput: () => ({ files: many, diffFiles: [], diff: '', symlinks: [] }) });
-  assert.ok(Buffer.byteLength(r.brief) <= 16384 && /\n\.\.\.and \d+ more paths in scope_paths, all readable$/.test(r.brief), 'truncated allow-list'); }
+  assert.ok(Buffer.byteLength(r.brief) <= 65536 && /\n\.\.\.and \d+ more paths in scope_paths, all readable$/.test(r.brief), 'truncated allow-list'); }
 // an unnamed excluded file in the brief warns
 { const w = []; validateSubmission(task(['docs'], { brief: 'Review it. [excluded file] is excluded by policy.' }), { scanInput: scan, warnings: w });
   assert.ok(w.some(x => /excluded file without naming it/.test(x)), w.join('|')); }
@@ -558,9 +558,9 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
   assert.equal(withoutBridgeSuffix(badTrailer), badTrailer, 'mismatched trailer count is not stripped');
   // An allow-list longer than the brief limit the builder fits it into is not stripped,
   // so the brief cap still applies to the whole text.
-  const longAllow = `Do docs.\n\n${allowHeading}\n${Array.from({ length: 1000 }, (_, i) => `docs/f${i}-${'x'.repeat(20)}.md`).join('\n')}`;
+  const longAllow = `Do docs.\n\n${allowHeading}\n${Array.from({ length: 1000 }, (_, i) => `docs/f${i}-${'x'.repeat(80)}.md`).join('\n')}`;
   assert.equal(withoutBridgeSuffix(longAllow), longAllow, 'over-long allow-list is not stripped');
-  assert.throws(() => validateSubmission(task(['docs'], { brief: longAllow }), { scanInput: scan, excludeSensitive: true }), /brief: \d+ UTF-8 bytes exceeds 16384/, 'over-long allow-list still hits the brief cap');
+  assert.throws(() => validateSubmission(task(['docs'], { brief: longAllow }), { scanInput: scan, excludeSensitive: true }), /brief: \d+ UTF-8 bytes exceeds 65536/, 'over-long allow-list still hits the brief cap');
 }
 // R-14g/R-14h: a resubmit strips the bridge's own suffix exactly, also when a listed path holds a space,
 // colon or comma, or scope_paths lists a path twice. Requester lines under a heading are still kept.
@@ -602,7 +602,7 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
 // the narrowed scope obeys the instruction size limit like a hand-written one
 {
   const dirs = Array.from({ length: 190 }, (_, i) => `big/${'d'.repeat(90)}${String(i).padStart(3, '0')}/x.js`), bigFiles = [...dirs, 'big/.env'];
-  const bigTask = task(['big'], { expected_output: 'e'.repeat(8000) });
+  const bigTask = task(['big'], { expected_output: 'e'.repeat(57000) });
   assert.throws(() => validateSubmission(bigTask, { scanInput: () => ({ files: bigFiles, diffFiles: [], diff: '', symlinks: [] }), excludeSensitive: true }), /task instructions: \d+ UTF-8 bytes exceeds/);
 }
 // a sibling with a name scope_paths cannot hold fails with the real reason
@@ -783,7 +783,8 @@ try {
     const storedFix = JSON.parse(await new Promise((done, fail) => { const q = http.request({ socketPath: adminSocketPath(root), path: `/get?id=${a.request_id}`, headers: { 'x-owner-capability': JSON.parse(fs.readFileSync(receiptFor(a.request_id), 'utf8')).token } }, res => { let t = ''; res.on('data', b => t += b); res.on('end', () => done(t)); }); q.on('error', fail); q.end(); }));
     assert.deepEqual(storedFix.assignment.scope_paths, ['docs/guide.md']);
     const b = impl({ brief: 'Edit docs/guide.md; also read web/app.js and docs/../web/app.js.' }), noSuggest = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(b));
-    assert.equal(noSuggest.code, 3); assert.doesNotMatch(noSuggest.out + noSuggest.err, /suggested_scope_paths|changed scope_paths/); assert.match(noSuggest.out + noSuggest.err, /undeclared instruction path/); }
+    assert.equal(noSuggest.code, 0, noSuggest.out + noSuggest.err); assert.doesNotMatch(noSuggest.out + noSuggest.err, /suggested_scope_paths|changed scope_paths/);
+    assert.ok(JSON.parse(noSuggest.out).submission_warnings.some(w => w.includes('docs/../web/app.js') && w.includes('gives no access')), noSuggest.out); }
   // An older bridge may still suggest a wider scope. The command never applies it, also with --allow-scope-prune.
   { const old = join(home, 'old'), data = join(old, '.local/share/dalan'), socket = adminSocketPath(data), sent = [];
     fs.mkdirSync(data, { recursive: true, mode: 0o700 }); fs.mkdirSync(join(old, '.config/dalan'), { recursive: true, mode: 0o700 });
@@ -822,7 +823,7 @@ try {
   { const tree = () => ({ files: ['docs/a.ts', 'src/x.ts', 'src/y.ts', 'src/sub/z.ts'], diffFiles: [], diff: '', symlinks: [] }), w = [];
     const grown = validateSubmission(task(['docs'], { brief: 'diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1 +1 @@\n+x\nAlso see src/y.ts; the src/sub directory is context.' }), { scanInput: tree, warnings: w });
     assert.deepEqual(grown.scope_paths, ['docs', 'src/x.ts', 'src/y.ts']); assert.ok(w.some(x => /grew by 2/.test(x)) && w.some(x => /directory src\/sub/.test(x)), w.join('|'));
-    {const warnings=[];const result=validateSubmission(task(['docs'],{execution_scope:'implementation',brief:'Edit docs; also read src/x.ts and src/y.ts.'}),{scanInput:tree,warnings});assert.deepEqual(result.scope_paths,['docs']);assert.equal(warnings.filter(w=>w.includes('gives no access')).length,2);}
+    {const warnings=[];const result=validateSubmission(task(['docs'],{execution_scope:'implementation',brief:'Edit docs; also read src/x.ts and src/y.ts.'}),{scanInput:tree,warnings});assert.deepEqual(result.scope_paths,['docs']);const outside=warnings.filter(w=>w.includes('gives no access'));assert.equal(outside.length,1,'several files give one warning');assert.match(outside[0],/src\/x\.ts.*src\/y\.ts/);}
     // a directory that holds scope entries is context, not a new read
     assert.doesNotThrow(() => validateSubmission(task(['src/x.ts'], { brief: 'Review the src module, see src/x.ts.' }), { scanInput: tree })); } }
 // Smuggling prose through diff-shaped lines: only exactly-counted hunk lines are code

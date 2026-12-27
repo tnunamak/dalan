@@ -131,7 +131,7 @@ import { callerRoutes } from './caller-route-status.mjs';
 import { AckLedger, observeDeliveryAcceptance } from './ack-ledger.mjs';
 import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
-import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
+import { assertTaskSize, briefSize, renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
 import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest } from './work-order.mjs';
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
@@ -936,7 +936,9 @@ const jobEnded=response=>['finished','cancelled'].includes(response.status);
 function withAvailableChecks(response,workerSurface=false,worker='dot',...rest) {
   const reply=withJobFacts(response,workerSurface,worker,...rest);
   const own=workerSurface&&reply.assignment?store.ownPullRequest(worker,reply.assignment,reply.claim_id??reply.claim?.claim_id):null;
-  return own?{...reply,assignment:withOwnPullRequest(reply.assignment,own)}:reply;
+  if(!workerSurface||!reply.assignment)return reply;
+  const assignment=own?withOwnPullRequest(reply.assignment,own):reply.assignment;
+  return {...reply,assignment:store.workerFolderView(assignment,reply.claim_id??reply.claim?.claim_id,rest[0],worker,rest[2]??null)};
 }
 function withJobFacts(response,workerSurface,worker,subject=null,workspaceAllowed=null,connectionId=null) {
   response=withoutT3(response);
@@ -1855,8 +1857,9 @@ function withPullRequestReminder(reply,requestId,claimId,worker) {
   const own=store.ownPullRequest(worker,store.get(requestId)?.assignment,claimId);
   return own?{...reply,pull_request:shortPullRequest(own),next:ownPullRequestReminder(own)}:reply;
 }
-// A grant stays under 600 bytes, so the base commit and the approval are only in get.
+// A grant stays under 600 bytes, so the base commit, the approval and the size of the brief are only in get.
 const shortPullRequest=({opened_by,branch,target})=>({opened_by,branch,target});
+const BRIEF_SIZE_GUIDANCE='If the brief you see is shorter than brief_bytes, ask before you start.';
 function compactClaimGrant(grant) {
   if(!grant.claim_id||grant.error) return grant;
   const fields=['request_id','claim_id','epoch','lease_ms','lease_expires_at','heartbeat_interval_ms','run_deadline_at','run_cap_deadline_at',
@@ -2932,7 +2935,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             {releaseId:workerRelease.metadata.release_id,connectionId:principal.connection_id}:null,createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
         const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal));
         const recovery=store.workerRecovery(requestId,claimed.claim_id,subject,worker,principal.builtin?(principal.connection_id??''):null);
-        return withAvailableChecks({...claimed,...(recovery?.checkpoint||recovery?.predecessor||recovery?.handback_note?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
+        return withAvailableChecks({...briefSize(claimed.assignment),...claimed,...(recovery?.checkpoint||recovery?.predecessor||recovery?.handback_note?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
           heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
           run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
         }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null,generation:hintGeneration(principal)}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}${checkpointHint(strictJob)}`},true,worker,subject,workspaceAllowed,connectionId);
@@ -2963,7 +2966,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND claim_id=? ORDER BY started_at DESC LIMIT 1").get(requestId,grant.claim_id);
         const inputView=store.requesterTextForWorker(row,{worker,subject,connection:connectionId,claim_id:grant.claim_id});
         const quiet=strictJob?[]:store.quietHeldJobs(subject,worker,connectionId,requestId);
-        return {...withAvailableChecks(inputView,true,worker,subject,null,connectionId),
+        return {...briefSize(inputView.assignment),...withAvailableChecks(inputView,true,worker,subject,null,connectionId),
           ...visibleAdmission(row,grant),holds_your_slot:true,uses_your_lane:true,...(recovery?{recovery}:{}),
           ...(!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),
           ...store.workerGetHeartbeat(row,worker,subject,grant.claim_id),
@@ -2971,7 +2974,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
           ...pinnedSourceReply(row,principal,connectionId,a),
           ...(quiet.length?{also_held:quiet}:{}),
-          guidance:store.guidanceFor(worker,row.assignment,grant.claim_id)+checkpointHint(strictJob)+questionHint(strictJob)+(quiet.length?
+          guidance:`${store.guidanceFor(worker,row.assignment,grant.claim_id)} ${BRIEF_SIZE_GUIDANCE}`+checkpointHint(strictJob)+questionHint(strictJob)+(quiet.length?
             ` You also hold ${quiet.length===1?'a job':`${quiet.length} jobs`} with no sign of work for 5 minutes: ${quiet.slice(0,8).join(', ')}. If nobody works on ${quiet.length===1?'it, go on with it':'them, go on with them'} first or call release.`:'')+(pendingCheck?
             ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}). Poll workspace_result for its result, or call finish now: finish stores your report once and records a check that has not ended as not run. Do not keep polling get.`:'')};
       });
@@ -3997,6 +4000,7 @@ const adminServer=http.createServer(async(req,res)=>{
           // An offer to a worker whose relationship ended is not held for the repository: it is refused below with both causes.
           &&!(continuingSelection&&relationshipEnded(scopeWorker))) exceeds.push('repo');
         if(exceeds.length) {
+          assertTaskSize(payload);
           const snapshot=scopePreview(payload,scopeWorker,exceeds);
           const ownerHash=createHash('sha256').update(owner).digest('hex');
           const held=store.transaction(()=>requireConfirmation(store.db,{snapshot,ownerHash,nowMs:store.nowMs(),stamp:store.stamp}));
@@ -4020,7 +4024,7 @@ const adminServer=http.createServer(async(req,res)=>{
         body.subagent_id===undefined&&subagentGrant===null&&revises===null&&follows===null&&supersedes===null&&
         !Object.hasOwn(payload,'protocol')&&!workers.legacy&&ownWorkers(workers).length>1;
       // A worker that cannot run commands now gets no job that needs them while another one fits.
-      const lacksCommands=name=>needsCommands(executionFor(name).effective)?store.cannotRunCommands(name):null;
+      const lacksCommands=name=>{const disk=store.diskBuildHold(name,payload);if(disk)return disk;const state=needsCommands(executionFor(name).effective)?store.cannotRunCommands(name):null;return state?.free_gb===undefined?state:null;};
       const pickWorker=()=>{
         const names=choosableWorkers(workers,payload.execution_scope);
         const who={consumer:consumer??null,scope:payload.execution_scope};
@@ -4244,7 +4248,9 @@ const adminServer=http.createServer(async(req,res)=>{
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
       const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);};
       const warnNoCommands=()=>{
-        const state=!retry&&needsCommands(jobExecution)?store.cannotRunCommands(assignedWorker):null;
+        const disk=!retry?store.diskBuildHold(assignedWorker,payload):null;
+        const commandState=!retry&&needsCommands(jobExecution)?store.cannotRunCommands(assignedWorker):null;
+        const state=disk??(commandState?.free_gb===undefined?commandState:null);
         if(!state)return;
         let other=null; // a name to offer; a failed look offers none
         try { other=preferredWorkers(store,ownWorkers(workers).filter(w=>w!==assignedWorker&&!lacksCommands(w)),{consumer:consumer??null,scope:payload.execution_scope})
@@ -4695,7 +4701,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -4888,9 +4894,9 @@ const adminServer=http.createServer(async(req,res)=>{
       const text=str(body.text,'text',4096);
       if(body.request_id!==undefined) {
         const worker=body.worker===undefined?null:assertTarget(workers,body.worker);
-        return json(res,200,store.tell(text,worker,{requestId:id(body.request_id),capability:req.headers['x-owner-capability']}));
+        return json(res,200,store.ownerTellReceipt(store.tell(text,worker,{requestId:id(body.request_id),capability:req.headers['x-owner-capability']})));
       }
-      return json(res,200,store.tell(text,body.worker===undefined&&workers.workers.has('dot')?'dot':submitTarget(workers,body.worker)??assertTarget(workers,'dot')));
+      return json(res,200,store.ownerTellReceipt(store.tell(text,body.worker===undefined&&workers.workers.has('dot')?'dot':submitTarget(workers,body.worker)??assertTarget(workers,'dot'))));
     }
     if(url.pathname==='/untell'&&req.method==='POST') return json(res,200,store.untell(id(body.message_id,'message_id'),body.worker===undefined?null:assertTarget(workers,body.worker)));
     if(url.pathname==='/workers/modes'&&req.method==='GET') { adminOperator(req); return json(res,200,{modes:Object.fromEntries([...workers.workers.keys()].sort().map(name=>[name,store.workerMode(name)]))}); }

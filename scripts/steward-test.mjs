@@ -118,7 +118,7 @@ function world({ repos, start = '2026-12-14T00:00:00Z' }) {
   w.ops = {
     scanReceipts: async ({ sinceMs, settled }) => { w.calls.scan.push({ sinceMs, settled }); return [...w.jobs.keys()].filter(id => !settled.has(id)).map(id => ({ id, capability: 'c'.repeat(64) })); },
     statuses: async items => items.map(item => ({ id: item.id, status: w.jobs.get(item.id).status })),
-    getJob: async id => { w.calls.getJob.push(id); if (!w.jobs.has(id)) throw new Error(`no job ${id}`); return structuredClone(w.jobs.get(id)); },
+    getJob: async id => { w.calls.getJob.push(id); if (!w.jobs.has(id)) throw Object.assign(new Error(`no job ${id}`), { local_code: 'unknown_request' }); return structuredClone(w.jobs.get(id)); },
     getPull: async (repo, number) => (w.pulls.get(repo) ?? []).find(item => item.number === number) ?? null,
     owns: id => w.owned.has(id),
     listPulls: async repo => structuredClone(w.pulls.get(repo) ?? []),
@@ -1048,7 +1048,7 @@ test('request IDs are unique per repository and always fit the limit, and a job 
   const x = requestIdFor('fix', 'a-b/c', 1, head), y = requestIdFor('fix', 'a/b-c', 1, head);
   assert.ok(x.includes('-a-b-c-') && y.includes('-a-b-c-'));
   assert.notEqual(x, y);
-  assert.notEqual(requestIdFor('merge', 'Acme/Widget', 1, head), requestIdFor('merge', 'acme/widget', 1, head), 'the hash covers the exact name');
+  assert.equal(requestIdFor('merge', 'Acme/Widget', 1, head), requestIdFor('merge', 'acme/widget', 1, head), 'case is not a different GitHub repository');
   const long = requestIdFor('merge', `${'o'.repeat(39)}/${'r'.repeat(100)}`, 123456789, head);
   assert.match(long, /^[-\w]{8,128}$/);
   assert.equal(long.length, 128);
@@ -2681,4 +2681,23 @@ test('the moves of a branch are read page by page until the published push, and 
   assert.deepEqual(await asked([{match:[route+'&after=c1'],stdout:page('first','c2')},{match:[route],stdout:page('later','c1')}],'first'),{rows:['later','first'],routes:[route,route+'&after=c1']});
   assert.deepEqual(await asked([{match:[route],stdout:page('later')}],'first'),{rows:['later'],routes:[route]});
   assert.equal((await asked([{match:[route+'&after=c1'],stdout:page('later','c1')},{match:[route],stdout:page('later','c1')}],'first')).routes.length,MAX_ACTIVITY_PAGES);
+});
+
+test('publication proof transport failures stay retryable, while definite client refusal stays a refusal',async()=>{
+  for(const error of [Object.assign(new Error('bridge restarting'),{http_status:503}),new Error('socket closed')]){
+    const id='job-proof-retry',job={request_id:id,status:'finished',report:{outcome:'failed',delegated_result:{requirements:{publication:'draft'}}}};
+    let calls=0;
+    const ops=createStewardOps({home:'/fixture',receipts:'/fixture',receiptFor:()=>({token:'fixture'}),request:async route=>{
+      if(route.startsWith('/get?')) return job;
+      assert.equal(route,'/publication/proof'); calls++; throw error;
+    }},{policy:{repos:{}}});
+    await assert.rejects(ops.materialize({id,clone:'/fixture',dryRun:true}),e=>e===error);
+    assert.equal(calls,1);
+  }
+  const id='job-proof-absent', job={request_id:id,status:'finished',report:{outcome:'failed',delegated_result:{requirements:{publication:'draft'}}}};
+  const ops=createStewardOps({home:'/fixture',receipts:'/fixture',receiptFor:()=>({token:'fixture'}),request:async route=>{
+    if(route.startsWith('/get?')) return job;
+    throw Object.assign(new Error('no proof'),{http_status:404});
+  }},{policy:{repos:{}}});
+  assert.equal((await ops.materialize({id,clone:'/fixture',dryRun:true})).reason,'report_not_completed');
 });

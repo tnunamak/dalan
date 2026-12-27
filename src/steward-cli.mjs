@@ -23,6 +23,16 @@ import { terminalSafeLine } from './terminal-safe.mjs';
 const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const usage = 'usage: dalan steward tick [--dry-run] [--json] | check [--json] | status [--json] | adopt OWNER/REPO#N [--json]';
 const adoptTarget = /^([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100})#([1-9]\d{0,8})$/;
+// Why `dalan submit --json` failed: the refusal of the bridge with its HTTP status when there was one, so that the steward can tell a
+// refused job from one whose answer was lost.
+export function submitFailure(code, stderr) {
+  const lines = String(stderr).trim().split('\n').filter(Boolean);
+  try {
+    const said = JSON.parse(lines.at(-1));
+    if (typeof said?.error === 'string') return Object.assign(new Error(said.error), Number.isInteger(said.http_status) ? { http_status: said.http_status } : {});
+  } catch {}
+  return new Error(`submit failed (exit ${code}): ${lines.slice(-2).join(' ')}`);
+}
 export const stewardPolicyFile = home => defaultPath(home, '.config/dot-bridge', 'steward.json');
 
 // deps: { home, root, receipts, request(route,method,payload,headers), receiptFor(id), downloadBytes(artifactId, headers), submitFile(payloadText, worker, execution) }
@@ -70,7 +80,11 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
         const job = await getJob(id), effect = job?.report?.delegated_result?.requirements?.publication;
         proof = null;
         if (effect === 'branch' || effect === 'draft') {
-          const answer = await ask('/publication/proof', { id, effect }).catch(() => null);
+          const answer = await ask('/publication/proof', { id, effect }).catch(error => {
+            // An absent proof can be final; an unavailable bridge has said nothing about the proof.
+            if (error?.http_status >= 400 && error.http_status < 500) return null;
+            throw error;
+          });
           proof = answer?.proof?.effect === effect ? answer.proof : answer?.code ? { refusal: answer.code } : null;
         }
         return job;
@@ -203,7 +217,11 @@ function status(dir, policy, json) {
   const db = fs.existsSync(path.join(dir, 'steward.sqlite')) ? openRecord(dir, { readOnly: true }) : null;
   try {
     const rows = db?.all() ?? [];
-    const pulls = rows.filter(row => row.action === 'pr_state' && !['merged', 'closed'].includes(row.detail)).map(row => ({ pull_request: row.object, state: row.detail, since: row.updated_at }));
+    const observed = new Map(rows.filter(row=>row.action==='pr_observed').map(row=>[row.object,row.detail]));
+    const pulls = rows.filter(row => row.action === 'pr_state' && !['merged', 'closed'].includes(row.detail) && !['merged','closed'].includes(observed.get(row.object))).map(row => {
+      const refused = rows.filter(r=>r.object===row.object&&r.action==='fix_job'&&parseDetail(r.detail).reason==='fix_not_sent').at(-1);
+      return { pull_request: row.object, state: row.detail, since: row.updated_at, ...(refused&&['fix_not_sent','needs_owner'].includes(row.detail)?{reason:parseDetail(refused.detail).message}:{}) };
+    });
     const record = db?.stateCounts() ?? {};
     // Jobs the bridge could not give a state for, and the reason, so they are not lost in the record.
     const unreadable = rows.filter(row => row.action === 'ineligible' && /^owner_state_error/.test(parseDetail(row.detail).reason ?? '')).map(row => ({ job: row.object, reason: parseDetail(row.detail).reason, since: row.updated_at }));
@@ -215,7 +233,7 @@ function status(dir, policy, json) {
       last ? `last pass: ${last.finished_at} ${last.ok ? 'ok' : 'with errors'}; ${Object.entries(last.counts).map(([key, value]) => `${key.replaceAll('_', ' ')} ${value}`).join(', ')}` : 'last pass: none yet',
       ...(last?.errors ?? []).map(error => `  error ${error.object}: ${error.message}`),
       `record: ${Object.entries(record).map(([key, value]) => `${key} ${value}`).join(', ') || 'empty'}`,
-      ...pulls.map(pr => `${pr.pull_request}  ${pr.state.replaceAll('_', ' ')}`),
+      ...pulls.map(pr => terminalSafeLine(`${pr.pull_request}  ${pr.state.replaceAll('_', ' ')}${pr.reason?': '+pr.reason:''}`)),
       ...unreadable.map(item => `${item.job}  ${item.reason}`),
       ...without.slice(0, 20).map(item => terminalSafeLine(`${item.job}  no pull request: ${item.reason}`)),
       ...(without.length > 20 ? [`and ${without.length - 20} more; all of them: dalan steward status --json`] : [])];

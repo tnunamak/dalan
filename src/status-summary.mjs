@@ -170,6 +170,14 @@ export function diskLowLine(disk) {
   return `Disk almost full: ${gb(disk.free_bytes)} free on the disk with the job folders. Below ${gb(disk.low_below_bytes)} Dalan removes its unused copies early. If this stays, free some space on that disk: jobs, backups and updates can fail without it`;
 }
 
+// A worker that asked for jobs or took one after the message was sent, and still has not confirmed it. Oldest first.
+function unreadWorkerMessageLines(status, now) {
+  const unread=status?.unread_worker_messages??[],shown=unread.slice(0,5).map(m=>terminalSafeLine(
+    `${m.worker} worked on, but has not read your message of ${age(now-Date.parse(m.created_at))} ago: ${m.preview??''}`));
+  if(unread.length>shown.length) shown.push(`And ${unread.length-shown.length} more unread; dalan status --json lists them.`);
+  return shown;
+}
+
 export function formatStatusSummary(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', envHome = null } = {}) {
   const byWorker = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b));
   // The bridge reports the oldest queued age for all workers together, so it is shown only when one worker has queued work.
@@ -209,7 +217,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const mode = w.wake_mode;
     if (mode) lines.push(`Worker ${terminalSafeLine(name)} wake mode: ${terminalSafeLine(mode.evidenced_mode)}${mode.declared_mode ? ` (owner declared ${terminalSafeLine(mode.declared_mode)})` : ''}${mode.unattended ? '' : ', not unattended'}. ${terminalSafeLine(mode.evidence)}`);
   }
-  for(const [name,w] of byWorker) if(w.cannot_run_commands) lines.push(`Worker ${terminalSafeLine(cannotRunWords(name,w.cannot_run_commands))}. Jobs that need them go to another worker if one is allowed.`);
+  for(const [name,w] of byWorker) if(w.cannot_run_commands) lines.push(w.cannot_run_commands.free_gb!==undefined?terminalSafeLine(cannotRunWords(name,w.cannot_run_commands)):`Worker ${terminalSafeLine(cannotRunWords(name,w.cannot_run_commands))}. Jobs that need them go to another worker if one is allowed.`);
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
@@ -218,6 +226,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const countedAt=at=>typeof at==='string'&&!Number.isNaN(Date.parse(at))?` (counted ${new Date(at).toISOString().slice(11,19)} UTC)`:'';
   const unseenLine=ownerUnseenLine(status?.owner_attention?.unseen,{cli});
   if(unseenLine) lines.push(unseenLine+countedAt(status?.owner_attention?.unseen?.computed_at));
+  lines.push(...unreadWorkerMessageLines(status, now));
   if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
   for(const [key,label] of PLUGIN_CLIENTS) if(status?.requester_plugins?.[key]) lines.push(`Requester plugin ${label}: ${pluginWords(status.requester_plugins[key],key,label)}`);
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
@@ -353,7 +362,8 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
     `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
   // Nothing is broken here, so this is a line and never a message.
   for (const w of workers) if (!w.queued && !w.claimed && !w.silent && w.sinceAsk < DAY_MS && w.sinceJob >= DAY_MS) lines.push(`${w.name} asks for jobs and gets none: its last one was ${age(w.sinceJob)} ago.`);
-  for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
+  for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(w.noCommands.free_gb!==undefined?cannotRunWords(w.name,w.noCommands):`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
+  lines.push(...unreadWorkerMessageLines(status, now));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push('', cancelled);
   // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".

@@ -1762,6 +1762,7 @@ async function main() {
       if(!text) throw new Error('tell requires text');
       const headers=work?{'x-owner-capability':receipt(work).token}:{};
       result=await request('/tell','POST',{text,...(worker?{worker}:{}),...(work?{request_id:work}:{})},headers);
+      if(!parsedArgs.has('--json')&&result?.unread?.count>1) process.stderr.write(`This worker has ${result.unread.count} unread messages, this one included. The oldest waits since ${result.unread.oldest_at}.\n`);
       break;
     }
     case 'untell': { const worker=option('--worker'),rest=parsedArgs.positionals;if(parsedArgs.has('--worker')&&!worker)throw new Error('--worker requires a name');if(parsedArgs.unknown.length||rest.length!==1||rest[0].startsWith('-')) throw new Error('untell requires message ID (optional --worker NAME, --json)');result=await request('/untell','POST',{message_id:rest[0],...(worker?{worker}:{})});break; }
@@ -2039,7 +2040,7 @@ async function main() {
       break;
     }
     case 'steward': {
-      const {stewardCommand}=await import('../src/steward-cli.mjs');
+      const {stewardCommand,submitFailure}=await import('../src/steward-cli.mjs');
       const outcome=await stewardCommand(args,{home,root,receipts,request,receiptFor:receipt,operatorHeaders:()=>({'x-operator-key':operator()}),
         downloadBytes:async(artifactId,ownerHeaders)=>{
           const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
@@ -2054,9 +2055,9 @@ async function main() {
             const {spawn}=await import('node:child_process');
             await new Promise((resolve,reject)=>{
               const child=spawn(process.execPath,[process.argv[1],'submit','--file',file,'--worker',worker,'--execution',execution,'--deliver','none','--json'],{stdio:['ignore','ignore','pipe']});
-              let stderr=''; child.stderr.on('data',chunk=>{ if(stderr.length<4000) stderr+=chunk; });
+              let stderr=''; child.stderr.on('data',chunk=>{ if(stderr.length<64_000) stderr+=chunk; });
               child.on('error',reject);
-              child.on('close',code=>code===0?resolve():reject(new Error(`submit failed (exit ${code}): ${stderr.trim().split('\n').filter(Boolean).slice(-2).join(' ')}`)));
+              child.on('close',code=>code===0?resolve():reject(submitFailure(code,stderr)));
             });
           } finally { fs.rmSync(temp,{recursive:true,force:true}); }
         }});

@@ -67,6 +67,31 @@ test('until-quiescent times out when work stays in flight and names the reopen s
   } finally {fs.rmSync(root,{recursive:true,force:true});}
 });
 
+test('a check that does not end is stopped when a fifth of the budget is left, not before, and once',()=>{
+  const root=scratch(),bin=path.join(root,'bin'),at=name=>JSON.stringify(path.join(root,name));
+  fs.mkdirSync(bin,{recursive:true});
+  try {
+    // The drain's clock is the real one plus what the fake service adds: from its second look at the checks on, 241 of 300 s are gone.
+    const clock=path.join(root,'clock.mjs');
+    fs.writeFileSync(clock,`import fs from 'node:fs';const real=Date.now;Date.now=()=>real()+(fs.existsSync(${at('late')})?241000:0);`);
+    fs.writeFileSync(path.join(bin,'dot-worker.mjs'),`import fs from 'node:fs';
+const args=process.argv.slice(2).filter(a=>a!=='--json'),state=${at('state')},s=fs.existsSync(state)?JSON.parse(fs.readFileSync(state,'utf8')):{phase:'open',checks:1,looks:0};
+fs.appendFileSync(${at('calls.log')},args.join(' ')+'\\n');
+if(args[1]==='status'&&s.phase==='draining'&&++s.looks===2)fs.writeFileSync(${at('late')},'');
+if(args[1]==='drain')s.phase='draining';
+if(args[2]==='--stop-checks')s.checks=0;
+if(args[1]==='seal')s.phase='sealed';
+fs.writeFileSync(state,JSON.stringify(s));
+process.stdout.write(JSON.stringify({on:s.phase!=='open',phase:s.phase,live_leases:0,admitted_in_flight:0,delivery_in_flight:0,host_checks_unverified:s.checks,...(s.checks?{}:{checks_stopping:true})}));
+`);
+    const result=spawnSync(process.execPath,['--import',clock,path.join(repo,'scripts/upgrade-drain.mjs'),'--until-quiescent'],
+      {cwd:root,env:{...process.env,DALAN_UPGRADE_DRAIN_TIMEOUT_MS:'300000'},encoding:'utf8',timeout:60000});
+    assert.equal(result.status,0,result.stderr);
+    assert.deepEqual(calls(root),['quiesce status','quiesce drain','quiesce status','quiesce status','quiesce drain --stop-checks','quiesce status','quiesce seal','quiesce status']);
+    assert.match(result.stdout,/Stopping 1 running check/);
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
+
 test('until-quiescent refuses malformed counters and tells the operator how to reopen',()=>{
   const root=scratch();
   try {
