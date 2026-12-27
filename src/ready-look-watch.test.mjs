@@ -1,12 +1,12 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createReadyLookWatch, formatReadyLook} from './ready-look-watch.mjs';
-test('five claimable looks and ten minutes, only observed jobs, separate workers, fresh grant clears',()=>{
+test('five claimable looks and half an hour, only observed jobs, separate workers, fresh grant clears',()=>{
   let now=0;
   const watch=createReadyLookWatch({now:()=>now,knownWorker:n=>['a','b'].includes(n)});
   const see=(worker,id,eligible=true)=>watch.observe({worker,callId:id,accepted:true,recommended:eligible?1:0,readyCount:eligible?2:1,readyIds:eligible?['one']:[]});
-  for(let i=0;i<4;i++){now=i*150000;see('a',String(i));}
-  now=600000;assert.equal(watch.forWorker('a'),null);
+  for(let i=0;i<4;i++){now=i*450000;see('a',String(i));}
+  now=1800000;assert.equal(watch.forWorker('a'),null);
   see('a','4',false);assert.equal(watch.forWorker('a'),null);
   see('a','5');assert.equal(watch.forWorker('a').looks,5);
   assert.equal(watch.forJob('a','one').looks,5);
@@ -15,9 +15,22 @@ test('five claimable looks and ten minutes, only observed jobs, separate workers
   see('a','5');assert.equal(watch.forWorker('a').looks,5);
   assert.match(formatReadyLook(watch.forWorker('a')),/5 times/);
   watch.granted('a');assert.equal(watch.forWorker('a'),null);
-  for(let i=0;i<5;i++){now+=150000;see('b',String(i));}
+  for(let i=0;i<5;i++){now+=450000;see('b',String(i));}
   assert.equal(watch.forWorker('b').looks,5);
   assert.equal(watch.forWorker('a'),null);
+});
+test('a worker that looks often and takes a job after 16 minutes gets no line, and one that takes none for half an hour does',()=>{
+  const minute=60_000;let now=0,call=0;
+  const watch=createReadyLookWatch({now:()=>now,knownWorker:()=>true});
+  const look=()=>watch.observe({worker:'a',callId:String(call++),accepted:true,recommended:1,readyCount:2,readyIds:['one']});
+  const quiet=()=>{assert.equal(watch.forWorker('a'),null);assert.equal(watch.forJob('a','one'),null);assert.deepEqual(watch.status(['a']),[]);};
+  // Three looks a minute, and a job is taken every 16 minutes, over and over.
+  for(let round=0;round<4;round++){
+    for(let i=0;i<48;i++){look();quiet();now+=minute/3;}
+    watch.granted('a');quiet();
+  }
+  for(let i=0;i<90;i++){look();quiet();now+=minute/3;}
+  look();assert.equal(watch.forWorker('a').looks,91);assert.equal(watch.status(['a']).length,1);
 });
 test('restart, paused/blocked/zero slots and clock reversal never fabricate observations',()=>{
   let now=1000;const watch=createReadyLookWatch({now:()=>now,knownWorker:()=>true});
@@ -25,8 +38,8 @@ test('restart, paused/blocked/zero slots and clock reversal never fabricate obse
   assert.equal(watch.forWorker('a'),null);
   const fresh=createReadyLookWatch({now:()=>now,knownWorker:()=>true});
   assert.equal(fresh.forWorker('a'),null);
-  for(let i=0;i<5;i++){now+=150000;watch.observe({worker:'a',callId:'ok'+i,accepted:true,recommended:1,readyCount:1,readyIds:['one']});}
-  assert.ok(watch.forWorker('a'));now-=1000000;assert.equal(watch.forWorker('a'),null);
+  for(let i=0;i<5;i++){now+=450000;watch.observe({worker:'a',callId:'ok'+i,accepted:true,recommended:1,readyCount:1,readyIds:['one']});}
+  assert.ok(watch.forWorker('a'));now-=3000000;assert.equal(watch.forWorker('a'),null);
 });
 test('owner get/wait words describe only the observed look, not a supposed reason',async()=>{
   const {formatGetSummary,formatWaitLine}=await import('./get-summary.mjs');

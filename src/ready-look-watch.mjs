@@ -1,7 +1,8 @@
 // Observational and process-local: after a bridge restart the count begins again.
 // No job is moved, hidden, or judged. Store only bounded IDs already returned
 // to the authenticated worker, for matching an owner's own job later.
-const MIN_LOOKS=5, MIN_MS=600_000, MAX_KEYS=128, MAX_JOBS=50;
+// An agent may look often and take jobs only at its own times, for example every 15 minutes: half an hour is well past that.
+const MIN_LOOKS=5, MIN_MS=1_800_000, MAX_KEYS=128, MAX_JOBS=50;
 const iso=ms=>new Date(ms).toISOString();
 export function createReadyLookWatch({now=Date.now,knownWorker=()=>true}={}) {
   const workers=new Map();
