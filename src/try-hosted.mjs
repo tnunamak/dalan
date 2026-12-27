@@ -466,7 +466,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
       const { query, pick } = await resolveRouteWord({ gozar, query: wanted });
       asked = query;
       if (durable) {
-        const view = await ensureDurableRoute({ gozar, query, consent, pick, setup });
+        const view = await ensureDurableRoute({ gozar, query, consent, pick, setup, askAgain: () => say('Somebody closed this address after you approved it, with another program or with Gozar. It opens again only if you say yes now.') });
         route = monitorRoute({ gozar, home: query.home, view, remove: false });
       } else route = await startSessionRoute({ gozar, query, consent, signal, wait: 'allocated', pick, remember, setup, recovery: routeRef });
       if (!durable) stableAddress = route.view?.properties?.address?.stability === 'stable';

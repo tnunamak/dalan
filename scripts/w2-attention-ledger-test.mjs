@@ -121,13 +121,10 @@ test('upgrade: legacy bridge_state receipts backfill by stable key, once, with n
 });
 
 async function withNotes(t,h,thread) {
-  const {NotifyLedger}=await import('../src/notify-ledger.mjs');
-  const {mkdtempSync,rmSync}=await import('node:fs');
-  const dir=mkdtempSync(process.env.HOME+'/.tmp/w2a-attn-');
-  const ledger=new NotifyLedger(dir+'/n.db');
-  t.after(()=>{ledger.close();rmSync(dir,{recursive:true,force:true});});
+  const {migrateAgentMessages}=await import('../src/agent-messages.mjs');
+  h.db.exec('CREATE TABLE messages(message_id TEXT)');migrateAgentMessages(h.db);
   bindOwnerAttention(h.db,h.effects,thread);
-  return ownerAttention({db:h.db,effects:h.effects,transact:h.transact,threadId:thread,ledger,log:()=>{},
+  return ownerAttention({db:h.db,effects:h.effects,transact:h.transact,threadId:thread,log:()=>{},
     sanitize:(title,message)=>({title,message}),stamp:()=>new Date(h.clock.now).toISOString(),send:async args=>{h.sent.push(args);return {state:'accepted'};}});
 }
 
@@ -135,7 +132,7 @@ test('worker notes have their own budget: 12 notes cannot suppress a bridge aler
   const h=setup(t);
   const a=await withNotes(t,h,'thread-a');
   let notified=0;
-  for(let i=0;i<12;i++) { try { await a.notify('dot',`note ${i}`,`k${i}`); notified++; } catch {} }
+  for(let i=0;i<12;i++) if((await a.notify('dot',`note ${i}`,`k${i}`)).state==='delivered') notified++;
   assert.equal(notified,6,'notes stop at their own cap');
   assert.equal(await a.alert('Dalan attention','uncertain_delivery: check','alert:uncertain:n1'),true);
   assert.ok(h.sent.some(x=>x.message.includes('uncertain_delivery')),'the alert reached the owner');
@@ -171,9 +168,9 @@ test('a note held back by the cap is sent once the window reopens, and a suppres
   assert.equal(await a.alert('Notice','x','a51'),true);
   assert.equal(h.sent.filter(x=>x.message==='Notice\nx').length,51,'a51 went out exactly once');
   for(let i=0;i<6;i++) await a.notify('dot',`n${i}`,`nk${i}`);
-  await assert.rejects(a.notify('dot','held','held-key'),/not sent/);
-  h.clock.now+=25*60*60*1000;
-  assert.deepEqual(await a.notify('dot','held','held-key'),{notified:true});
+  assert.equal((await a.notify('dot','held','held-key')).state,'held');
+  h.clock.now+=25*60*60*1000;await a.flushNotes();
+  assert.equal((await a.notify('dot','held','held-key')).state,'delivered');
 });
 
 test('identical keyless worker text is one note per window, not one note forever',async t=>{

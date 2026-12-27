@@ -1,6 +1,6 @@
 # Dalan protocol
 
-The product is Dalan, and the OAuth scopes are `dalan.read` and `dalan.work`. The older `dot-bridge.read` and `dot-bridge.work` names remain accepted aliases with exactly the same permissions, so existing tokens, connections and clients keep working. Existing metadata namespaces and persisted protocol identifiers keep their values. The six T3 thread tools require `DALAN_ENABLE_T3_TOOLS=1` and the worker's `t3` capability; `notify_owner` is advertised independently of that switch, and its calls also require the capability. See [upgrade settings and connector refresh](docs/dalan-upgrade.md).
+The product is Dalan, and the OAuth scopes are `dalan.read` and `dalan.work`. The older `dot-bridge.read` and `dot-bridge.work` names remain accepted aliases with exactly the same permissions, so existing tokens, connections and clients keep working. Existing metadata namespaces and persisted protocol identifiers keep their values. The six T3 thread tools require `DALAN_ENABLE_T3_TOOLS=1` and the worker's `t3` capability; `notify_owner` is advertised independently of that switch, and every worker may call it. See [upgrade settings and connector refresh](docs/dalan-upgrade.md).
 
 ## Worker identity and client independence
 
@@ -127,7 +127,9 @@ Schema 71 stores the link in `job_revisions(request_id, prior_id, input_revision
 
 Before regrant, host check work must finish stopping with a verified process-group stop receipt. The HTTP claim handler waits outside the database transaction; the Store rechecks expiry, stop evidence and current authority in its transaction. Missing or unverified stop evidence refuses regrant, including interrupted checks after restart; automatic recovery of an unverified stop is not established here. A check whose authority expires is cancelled, and its output is discarded rather than published as a check result or artifact. Assignment-bound tools continue to require the active grant, so an old holder cannot mutate the new epoch's workspace.
 
-Owner-granted `t3` reverse-control tools and `notify_owner` have job-independent authority, no assignment epoch and no job-claim requirement. They are outside this contract's job-effect fencing. Worker profiles opt in with the `t3` capability; the legacy single-worker profile retains its existing grant. Their capability, scope and audit checks remain in force.
+`notify_owner` needs no job and no capability: a worker may write to its own owner at any time. The reply is `{message_id,state,note}` with `state` one of `delivered`, `held` (with `retry_after`), `stored` or `uncertain`; each means that the message is saved. An answer of the owner arrives in `list_pending` as a message with `in_reply_to`.
+
+Owner-granted `t3` reverse-control tools have job-independent authority, no assignment epoch and no job-claim requirement. They are outside this contract's job-effect fencing. Worker profiles opt in with the `t3` capability; the legacy single-worker profile retains its existing grant. Their capability, scope and audit checks remain in force.
 
 This does not stop a provider's computation. It closes the old grant's bridge-owned effect channels. Actual T3 receiver deduplication is a separate acceptance requirement and is not proven by the local check stop. Historical fixture failures and unvalidated renewal prototypes do not establish current conformance.
 

@@ -34,6 +34,20 @@ try {
   assert.equal(stored(long.assignment.request_id),0);
   const preview=await a.admin('POST','/submit-preview',long);
   assert.equal(preview.value.verdict,'reject');assert.equal(preview.value.reasons[0].code,'stated_minutes_too_long');
+  const refusalRows = async () => (await a.admin('GET','/status')).value.owner_limit_observations;
+  const rows=await refusalRows();
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].kind,'stated_minutes_too_long');
+  assert.equal(rows[0].worker,'brief');
+  assert.equal(rows[0].setting,'worker_longest_stated_minutes');
+  assert.equal(rows[0].current_value,5);
+  assert.equal(rows[0].count,1);
+  assert.equal(rows[0].last_request_id,long.assignment.request_id);
+  assert.match(rows[0].last_at,/^\d{4}-/);
+  assert.doesNotMatch(JSON.stringify(rows),/say one word|aaaaaaaaaaaa/);
+  assert.match((await a.admin('POST','/submit',long)).error,/takes jobs of up to 5 minutes/);
+  assert.equal((await refusalRows())[0].count,1,'same actual refusal deduped; preview did not count');
+
   assert.match((await a.admin('POST','/submit',job({worker:'BRIEF',minutes:12}))).error,/takes jobs of up to 5 minutes/,'capitals do not get round it');
   const steady=await a.admin('POST','/submit',{...long,worker:'steady'});
   assert(steady.value,JSON.stringify(steady));

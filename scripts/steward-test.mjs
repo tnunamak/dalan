@@ -14,7 +14,7 @@ import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
 import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal } from '../src/steward-git.mjs';
 import { failureBrief, failureExcerpt, isStandIn, normalizeCheck } from '../src/steward-github.mjs';
 import { stripAbsolutePaths } from '../src/redaction.mjs';
-import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
+import { createStewardOps, stewardCommand, submitFailure } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
 import { ownerReceiptFile } from '../src/paths.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
@@ -575,6 +575,95 @@ test('a failing pull request gets one fix job per head, and a retry resends the 
   await w.pass();
   assert.equal(w.calls.submit.length, 2);
   assert.equal(w.record.get(fixKey(head)).state, 'done');
+});
+
+// What `dalan submit --json` prints when the bridge has too many open jobs, as the steward reads it.
+let openJobs = 90;
+const tooManyOpenJobs = (said = {}) => submitFailure(1, JSON.stringify({ error: `settlement_capacity_full: This bridge already holds ${++openJobs} of 100 open obligations.`,
+  kind: 'http', http_status: 400, code: 'settlement_capacity_full', request_certainty: 'declined', ...said }));
+async function refusedSends(id, refusal) {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  const head = await publishAndWatch(w, id, { checks: [check('unit')] });
+  const normal = w.ops.submit, payloads = [];
+  w.ops.submit = async args => { payloads.push(args.payload); const error = refusal(payloads.length); if (error) throw error; return normal(args); };
+  return { w, payloads, state: () => w.record.get(fixKey(head)).state };
+}
+
+test('a repair refused for too many open jobs waits an hour between tries, then sends the same job', async () => {
+  const { w, payloads, state } = await refusedSends('job-wait-room', n => n < 5 && tooManyOpenJobs());
+  for (let i = 1; i < 5; i++) {
+    await w.pass();
+    assert.equal(state(), 'retry');
+    await w.pass();
+    assert.equal(payloads.length, i, 'one try an hour');
+    w.advance(3600_000);
+  }
+  assert.equal((await w.pass()).counts.fix_submitted, 1);
+  assert.equal(payloads.length, 5);
+  assert.equal(new Set(payloads).size, 1);
+});
+
+test('after a day of too many open jobs the owner is asked', async () => {
+  const { w, payloads, state } = await refusedSends('job-room-bound', () => tooManyOpenJobs());
+  for (let i = 0; i < 24; i++) {
+    await w.pass();
+    assert.equal(state(), i === 23 ? 'terminal' : 'retry');
+    w.advance(3600_000);
+  }
+  await w.pass();
+  assert.equal(payloads.length, 24);
+});
+
+test('any other refusal, and room held for repair, still ends after three tries', async () => {
+  for (const [id, said] of [['job-other-code', { error: 'too many open jobs', code: 'scope_denied' }],
+    ['job-room-held', { subreason: 'repair_held_capacity' }], ['job-not-sent', { code: 'deleted', request_certainty: 'not_sent' }],
+    ['job-no-mark', { code: 'forbidden', request_certainty: undefined }]]) {
+    const { w, state } = await refusedSends(id, () => tooManyOpenJobs(said));
+    for (let i = 0; i < 3; i++) { await w.pass(); w.advance(3600_000); }
+    assert.equal(state(), 'terminal', id);
+  }
+});
+
+test('clear refusal count survives alternating codes, doubtful and lost answers', async () => {
+  const errors = [tooManyOpenJobs({code:'scope_denied'}), tooManyOpenJobs({request_certainty:'unconfirmed'}),
+    tooManyOpenJobs({code:'other_refusal'}), new Error('transport lost'), tooManyOpenJobs({code:'scope_denied'})];
+  const {w,payloads,state}=await refusedSends('job-refusal-count', n=>errors[n-1]);
+  for (let i=0;i<errors.length;i++) {
+    await w.pass();
+    assert.equal(state(), i===errors.length-1?'terminal':'retry');
+    w.advance(3600_000);
+  }
+  await w.pass();
+  assert.equal(payloads.length,errors.length);
+});
+
+test('an unsure refusal of a job that never arrived counts, and the owner is asked in the end', async () => {
+  const unsure = said => () => tooManyOpenJobs({ request_certainty: 'unconfirmed', ...said });
+  for (const [id, said, tries] of [['job-unsure-room', {}, 24], ['job-unsure-other', { code: 'scope_denied' }, 3]]) {
+    const { w, payloads, state } = await refusedSends(id, unsure(said));
+    for (let i = 1; i <= tries; i++) {
+      assert.equal((await w.pass()).counts.needs_owner, i === tries ? 1 : 0, `${id} ${i}`);
+      assert.equal(state(), i === tries ? 'terminal' : 'retry', `${id} ${i}`);
+      w.advance(3600_000);
+    }
+    await w.pass();
+    assert.equal(payloads.length, tries, id);
+  }
+});
+
+test('an unsure refusal does not count while nobody can say whether the job arrived', async () => {
+  for (const [id, lookup] of [['job-unsure-lost', new Error('transport lost')], ['job-unsure-hidden', Object.assign(new Error('not yours'), { http_status: 403, code: 'forbidden' })]]) {
+    const { w, state } = await refusedSends(id, n => n < 6 && tooManyOpenJobs({ code: 'scope_denied', request_certainty: 'unconfirmed' }));
+    const getJob = w.ops.getJob;
+    let sent = false;
+    const submit = w.ops.submit;
+    w.ops.submit = async args => { sent = true; return submit(args); };
+    // Only the look-up right after a try fails; the one an hour later finds nothing, so the same job goes out again.
+    w.ops.getJob = async asked => { if (sent && asked !== id) { sent = false; throw lookup; } return getJob(asked); };
+    for (let i = 0; i < 5; i++) { await w.pass(); assert.equal(state(), 'retry', `${id} ${i}`); w.advance(3600_000); }
+    await w.pass();
+    assert.equal(state(), 'done', id);
+  }
 });
 
 test('a fix job is never sent without failure evidence', async () => {

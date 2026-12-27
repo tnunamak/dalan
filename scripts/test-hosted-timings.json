@@ -487,6 +487,7 @@
   "node --test src/requester-usable-briefs.test.mjs": 12.7,
   "node --test src/restore-start-fence.test.mjs scripts/backup-restore-test.mjs": 56.3,
   "node --test src/restore-witness-enum.test.mjs": 0.7,
+  "node --test src/restore-witness-order.test.mjs": 0.5,
   "node --test src/route-authz.test.mjs": 0.2,
   "node --test src/route-publication.test.mjs": 1.2,
   "node --test src/run-check-dedupe.test.mjs": 0.8,

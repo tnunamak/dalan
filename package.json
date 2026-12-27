@@ -1,6 +1,6 @@
 {
   "name": "@tnunamak/dalan",
-  "version": "0.9.134",
+  "version": "0.9.136",
   "description": "Let Claude Code hand work to Muse or ChatGPT. The fix comes back into your terminal.",
   "repository": {
     "type": "git",
@@ -79,7 +79,7 @@
     "@agentclientprotocol/sdk": "1.8.0",
     "@modelcontextprotocol/server": "2.4.0",
     "@opentelemetry/api": "1.9.0",
-    "@tnunamak/gozar": "0.7.2",
+    "@tnunamak/gozar": "0.7.6",
     "oidc-provider": "9.13.0",
     "yaml": "2.9.1"
   },
@@ -88,6 +88,7 @@
     "acorn": "8.15.0",
     "ajv": "8.17.1",
     "ajv-formats": "3.0.1",
+    "gozar-0.7.2": "npm:@tnunamak/gozar@0.7.2",
     "marked": "15.0.12",
     "standardwebhooks": "1.4.2"
   },

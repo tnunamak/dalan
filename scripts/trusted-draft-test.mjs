@@ -35,7 +35,7 @@ try {
   const untrusted = [];
   for (const names of [[], ['muse']]) for (const execution of ['none', 'worker']) { trust(...names); const job = await submit({}, execution); assert.equal(job.automatic_draft, undefined, `${names} ${execution}`); untrusted.push(job); }
   trust('dot');
-  // Every text of this job is private, except the plain command that the worker says it ran.
+  // Every text of this job is private, except the two known commands that the worker says it ran: `a.txt` is in the repository at the base commit.
   const own = await submit({ title: 'MARKTITLE', brief: 'MARKBRIEF: write after.', expected_output: 'MARKEXPECTED', request_id: 'MARKJOBID-trusted-1' });
   assert.equal(own.automatic_draft?.target_branch, 'main', JSON.stringify(own)); assert.match(own.automatic_draft.note, /unless the owner's check fails.*commands the worker says it ran.*patch_only/);
   const none = await submit({}, 'none'); assert.ok(none.automatic_draft);
@@ -44,7 +44,7 @@ try {
   const workflow = await adds('.github/workflows/new.yml'), action = await adds('tools/act/action.yml'), home = await adds('new/a'), declined = await adds('new/b');
   for (const job of [...untrusted, refused]) await deliver(job.request_id, 'after');
   await deliver(own.request_id, 'after', { summary: 'MARKSUMMARY', result: 'MARKREPORT', note: 'MARKNOTE', runs: [
-    { command: 'npm test', exit_code: 0, output_tail: 'MARKOUTPUT' }, { command: 'grep "MARKQUOTE" a.txt', exit_code: 1, output_tail: '' }, { command: 'echo MARKJOBID-trusted-1', exit_code: 0, output_tail: '' }] });
+    { command: 'npm test', exit_code: 0, output_tail: 'MARKOUTPUT' }, { command: 'node --check ./a.txt', exit_code: 1, output_tail: '' }, { command: 'node --check MARKFILE.mjs', exit_code: 1, output_tail: '' }, { command: 'grep "MARKQUOTE" a.txt', exit_code: 1, output_tail: '' }, { command: 'echo MARKJOBID-trusted-1', exit_code: 0, output_tail: '' }] });
   await deliver(none.request_id, 'other');
   await add(workflow.request_id, '.github/workflows/new.yml', 'on: push'); await add(action.request_id, 'tools/act/action.yml', 'name: x');
   await add(home.request_id, 'new/a', `see ${os.homedir()}/notes`); await add(declined.request_id, 'new/b');
@@ -63,7 +63,7 @@ try {
   for (const draft of drafts()) assert.ok(draft.includes('--draft'));
   const mine = drafts().find(draft => /npm test/.test(JSON.stringify(draft))), shown = JSON.stringify(mine);
   assert.ok(mine, JSON.stringify(drafts())); assert.equal(title(mine), 'Change a.txt');
-  assert.match(body(mine), /Dalan did not test it\./); assert.match(body(mine), /worker's own word\. Dalan did not run or check it\.\n\n- `npm test`: exit 0\n- 2 more, not shown here/); assert.match(body(mine), /Dalan verification: not_run/);
+  assert.match(body(mine), /Dalan did not test it\./); assert.match(body(mine), /worker's own word\. Dalan did not run or check it\.\n\n- `npm test`: exit 0\n- `node --check \.\/a\.txt`: exit 1\n- 3 more, not shown here/); assert.match(body(mine), /Dalan verification: not_run/);
   assert.doesNotMatch(shown, /passed the owner's check|owner host checks/); assert.doesNotMatch(shown, /MARK|WORKER PROSE/);
   assert.match(body(drafts().find(draft => draft !== mine)), /named no command that it ran/);
   for (const branch of branches()) assert.doesNotMatch(git(bare, 'log', '-1', '--format=%B', branch), /MARK|npm test|passed/);
@@ -74,8 +74,9 @@ try {
   const elsewhere = (file, extra) => { git(work, 'checkout', '-q', '--detach', base); fs.mkdirSync(path.join(work, 'new'), { recursive: true }); for (const name of [file, extra]) fs.writeFileSync(path.join(work, name), 'new\n');
     git(work, 'add', 'new'); git(work, 'commit', '-qm', 'someone else'); return git(work, 'rev-parse', 'HEAD'); };
   const pr = elsewhere('new/pr', 'new/more'); git(work, 'push', '-q', bare, `${pr}:refs/pull/7/head`); fs.writeFileSync(others, JSON.stringify([{ number: 7, headRefOid: pr }]));
-  const inPull = await adds('new/pr'), fresh = await adds('new/fresh'); await add(inPull.request_id, 'new/pr'); await add(fresh.request_id, 'new/fresh');
+  const inPull = await adds('new/pr'), fresh = await adds('new/fresh'); await add(inPull.request_id, 'new/pr'); await add(fresh.request_id, 'new/fresh', 'new', { runs: [{ command: 'node --check new/fresh', exit_code: 0, output_tail: '' }] });
   const second = ticked(); assert.match(said(second, inPull.request_id), /stays a patch: already_in_pull_request/, JSON.stringify(second)); assert.match(said(second, fresh.request_id), /published/); count(3, 'in an open pull request');
+  assert.match(body(drafts().find(draft => title(draft) === 'Change new/fresh')), /run or check it\.\n\n- 1 more, not shown here/, 'a file that only the patch adds is not in the repository yet');
   fs.writeFileSync(others, 'not an answer');
   const unread = await adds('new/unread'); await add(unread.request_id, 'new/unread');
   assert.match(said(ticked(), unread.request_id), /^waiting: open_pulls_unread/); count(3, 'GitHub does not say what is open');
@@ -101,11 +102,21 @@ try {
   assert.equal(said(ticked(), byName.request_id), ''); count(4, 'nor by the steward');
   console.log('PASS a worker that was told to push and could not still gets its draft');
 
+  // Git fails once while the text of the draft is written: nothing is pushed, and the next pass opens the draft with its whole text.
+  const flaky = await adds('new/flaky'); await add(flaky.request_id, 'new/flaky', 'new', { runs: [{ command: 'node --check a.txt', exit_code: 0, output_tail: '' }] });
+  fs.writeFileSync(moment, JSON.stringify({ when: 'base file', fail: true }));
+  const failed = JSON.parse(dalan('steward', 'tick').out); assert.ok(!fs.existsSync(moment)); count(4, 'Git failed');
+  assert.match(JSON.stringify(failed.errors), /look for a file at the base commit failed/); assert.doesNotMatch(said(failed, flaky.request_id), /refused|stays a patch/, JSON.stringify(failed));
+  json('steward.json', steward({ trusted_workers: ['dot'], max_open: 49 })); // a changed policy ends the hour that a failed draft waits
+  assert.match(said(ticked(), flaky.request_id), /published/); count(6, 'the pass after it, with the one that waited for GitHub');
+  assert.match(body(drafts().find(draft => title(draft) === 'Change new/flaky')), /- `node --check a\.txt`: exit 0/);
+  console.log('PASS a Git that fails once delays a draft and changes nothing in it');
+
   // Trust taken back while the pass runs, right before the first write; and before the pass.
   const late = await adds('new/late'); await add(late.request_id, 'new/late');
   fs.writeFileSync(moment, JSON.stringify({ when: 'read', file: path.join(config, 'steward.json'), text: JSON.stringify(steward({})) }));
-  dalan('steward', 'tick'); assert.ok(!fs.existsSync(moment)); count(4, 'trust taken back during the pass');
-  ticked(); count(4, 'and later');
+  dalan('steward', 'tick'); assert.ok(!fs.existsSync(moment)); count(6, 'trust taken back during the pass');
+  ticked(); count(6, 'and later');
   console.log('PASS trust taken back stops the next write');
 
   // The issuer alone: only the worker that filed the report counts, and only when no check judged the result.
