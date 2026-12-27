@@ -367,12 +367,39 @@ test('ten independent owner occurrences yield one immediate and one nine-member 
   const bounded=sent.find(body=>body.includes('23 more alerts'));assert.match(bounded,/and 3 more/);assert.ok(!bounded.includes('job-23'));
 });
 
+test('an alert that waits in a group is sent to the new owner thread when the thread changes, and once',async t=>{
+  const db=memory(t);let now=Date.UTC(2026,11,1);const sent=[];const ledger=ledgerFor(db,()=>now);
+  const to=threadId=>ownerAttention({db,log,sanitize,stamp:()=>new Date(now).toISOString(),...ledger,threadId,send:async message=>{sent.push([threadId,message.message]);return {accepted:true};}});
+  const pass=async(a,ids)=>{a.beginGroupPass();for(const id of ids)await a.alertResult('Dalan attention',`worker_silent: ${id}`,`alert:worker_silent:${id}`,{groupKind:'worker_silent'});await a.flushGroups();};
+  const old=to('fixture-old'), next=to('fixture-new');
+  await pass(old,['first','second','third']);assert.deepEqual(sent.map(([thread])=>thread),['fixture-old']);
+  now+=60_000;for(let n=0;n<3;n++)await pass(next,['first','second','third']);
+  now+=10*60_000;for(let n=0;n<3;n++)await pass(next,['first','second','third']);
+  const told=sent.filter(([thread])=>thread==='fixture-new').map(([,text])=>text).join('\n');
+  for(const id of ['second','third'])assert.equal(told.split(`worker_silent: ${id}`).length-1,1,id);assert.doesNotMatch(told,/first/);
+  // Back on the old thread its group must not send them a second time.
+  const before=sent.length;await pass(old,['first','second','third']);assert.equal(sent.length,before);
+  now+=31*24*60*60_000;await pass(next,[]);
+  assert.equal(db.prepare("SELECT count(*) n FROM bridge_state WHERE key GLOB 'attention:group-*'").get().n,0,'nothing of the old thread stays for good');
+});
+
+test('one group that cannot be read does not hold back the others, and its fault is reported',async t=>{
+  const db=memory(t);let now=Date.UTC(2026,11,1);const sent=[];
+  const a=ownerAttention({db,log,sanitize,stamp:()=>new Date(now).toISOString(),...ledgerFor(db,()=>now),threadId:'fixture-approved',send:async({message})=>{sent.push(message);return {accepted:true};}});
+  const raise=async kind=>{for(const id of ['one','two'])await a.alertResult('Dalan attention',`${kind}: ${id}`,`alert:${kind}:${id}`,{groupKind:kind});};
+  a.beginGroupPass();await raise('kind_a');now+=1000;await raise('kind_b');assert.equal(sent.length,2);
+  now+=11*60_000;a.beginGroupPass();await raise('kind_a');await raise('kind_b');
+  const [first]=db.prepare("SELECT key FROM bridge_state WHERE key GLOB 'attention:group-window:*' ORDER BY key").all();
+  db.prepare("UPDATE bridge_state SET value='{' WHERE key=?").run(first.key);
+  await assert.rejects(a.flushGroups(),SyntaxError);assert.equal(sent.length,3);assert.match(sent[2],/kind_b: two/);
+});
+
 test('a lone unread message alerts exactly once over repeated passes with unchanged key', async t=>{
   const db=memory(t);let now=Date.UTC(2026,11,1),calls=0;
   const options={db,log,sanitize,stamp:()=>new Date(now).toISOString(),...ledgerFor(db,()=>now),threadId:'fixture-approved',send:async()=>{calls++;return {accepted:true};}};
   let a=ownerAttention(options);
   for(let i=0;i<8;i++){
-    now+=60_000;a.beginGroupPass();await a.alert('Dalan attention','worker_unread_message: dot since 11:00: hello','alert:worker_unread_message:one',{routine:true,groupKind:'worker_unread_message'});await a.flushGroups();
+    now+=60_000;a.beginGroupPass();await a.alert('Dalan attention','worker_unread_message: worker-a since 11:00: hello','alert:worker_unread_message:one',{routine:true,groupKind:'worker_unread_message'});await a.flushGroups();
     a=ownerAttention(options);
   }
   assert.equal(calls,1);

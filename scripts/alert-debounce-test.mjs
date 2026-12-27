@@ -438,13 +438,13 @@ await test('unread worker warning uses the owner alert route once, even across r
   const sent=[];
   for(let i=0;i<6;i++){
     const {store}=h;
-    store.ownerUnreadMessageWarnings=()=>[{message_id:'unread-fixture',worker:'dot',created_at:new Date(origin).toISOString(),preview:'sanitized first words'}];
+    store.ownerUnreadMessageWarnings=()=>[{message_id:'unread-fixture',worker:'worker-a',created_at:new Date(origin).toISOString(),preview:'sanitized first words'}];
     store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,'owner-thread'));
     const attention=ownerAttention({db:store.db,threadId:'owner-thread',log:()=>{},stamp:()=>new Date(h.now).toISOString(),effects:store.w2Effects,transact:fn=>store.inTransaction(fn),sanitize:(title,message)=>({title,message}),send:async({threadId,message})=>{assert.equal(threadId,'owner-thread');sent.push(message);return {accepted:true};}});
     await checkAlerts(store,()=>{},attention);h.advance(MIN);if(i===2)h.reopen();
   }
   const matching=sent.filter(s=>s.includes('worker_unread_message:'));
-  assert.equal(matching.length,1);assert.match(matching[0],/dot has not read a message since.*sanitized first words/);
+  assert.equal(matching.length,1);assert.match(matching[0],/worker-a has not read a message since.*sanitized first words/);
 }));
 
 await test('ten delivery blocked jobs are collected durably across Store close and reopen',()=>fixture(async h=>{

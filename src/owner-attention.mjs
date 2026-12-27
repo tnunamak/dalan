@@ -278,7 +278,6 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
       const prior=readState(index);
       if(prior){
         const group=readState(prior.group), result=group&&latest(group.eventId);
-        if(prior.route!==route)return {ok:false,disposition:'group_route_changed'};
         if(result&&accepted.has(result.state)){
           if(group.selected?.includes(index))return {ok:true,disposition:'host_accepted'};
           dropState(index);return null;
@@ -287,7 +286,9 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
           if(group.selected?.includes(index))return {ok:false,disposition:'uncertain'};
           dropState(index);return null;
         }
-        if(group&&!group.closed)return {ok:false,disposition:'collected'};
+        if(group&&!group.closed&&prior.route===route)return {ok:false,disposition:'collected'};
+        // Collected for an owner thread that is not the present one, and never sent: it starts again here, and the old group forgets it.
+        if(group&&!group.closed){group.members=group.members.filter(m=>m.index!==index);saveState(prior.group,group);}
         dropState(index);
       }
       // A direct earlier occurrence keeps its original ledger identity, even if another window has begun.
@@ -311,30 +312,39 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     const route=routeKey(), observed=seen;seen=null;
     if(!route||!observed||!available()||paused())return;
     const now=Date.parse(stamp());
-    for(const {key} of db.prepare('SELECT key FROM bridge_state WHERE key GLOB ? ORDER BY key').all(`attention:group-window:${route}:*`)){
-      const group=readState(key);
-      if(group?.closed&&now-group.due>ALERT_GROUP_KEEP_MS&&!unresolved.has(latest(group.eventId)?.state)) {
-        transact(()=>{for(const m of group.members)dropState(m.index);dropState(key);});continue;
-      }
-      if(!group||group.closed||group.due>now)continue;
-      const prior=latest(group.eventId);
-      if(prior&&(accepted.has(prior.state)||unresolved.has(prior.state))){closeGroup(key,group);continue;}
-      // A complete alert pass re-raises each still-active unsent occurrence. Unlike a lost send, an unsent stale member can be discarded.
-      const current=group.members.filter(m=>observed.has(m.index));
-      const stale=group.members.filter(m=>!observed.has(m.index));
-      if(stale.length)transact(()=>{for(const m of stale)dropState(m.index);group.members=current;saveState(key,group);});
-      if(!current.length){transact(()=>{group.closed=true;saveState(key,group);});continue;}
-      const sent=await effect(group.eventId,'',attentionRoute(threadId),'',current.every(m=>m.routine),false,()=>{
-        if(routeKey()!==route)return null;
-        const listed=current.slice(0,ALERT_GROUP_NAMES).map(m=>m.line), more=current.length-listed.length;
-        if(more)listed.push(`and ${more} more`);
-        const body=sanitize('Dalan attention',`${group.kind}: ${current.length} more ${current.length===1?'alert':'alerts'}\n${listed.join('\n')}`);
-        return {body:`${body.title}\n${body.message}`,record:()=>{
-          group.selected=current.map(m=>m.index);saveState(key,group);
-        }};
-      });
-      if(sent.ok||unresolved.has(sent.disposition))closeGroup(key,group);
+    // One group that cannot be read or sent must not hold back the others. Its error is reported when they are through.
+    const failed=[];
+    for(const {key} of db.prepare("SELECT key FROM bridge_state WHERE key GLOB 'attention:group-window:*' ORDER BY key").all()){
+      try{await flushGroup(key,route,observed,now);}catch(error){failed.push(error);}
     }
+    if(failed.length)throw failed[0];
+  }
+  async function flushGroup(key,route,observed,now){
+    const group=readState(key);
+    if(!group)return;
+    // A group of an earlier owner thread is never sent any more, so it goes after the same time, closed or not.
+    if((group.closed||group.route!==route)&&now-group.due>ALERT_GROUP_KEEP_MS&&!unresolved.has(latest(group.eventId)?.state)) {
+      const pointer=`attention:group-current:attention:group-window:${group.route}:${digest(group.kind)}:`;
+      transact(()=>{for(const m of group.members)if(readState(m.index)?.group===key)dropState(m.index);if(readState(pointer)===key)dropState(pointer);dropState(key);});return;
+    }
+    if(group.route!==route||group.closed||group.due>now)return;
+    const prior=latest(group.eventId);
+    if(prior&&(accepted.has(prior.state)||unresolved.has(prior.state))){closeGroup(key,group);return;}
+    // A complete alert pass re-raises each still-active unsent occurrence. Unlike a lost send, an unsent stale member can be discarded.
+    const current=group.members.filter(m=>observed.has(m.index));
+    const stale=group.members.filter(m=>!observed.has(m.index));
+    if(stale.length)transact(()=>{for(const m of stale)dropState(m.index);group.members=current;saveState(key,group);});
+    if(!current.length){transact(()=>{group.closed=true;saveState(key,group);});return;}
+    const sent=await effect(group.eventId,'',attentionRoute(threadId),'',current.every(m=>m.routine),false,()=>{
+      if(routeKey()!==route)return null;
+      const listed=current.slice(0,ALERT_GROUP_NAMES).map(m=>m.line), more=current.length-listed.length;
+      if(more)listed.push(`and ${more} more`);
+      const body=sanitize('Dalan attention',`${group.kind}: ${current.length} more ${current.length===1?'alert':'alerts'}\n${listed.join('\n')}`);
+      return {body:`${body.title}\n${body.message}`,record:()=>{
+        group.selected=current.map(m=>m.index);saveState(key,group);
+      }};
+    });
+    if(sent.ok||unresolved.has(sent.disposition))closeGroup(key,group);
   }
   // Same send as alert(), but reports the ledger's disposition so a caller can tell a definite non-send from an unconfirmed one.
   /** `requestId` names the job an alert is about, so the Store's chain root applies and the per-chain cap (2) can bind.
