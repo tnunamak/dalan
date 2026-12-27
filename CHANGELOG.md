@@ -11,7 +11,7 @@
 - **A repair that the worker may not do any more asks for you.** After you took a repository away from a worker, Dalan tried to send the repair every hour and said nothing. Now the list shows the reason, and after three refusals it says that it needs you.
 - **An agent's patch is no longer refused because one line of Git's own is missing.** A plain diff without the line `diff --git` was refused, and the finished work could come back empty. Dalan now adds the line and then checks the patch like any other.
 - **An old message to an agent no longer stays out of its sight while new ones keep coming.** An agent sees the newest 50 unread messages; when there are more, the last place now shows the oldest one.
-- **An agent that writes often reaches you within the hour, not the next day.** Its first six messages of a day still arrive at once. The seventh was held for up to a day, also when it was urgent; now the further ones arrive together, once an hour.
+- **An agent that writes often reaches you within the hour, not the next day.** Its first six messages of a day still arrive at once. The seventh was held for up to a day, also when it was urgent; now the first message in an hour always arrives at once, and only the others of that hour arrive together. An answer to a message of yours takes no place. `agent_messages_per_day` in `limits.json` changes the number, with who set it and why, and `dalan status` shows that while a message waits.
 - **The warning about a held-back file now says when it is a link,** and how to get the tests on your computer back.
 
 ## 0.9.137

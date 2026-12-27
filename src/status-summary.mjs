@@ -104,6 +104,13 @@ export function ownerAttentionLine(attention) {
   const state=attention.state==='unknown'?`not observed: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state==='unresolved'?`unresolved: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state;
   return `Owner alerts: ${route} (${state})`;
 }
+// Only while messages wait: what holds them, who set that number and why, and where to read them now.
+export function heldAgentMessagesLine(attention,{cli='dalan'}={}) {
+  const m=attention?.agent_messages;
+  if(!m?.held) return null;
+  const who=m.set_by?`set by ${m.set_by}: ${m.why}`:"Dalan's default; agent_messages_per_day in limits.json changes it";
+  return terminalSafeLine(`${m.held===1?'1 message from an agent waits':`${m.held} messages from agents wait`} for the next hourly delivery. More than ${m.at_once_24h} a day from one agent arrive together (${who}). Read now: ${cli} inbox`);
+}
 const UNSEEN_LABELS={blocked_notes:['blocked note','blocked notes'],blocked_results:['blocked result','blocked results'],open_questions:['question','questions'],held:['job on hold','jobs on hold'],unresolved_alerts:['alert that could not be sent','alerts that could not be sent'],parked_effects:['automatic step that could not start','automatic steps that could not start'],refused_notes:['refused note','refused notes'],failed_commands:['job whose command failed at once','jobs whose command failed at once'],agent_messages:['message from an agent that did not reach your chat thread','messages from agents that did not reach your chat thread']};
 const UNSEEN_WHY={no_owner_thread:'no alert channel set',suppressed:'alerts were suppressed',unread:'not yet read'};
 // One short line when the owner has alerts they have not seen, whether or not anything was sent. Null when there are none.
@@ -256,6 +263,8 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
+  const heldLine=heldAgentMessagesLine(status?.owner_attention,{cli});
+  if(heldLine) lines.push(heldLine);
   // The unseen counts and the two counts further down are kept a minute, or longer when counting is slow (Store.cachedStatusRead), so each line says when it
   // was counted.
   const countedAt=at=>typeof at==='string'&&!Number.isNaN(Date.parse(at))?` (counted ${new Date(at).toISOString().slice(11,19)} UTC)`:'';

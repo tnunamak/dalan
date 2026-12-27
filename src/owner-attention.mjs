@@ -174,10 +174,14 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
       binding:digest(route).slice(0,12),kind:bindingKind(route),...rest,
       accepted_alerts_24h:accepted_alerts_24h??null,cap_suppressed_24h:cap_suppressed_24h??null,
     }))}:null;
+  // Messages of agents that wait for their hour, with the number that holds them and who set it.
+  let heldMessages=0;
+  try { heldMessages=db.prepare("SELECT count(*) n FROM agent_messages WHERE state='held'").get().n; } catch { heldMessages=0; }
+  const agentMessagesView=raw?.agent_messages_24h?{at_once_24h:raw.agent_messages_24h.value,set_by:raw.agent_messages_24h.set_by,why:raw.agent_messages_24h.why,held:heldMessages}:null;
   const channel=threadId?'t3':'none';
   return {channel,state:!threadId||!available?'unresolved':statusItem?.state??'ready',
     reason:!threadId?'no_owner_thread':!available?'t3_unavailable':statusItem?.reason??null,
-    items:items.map(publicReceipt),...(grouped.length?{grouped}:{}),suppressed,budget,recovery:attentionRecovery(threadId,available,items,stuck),
+    items:items.map(publicReceipt),...(grouped.length?{grouped}:{}),suppressed,budget,...(agentMessagesView?{agent_messages:agentMessagesView}:{}),recovery:attentionRecovery(threadId,available,items,stuck),
     unseen:(read=>({...unseenView(read.value,Date.now(),{channel,suppressed:suppressed.length}),computed_at:read.computed_at}))(
       statusUnseenCounts(db,statusRead))};
 }

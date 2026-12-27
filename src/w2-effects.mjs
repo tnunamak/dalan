@@ -1,6 +1,7 @@
 // W2 effect ledger: the one Store action ledger for automatic continuation and owner alerts (docs/design/target-architecture-v3.md:347).
 // One reserve() is the single atomic step both the native and the receiver caller take (v3:356). Caps, window and gates are
 // checked in the reservation transaction and a refusal is written as a typed, owner-visible disposition (v3:360, 362).
+import { AGENT_MESSAGES_PER_DAY } from './limits.mjs';
 import {createHash,randomBytes} from 'node:crypto';
 import {continuationPolicyGate,currentOwnerPolicy} from './w2-owner-policy.mjs';
 import {verifyInstallation} from './w2-installation.mjs';
@@ -17,7 +18,7 @@ export const W2_LIMITS=Object.freeze({
   // out in one bundle an hour. Beside it, a note counts as routine.
   // Alerts and notes have separate totals of owner24h, so neither uses up the other's (ownerTotal). Only a total that the
   // owner has set counts both together.
-  attention:Object.freeze({chain24h:2,binding24h:50,routine24h:40,owner24h:50,notes24h:6}),
+  attention:Object.freeze({chain24h:2,binding24h:50,routine24h:40,owner24h:50,notes24h:AGENT_MESSAGES_PER_DAY}),
 });
 /** v3 "Finite autonomous cost" (~476) and W2.4 P1-4: the summed worst-case cost the ledger lets one chain, one binding and one owner
  *  reserve. v3 gives no number, so the named default is the count cap times the wake unit cost of 1: the ceilings only bite when a
@@ -329,7 +330,7 @@ export function w2EffectFence(db,{installationId,incarnation,reason='installatio
   return {held,uncertain};
 }
 
-export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates,costCeilings=W2_COST_CEILINGS}) {
+export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates,costCeilings=W2_COST_CEILINGS,notesPerDay=()=>undefined}) {
   // The default gates judge quiet hours and credentials on wall time; silently reusing the ledger clock for them
   // would judge both on ledger time after a host sleep, so the caller must name its wall clock (R-30a). The brand/check identity above makes this hold for a wrapped default gates object too (R-34).
   const usesDefaultGates=gates===w2Gates||gates?.[W2_GATES_REQUIRE_WALL_CLOCK]===true
@@ -383,11 +384,19 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
   const ownerTotal=(owner,note,since,limits)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind='attention'
     AND state IN (${COUNTING_SQL}) AND reserved_ms>? AND (?=1 OR (binding_id IN (SELECT binding_id FROM w2_bindings WHERE owner_ref=? AND kind='attention'
     AND route GLOB 't3-notes:*'))=?)`).get(owner,since,limits.source.owner24h==='policy'?1:0,owner,note?1:0).n;
+  /** How many of an agent's messages go out at once in a day. What it writes after it read a message of the owner is an answer:
+   *  each message of the owner that it read makes room for one more, so an answer takes no place. */
+  function notesAtOnce(owner,author,since) {
+    const worker=/^notify:(.+):$/s.exec(author)?.[1];
+    let answers=0;
+    if(worker) try { answers=db.prepare(`SELECT count(*) n FROM messages WHERE target_worker=? AND status='acknowledged' AND acknowledged_at>?`).get(worker,new Date(since).toISOString()).n; } catch { /* a ledger without messages */ }
+    return (notesPerDay()?.value??attentionCaps(db,owner).notes24h)+answers;
+  }
   /** When the author of this note may have one delivered again: when a place of its day is free, or an hour after its last one.
-   *  An agent that has something urgent to say is then late by an hour at most, and never by a day. Null when there is room now. */
+   *  So the first message in an hour always goes out at once, and nothing waits longer than an hour. Null when there is room now. */
   function noteRoomAt(owner,eventId,now=clock()) {
-    const used=notesOf(owner,noteAuthor(eventId),now-DAY_MS);
-    if(used.n<attentionCaps(db,owner).notes24h) return null;
+    const author=noteAuthor(eventId), used=notesOf(owner,author,now-DAY_MS);
+    if(used.n<notesAtOnce(owner,author,now-DAY_MS)) return null;
     const at=Math.min(used.oldest+DAY_MS,used.newest+NOTE_BUNDLE_MS)+1;
     return at>now?at:null;
   }
@@ -703,13 +712,13 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
         const notes=kind==='attention'&&b.route.startsWith('t3-notes:');
         const most=!notes?n:Math.max(0,...Object.values(db.prepare(`SELECT event_id FROM w2_effects WHERE binding_id=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).all(b.binding_id,since)
           .reduce((sum,row)=>{const author=noteAuthor(row.event_id);sum[author]=(sum[author]??0)+1;return sum;},{})));
-        return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,(notes?limits.notes24h:bindingLimit)-most),
+        return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,(notes?notesPerDay()?.value??limits.notes24h:bindingLimit)-most),
           ...(measured?(measured.byBinding.get(b.binding_id)??{accepted_alerts_24h:0,cap_suppressed_24h:0}):{})};
       });
       // For attention this is the total that ownerTotal counts for an alert: without the notes, unless the owner has set one total for both.
       const used=bindings.reduce((sum,b)=>kind==='attention'&&limits.source.owner24h!=='policy'&&b.route.startsWith('t3-notes:')?sum:sum+b.used_24h,0);
       out[kind]={owner_24h:{used,limit:ownerLimit,remaining:Math.max(0,ownerLimit-used)},binding_limit_24h:bindingLimit,
-        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h,caps_source:limits.source,routine_binding_limit_24h:limits.routine24h,routine_owner_limit_24h:limits.routineOwner24h,...measured.total}),bindings};
+        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{agent_messages_24h:notesPerDay()??{value:limits.notes24h,set_by:null,why:null},chain_limit_24h:limits.chain24h,caps_source:limits.source,routine_binding_limit_24h:limits.routine24h,routine_owner_limit_24h:limits.routineOwner24h,...measured.total}),bindings};
     }
     const hostRows=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='w2_host_receipts'").get();
     out.recent=db.prepare(`SELECT e.effect_key,e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
