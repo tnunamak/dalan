@@ -1,3 +1,4 @@
+import { safeDiagnostic } from './diagnostic.mjs';
 import { reasonsFromError } from './work-order.mjs';
 import {validateAssignmentAttemptControls} from './assignment-attempt-controls.mjs';
 import {isDeepStrictEqual} from 'node:util';
@@ -357,6 +358,11 @@ export function startWaitsFor(reply) {
   if(own||body.verdict==='defer') return waitCode(own??body.code);
   if(!reasons.some(reason=>NOT_THE_JOB.has(reason.code)||reason.code==='invalid_schema'&&!JOB_FIELDS.has(reason.field))) return null;
   return [body.code,/^([a-z][a-z0-9_]+):/.exec(message)?.[1]].find(code=>code&&waitCode(code)===code)??'start_refused';
+}
+// What the owner reads about a refused start: the code, and the refusal's own sentence when it says more.
+export function refusalWords(code,refusal) {
+  const text=refusal?safeDiagnostic(refusal,300).trim():'';
+  return !text||text===code?code:text.startsWith(code+':')?text:`${code}: ${text}`;
 }
 // Every refused start defers only its own job, with a growing pause (30s
 // doubling to five minutes), so jobs behind it are tried in the same turn and a

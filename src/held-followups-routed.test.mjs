@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { migrateHeldFollowups, priorOutcome, dueFollowups, mayRun, submitAfter, assertHeldRetryContent, deferHeldFollowup, followup503Code,startWaitsFor, followupDeferralLog, heldView } from './held-followups.mjs';
+import { migrateHeldFollowups, priorOutcome, dueFollowups, mayRun, submitAfter, assertHeldRetryContent, deferHeldFollowup, followup503Code,refusalWords,startWaitsFor, followupDeferralLog, heldView } from './held-followups.mjs';
 import { migratePullQueue } from './pull-queue.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -208,4 +208,12 @@ test('a start is given up only for a known fault of the job or a chat that is go
   assert.equal(waits(400,{error:'thread unavailable'}),null);
   assert.equal(waits(400,{error:'unknown scope path: src/gone.mjs'}),null);
   assert.equal(waits(400,{error:'valid_until has expired'}),null);
+});
+
+test('the alert about a waiting job says the code once, and why when the refusal says more',()=>{
+  assert.equal(refusalWords('workers','workers: this one needs connections'),'workers: this one needs connections');
+  assert.equal(refusalWords('start_refused','base SHA cannot be fetched'),'start_refused: base SHA cannot be fetched');
+  assert.equal(refusalWords('background_capacity_full','background_capacity_full'),'background_capacity_full');
+  assert.equal(refusalWords('rate_limited',undefined),'rate_limited');
+  assert.doesNotMatch(refusalWords('workers','workers: https://user:'+'hunter2pass@example.com/x'),/hunter2pass/);
 });
