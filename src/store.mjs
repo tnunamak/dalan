@@ -1798,6 +1798,8 @@ export class Store {
       if(version<80) { migrateDelegatedReceipts(this.db); this.db.exec('PRAGMA user_version=80;'); }
       if(version<81) { migrateFrozenRequirements(this.db); this.db.exec('PRAGMA user_version=81;'); }
       if(version<82) { migrateDispatchDeadlines(this.db); this.db.exec('PRAGMA user_version=82;'); }
+      // An added index for each worker's newest pickups, also for databases already past schema 82. An older binary ignores it.
+      this.db.exec("CREATE INDEX IF NOT EXISTS pickup_taken_worker ON pickup_deadlines(worker,closed_at) WHERE closed_reason='claimed'");
       // Decision attribution, additive on schema 82 like the registry rules below: who made each decision
       // (person/agent/policy) and the digest of the exact result it judged. Rows from before keep NULL for both.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").get()) {

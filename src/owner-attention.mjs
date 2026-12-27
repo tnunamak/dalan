@@ -216,6 +216,8 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
       const last=db.prepare("SELECT revision,state,reason FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1").get(owner,requestId,eid);
       // Already delivered, on this route or on a legacy one: final. Report it done so the caller stops raising it.
       if(last&&accepted.has(last.state)) return {state:last.state,replayed:true};
+      // A send that began, or may have arrived, is the answer on every route: a changed route or binding must not read as "never sent".
+      if(last&&['sending','uncertain'].includes(last.state)) return {state:last.state,replayed:true};
       // Worker notes reach this shared gate after the notification ledger yields. An idle pause spends no attention reservation.
       if(paused()) {
         // Pause proves nothing about an earlier frame. Keep the existing occurrence

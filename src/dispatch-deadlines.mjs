@@ -22,7 +22,6 @@ export function migrateDispatchDeadlines(db) {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS pickup_current_job ON pickup_deadlines(request_id) WHERE closed_at IS NULL;
     CREATE INDEX IF NOT EXISTS pickup_current_worker ON pickup_deadlines(worker,opened_at,id) WHERE closed_at IS NULL;
-    CREATE INDEX IF NOT EXISTS pickup_taken_worker ON pickup_deadlines(worker,closed_at) WHERE closed_reason='claimed';
     CREATE TABLE IF NOT EXISTS start_deadlines (
       claim_id TEXT PRIMARY KEY,
       request_id TEXT NOT NULL,

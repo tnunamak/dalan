@@ -50,6 +50,8 @@ function stillWaiting(db,worker,state) {
 // send). This is the only sender of these keys and sends one at a time, so a row found `reserved` proves that no send began.
 function result(answer) {
   if(['reserved','not_sending'].includes(answer.disposition))return 'again';
+  // The send began and another step settled its row: it may have arrived.
+  if(answer.disposition==='conflict')return 'settled';
   const kind=classifyDisposition(answer);
   return kind==='retry'?'retry':kind==='abandon'?'again':'settled';
 }

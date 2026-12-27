@@ -79,6 +79,19 @@ test('W2a-34: the 3rd alert about jobs in one chain is suppressed through ownerA
   assert.equal(await a.alert('Notice','x','c4'),true);
 });
 
+test('an alert that may have arrived answers so after the owner thread or its binding changed, and goes nowhere else',async t=>{
+  const h=setup(t);
+  bindOwnerAttention(h.db,h.effects,'thread-a');
+  h.answer({});
+  assert.equal((await h.attention('thread-a').alertResult('Notice','x','moved')).disposition,'uncertain');
+  h.answer({state:'accepted'});
+  bindOwnerAttention(h.db,h.effects,'thread-b');
+  assert.equal((await h.attention('thread-b').alertResult('Notice','x','moved')).disposition,'uncertain');
+  bindOwnerAttention(h.db,h.effects,null);bindOwnerAttention(h.db,h.effects,'thread-a');
+  assert.equal((await h.attention('thread-a').alertResult('Notice','x','moved')).disposition,'uncertain');
+  assert.equal(h.sent.length,1);
+});
+
 test('an unconfirmed send stays uncertain, counts, and is never sent again; a definite refusal may retry',async t=>{
   const h=setup(t);
   optIn(h,'thread-a');

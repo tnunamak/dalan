@@ -31,6 +31,17 @@ test('a start is observable only for a job that can have a workspace: one pinned
   assert.equal(observable('reads-off',[{github_repo:'o/r',base_sha:SHA}]),0);
 }));
 
+test('a database from before the pickup history index gets it on the next open',async()=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'dalan-pickup-index-')),file=path.join(root,'bridge.db');
+  const there=store=>Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='pickup_taken_worker'").get());
+  let store=new Store(file,{now:()=>Date.parse(at)});
+  try {
+    store.db.exec('DROP INDEX pickup_taken_worker');store.db.close();
+    store=new Store(file,{now:()=>Date.parse(at)});
+    assert.ok(there(store));
+  } finally { store.db.close(); await rm(root,{recursive:true,force:true}); }
+});
+
 test('a lane held by a job whose start cannot be observed counts as busy, so the pickup clock pauses',()=>withStore(store=>{
   queue(store,'held-job-01');
   store.workspaceReads=()=>true;

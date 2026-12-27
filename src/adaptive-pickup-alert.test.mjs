@@ -113,3 +113,8 @@ test('a job that a damaged record stands for starts a new wait when it was taken
   f.db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms) VALUES('returns','dot','again','known',?,1200000)").run(new Date(time+MIN).toISOString());
   f.advance(21);await f.run();assert.equal(f.sends.length,1);
 });
+test('a send that began and whose row another step settled is not repeated',async t=>{
+  const f=fixture(t),keys=[];f.add('waiting',31);
+  const send=async(_t,_message,key)=>{keys.push(key);return {ok:false,disposition:'conflict'};};
+  await f.run({},send);f.advance(30);await f.run({},send);assert.equal(keys.length,1);
+});
