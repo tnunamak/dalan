@@ -286,7 +286,7 @@ outage, unproved stop, and real clocks are not assumed to terminate.
 
 ## Messages from the owner to an agent
 
-`OwnerMessages.tla` models `tell`, `untell`, the newest-first page of unread messages, reading, acknowledging, jobs that crowd the page, and a restart. A page of two stands for the real page of fifty. Run each configuration with Everystate 0.4.2 and the option `-deadlock`:
+`OwnerMessages.tla` models `tell`, `untell`, the newest-first page of unread messages, reading, acknowledging, jobs that crowd the page, and a restart. A page of two stands for the real page of fifty. It is the page of 0.9.137; since 0.9.138 the last of the fifty places shows the oldest unread message when not all fit, which ends what `OwnerMessagesStarve` shows. Run each configuration with Everystate 0.4.2 and the option `-deadlock`:
 
 ```sh
 npx -y everystate@0.4.2 -deadlock -config OwnerMessages.cfg OwnerMessages.tla

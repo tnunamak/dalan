@@ -32,7 +32,7 @@ test('next plain poll shows newest fifty without a wake, exact total and older u
   assert.equal(poll().total,60);
   add(61);
   const page=poll();
-  assert.deepEqual(page.ids,ids(61,12));
+  assert.deepEqual(page.ids,[...ids(61,13),id(1)],'the newest 49, and the oldest in the last place');
   assert.equal(page.total,61);
   assert.equal(page.total-page.ids.length,11);
   assert.deepEqual(store.listMessages(worker).map(row=>row.message_id),page.ids);
@@ -41,8 +41,23 @@ test('next plain poll shows newest fifty without a wake, exact total and older u
   // A completed read is represented here by its persisted row, with no send or wake.
   store.db.prepare("UPDATE messages SET status='acknowledged',acknowledged_at=? WHERE message_id=?").run(stamp(62),id(61));
   const next=poll();
-  assert.deepEqual(next.ids,ids(60,11));
+  assert.deepEqual(next.ids,[...ids(60,12),id(1)]);
   assert.equal(next.total-next.ids.length,10);
+});
+
+test('while new messages keep coming, every old one is shown after the ones before it were read',t=>{
+  const {store,add,poll}=fixture(t);
+  const read=n=>store.db.prepare("UPDATE messages SET status='acknowledged',acknowledged_at=? WHERE message_id=?").run(stamp(99),id(n));
+  for(let n=1;n<=55;n++)add(n);
+  for(let oldest=1;oldest<=5;oldest++) {
+    add(55+oldest);
+    const page=poll();
+    assert.equal(page.ids.length,50);
+    assert.equal(new Set(page.ids).size,50,'no message twice');
+    assert.equal(page.ids[0],id(55+oldest));
+    assert.equal(page.ids.at(-1),id(oldest));
+    read(oldest);
+  }
 });
 
 test('same timestamp uses the same descending message id tie-break in both lists',t=>{
@@ -72,7 +87,7 @@ test('a message told again with the same words comes back to the first place',t=
   const first=store.tell(text,worker).message_id;
   store.db.prepare('UPDATE messages SET created_at=? WHERE message_id=?').run(stamp(0),first);
   for(let n=1;n<=60;n++)add(n);
-  assert.equal(poll().ids.includes(first),false,'sixty newer messages cover the old one');
+  assert.equal(poll().ids.at(-1),first,'the oldest of sixty-one has the last place');
   const again=store.tell(text,worker);
   assert.equal(again.message_id,first);
   assert.equal(again.coalesced,true);
