@@ -515,9 +515,11 @@ const creditAbsence=()=>{
   try { const credit=store.creditAbsence(); if(credit.claims) log({kind:'absence_credited',...credit}); }
   catch(error) { log({kind:'absence_credit_error',reason:String(error?.message).slice(0,200)}); }
 };
-creditAbsence();
-let windowCreditDue=updateWindowOpen();
-const creditClosedWindow=()=>{ if(windowCreditDue&&!updateWindowOpen()) { windowCreditDue=false; creditAbsence(); } };
+// Until an update is confirmed this version writes nothing of its own: a new version that fails its health check is undone only while
+// the database still equals the copy saved before it. No call is served and no deadline is judged in that time, so both can wait.
+let updateUnconfirmed=updateWindowOpen();
+if(!updateUnconfirmed) creditAbsence();
+const settleClosedWindow=()=>{ if(updateUnconfirmed&&!updateWindowOpen()) { updateUnconfirmed=false; creditAbsence(); workerRelease.record(); } };
 // Test seams, not product configuration: where the route records are read from (default: the shipped records), and the
 // caller route of every job. The bridge records a job's caller route at admission (see below), so a successor is
 // offered only when a route wave qualifies that pairing.
@@ -672,7 +674,7 @@ const endTrialSignIn=done=>{ if(!as.store.activeConnection(trialWorker)) return;
 logShutdownSignals(log,{signals:trialWorker?['SIGTERM','SIGINT','SIGHUP']:undefined,beforeExit:()=>{
   stopRecoveryChecks({ownStop:true});
   // Sealed, or not confirmed yet: Dalan had stopped taking calls earlier, and that moment is already on record.
-  if(!sealing()&&!windowCreditDue) try { markSeen(store.db,store.nowMs()); } catch {}
+  if(!sealing()&&!updateUnconfirmed) try { markSeen(store.db,store.nowMs()); } catch {}
   if(trialWorker&&as) try { endTrialSignIn('Trial sign-in ended.'); } catch(error) { console.log(`Trial sign-in not ended: ${String(error?.message).slice(0,200)}`); }
 }});
 if(trialWorker) endWithParent();
@@ -3339,7 +3341,7 @@ function publicErrorText(error,what) {
   return `Error executing ${what} (error id ${errorId}; details are in the request log)`;
 }
 const workerRelease=createWorkerInstructionRelease(store.db,{version:packageVersion,
-  activation:readEnv('DALAN_RELEASE_ACTIVATION_ID'),tools:availableWorkerTools});
+  activation:readEnv('DALAN_RELEASE_ACTIVATION_ID'),tools:availableWorkerTools,recordNow:!updateUnconfirmed});
 const workerListen=createWorkerListenBoundary({identity:serverInfo,workerRelease});
 function releaseTargets(){
   if(as)return builtinReleaseTargets(as.store,{issuer:as.issuer,subject:builtinAccount,resource:as.resource,workers:[...workers.workers.keys()]});
@@ -3503,7 +3505,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
     // A worker's call gets its answer below, after the checks of the route.
     const hold=updateWindowOpen()?'service_updating':sealing()?'bridge_quiescing':null;
-    if(!hold) creditClosedWindow();
+    if(!hold) settleClosedWindow();
     if(hold&&(req.url!==publicPath||req.method!=='POST')) return refuseInHold(res,hold);
     if(loopback && !loopbackRequestAllowed(req, `http://127.0.0.1:${port}`)) { log({kind:'mcp_inbound',status:403,route:'loopback',ua:uaToken(req)}); res.writeHead(403); res.end(); return; }
     // Both authentication modes serve only the configured public Host, including discovery and verifier routes.
@@ -3706,6 +3708,7 @@ const adminServer=http.createServer(async(req,res)=>{
     // The authenticated read-only snapshot is exempt like /service-check: doctor must see an update or restart in progress.
     const doctorSnapshot=url.pathname==='/doctor/snapshot'&&req.method==='GET';
     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')&&!doctorSnapshot) return refuseDuringUpdate(res);
+    settleClosedWindow(); // before anything looks at a deadline
     const quiesceControl=url.pathname==='/quiesce'&&['GET','POST'].includes(req.method);
     const serviceCheck=url.pathname==='/service-check'&&req.method==='GET';
     const metricsRead=url.pathname==='/metrics'&&req.method==='GET';
@@ -5794,7 +5797,7 @@ const serveApprovals=()=>as.app.serve({log,
     loadEntry:(file,name)=>loadWorkers(file,{builtin:true,auditGrants:true}).workers.get(name),
     activeConnection:name=>as.store.activeConnection(name),
     startRelationship:startWorkerRelationshipAfterApproval,registerTools:name=>registerWorkerTools([name]),takeBackTools:takeBackGivenTools}});
-const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else { creditClosedWindow(); startBackground(); if(appLine) void publicListening.then(serveApprovals); } };
+const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else { settleClosedWindow(); startBackground(); if(appLine) void publicListening.then(serveApprovals); } };
 startWhenWindowCloses();
 void recoveryPoint.attempt();
 

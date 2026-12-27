@@ -45,7 +45,7 @@ export function builtinReleaseTargets(store,{issuer,subject,resource,workers=['d
   });
 }
 
-export function createWorkerInstructionRelease(db,{version,activation=null,tools,instructions=installedWorkerInstructions,now=Date.now}){
+export function createWorkerInstructionRelease(db,{version,activation=null,tools,instructions=installedWorkerInstructions,now=Date.now,recordNow=true}){
   const qualifiedActivation=typeof activation==='string'&&activationPattern.test(activation);
   const instructions_sha256=sha(instructions), schema_sha256=sha(JSON.stringify(stable(tools)));
   const release_id=sha(JSON.stringify([version,qualifiedActivation?activation:null,instructions_sha256,schema_sha256]));
@@ -66,11 +66,15 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
       release_id TEXT NOT NULL,principal_key TEXT NOT NULL,session_key TEXT NOT NULL,sent_at TEXT NOT NULL,
       PRIMARY KEY(release_id,principal_key,session_key)
     );`);
-  db.prepare('INSERT OR IGNORE INTO worker_instruction_releases VALUES(?,?)').run(release_id,schema_sha256);
-  const insertShape=db.prepare('INSERT OR IGNORE INTO worker_instruction_tool_shapes VALUES(?,?,?)');
-  for(const [tool,digest] of Object.entries(digests))insertShape.run(release_id,tool,digest);
-  const insertInput=db.prepare('INSERT OR IGNORE INTO worker_instruction_input_shapes VALUES(?,?,?)');
-  for(const [tool,digest] of Object.entries(inputDigests))insertInput.run(release_id,tool,digest);
+  // The rows by which a later version recognizes a worker that still holds this one's tools. Nothing asks for them while this version runs.
+  function record(){
+    db.prepare('INSERT OR IGNORE INTO worker_instruction_releases VALUES(?,?)').run(release_id,schema_sha256);
+    const insertShape=db.prepare('INSERT OR IGNORE INTO worker_instruction_tool_shapes VALUES(?,?,?)');
+    for(const [tool,digest] of Object.entries(digests))insertShape.run(release_id,tool,digest);
+    const insertInput=db.prepare('INSERT OR IGNORE INTO worker_instruction_input_shapes VALUES(?,?,?)');
+    for(const [tool,digest] of Object.entries(inputDigests))insertInput.run(release_id,tool,digest);
+  }
+  if(recordNow) record();
   const at=()=>new Date(now()).toISOString();
   const verified=principal=>principal&&!principal.local&&typeof principal.subject==='string'&&
     typeof principal.worker==='string'&&principal.subject.length>0&&principal.worker.length>0;
@@ -148,5 +152,5 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
     return {...metadata,activation_bound:qualifiedActivation,workers:statusWorkers,
       canary_pass:qualifiedActivation&&statusWorkers.length>0&&statusWorkers.every(w=>w.identity_binding==='current'&&w.acknowledged_at!==null)};
   }
-  return {metadata,pending,sent,observed,matchesCurrent,refusal,replayCatalogEvent,status};
+  return {metadata,record,pending,sent,observed,matchesCurrent,refusal,replayCatalogEvent,status};
 }
