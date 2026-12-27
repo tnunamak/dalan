@@ -2,6 +2,7 @@
 // the version that Dalan had until 0.9.134.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -42,12 +43,22 @@ async function world(t, { old = true } = {}) {
   const closeOutside = () => atProvider(s => { s.entries = {}; });
   // Every write at the provider fails while this folder stands in its way.
   const refuseWrites = on => on ? fs.mkdirSync(`${store}.tmp`) : fs.rmdirSync(`${store}.tmp`);
+  // From the next write on the provider does what it is told, but nobody hears from it any more, until the returned function is called.
+  const loseAnswer = () => {
+    const mock = t.mock.method(fs, 'renameSync', function rename(from, to) {
+      mock.mock.restore(); syncBuiltinESMExports();
+      fs.renameSync(from, to); fs.chmodSync(store, 0);
+      throw new Error('no answer from the provider');
+    });
+    syncBuiltinESMExports();
+    return () => fs.chmodSync(store, 0o600);
+  };
   const asked = [], said = [];
   const human = (answer = expected => expected, interactive = true) => ({ interactive: () => interactive, show: text => asked.push(text), typed: async (_prompt, expected) => answer(expected) });
   const run = (person = human(), env = {}) => openServiceAddress({ home }, { env, gozar, human: person, out: line => said.push(line) });
   const handle = () => JSON.parse(fs.readFileSync(receipt, 'utf8')).route_handle, status = () => gozar.routeStatus({ home: gozarHome, handle: handle() });
   const read = () => readAddress(gozar, { home: gozarHome, handle: handle(), origin: saved.origin });
-  return { gozar, query, saved, home, receipt, rules, atProvider, refuseWrites, read, closeOutside, asked, said, human, run, status };
+  return { gozar, query, saved, home, receipt, rules, atProvider, refuseWrites, loseAnswer, read, closeOutside, asked, said, human, run, status };
 }
 
 test('an address approved with Gozar 0.7.2 opens with the new Gozar without a question', async t => {
@@ -144,6 +155,47 @@ test('an opening that the provider refuses leaves an address that is still seen 
   assert.equal(addressProblem(await w.read()), 'closed');
   assert.equal((await w.run()).published, true);
   assert.equal(w.asked.length, 2);
+});
+
+test('an opening whose answer never came is told apart, and the same command finishes it with one more yes', async t => {
+  const w = await world(t);
+  w.closeOutside();
+  let hear;
+  await assert.rejects(w.run(w.human(expected => { hear = w.loseAnswer(); return expected; })));
+  hear();
+  // The entry stands at the provider, but Gozar does not know it as its own finished work.
+  assert.equal(w.rules().length, 1);
+  assert.equal(addressProblem(await w.read()), 'unfinished');
+  assert.deepEqual(await w.run(), { origin: w.saved.origin, opened: true, published: true });
+  assert.equal(w.asked.length, 2);
+  assert.equal(addressProblem(await w.status()), null);
+});
+
+test('the address of another install is not taken over, also with the same reference', async t => {
+  const w = await world(t), before = fs.readFileSync(w.receipt, 'utf8');
+  await w.gozar.closeRoute({ home: w.query.home, handle: w.saved.handle, mode: 'remove' });
+  const other = { ...w.query, target: '127.0.0.1:18999' };
+  const candidate = (await w.gozar.catalogRoutes(other)).candidates[0];
+  const theirs = await w.gozar.ensureRoute({ ...other, approval: approvalFor(candidate), reconsent: true });
+  assert.equal(theirs.origin, w.saved.origin);
+  const problem = async () => addressProblem(await w.read(), target);
+  assert.equal(await problem(), 'elsewhere');
+  await assert.rejects(w.run(), /Nothing was changed\..*another program on this computer/);
+  // Closed at the provider it is still theirs: no question here, and nothing opened.
+  w.closeOutside();
+  assert.equal(await problem(), 'elsewhere');
+  await assert.rejects(w.run(), /Nothing was changed\./);
+  assert.deepEqual([w.asked, w.rules(), fs.readFileSync(w.receipt, 'utf8')], [[], [], before]);
+});
+
+test('a removal that did not come to its end says how to finish it', async t => {
+  const w = await world(t);
+  w.refuseWrites(true);
+  await w.gozar.closeRoute({ home: w.query.home, handle: w.saved.handle, mode: 'remove' }).catch(() => {});
+  w.refuseWrites(false);
+  assert.equal(addressProblem(await w.read()), 'removing');
+  await assert.rejects(w.run(), /Nothing was changed\..*Run gozar stop again/);
+  assert.deepEqual(w.asked, []);
 });
 
 test('while an update holds its lock the address opens, and the reference is saved by the next run', async t => {

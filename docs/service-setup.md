@@ -171,6 +171,8 @@ dalan service open-address
 
 It shows the address and its terms, and asks you to type the first characters of a code that it shows. That approval counts for this address, this provider and this one time. Without a terminal, and in an agent's session, the command refuses and prints the line for you to run. This keeps an agent from opening the address by accident. It is not a wall: a program that runs under your account can still act as you.
 
+If the opening is cut off halfway, `dalan status` says so and the same command finishes it. If the address was removed and another program on this computer uses it now, for example a second install of Dalan, `dalan status` says that too, and the command leaves it alone.
+
 Where Gozar's own record says that nobody closed the address, or that it was only paused with `gozar suspend`, your earlier approval still counts, and the command opens it without a question.
 
 Two other cases look alike, and `dalan status` and the alert tell them apart:

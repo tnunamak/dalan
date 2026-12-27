@@ -933,7 +933,7 @@ async function installServiceLocked(o, seams) {
     else {
       try { routeReply = existingHandle ? await readAddress(gozar, { home: routeHome, handle: existingHandle, origin: o.origin }) : await allocateRoute(o.origin); }
       catch (error) { if (previous?.route_handle && isRemovedAddress(error, existingHandle)) fail(addressText({ state: 'closed', origin: o.origin }, o.home)); throw error; }
-      const problem = previous?.route_handle && addressProblem(routeReply);
+      const problem = previous?.route_handle && addressProblem(routeReply, previous.target);
       if (problem) fail(addressText({ state: problem, origin: o.origin }, o.home));
     }
     if (o.useGozar && external) requireExternalRoute(routeReply, o.origin, o.target.value);

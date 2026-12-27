@@ -14,18 +14,29 @@ import { acquireUpdateLock } from './service-update-lock.mjs';
 
 // The home is always named, so that the line works in every terminal and for a second install.
 export const openAddressCommand = (home, cli = 'dalan') => `${cli} service open-address --home ${shellQuote(home)}`;
-// What is wrong with an address, seen from outside this computer, and what helps. `closed` is the only one that open-address mends.
+// What is wrong with an address, seen from outside this computer, and what helps. open-address mends only the ones in OPENS.
 export function addressText({ state, origin }, home) {
   const running = 'Dalan itself keeps running with all its jobs.', open = openAddressCommand(home);
-  if (state === 'renamed') return `The public address ${origin} does not work now, because its provider knows this computer by another name, for example after signing in with another account. ${running} Give the computer its old name or account back. If the address is closed after that, dalan status names the command that opens it. A new name means a new address, and that needs a new setup of this install.`;
+  if (state === 'renamed') return `The public address ${origin} does not work now, because its provider knows this computer by another name, for example after signing in with another account. ${running} Give the computer its old name or account back. If this message stays after that, remove the address with gozar stop; dalan status then names the command that opens it again at the same place. A new name means a new address, and that needs a new setup of this install.`;
   if (state === 'taken') return `The public address ${origin} has an entry at its provider that Dalan did not make or that somebody changed, so Dalan cannot say whether agents outside this computer reach it. ${running} Look at the entry with the provider's own program and remove it there. Then a person can open the address again, in their own terminal: ${open}`;
+  if (state === 'elsewhere') return `The public address ${origin} now leads to another program on this computer, for example a second install of Dalan, so agents outside this computer cannot reach this one. ${running} Only when the other program does not need the address any more: remove it with gozar stop. Then a person can open it for this install, in their own terminal: ${open}`;
+  if (state === 'unfinished') return `The public address ${origin} was being opened and that was cut off, so agents outside this computer may not reach Dalan. ${running} A person can finish it, in their own terminal: ${open}`;
+  if (state === 'removing') return `The public address ${origin} is being removed with gozar stop and that is not finished, so agents outside this computer may not reach Dalan. ${running} Run gozar stop again until it says that the address is removed. Then a person can open it again, in their own terminal: ${open}`;
   return `The public address ${origin} is closed, so agents outside this computer cannot reach Dalan. ${running} Somebody may have closed the address with another program, or its provider dropped it. Only a person can open it again, in their own terminal: ${open}`;
 }
 
 // Only for an address that Gozar keeps for Dalan. `lost`: its entry at the provider is gone. `suspended`: Gozar noted that somebody
-// ended it, or paused it. `uncertain`: another entry stands in its place, open or not. null: it works, or nobody can tell now.
-const PROBLEMS = { lost: 'closed', suspended: 'closed', address_changed: 'renamed', uncertain: 'taken' };
-export const addressProblem = view => (view?.handle?.kind === 'durable' && PROBLEMS[view.state]) || null;
+// ended it, or paused it. `uncertain`: another entry stands in its place, open or not. `creating`: the entry stands, but Gozar never
+// learned that its own write succeeded. `releasing`: a removal did not come to its end. null: it works, or nobody can tell now.
+const PROBLEMS = { lost: 'closed', suspended: 'closed', address_changed: 'renamed', uncertain: 'taken', creating: 'unfinished', releasing: 'removing' };
+const OPENS = ['closed', 'unfinished'];
+// Every install calls its address `dalan-main`. Two installs with one Gozar home are told apart by the local target alone.
+export function addressProblem(view, target) {
+  if (view?.handle?.kind !== 'durable') return null;
+  const leadsTo = view.hostConfiguration?.target;
+  if (target && leadsTo?.known && leadsTo.value !== target) return 'elsewhere';
+  return PROBLEMS[view.state] ?? null;
+}
 // The user's own `gozar stop` removes the whole record.
 export const isRemovedAddress = (error, handle) => handle?.kind === 'durable' && error?.code === 'route_not_found';
 
@@ -71,19 +82,19 @@ export async function openServiceAddress({ home }, { env = process.env, gozar, h
   gozar ??= await resolveGozar({ env: { HOME: os.homedir(), ...env }, home: saved.home, custody: saved.custody });
   let view = null;
   // An update that runs right now would write the old receipt back. The service finds the address all the same (readAddress).
-  const keep = ({ handle }) => {
+  const keep = ({ handle, ...found }) => {
     if (JSON.stringify(handle) === JSON.stringify(saved.handle)) return;
     let release;
     try { release = acquireUpdateLock(home); }
-    catch (error) { out(`Dalan could not save the new reference of the address (${error.message}). The address works; run this command once more later: ${command}`); return; }
+    catch (error) { out(`Dalan could not save the new reference of the address (${error.message}).${isPublished(found) ? ' The address works;' : ''} Run this command once more later: ${command}`); return; }
     try { saved.save(handle); } finally { release(); }
   };
   try { view = await readAddress(gozar, saved); }
   catch (error) { if (!isRemovedAddress(error, saved.handle)) throw refused(error); }
   const origin = view?.origin ?? saved.origin, target = view?.hostConfiguration?.target?.value ?? saved.target;
   if (!origin || !target) throw new Error('Gozar no longer knows this address, and Dalan did not save what it needs to ask for it again. Run the setup of this install again.');
-  const problem = view ? addressProblem(view) : 'closed';
-  if (problem && problem !== 'closed') throw new Error(`Nothing was changed. ${addressText({ state: problem, origin }, home)}`);
+  const problem = view ? addressProblem(view, saved.target) : 'closed';
+  if (problem && !OPENS.includes(problem)) throw new Error(`Nothing was changed. ${addressText({ state: problem, origin }, home)}`);
   if (!problem) {
     keep(view);
     out(isPublished(view) ? `The public address ${origin} is already open. Nothing was changed.`
@@ -104,7 +115,12 @@ export async function openServiceAddress({ home }, { env = process.env, gozar, h
         preview: [`Public address: ${origin}`, 'If you go on, this computer can be reached from the internet at this address again.', ...describeCandidate(candidate), ...describeDisclosure(candidate), `Digest: ${digest}`].join('\n') });
       view = await gozar.ensureRoute({ ...query, approval, reconsent: true });
     }
-  } catch (error) { throw refused(error); }
+  } catch (error) {
+    // The provider can have made the entry although its answer never came.
+    const now = await readAddress(gozar, saved).catch(() => null);
+    if (addressProblem(now, saved.target) !== 'unfinished') throw refused(error);
+    throw Object.assign(new Error(addressText({ state: 'unfinished', origin }, home), { cause: error }), { code: error.code });
+  }
   if (view.origin !== origin) throw new RouteError('address_changed', 'Gozar returned a different address. Dalan did not take it over.');
   keep(view);
   const published = isPublished(view);

@@ -15,7 +15,7 @@ export function watchServicePublication({ home, configDir, origin, secret, canWr
   const read = () => {
     const target = fs.existsSync(serviceFile) ? serviceFile : workerFile;
     const value = JSON.parse(fs.readFileSync(target, 'utf8'));
-    return target === serviceFile ? { home: value.gozar_home, handle: value.route_handle, custody: value.route_custody } : value;
+    return target === serviceFile ? { home: value.gozar_home, handle: value.route_handle, custody: value.route_custody, target: value.target } : value;
   };
   const withdraw = () => {
     clearTimeout(expires);
@@ -36,10 +36,10 @@ export function watchServicePublication({ home, configDir, origin, secret, canWr
       catch (error) { if (!isRemovedAddress(error, ref.handle)) throw error; }
       if (!canWrite() || JSON.stringify(read()) !== JSON.stringify(ref)) return;
       // An address that Gozar cannot look at just now is neither open nor closed: what was seen last stays.
-      const problem = view ? addressProblem(view) : 'closed';
+      const problem = view ? addressProblem(view, ref.target) : 'closed';
       if (problem) seen = { state: problem, origin };
       else if (isPublished(view)) seen = { state: 'open', origin };
-      if (!isPublished(view) || view.published !== origin) { withdraw(); return; }
+      if (problem || !isPublished(view) || view.published !== origin) { withdraw(); return; }
       const validity = view.verification.validUntil;
       const remaining = validity?.known ? Date.parse(validity.value) - Date.now() : 1000;
       if (validity?.known && !(remaining > 0)) { withdraw(); delay = 5000; return; }
