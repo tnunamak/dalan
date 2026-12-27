@@ -1099,6 +1099,7 @@
   "node --test scripts/held-gone-512.test.mjs",
   "node --test scripts/workspace-size-bound.test.mjs",
   "node --test src/held-followups-routed.test.mjs",
+  "node --test src/destinations-preparation-wait.test.mjs",
   "node --test src/held-intent.test.mjs",
   "node --test src/inbox-newest-page.test.mjs",
   "node --test src/desktop-result-notice.test.mjs"

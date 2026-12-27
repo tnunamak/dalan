@@ -7,6 +7,8 @@
 - **The guides say at the start that jobs on a repository need Python 3.8 or newer.**
 - **A trial that you closed while it was paused starts again.** `dalan try` stopped at once with "bridge paused", and `dalan resume` could not help, because it needs a running Dalan. Now the trial starts, says that Dalan is paused, why and until when, and goes on when the pause ends or you end it.
 - **One damaged time in Dalan's records no longer stops its count of late jobs.** It stopped the count for all agents, without a word. Now the damaged time is repaired, and any other fault touches only the agent it belongs to.
+- **A chained job that can't start holds up nobody, and says why.** When Dalan refused its start for now, it was tried twice a second and every chained job behind it stood still. Now it waits a little longer each time, up to an hour; `dalan get` shows the reason and the next try, and you are told once.
+- **A result that can't be made ready for its chat no longer tries every minute for ever in silence.** The pauses grow to an hour, you are told once, and the result stays in your inbox.
 - **One wait gives one alert.** With the setting `dot_liveness_ladder` on, two alerts could tell you about the same waiting job.
 - **`dalan status` says when the connection to an agent is lost.** With `--all` its line says so; `--json` gives `connection_lost` as the reason why its free places are unknown.
 

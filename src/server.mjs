@@ -140,7 +140,7 @@ import { assertTaskSize, briefSize, renderAssignment, validateSubmissionAsync, c
 import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest } from './work-order.mjs';
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
-import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, followupDeferralLog, localFollowup503, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
+import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, followup503Code, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
@@ -1694,7 +1694,7 @@ const w2Wake=createW2Wake({store,threadTold:threadMessages.owns,
   stateDir:path.join(dataDir,'w2-installation'),resumeConfigs:()=>recordedClaudeConfigs(readRecords(dataDir)),
   // The worker release id the server hands to workers (metadata.release_id), read when a check runs: workerRelease is built further down.
   servingReleaseId:()=>workerRelease.metadata.release_id});
-const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code),
+const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,alertOwner:(...args)=>ownerNotices.alert(...args),exit:code=>process.exit(code),
   resumeBridgeHome:dataDir,
   resumeCommands:{claude:[process.execPath,resumeRunner,'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
   runResume:args=>w2Wake.deliver(args),runnerClaims:true,
@@ -5508,7 +5508,20 @@ async function drain() {
           const reason=`destination unavailable: ${String(error?.message??error).slice(0,300)}`;
           if(error?.code==='INVALID_DELIVERY_MODE') {
             if(store.quarantineDelivery(item.id,reason)) log({kind:'delivery_quarantined',event_id:item.id,request_id:item.request_id,reason});
-          } else if(store.retryDelivery(item.id,reason)) log({kind:'delivery_retry_scheduled',event_id:item.id,request_id:item.request_id,reason,retry_in_ms:1000});
+          } else {
+            // Preparation may still succeed: growing pause, owner told once.
+            // No attempt is started on this path, so the try count rides in
+            // the stored reason and survives a restart.
+            const tries=Number(/ \(try (\d+)\)$/.exec(item.last_error??'')?.[1]??0)+1;
+            const delayMs=Math.min(3600000,60000*2**Math.min(tries-1,6));
+            if(store.retryDelivery(item.id,`${reason} (try ${tries})`,delayMs)) {
+              log({kind:'delivery_retry_scheduled',event_id:item.id,request_id:item.request_id,reason,retry_in_ms:delayMs});
+              void ownerNotices.alert('Dalan attention',
+                `delivery_preparation_failed: the message for job ${item.request_id} cannot be prepared (destination_unavailable); Dalan keeps trying with growing pauses and the result stays in the inbox. Inspect with dalan get ${item.request_id}.`,
+                `alert:delivery_preparation_failed:${item.id}:destination_unavailable`,{routine:true,groupKind:'delivery_preparation_failed'})
+                .catch(error=>log({kind:'delivery_alert_error',event_id:item.id,reason:String(error?.message).slice(0,200)}));
+            }
+          }
           continue;
         }
       }
@@ -5661,6 +5674,20 @@ function maintain() {
 // same admission as any submit, under today's policy. A 503 or a socket error is not a verdict: the row stays held and is retried.
 let releasingFollowups=false;
 const followupDeferrals=followupDeferralLog({now:()=>store.nowMs()});
+// A refused start waits with a growing pause and holds up nobody behind it.
+// The owner is told once per job and reason: the alert key is durable, so a
+// restart in the middle of the wait does not tell them again. A quiesce or
+// recovery-point refusal is the operator's own state and alerts nobody.
+function deferFollowup(held,code) {
+  const wait=deferHeldFollowup(store,held.request_id,code);
+  if(followupDeferrals.shouldLog(held.request_id,code))
+    log({kind:'followup_release_deferred',request_id:held.request_id,reason:code,refusals:wait.refusals,retry_at:wait.retryAt});
+  if(!endsByItself(code))
+    void ownerNotices.alert('Dalan attention',
+      `followup_start_refused: job ${held.request_id} waits to start after ${held.prior_id}; its start was refused (${code}) and Dalan keeps trying with growing pauses. It is not lost; inspect with dalan get ${held.request_id}.`,
+      `alert:followup_start_refused:${held.request_id}:${code}`,{routine:true,groupKind:'followup_start_refused'})
+      .catch(error=>log({kind:'followup_alert_error',request_id:held.request_id,reason:String(error?.message).slice(0,200)}));
+}
 async function releaseFollowups() {
   if(releasingFollowups||sealing()||updateWindowOpen()) return;
   followupDeferrals.sweep(id=>heldView(store.db,id)?.status==='held');
@@ -5681,15 +5708,14 @@ async function releaseFollowups() {
         ()=>heldView(store.db,held.request_id)?.status==='held'&&mayRun(held,priorOutcome(store.db,held.prior_id,store.nowMs())),
         permit=>adminRequest(socket,'/submit',{method:'POST',payload:replay,acceptedRecoveryReplay:permit}).then(
           body=>({status:200,body}),error=>{if(error.kind==='http')return {status:error.http_status,body:{error:error.message,code:error.code,diagnostic_code:error.diagnostic_code}};throw error;})); }
-      catch(error) { log({kind:'followup_release_deferred',request_id:held.request_id,reason:String(error?.message).slice(0,200)}); return; }
-      if(reply.status===200) { followupDeferrals.forget(held.request_id); settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
-      else if(reply.status===503) {
-        if(!localFollowup503(reply)) return;
-        deferHeldFollowup(store,held.request_id);
-        const reason=reply.body.diagnostic_code??reply.body.code;
-        if(followupDeferrals.shouldLog(held.request_id,reason)) log({kind:'followup_release_deferred',request_id:held.request_id,reason});
+      catch(error) {
+        // Only the answer may be lost. A job that is in the queue has started, and must not read as held until the next try.
+        if(store.hasAssignment(held.request_id)||store.pullQueue.row(held.request_id)) { followupDeferrals.forget(held.request_id); settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
+        else deferFollowup(held,'submit_unreachable');
         continue;
       }
+      if(reply.status===200) { followupDeferrals.forget(held.request_id); settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
+      else if(reply.status===503) { deferFollowup(held,followup503Code(reply)); continue; }
       else { settle(store,held.request_id,'cancelled',`release_refused: ${String(reply.body?.error??`HTTP ${reply.status}`).slice(0,500)}`); log({kind:'followup_cancelled',request_id:held.request_id,reason:'release_refused'}); }
     }
   } catch(error) { log({kind:'followup_release_error',reason:String(error?.message).slice(0,200)}); }

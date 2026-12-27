@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { migrateHeldFollowups, priorOutcome, dueFollowups, mayRun, submitAfter, assertHeldRetryContent, deferHeldFollowup, localFollowup503, followupDeferralLog } from './held-followups.mjs';
+import { migrateHeldFollowups, priorOutcome, dueFollowups, mayRun, submitAfter, assertHeldRetryContent, deferHeldFollowup, followup503Code, followupDeferralLog, heldView } from './held-followups.mjs';
 import { migratePullQueue } from './pull-queue.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const now = Date.parse('2026-12-15T00:00:00Z');
 
@@ -88,21 +91,57 @@ test('a held assignment only duplicates its original retained content',t=>{
   assert.equal(submitAfter(store,structuredClone(body)).duplicate,true);
 });
 
-test('a local deferral leaves later due jobs available, and is durable until the retry time',t=>{
+test('a refusal of Dalan as a whole waits a short time that does not grow, and forgets no earlier refusal of the job itself',t=>{
+  const {db,addOrder}=fixture(t);addOrder('a-first',now-1);
+  let clock=now;
+  const store={db,nowMs:()=>clock,transaction:fn=>fn()}, again=code=>{const wait=deferHeldFollowup(store,'after-a-first',code);clock+=wait.delayMs;return wait.delayMs;};
+  assert.deepEqual([1,2,3].map(()=>again('service_unavailable')),[30000,60000,120000]);
+  for(const code of ['bridge_quiescing','service_updating','recovery_point_unverified'])
+    for(let i=0;i<20;i++)assert.equal(again(code),15000,code);
+  assert.deepEqual(dueFollowups(db,20,clock).map(r=>r.request_id),['after-a-first'],'it is tried again within 15 seconds');
+  assert.equal(again('service_unavailable'),240000);
+});
+
+test('a general 503 deferral leaves later due jobs available, and is durable until the retry time',t=>{
   const {db,addOrder}=fixture(t);
   for(const id of ['a-first','b-second','c-third']) addOrder(id,now-1000);
   const store={db,transaction:fn=>fn(),nowMs:()=>now};
-  assert.equal(localFollowup503({status:503,body:{diagnostic_code:'confined_workspace_unavailable'}}),true);
-  assert.equal(localFollowup503({status:503,body:{code:'t3_metadata_timeout'}}),true);
-  for(const code of ['bridge_quiescing','recovery_point_unverified','unknown']) {
-    assert.equal(localFollowup503({status:503,body:{code}}),false);
-  }
-  assert.equal(localFollowup503({status:400,body:{code:'t3_metadata_timeout'}}),false);
+  assert.equal(followup503Code({status:503,body:{diagnostic_code:'confined_workspace_unavailable'}}),'confined_workspace_unavailable');
+  assert.equal(followup503Code({status:503,body:{code:'bridge_quiescing'}}),'bridge_quiescing');
+  assert.equal(followup503Code({status:503,body:{error:'not now'}}),'service_unavailable');
+  assert.equal(followup503Code({status:503,body:{}}),'service_unavailable');
   assert.deepEqual(dueFollowups(db,1,now).map(r=>r.prior_id),['a-first']);
-  deferHeldFollowup(store,'after-a-first');
+  const wait=deferHeldFollowup(store,'after-a-first','service_unavailable');
+  assert.deepEqual(wait,{refusals:1,delayMs:30000,retryAt:new Date(now+30000).toISOString(),code:'service_unavailable'});
+  // The two jobs behind the refused one are due in the same turn.
   assert.deepEqual(dueFollowups(db,2,now).map(r=>r.prior_id),['b-second','c-third']);
   assert.deepEqual(dueFollowups(db,1,now+29999).map(r=>r.prior_id),['b-second']);
   assert.deepEqual(dueFollowups(db,1,now+30000).map(r=>r.prior_id),['a-first']);
+  // dalan get says what it waits for and why it has not started.
+  assert.deepEqual(heldView(db,'after-a-first').waiting_for,'a-first');
+  assert.deepEqual(heldView(db,'after-a-first').start_refused,
+    {code:'service_unavailable',refusals:1,retry_at:new Date(now+30000).toISOString()});
+});
+
+test('ten refusals grow the pause, the eleventh try can start, and a refusal for ever caps at an hour',t=>{
+  const {db,addOrder}=fixture(t);
+  addOrder('a-first',now-1000);
+  let clock=now;
+  const store={db,transaction:fn=>fn(),nowMs:()=>clock};
+  const delays=[];
+  for(let i=0;i<10;i++){
+    const wait=deferHeldFollowup(store,'after-a-first','service_unavailable');
+    delays.push(wait.delayMs);
+    assert.deepEqual(dueFollowups(db,1,clock),[]);
+    clock+=wait.delayMs;
+    assert.deepEqual(dueFollowups(db,1,clock).map(r=>r.prior_id),['a-first']);
+  }
+  assert.deepEqual(delays,[30000,60000,120000,240000,480000,960000,1920000,3600000,3600000,3600000]);
+  assert.equal(heldView(db,'after-a-first').start_refused.refusals,10);
+  // Refused for ever: still held, never thrown away, pause stays an hour.
+  for(let i=0;i<5;i++){ clock+=3600000; assert.equal(deferHeldFollowup(store,'after-a-first','service_unavailable').delayMs,3600000); }
+  assert.equal(heldView(db,'after-a-first').status,'held');
+  assert.equal(heldView(db,'after-a-first').start_refused.refusals,15);
 });
 
 test('deferral logs first reason, changes, and hourly repeats, never every retry',()=>{
@@ -119,4 +158,30 @@ test('deferral logs first reason, changes, and hourly repeats, never every retry
   assert.equal(logs.shouldLog('b','temporary'),false);
   logs.forget('b');
   assert.equal(logs.shouldLog('b','temporary'),true);
+});
+
+test('a restart in the middle of the wait keeps the pause and the refusal count',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'held-wait-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const file=path.join(dir,'bridge.db');
+  let db=new DatabaseSync(file);
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT); CREATE TABLE reports(request_id TEXT PRIMARY KEY,outcome TEXT)');
+  migrateHeldFollowups(db); migratePullQueue(db);
+  db.prepare('INSERT INTO assignments VALUES (?,?)').run('prior-job','finished');
+  db.prepare('INSERT INTO reports VALUES (?,?)').run('prior-job','completed');
+  db.prepare(`INSERT INTO held_followups(request_id,prior_id,owner_hash,submit_body,pass_result,on_failure,state,created_at)
+    VALUES ('next-job','prior-job','fixture-owner','{}',0,'run','held','2026-12-14T00:00:00Z')`).run();
+  const store={db,transaction:fn=>fn(),nowMs:()=>now};
+  deferHeldFollowup(store,'next-job','service_unavailable');
+  deferHeldFollowup(store,'next-job','service_unavailable');
+  db.close();
+  // Restart: a fresh process reads the same row. The pause and count survive,
+  // so the next refusal is the third and the owner alert key is unchanged.
+  db=new DatabaseSync(file);
+  t.after(()=>db.close());
+  assert.deepEqual(heldView(db,'next-job').start_refused,
+    {code:'service_unavailable',refusals:2,retry_at:new Date(now+60000).toISOString()});
+  assert.deepEqual(dueFollowups(db,1,now+59999),[]);
+  const store2={db,transaction:fn=>fn(),nowMs:()=>now+60000};
+  assert.equal(deferHeldFollowup(store2,'next-job','service_unavailable').refusals,3);
 });
