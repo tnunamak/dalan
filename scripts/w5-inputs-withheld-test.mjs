@@ -7,6 +7,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {spawnSync} from 'node:child_process';
 
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'inputs-withheld-'));
 process.env.HOME=home;
@@ -65,6 +66,22 @@ test('submit warns, with a count, when files will be withheld from the worker', 
   assert.doesNotMatch(warn[0].message,/\.env|k\.pem/,'no withheld path in the warning');
   assert.deepEqual(implementationSubmissionWarnings({execution_scope:'implementation',brief:'x'}),[]);
   assert.deepEqual(implementationSubmissionWarnings({execution_scope:'implementation',brief:'x',scope_excluded:[]}),[]);
+});
+
+test('the warning says when the withheld path is a link, and what brings the checks back', () => {
+  const link={path:'docs/current.md',reason:'symlink (the workspace never follows symlinks)'}, secret={path:'a/.env',reason:'sensitive'};
+  const message=(...scope_excluded)=>implementationSubmissionWarnings({execution_scope:'implementation',brief:'x',scope_excluded})[0].message;
+  assert.match(message(link),/because Dalan never follows links\./);assert.doesNotMatch(message(link),/sensitive|docs\/current/);
+  assert.match(message(link),/normal file in place of a link/);
+  assert.match(message(link,secret),/^2 .*as sensitive or, for 1, because Dalan never follows links/);
+  assert.match(message(secret),/as sensitive\./);assert.doesNotMatch(message(secret),/link/);
+});
+
+// One tracked link anywhere leaves every job on this repository without its checks on the owner's computer.
+test('this repository tracks no link', t => {
+  const tree=spawnSync('git',['ls-files','-s'],{cwd:new URL('..',import.meta.url),encoding:'utf8',maxBuffer:1<<25});
+  if(tree.status!==0) return t.skip('no Git checkout');
+  assert.deepEqual(tree.stdout.split('\n').filter(line=>line.startsWith('120000')),[]);
 });
 
 process.on('exit',()=>fs.rmSync(home,{recursive:true,force:true}));

@@ -61,12 +61,14 @@ export function implementationGuidance(base,assignment,{workspaceReads=false,wor
 }
 
 export function implementationSubmissionWarnings(assignment) {
-  const withheld=assignment?.execution_scope==='implementation'?assignment.scope_excluded?.length??0:0;
+  const excluded=assignment?.execution_scope==='implementation'?assignment.scope_excluded??[]:[];
+  const withheld=excluded.length,links=excluded.filter(({reason})=>reason?.startsWith('symlink')).length;
+  const why=links===0?'as sensitive':links===withheld?'because Dalan never follows links':`as sensitive or, for ${links}, because Dalan never follows links`;
   return [
     ...(assignment?.execution_scope==='implementation'&&typeof assignment.brief==='string'&&
       Buffer.byteLength(assignment.brief,'utf8')>=SPLIT_IMPLEMENTATION_BRIEF_BYTES
       ? [{code:'implementation_brief_large',message:'Split this implementation brief by result ID so each patch has a clear, independently verifiable scope.'}]:[]),
-    ...(withheld>0?[{code:'inputs_withheld',message:`${withheld} path(s) will be withheld from the worker's checkout as sensitive. The worker's checks will report not run (inputs_withheld), not passed or failed; the owner's check or CI checks the sealed result.`}]:[]),
+    ...(withheld>0?[{code:'inputs_withheld',message:`${withheld} path(s) will be withheld from the worker's checkout ${why}. The worker's checks will report not run (inputs_withheld), not passed or failed; the owner's check or CI checks the sealed result.${links?' A normal file in place of a link brings the checks back.':''}`}]:[]),
   ];
 }
 
