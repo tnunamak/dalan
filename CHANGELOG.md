@@ -11,7 +11,6 @@
 - **A trusted remote agent opens its draft also when Git on its machine has no sign-in.** The job now tells it to use its own GitHub connector then. Before, it could hand back only a patch.
 - **An agent whose disk is almost full gets no build job.** Such a job only came back as blocked. The agent now says how much disk is free; below 3 GB Dalan keeps new build jobs in the queue or gives them to another agent, and `dalan status`, the job and the reply to your send say why. Reading jobs still go out. The hold ends with a better number, or after an hour without a new one.
 - **An agent clears up after a job.** Each build job now names one folder of its own, and when its result is stored Dalan tells the agent to delete that folder and no other. Dalan deletes nothing itself.
-- **A job that only ran out of time goes on instead of ending as blocked.** Dalan tells the agent once to save where it is and to give the job back, so that a later turn can finish it. If something really is missing, the agent says so and the job ends as blocked, as before.
 - **A restart does not lose a draft pull request or a failed check.** If Dalan stopped right after a result came in, the draft was sometimes never opened, and a check that had failed was shown as not run. Now the draft is tried again and the failed check stays failed.
 - **A job that nobody began is not held for hours when Dalan crashes again and again.** The agent that it was handed to gets the usual start time and no more; then somebody else can take it.
 

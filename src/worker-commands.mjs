@@ -20,22 +20,23 @@ function freeDiskLine(value) {
 }
 export function workerDiskSignal(db,worker,nowMs) {
   if(!Number.isFinite(nowMs))return null;
-  const since=new Date(nowMs-CANNOT_RUN_MS).toISOString(), now=new Date(nowMs).toISOString();
-  const rows=db.prepare(`SELECT created_at,note AS body,1 AS source FROM progress WHERE worker=? AND created_at>? AND created_at<=? AND instr(note,'Free disk:')>0
-    UNION ALL SELECT created_at,result AS body,2 AS source FROM reports WHERE worker=? AND created_at>? AND created_at<=? AND instr(result,'Free disk:')>0
-    ORDER BY created_at DESC,source DESC`).iterate(worker,since,now,worker,since,now);
-  for(const row of rows){const gb=freeDiskLine(row.body);if(gb!==null)return {at:row.created_at,free_gb:gb};}
-  return null;
+  const from=new Date(nowMs-CANNOT_RUN_MS).toISOString(), to=new Date(nowMs).toISOString(), found=[];
+  const newest=rows=>{for(const row of rows){const gb=freeDiskLine(row.body);if(gb!==null){found.push({at:row.created_at,free_gb:gb});return;}}};
+  // A report comes after the notes of its job, so at the same moment it wins.
+  newest(db.prepare("SELECT created_at,result AS body FROM reports WHERE worker=? AND created_at>? AND created_at<=? AND instr(result,'Free disk:')>0 ORDER BY created_at DESC LIMIT 50").all(worker,from,to));
+  newest(db.prepare("SELECT created_at,note AS body FROM progress WHERE worker=? AND created_at>? AND created_at<=? AND instr(note,'Free disk:')>0 ORDER BY created_at DESC LIMIT 50").all(worker,from,to));
+  return found.length===2&&found[1].at>found[0].at?found[1]:found[0]??null;
 }
 export const lowDiskWords=(worker,{free_gb})=>`${worker} has ${free_gb} GB of free disk; build jobs wait or go to another worker.`;
 
 // {at, reason} or null, from the newest report of the last hour in which this worker gave up a job as impossible for it. A report
 // that completed is no proof either way: reviews of code quote the same error, and a job can be done without any command.
 export function cannotRunCommands(db, worker, nowMs) {
-  const disk=workerDiskSignal(db,worker,nowMs);
-  if(disk&&disk.free_gb<3)return {...disk,reason:'low free disk'};
   const [newest] = fullDiskReports(db, worker, nowMs, 1);
-  return newest && !ranCommandSince(db, worker, newest) ? { at: newest, reason: 'no space left' } : null;
+  if (newest && !ranCommandSince(db, worker, newest)) return { at: newest, reason: 'no space left' };
+  // Little room is not the same: commands still run, so this holds back only new builds (Store.diskBuildHold).
+  const disk = workerDiskSignal(db, worker, nowMs);
+  return disk && disk.free_gb < 3 ? { ...disk, reason: 'low free disk' } : null;
 }
 
 // The times, newest first, of the newest reports of the last hour in which the worker gave up a job as impossible for it, up to the

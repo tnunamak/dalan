@@ -24,7 +24,7 @@ import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {completionFacts} from './build-test-summary.mjs';
 import {blockedReportReason,blockedSummary,checkBlockedReportReason,checkFinishResult,invalidFinishOutcome,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
-import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,patchLeftOutNote,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,TIME_CONTINUATION_TURN_BACK,workFolder,workFolderCleanup,NOTE_TURN_BACK,PROTOCOL_NOTE_GUIDANCE,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
+import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,patchLeftOutNote,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,workFolder,workFolderCleanup,NOTE_TURN_BACK,PROTOCOL_NOTE_GUIDANCE,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema,starvationSampleMs} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
@@ -351,9 +351,6 @@ class MoveUnavailable extends Error {}
 // Thrown for the same reason: the capture rolls back, then the decision is turned back into a question.
 class DecisionQuestionTurnBack extends Error {
   constructor() { super('needs_decision finished blocked while a question could be asked'); }
-}
-class TimeContinuationTurnBack extends Error {
-  constructor() { super('unfinished implementation without a sealed patch'); }
 }
 function validateSubmitKey(key) {
   if(key!==null&&(typeof key!=='string'||key.length<1||key.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
@@ -6859,16 +6856,6 @@ export class Store {
     this.db.prepare('INSERT OR IGNORE INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(`note_bridge_decision_${claim.claim_id}`,id,this.stamp(),DECISION_QUESTION_TURN_BACK);
     return {request_id:id,status:'claimed',terminal:false,deferred:true,reason:'decision_needs_question',guidance:DECISION_QUESTION_TURN_BACK};
   }
-  turnBackTime(id,claimId,subject,worker,connectionId) {
-    const claim=this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);
-    this.db.prepare('INSERT OR IGNORE INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(`note_bridge_time_${claim.claim_id}`,id,this.stamp(),TIME_CONTINUATION_TURN_BACK);
-    return {request_id:id,status:'claimed',terminal:false,deferred:true,reason:'unfinished_implementation',guidance:TIME_CONTINUATION_TURN_BACK};
-  }
-  priorFinishTurnBack(id,claimId) {
-    const unseen=`note_bridge_unseen_${claimId}_`;
-    return !!this.db.prepare('SELECT 1 FROM owner_notes WHERE request_id=? AND (id IN (?,?,?,?) OR substr(id,1,?)=?) LIMIT 1')
-      .get(id,`note_bridge_time_${claimId}`,`note_bridge_decision_${claimId}`,`note_bridge_patch_${claimId}`,`note_bridge_unread_${claimId}`,unseen.length,unseen);
-  }
   claimGapRemainingMs(id,subject,worker,active) {
     const gap=this.workerClaimGapMs(worker);
     if(!gap)return 0;
@@ -9413,7 +9400,6 @@ export class Store {
       }
       if(error instanceof DecisionQuestionTurnBack) return this.transaction(()=>this.turnBackDecision(id,claimId,subject,worker,connectionId));
       if(error instanceof SealedPatchTurnBack) return this.transaction(()=>this.turnBackSealedPatch(id,claimId,subject,worker,connectionId));
-      if(error instanceof TimeContinuationTurnBack) return this.transaction(()=>this.turnBackTime(id,claimId,subject,worker,connectionId));
       if(error instanceof ProtocolFinishTurnBack) return this.transaction(()=>{
         const claim=this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);
         if(error.reply.owner_notes) {
@@ -9575,7 +9561,7 @@ export class Store {
             message:'This request already has a different accepted outcome, result, failure type or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
           request_id:id,receipt_id:old.receipt_id}));
       }
-      const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; const savedAcks=this.db.prepare('SELECT ack_results FROM note_finish_ack_results WHERE receipt_id=?').get(old.receipt_id); return {...(savedAcks?{ack_results:JSON.parse(savedAcks.ack_results)}:{}),...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late),...(!old.late?workFolderCleanup(id,this.db.prepare("SELECT json_extract(payload,'$.execution_scope') scope FROM assignments WHERE request_id=?").get(id)?.scope):{})};
+      const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; const savedAcks=this.db.prepare('SELECT ack_results FROM note_finish_ack_results WHERE receipt_id=?').get(old.receipt_id); return {...(savedAcks?{ack_results:JSON.parse(savedAcks.ack_results)}:{}),...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late),...(!old.late&&old.outcome==='completed'&&!completionWarning?workFolderCleanup(id,this.db.prepare("SELECT json_extract(payload,'$.execution_scope') scope FROM assignments WHERE request_id=?").get(id)?.scope):{})};
     }
     checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
     const a=this.db.prepare('SELECT status,cancelled_reason,payload,json_extract(payload,\'$.execution_scope\') execution_scope FROM assignments WHERE request_id=?').get(id);
@@ -9689,23 +9675,14 @@ export class Store {
       evidence.local_attachment=this.localAttachmentResults.finish({work:id,claim_id:claim.claim_id,epoch:claim.epoch,
         recipient:this.localAttachmentResults.recipientFor({work:id,claim_id:claim.claim_id,epoch:claim.epoch})},envelope);
     }
-    const priorTime=!!this.db.prepare('SELECT 1 FROM owner_notes WHERE id=? AND request_id=?').get(`note_bridge_time_${claim.claim_id}`,id);
     // Once per claim, a decision only the owner can make is a question, not a blocked ending. It comes before the patch check so a patch plus a decision is asked about.
-    if(!priorTime&&!refused&&outcome==='blocked'&&blockedReportReason(summary)==='needs_decision'&&this.decisionCanBeAsked(id,worker)&&
+    if(!refused&&outcome==='blocked'&&blockedReportReason(summary)==='needs_decision'&&this.decisionCanBeAsked(id,worker)&&
       !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_decision_${claim.claim_id}`)) throw new DecisionQuestionTurnBack();
     // Once per claim, a patch finished as blocked for a caveat is turned back to be filed as completed.
-    if(!priorTime&&!refused&&sealedPatchBlockedFinish(a.execution_scope,outcome,blockedReportReason(summary),evidence)&&
+    if(!refused&&sealedPatchBlockedFinish(a.execution_scope,outcome,blockedReportReason(summary),evidence)&&
       !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_patch_${claim.claim_id}`)) throw new SealedPatchTurnBack();
-    // A worker that says it cannot do the job is believed: the job moves at once when another one may have it.
     const how=moveWith&&sameJobAttempts.finishEnds(this.db,id,{outcome,reason:blockedReportReason(summary),failureType,patched:hasSealedWorkspacePatch(evidence)});
     if(how&&sameJobAttempts.mayMove(this,claim,how)) throw new FinishMovesJob(how,summary,result,moveWith);
-    // No continuation suggestion for an explicit refusal, denied scope, or a
-    // decision (even if its existing clarification budget is exhausted).
-    const safetyWords=/\b(?:safety|policy|prompt.injection|execution.risk|authori[sz]ation|permission denied|not permitted|not authorized|refus(?:e|ed|al))\b/i;
-    if(!refused&&!this.isProtocolJob(id)&&a.execution_scope==='implementation'&&outcome==='blocked'&&
-      !['scope_denied','needs_decision'].includes(blockedReportReason(summary))&&!hasSealedWorkspacePatch(evidence)&&
-      !safetyWords.test(`${summary}\n${result}`)&&!this.priorFinishTurnBack(id,claim.claim_id))
-      throw new TimeContinuationTurnBack();
     const completionWarning=implementationCompletionWarning(a.execution_scope,outcome,evidence);
     if(completionWarning)evidence={...evidence,implementation_completion_warning:completionWarning};
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);
@@ -9752,7 +9729,7 @@ export class Store {
     this.updatePickupClock(claim.worker);
     this.laneFreed();
     return {...(ackResults?{ack_results:ackResults}:{}),...(completionWarning?{completion_warning:completionWarning}:{}),
-      ...(unclear&&!hasSealedWorkspacePatch(evidence)?{next_time:sameJobAttempts.MISSING_TOOL_RELEASE}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...workFolderCleanup(id,a.execution_scope),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker,{generation:claimGeneration(claim)})};
+      ...(unclear&&!hasSealedWorkspacePatch(evidence)?{next_time:sameJobAttempts.MISSING_TOOL_RELEASE}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...(outcome==='completed'&&!completionWarning?workFolderCleanup(id,a.execution_scope):{}),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker,{generation:claimGeneration(claim)})};
   }
   armFacadeWithdrawal(id, intent) {
     return this.transaction(() => {

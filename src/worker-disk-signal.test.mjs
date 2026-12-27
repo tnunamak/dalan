@@ -69,3 +69,9 @@ test('low disk suppresses new build wake events and batch grants, not reads; sen
   store.progress('note-job',held.claim_id,'Free disk: 12 GB','local-principal',false,'dot');
   assert.ok(due().includes(buildWake),'the wake goes out when the worker has room again');
 });
+
+test('a report that a command found no space left still counts beside a low disk line',t=>{
+  const db=fixture(t);
+  db.prepare('INSERT INTO reports VALUES(?,?,?,?,?,?,?)').run('r','dot','blocked','reason: tests_not_runnable, no space left on device','ENOSPC: no space left on device\nFree disk: 0.2 GB',iso(-1000),'c');
+  assert.deepEqual(cannotRunCommands(db,'dot',now),{at:iso(-1000),reason:'no space left'});
+});

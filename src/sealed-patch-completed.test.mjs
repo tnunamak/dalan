@@ -49,7 +49,7 @@ test('a worker that insists on blocked after the turn-back is stored as blocked'
   assert.equal(f.s.get(f.id).report.blocked_reason,'other');
 });
 
-test('blocked finishes without a sealed patch get continuation advice once; other exceptions store at once', t=>{
+test('blocked finishes without a sealed patch, or for a reason no patch can fix, are stored at once', t=>{
   for(const [summary,evidence,scope] of [
     ['reason: tests_not_runnable, the typecheck has no runner here',empty,'implementation'],
     ['reason: scope_denied, the fix needs a file outside the allowed paths',sealed,'implementation'],
@@ -57,12 +57,10 @@ test('blocked finishes without a sealed patch get continuation advice once; othe
     ['reason: tests_not_runnable, the requested archive is not attached',sealed,'read-only'],
   ]) {
     const f=fixture(t,scope), calls={captured:0,rolledBack:0};
-    const first=finish(f,'blocked',summary,'Detail.',evidence,calls);
-    if(evidence===empty)assert.equal(first.reason,'unfinished_implementation');
-    const stored=evidence===empty?finish(f,'blocked',summary,'Detail.',evidence,calls):first;
+    const stored=finish(f,'blocked',summary,'Detail.',evidence,calls);
     assert.ok(stored.receipt_id,summary);
     assert.equal(f.s.get(f.id).report.outcome,'blocked',summary);
-    assert.equal(calls.rolledBack,evidence===empty?1:0,summary);
+    assert.equal(calls.rolledBack,0,summary);
   }
 });
 

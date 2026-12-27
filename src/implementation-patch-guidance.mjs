@@ -82,7 +82,6 @@ const PATCH_CAVEAT_REASONS=new Set(['needs_decision','tests_not_runnable','other
 export const SEALED_PATCH_TURN_BACK='Finish not stored: this job has a sealed patch (the bridge saved your workspace diff), so its result is completed. Call finish again with outcome completed and the same claim_id. In the result, list each check that did not run and each choice the owner must make; they stay with the patch. If the patch must not be used at all, finish blocked again with your reason; that finish is stored.';
 export const PROTOCOL_NOTE_GUIDANCE='Finish not stored: the owner sent the notes above, and you had not read them. Consider them, call get so that the owner sees that you read them, and finish again. This reply used up neither your command_key nor your expected_revision. Your next finish is stored.';
 export const NOTE_TURN_BACK='A finish was turned back once because the owner notes before this one had not been read. The reply carried their text.';
-export const TIME_CONTINUATION_TURN_BACK='Finish not stored yet. If something is missing on your side or in the job, finish blocked again and name it: that is stored. If only time ran out, save a checkpoint of what is done and what comes next, then release this job: it goes on in a later turn.';
 export const workFolder=(id,scope)=>scope==='implementation'&&typeof id==='string'&&/^[-\w]{8,128}$/.test(id)?`dalan-${id}`:null;
 export function workFolderCleanup(id,scope) {
   const folder=workFolder(id,scope);
