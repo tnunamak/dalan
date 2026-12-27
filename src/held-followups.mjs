@@ -342,6 +342,9 @@ const waitCode=value=>typeof value==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(val
 export const followup503Code = reply => waitCode(reply.body?.diagnostic_code ?? reply.body?.code ?? reply.body?.error);
 // Refusals that sending a changed job would not cure. `refused` is the table's word for a text it does not know.
 const NOT_THE_JOB=new Set(['refused','w1_configuration_unverified','owner_verification_config_unavailable','agent_not_connected']);
+// The table reads every "invalid NAME" as a fault of the job, but NAME can also be a setting of this Dalan (limits.json). Only these are the job's.
+const JOB_FIELDS=new Set(['assignment','delivery','max_queued','review','background','allow_main','exclude_sensitive','required_capabilities',
+  'execution','sensitive_scope_override','dry_run','queue_anyway']);
 /** Why a refused start must wait, in one word, or null when the job ends. A job that ends here loses its text and nobody runs it, so it ends
  *  only for a known fault of the job itself (it must be changed and sent again) or when its chat is gone. Everything else waits, also a
  *  refusal that this function has never seen: the owner is told, and can cancel the job. */
@@ -352,7 +355,7 @@ export function startWaitsFor(reply) {
   const reasons=reasonsFromError(Object.assign(new Error(message),{code:body.code}));
   const own=reasons.find(reason=>reason.verdict==='defer')?.code;
   if(own||body.verdict==='defer') return waitCode(own??body.code);
-  if(!reasons.some(reason=>NOT_THE_JOB.has(reason.code))) return null;
+  if(!reasons.some(reason=>NOT_THE_JOB.has(reason.code)||reason.code==='invalid_schema'&&!JOB_FIELDS.has(reason.field))) return null;
   return [body.code,/^([a-z][a-z0-9_]+):/.exec(message)?.[1]].find(code=>code&&waitCode(code)===code)??'start_refused';
 }
 // Every refused start defers only its own job, with a growing pause (30s

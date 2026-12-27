@@ -201,6 +201,10 @@ test('a start is given up only for a known fault of the job or a chat that is go
   assert.equal(waits(400,{code:'relationship_ended',error:'this worker was removed'}),'relationship_ended');
   assert.equal(waits(400,{error:'a refusal that nobody has seen before'}),'start_refused');
   assert.equal(waits(400,undefined),'start_refused');
+  assert.equal(waits(400,{error:'invalid limits policy JSON'}),'start_refused');
+  assert.equal(waits(400,{error:'invalid max_active_jobs: it is empty (null). Give it a value, or remove it from limits.json to use the default'}),'start_refused');
+  assert.equal(waits(400,{error:'invalid assignment: must be a JSON object'}),null);
+  assert.equal(waits(400,{error:'invalid sensitive scope override: x'}),null);
   assert.equal(waits(400,{error:'thread unavailable'}),null);
   assert.equal(waits(400,{error:'unknown scope path: src/gone.mjs'}),null);
   assert.equal(waits(400,{error:'valid_until has expired'}),null);

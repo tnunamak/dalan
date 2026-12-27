@@ -5678,13 +5678,13 @@ const followupDeferrals=followupDeferralLog({now:()=>store.nowMs()});
 // restart in the middle of the wait does not tell them again. A quiesce or
 // recovery-point refusal is the operator's own state and alerts nobody.
 const TELL_AFTER_REFUSALS=3;
-function deferFollowup(held,code) {
+function deferFollowup(held,code,refusal) {
   const wait=deferHeldFollowup(store,held.request_id,code);
   if(followupDeferrals.shouldLog(held.request_id,code))
     log({kind:'followup_release_deferred',request_id:held.request_id,reason:code,refusals:wait.refusals,retry_at:wait.retryAt});
   if(!endsByItself(code)&&wait.refusals>=TELL_AFTER_REFUSALS)
     void ownerNotices.alert('Dalan attention',
-      `followup_start_refused: job ${held.request_id} waits to start after ${held.prior_id}; its start was refused (${code}) and Dalan keeps trying with growing pauses. It is not lost; inspect with dalan get ${held.request_id}.`,
+      `followup_start_refused: job ${held.request_id} waits to start after ${held.prior_id}; its start was refused (${code==='start_refused'&&refusal?safeDiagnostic(refusal,300):code}) and Dalan keeps trying with growing pauses. It is not lost; inspect with dalan get ${held.request_id}, or end it with dalan cancel ${held.request_id}.`,
       `alert:followup_start_refused:${held.request_id}:${code}`,{routine:true,groupKind:'followup_start_refused'})
       .catch(error=>log({kind:'followup_alert_error',request_id:held.request_id,reason:String(error?.message).slice(0,200)}));
 }
@@ -5715,7 +5715,7 @@ async function releaseFollowups() {
         continue;
       }
       if(reply.status===200) { followupDeferrals.forget(held.request_id); settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
-      else if(startWaitsFor(reply)) deferFollowup(held,startWaitsFor(reply));
+      else if(startWaitsFor(reply)) deferFollowup(held,startWaitsFor(reply),reply.body?.error);
       else { settle(store,held.request_id,'cancelled',`release_refused: ${String(reply.body?.error??`HTTP ${reply.status}`).slice(0,500)}`); log({kind:'followup_cancelled',request_id:held.request_id,reason:'release_refused'}); }
     }
   } catch(error) { log({kind:'followup_release_error',reason:String(error?.message).slice(0,200)}); }

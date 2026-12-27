@@ -58,7 +58,7 @@ export async function runtime(home) {
         if (!response.ok) continue;
         const descriptor = await response.json();
         if (descriptor.orchestrationProtocolVersion !== protocolVersion || descriptor.serverVersion !== value.serverVersion || typeof descriptor.environmentId !== 'string') continue;
-        return { origin, serverVersion: value.serverVersion, environmentId: descriptor.environmentId, baseDir: home };
+        return { origin, serverVersion: value.serverVersion, environmentId: descriptor.environmentId, baseDir: home, name };
       }
     } catch {}
   }
