@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.136
+
+What an agent writes to you reaches your chat also on a day with many alerts.
+
+- **A day full of alerts no longer holds back what an agent writes to you.** Alerts and messages shared one number of 50 in 24 hours. When alerts had used it up, a message was saved in your inbox but came to your chat hours later. Now each has a count of its own. A message that 0.9.135 held back for this reason goes out when the new version starts. A total that you set yourself with `dalan wake policy --max-attention-per-owner-24h` still counts both together.
+- **A damaged record no longer silences an alert for good.** When the stored record of a group of alerts could not be read, an alert that belonged to it could stay silent for ever. Old records of alerts are now also cleared away, a few at a time.
+
 ## 0.9.135
 
 Your agents can write to you at any time and no message is lost, alerts of the same kind arrive together, and a job that only ran out of time goes on.
