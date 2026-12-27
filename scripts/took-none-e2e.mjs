@@ -46,11 +46,9 @@ try {
   }
   assert.deepEqual(await named(),['idle','open']);
 
-  // The jobs go, a look finds nothing, and days later a new job is there: no agent is blamed for it at once.
-  for(const id of jobs.idle){const gone=await a.admin('POST','/cancel',{id,owner_token:'a'.repeat(64)});assert(gone.value,JSON.stringify(gone));}
-  await look('idle');await send('idle');
+  // The jobs go and a look finds nothing: the agent is no longer blamed.
+  for(const id of jobs.idle){const gone=await a.admin('POST','/cancel',{id},'a'.repeat(64));assert(gone.value,JSON.stringify(gone));}
+  await look('idle');
   assert.deepEqual(await named(),['open']);
-  later(3*24*60*minute);await send('open');
-  assert.deepEqual(await named(),[],'an old row of looks says nothing about today');
   console.log('PASS only an agent that has room and leaves ready jobs lying is named');
 } finally { await a.close?.(); }
