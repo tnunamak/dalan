@@ -23,7 +23,7 @@ function markOf(file, marker) {
   catch (error) { if (error.code === 'ENOENT' || error.code === 'ESRCH') throw error; return 'hidden'; }
 }
 
-// Every process as { pid, group, zombie, mark }, or null when the list cannot be read.
+// Every process as { pid, group, zombie, mark } and, where Linux hides the mark, its `cgroup`, or null when the list cannot be read.
 function processTable(platform, marker, ps) {
   if (platform !== 'linux') {
     const out = ps();
@@ -54,7 +54,10 @@ function processTable(platform, marker, ps) {
         if (zombie || leaving) missed = true;
         if (leaving && mark === 'hidden') mark = 'other';
         if (thread) mark = markOf(`/proc/${name}/task/${thread}/environ`, marker);
-        rows.push({ pid: Number(name), group: Number(fields[2]), zombie, mark });
+        const row = { pid: Number(name), group: Number(fields[2]), zombie, mark };
+        // Read now, because it tells a stranger from the command's own also after that process has ended.
+        if (mark === 'hidden') row.cgroup = fs.readFileSync(`/proc/${name}/cgroup`, 'utf8');
+        rows.push(row);
       } catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ESRCH') return null; missed = true; }
     }
     if (!missed) return rows;
@@ -77,9 +80,11 @@ const cgroupOf = pid => { try { return fs.readFileSync(`/proc/${pid}/cgroup`, 'u
 const ticksNow = () => { try { return Math.floor(parseFloat(fs.readFileSync('/proc/uptime', 'utf8')) * 100) || null; } catch { return null; } };
 // Linux: whether a process that hid its mark in the list can be the start's: this user's, not older, and in the same control
 // group, which a process keeps when it leaves its parent and its process group. Answers 'no', 'ours', 'hidden' or 'gone'.
-// 'gone': it ended since the list was read, and can have started another process that is not in that list.
-function canBeOf(record, pid) {
-  if (!record.cgroup) return 'no';
+// 'gone': it ended since the list was read, and can have started another process that is not in that list. One that the list
+// already shows in another control group can not: on a busy computer such strangers end during every look. Only the single
+// line of cgroup version 2 counts for that: version 1 shows "/" for a process that is ending, whatever group it was in.
+function canBeOf(record, { pid, cgroup: listed }) {
+  if (!record.cgroup || /^0::[^\n]*\n$/.test(listed ?? '') && listed !== record.cgroup) return 'no';
   const cgroup = cgroupOf(pid);
   if (cgroup === null) return 'gone';
   if (cgroup !== record.cgroup) return 'no';
@@ -205,7 +210,7 @@ function lookOnce(record, { own = false, platform = process.platform, inspect = 
     if (!left) return { state: 'unknown', pids: [], why: 'the system does not say which processes the command started' };
     return left.hidden.length ? { state: 'unknown', pids: left.hidden, why: 'the system does not show whether the command started it' } : { state: 'ended' };
   }
-  const answers = living('hidden').map(pid => [pid, canBeOf(record, pid)]), are = answer => answers.filter(([, a]) => a === answer).map(([pid]) => pid);
+  const answers = table.filter(row => !row.zombie && row.pid !== process.pid && row.mark === 'hidden').map(row => [row.pid, canBeOf(record, row)]), are = answer => answers.filter(([, a]) => a === answer).map(([pid]) => pid);
   if (are('ours').length) return { state: 'running', pids: are('ours'), group };
   if (are('gone').length) return null;
   const hidden = own ? [] : are('hidden');

@@ -40,3 +40,14 @@ test('processes that never stop starting and ending are not said to be over', { 
   const left = whatIsLeft({ pid: null, after: 0, marker: randomUUID(), cgroup }, { list: () => [row(gone, 'hidden')] });
   assert.equal(left.state, 'unknown');
 });
+
+test('programs of other services that end during every look do not keep a command from being over', { skip: linuxOnly }, async () => {
+  const stranger = { ...row(await ended(), 'hidden'), cgroup: '0::/another.service\n' };
+  const list = lists([stranger]);
+  assert.deepEqual(whatIsLeft({ pid: null, after: 0, marker: randomUUID(), cgroup }, { list }), { state: 'ended' });
+  assert.equal(list.times, 1);
+  // One in the command's own group can have started another process, so it still counts.
+  assert.equal(whatIsLeft({ pid: null, after: 0, marker: randomUUID(), cgroup }, { list: () => [{ ...stranger, cgroup }] }).state, 'unknown');
+  // cgroup version 1 shows "/" for any process that is ending, so that says nothing about where it belonged.
+  assert.equal(whatIsLeft({ pid: null, after: 0, marker: randomUUID(), cgroup }, { list: () => [{ ...stranger, cgroup: '1:name=systemd:/\n0::/\n' }] }).state, 'unknown');
+});
