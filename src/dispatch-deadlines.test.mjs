@@ -164,8 +164,8 @@ test('deadline attention re-pages only after material growth and only for a witn
   const open=()=>{
     const s=new Store(file,{now:()=>now});
     const getStatus=s.status.bind(s);
-    s.status=options=>({...getStatus(options),by_worker:{w1:{pickup:{lapsed:count}}}});
-    s.deadlines.lapsedJobs=()=>witnessed&&count?[{request_id:'witness',deadline:'pickup',opened_at:new Date(origin-T).toISOString()}]:[];
+    s.status=options=>({...getStatus(options),by_worker:{w1:{start:{lapsed:count}}}});
+    s.deadlines.lapsedJobs=()=>witnessed&&count?[{request_id:'witness',deadline:'start',opened_at:new Date(origin-T).toISOString()}]:[];
     return s;
   };
   store=open();
@@ -175,7 +175,7 @@ test('deadline attention re-pages only after material growth and only for a witn
   let accept=true;
   const owner={alert:async (_title,message,key,options)=>{
     if(key.startsWith('alert:dispatch_deadline:w1:')) {
-      assert.equal(options?.routine,false,'missed pickup or start deadline is a critical alert');
+      assert.equal(options?.routine,false,'missed start deadline is a critical alert');
       assert.equal(options?.deadline,true,'and it never takes all of the places kept for faults');
       attempted.push({key,message});
       if(accept)pages.push({key,message});

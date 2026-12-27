@@ -280,10 +280,14 @@ test('Store: the due scan, the lazy owner read and the alert path share one epis
   assert.ok(item.enqueue_age_ms>=item.eligible_wait_ms);
   assert.equal(store.db.prepare('SELECT count(*) n FROM pickup_notice_episodes').get().n,1);
   const pages=[];
-  await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:pickup-digest:'))pages.push({message,key});return true;}});
-  await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:pickup-digest:'))pages.push({message,key});return true;}});
-  assert.equal(pages.length,1,'the episode pages once');
-  assert.match(pages[0].message,/pickup_stall 180s: 1 job waiting on worker \w+ .*job-wait/);
+  await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:adaptive_pickup:'))pages.push({message,key});return true;}});
+  await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:adaptive_pickup:'))pages.push({message,key});return true;}});
+  assert.equal(pages.length,0,'the early notice is diagnostic only');
+  now+=20*60*S;
+  await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:adaptive_pickup:'))pages.push({message,key});return true;}});
+  await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:adaptive_pickup:'))pages.push({message,key});return true;}});
+  assert.equal(pages.length,1,'adaptive alert once');
+  assert.match(pages[0].message,/job-wait/);
 });
 
 test('Store: a poll-only worker (no subscription, no wake) gets pickup rows and stall notices from polling alone',t=>{
@@ -364,7 +368,7 @@ test('Store: while the owner has paused handing out jobs, a waiting job is no mi
   store.deadlineCapacity=()=>({state:'known',free_lanes:2});
   const submit=id=>{const job={schema_version:1,request_id:id,brief:'fixture waiting job',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
     store.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,'dot');store.recordPickupPoll({worker:'dot',freeSlots:2});};
-  const pages=[],alerts=()=>checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(/^alert:(pickup-digest|dispatch_deadline):/.test(key))pages.push(message);return true;}});
+  const pages=[],alerts=()=>checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(/^alert:adaptive_pickup:/.test(key))pages.push(message);return true;}});
   const pass=async minutes=>{for(let i=0;i<minutes;i++){now+=60*S;store.recordPickupPoll({worker:'dot',freeSlots:2});store.sweepDispatchDeadlines();await alerts();}};
   const item=id=>store.status().by_worker.dot.pickup.items.find(row=>row.request_id===id);
   submit('job-early');now+=100*S;
@@ -381,9 +385,9 @@ test('Store: while the owner has paused handing out jobs, a waiting job is no mi
   await pass(1);
   assert.equal(item('job-early').eligible_wait_ms,160*S);
   assert.deepEqual(pages,[]);
-  await pass(1);
+  await pass(19);
   assert.equal(pages.length,1);
-  assert.match(pages[0],/^pickup_stall 180s: 1 job waiting on worker \S+ .*job-early\./);
+  assert.match(pages[0],/job-early/);
   // A notice that was open but not sent when the owner paused waits for the end of the pause.
   now+=120*S;store.recordPickupPoll({worker:'dot',freeSlots:2});store.sweepDispatchDeadlines();
   store.setPause('maintenance');
@@ -391,7 +395,7 @@ test('Store: while the owner has paused handing out jobs, a waiting job is no mi
   assert.equal(pages.length,1,'no page during the pause');
   store.setPause(null);
   await pass(1);
-  assert.ok(pages.length>1,'the held notice is sent after the pause');
+  assert.equal(pages.length,1,'the already alerted cohort is not paged again after the pause');
 });
 
 const callbackSub={id:'fixture-sub',url:'https://fixture.invalid/callback',worker:'dot',principal:'fixture-principal'};

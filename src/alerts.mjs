@@ -10,7 +10,8 @@ import os from 'node:os';
 import { loadRedeliveryLimits } from './store.mjs';
 import { stewardHealth } from './steward-health.mjs';
 import { redactSinkText, registerSecret } from './redaction.mjs';
-import { classifyDisposition, runPickupDigests } from './pickup-digest.mjs';
+import { classifyDisposition } from './pickup-digest.mjs';
+import { sendAdaptivePickupAlerts } from './adaptive-pickup-alert.mjs';
 import { cannotRunRepeatedly, fullDiskReports, ranCommandSince } from './worker-commands.mjs';
 import { lastSignMinute, watchTick, workerRhythm } from './worker-rhythm.mjs';
 import { workerResultsAlerts } from './worker-results.mjs';
@@ -154,7 +155,7 @@ async function dispatchDeadlineAlerts(store,status,send) {
       ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(growthKey,JSON.stringify(state));
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(condition);
     const now=store.stamp();
-    const count=(view.pickup?.lapsed??0)+(view.start?.lapsed??0);
+    const count=view.start?.lapsed??0;
     if(!count) {
       if(old?.active)store.inTransaction(()=>{
         store.db.prepare('UPDATE alert_episodes SET active=0,last_change_at=? WHERE condition=?').run(now,condition);
@@ -171,26 +172,26 @@ async function dispatchDeadlineAlerts(store,status,send) {
       try {growth=JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(growthKey)?.value??'null');} catch {}
       // Existing episodes have no previous count. Learn it without re-paging.
       if(growth?.started!==started||!Number.isSafeInteger(growth?.sent)||growth.sent<1) {
-        if(store.deadlines.lapsedJobs(worker).length)writeGrowth({started,sent:count});
+        if(store.deadlines.lapsedJobs(worker).some(row=>row.deadline==='start'))writeGrowth({started,sent:count});
         continue;
       }
       const increase=Math.max(1,Math.ceil(growth.sent*DISPATCH_LAPSE_GROWTH_FRACTION));
       if(count<growth.sent+increase)continue;
       // Keep the original false-page guard. Freeze the observed count for retries;
       // the episode can shrink and still qualify relative to the previous page.
-      if(!store.deadlines.lapsedJobs(worker).length)continue;
+      if(!store.deadlines.lapsedJobs(worker).some(row=>row.deadline==='start'))continue;
       const pending=growth.pending??count;
       if(growth.pending===undefined)writeGrowth({...growth,pending});
-      if(await send('Dalan attention',`${worker}: this lapse reached ${pending} missed pickup or start deadlines, up from the previous alert at ${growth.sent}. Inspect with dalan status --json for the current count.`,
+      if(await send('Dalan attention',`${worker}: this lapse reached ${pending} missed start deadlines, up from the previous alert at ${growth.sent}. Inspect with dalan status --json for the current count.`,
         `alert:${condition}:${started}:growth:${growth.sent}`,{routine:false,deadline:true})) {
         writeGrowth({started,sent:pending});
       }
       continue;
     }
-    const items=store.deadlines.lapsedJobs(worker);
+    const items=store.deadlines.lapsedJobs(worker).filter(row=>row.deadline==='start');
     if(!items.length)continue;
     const details=items.map(row=>`${row.request_id} (${row.deadline}, ${minutes(Date.parse(now)-Date.parse(row.opened_at))} min)`).join(', ');
-    if(await send('Dalan attention',`${worker}: ${count} missed pickup or start deadline(s): ${details}${count>items.length?` (+${count-items.length} more)`:''}.`,
+    if(await send('Dalan attention',`${worker}: ${count} missed start deadline(s): ${details}${count>items.length?` (+${count-items.length} more)`:''}.`,
       `alert:${condition}:${started}`,{routine:false,deadline:true}))store.inTransaction(()=>{ // a fault, but never all of the places kept for faults
         const changed=store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND started_at=? AND active=1').run(store.stamp(),condition,started).changes;
         if(changed)writeGrowth({started,sent:count});
@@ -221,8 +222,6 @@ async function stewardRefusedAlerts(store,steward,send) {
       store.inTransaction(()=>named.forEach(remember));
   }
 }
-// One spaced digest page per (worker, stage), naming every waiting job; src/pickup-digest.mjs owns spacing, keys and marking.
-function pickupNoticeAlerts(store,sendResult,log) { return runPickupDigests(store,sendResult,log); }
 // One episode per worker: eligible queued work and no verified live subscription.
 // A poll or a valid lease does not count as push, so only the subscription count decides.
 // Held, blocked, scheduled-later and break-held work is not eligible and never raises it.
@@ -382,11 +381,11 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddre
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
   const send=ownerAttention?.alert??((title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
   const liveness=store.sweepDispatchDeadlines(limits.dotLivenessLadder??null);
-  // Pickup digests run first and isolate their own errors, so an earlier throwing alert cannot starve them.
+  // Pickup alerts run first and isolate their own errors, so an earlier throwing alert cannot starve them.
   const sendResult=ownerAttention?.alertResult??(ownerAttention?.alert
     ?async(...args)=>{const ok=await ownerAttention.alert(...args);return {ok,disposition:ok?'host_accepted':'unconfirmed'};}
     :async(title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return {ok:false,disposition:'no_channel'};});
-  try { await pickupNoticeAlerts(store,sendResult,log); } catch(error) { log({kind:'pickup_digest_error',error_class:'attention_unconfirmed'}); }
+  await sendAdaptivePickupAlerts(store,limits,sendResult,log);
   if(liveness)await sendDotLivenessAlert(store,liveness,limits.dotLivenessLadder,sendResult,log);
   // W4: a settlement fault holds one job for repair; tell the operator once per fault (incident id, repair class, no job content).
   const faults=store.settlement.unalertedFaults();
