@@ -115,6 +115,11 @@ try {
     assert(alive(young),'eviction must stop once free space is above the floor');
     assert(alive(active),'active workspace evicted');
     console.log('PASS pressure evicts oldest first until above the floor, never an active workspace');
+    // What a stopped removal left goes first: here its room is enough, so no other finished job loses its folder.
+    const left=path.join(path.dirname(db.prepare('SELECT path FROM workspaces WHERE request_id=?').get(young).path),'req_fixture.evicting-0a1b2c3d');
+    fs.mkdirSync(left);ws.freeBytes=async()=>exists(left)?10*GIB:60*GIB;
+    await ws.sweepExpired(()=>{});
+    assert(!exists(left)&&alive(young),'the rest of an unfinished removal must go before a finished job loses its folder');
     // makeRoom: a new workspace triggers the pressure sweep without waiting for the hourly tick.
     const fresh=`req_${randomUUID()}`;
     ws.freeBytes=async()=>db.prepare("SELECT 1 FROM workspaces WHERE request_id=?").get(young)?10*GIB:60*GIB;

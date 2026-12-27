@@ -1,3 +1,4 @@
+import {formatReadyLook} from './ready-look-watch.mjs';
 // The short, plain `dalan status` output. Pure: it reads the /status document and returns text. `dalan status --json`
 // prints the full document instead, so nothing here is a contract for scripts.
 
@@ -178,6 +179,38 @@ function unreadWorkerMessageLines(status, now) {
   return shown;
 }
 
+const LIMIT_WORDS = {
+  stated_minutes_too_long: n => `refused ${plural(n, 'job')} stated as longer`,
+  requester_live_text_job: n => `refused ${plural(n, 'job')} because too many were open`,
+  requester_rate_limit: n => `refused ${plural(n, 'job')} because too many came in a short time`,
+  settlement_capacity_full: n => `refused ${plural(n, 'job')} because no place was free`,
+  capacity_full: n => `held back ${plural(n, 'job')} because all places were taken`,
+  unstarted_claim_limit: n => `held back ${plural(n, 'job')} because earlier ones were not begun`,
+  claim_throttled: n => `held back ${plural(n, 'job')} because the agent asked again too soon`,
+  question_limit_reached: n => `refused more questions in ${plural(n, 'job')}`,
+  result_refused: n => `refused the result of ${plural(n, 'job')} because the time had run out`,
+  takeback: n => `took back ${plural(n, 'job')}`,
+  job_ended: n => `ended ${plural(n, 'job')} after too many tries`,
+};
+// A busy worker meets these all day long. They are no fault, so only `status --all` names them.
+const ORDINARY_LIMITS = new Set(['capacity_full', 'unstarted_claim_limit', 'claim_throttled']);
+// What the owner's own limits refused or took back. One line per worker; the same limit is one entry, whoever sent the jobs.
+function ownerLimitLines(status, now, { ordinary = true } = {}) {
+  const byWorker = new Map();
+  for (const row of status?.owner_limit_observations ?? []) {
+    if (!ordinary && ORDINARY_LIMITS.has(row.kind)) continue;
+    const limits = byWorker.get(row.worker) ?? new Map(), key = `${row.setting} ${row.kind}`, seen = limits.get(key);
+    limits.set(key, { ...row, count: row.count + (seen?.count ?? 0), last: Math.max(Date.parse(row.last_at), seen?.last ?? 0),
+      count_is_lower_bound: row.count_is_lower_bound === true || seen?.count_is_lower_bound === true });
+    byWorker.set(row.worker, limits);
+  }
+  return [...byWorker].map(([worker, limits]) => terminalSafeLine(`Your limits for ${worker}, last 24 hours or since the service started: ${[...limits.values()].map(row => {
+    const value = row.setting.endsWith('_ms') && Number.isFinite(row.current_value) ? `${row.current_value / 60_000} min` : row.current_value ?? 'not set';
+    const done = LIMIT_WORDS[row.kind]?.(row.count) ?? `${row.kind}: ${row.count}`;
+    return `${row.setting} (now ${value}) ${done}${row.count_is_lower_bound ? ' or more' : ''}, last ${age(now - row.last)} ago`;
+  }).join('; ')}`));
+}
+
 export function formatStatusSummary(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', envHome = null } = {}) {
   const byWorker = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b));
   // The bridge reports the oldest queued age for all workers together, so it is shown only when one worker has queued work.
@@ -227,6 +260,8 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const unseenLine=ownerUnseenLine(status?.owner_attention?.unseen,{cli});
   if(unseenLine) lines.push(unseenLine+countedAt(status?.owner_attention?.unseen?.computed_at));
   lines.push(...unreadWorkerMessageLines(status, now));
+  lines.push(...(status?.worker_unclaimed_ready_looks??[]).map(row=>terminalSafeLine(formatReadyLook(row))));
+  lines.push(...ownerLimitLines(status, now));
   if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
   for(const [key,label] of PLUGIN_CLIENTS) if(status?.requester_plugins?.[key]) lines.push(`Requester plugin ${label}: ${pluginWords(status.requester_plugins[key],key,label)}`);
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
@@ -364,6 +399,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   for (const w of workers) if (!w.queued && !w.claimed && !w.silent && w.sinceAsk < DAY_MS && w.sinceJob >= DAY_MS) lines.push(`${w.name} asks for jobs and gets none: its last one was ${age(w.sinceJob)} ago.`);
   for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(w.noCommands.free_gb!==undefined?cannotRunWords(w.name,w.noCommands):`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
   lines.push(...unreadWorkerMessageLines(status, now));
+  lines.push(...(status?.worker_unclaimed_ready_looks??[]).map(row=>terminalSafeLine(formatReadyLook(row))));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push('', cancelled);
   // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
@@ -371,6 +407,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}${old ? ` (finished results counted ${age(now - countedMs)} ago)` : ''}`, `Do now: ${todo}`);
   const untaken = noAgentTookLine(status?.waiting_for_person, cli);
   if (untaken) lines.splice(-1, 0, untaken);
+  lines.push(...ownerLimitLines(status, now, { ordinary: false }));
   // An agent with an old plugin works with old instructions and may lack a tool. Nothing else would tell its owner.
   for (const [key, label] of PLUGIN_CLIENTS) {
     const plugin = status?.requester_plugins?.[key];

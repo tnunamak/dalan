@@ -1721,6 +1721,35 @@ test('what a worker changed is still readable after Dalan ended its job, and not
   }
 });
 
+// Backlog 388. Git deletes a folder's link to its repository first, so a removal that broke off left a folder that nothing removed.
+test('a folder of a finished job goes whole, and one whose removal was cut short is finished by the next clean-up',async t=>{
+  const base=fixtureRepo(), source=process.env.DALAN_GITHUB_REPO_URL_ACME_SAPP;
+  const git=(...args)=>execFileSync('git',['-C',source,'-c','user.name=fixture','-c','user.email=fixture@example.invalid',...args],{encoding:'utf8'}).trim();
+  fs.mkdirSync(path.join(source,'shut')); fs.writeFileSync(path.join(source,'shut/kept.txt'),'kept\n'); git('add','.'); git('commit','-qm','folder');
+  const input={github_repo:repo,base_sha:git('rev-parse','HEAD')}; assert.notEqual(input.base_sha,base);
+  const f=bridge(t,{names:['lark'],worker:{lark:{workspaceAllowed:true}},copyRepositoryPin:copyPinnedSource});
+  prepareGithubRepo(input,{worker:'lark'});
+  const space=new Workspace(f.store,false), id='job_ended_shut', dir=path.join(tmp,'work/worktrees',id);
+  f.submit(id,{inputs:[input],execution_scope:'implementation'});
+  let claim=f.claim('lark',id);
+  space.read(id,claim.claim_id,subject,'allowed.txt',1,5,'lark');
+  const mirror=savedWorkspaceMirror(dir,id);
+  for(let run=1;run<=10;run++) { f.release('lark',claim,'out of time'); if(f.job(id).status!=='queued') break; claim=f.claim('lark',id); space.read(id,claim.claim_id,subject,'allowed.txt',1,5,'lark'); }
+  assert.equal(f.job(id).status,'finished');
+  fs.chmodSync(path.join(dir,'shut'),0o500);
+  t.after(()=>{ try { fs.chmodSync(path.join(dir,'shut'),0o700); } catch {} });
+  assert.equal(await space.removeTerminalWorkspace(id),'removed');
+  assert.deepEqual(fs.readdirSync(path.dirname(dir)).filter(name=>name.startsWith(id)),[]);
+  assert.equal(execFileSync('git',['-C',mirror,'worktree','list','--porcelain'],{encoding:'utf8'}).includes(id),false,'Git keeps no record of it');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id=? AND kind='set-aside-patch'").get(id).n,0,'nothing is said to be changed');
+  // What a stop in the middle leaves: a renamed folder without its link. A folder with any other name stays.
+  const half=`${dir}.evicting-0a1b2c3d`, other=path.join(path.dirname(dir),'job_other.evicting-note');
+  for(const one of [half,other]) { fs.mkdirSync(path.join(one,'shut'),{recursive:true}); fs.writeFileSync(path.join(one,'shut/kept.txt'),'kept\n'); }
+  fs.chmodSync(path.join(half,'shut'),0o500);
+  const failures=[]; await space.sweepUnfinishedRemovals((entry,error)=>failures.push(error.message));
+  assert.deepEqual([fs.existsSync(half),fs.existsSync(other),failures],[false,true,[]]);
+});
+
 // `dalan worker run` makes its change in a new folder of its own; every other worker edits in Dalan's copy and goes on there.
 test('a runner that takes its job again starts from a clean copy, and any other worker finds its edits',t=>{
   const base=fixtureRepo(), inputs=[{github_repo:repo,base_sha:base}];

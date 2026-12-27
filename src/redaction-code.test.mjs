@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
-import { artifactSecretPlace, artifactSecretRule, maskText, redactLogEntry, redactOutput } from './redaction.mjs';
+import { artifactSecretPlace, artifactSecretRule, maskText, redactLogEntry, redactOutput, secretContent } from './redaction.mjs';
 
 const secret = ['hunter2', 'Zx9', 'kQ7'].join('-');
 
@@ -427,4 +427,25 @@ test('a list or record may hold anything beside its texts: nothing stops the fil
     }
     assert.ok(!JSON.stringify(redactOutput([other(), '--password', secret, other()])).includes(secret));
   }
+});
+
+test('an address with a password is hidden and refused at the very start of a changed line', () => {
+  for (const scheme of ['https', 'postgres', 'git+ssh', 'svn+https', 'HTTPS', 'Postgres', 'Git+SSH']) {
+    const address = `${scheme}://bob:${secret}@api.acme.io/v1`;
+    for (const sign of ['+', '-', '']) {
+      const line = `${sign}${address}`, patch = `@@ -1 +1 @@\n${line}\n tail`;
+      for (const text of [line, patch]) {
+        assert.ok(!maskText(text).includes(secret), `shown: ${scheme} ${sign}`);
+        assert.equal(artifactSecretRule(text), 'password_url', `${scheme} ${sign}`);
+        assert.ok(secretContent.test(text), `${scheme} ${sign}`);
+      }
+    }
+  }
+  // Several addresses on one line without a space between them: each one is hidden.
+  const more = [secret, `${secret}Two`, `${secret}Three`].map((word, i) => [word, `https://u${i}:${word}@h${i}.acme.io`]);
+  for (const sign of ['+', '-', '']) for (const between of [',', ';', '|', '","', '\\n', '-', '.', '+']) for (const count of [2, 3]) {
+    const shown = maskText(sign + more.slice(0, count).map(([, address]) => address).join(between));
+    for (const [, address] of more.slice(0, count)) assert.ok(!shown.includes(address.slice(address.lastIndexOf(':'), address.indexOf('@') + 1)), `${sign} ${between} ${count}: ${shown}`);
+  }
+  for (const line of ['+https://api.acme.io/v1', '+postgres://user:pass@localhost/app', '+Postgres://user:pass@LOCALHOST/app', 'HTTPS://user:pass@Example.com/']) assert.ok(!secretContent.test(`@@ -1 +1 @@\n${line}\n`), line);
 });

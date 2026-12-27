@@ -172,14 +172,15 @@ try {
   // 3. A cleanup failure never fails the finish reply: it logs artifact_cleanup_error and leaves the row to the sweep.
   {
     const job = await newJob();
-    fs.chmodSync(tree(job.id), 0o500); // git worktree remove cannot delete the files; reads still work, so the finish succeeds
+    const parent = path.dirname(tree(job.id)), mode = fs.statSync(parent).mode;
+    fs.chmodSync(parent, 0o500); // the folder cannot be moved out of its place; reads still work, so the finish succeeds
     const receipt = await finish(job);
     assert(receipt.receipt_id, `a cleanup failure must not fail the finish reply: ${JSON.stringify(receipt)}`);
     await sleep(500);
     assert(row(job.id) && fs.existsSync(tree(job.id)), 'a failed cleanup must leave the row and the tree');
     const logText = fs.readFileSync(path.join(home, '.local/state/dot-bridge/requests.jsonl'), 'utf8');
     assert(logText.includes('"kind":"artifact_cleanup_error"') && logText.includes(job.id), 'the cleanup failure must be logged as artifact_cleanup_error');
-    fs.chmodSync(tree(job.id), 0o700);
+    fs.chmodSync(parent, mode);
     console.log('PASS a failed cleanup logs artifact_cleanup_error and leaves the row; the finish reply is unaffected');
   }
 

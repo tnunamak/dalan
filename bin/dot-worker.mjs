@@ -88,6 +88,7 @@ import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers,
 import { forgetWakeAddress, keepWakeAddress } from '../src/signal.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
+import { submissionLimits } from '../src/submission-policy.mjs';
 import { admissionAction, consumerCandidates, sentBy, sentByHeader, readerNames, resultReaderQuery, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { currentThread, returnThread } from '../src/requester-thread.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -475,19 +476,20 @@ function getReadHeaders(id) {
   return {'x-owner-capability':receipt(id).token};
 }
 
-async function readAnswerStdin(input) {
+async function readAnswerStdin(input,{kind='answer',maxBytes=MAX_ANSWER_BYTES,allowWhitespace=false}={}) {
   const chunks=[];
   let size=0;
   for await (const chunk of input) {
     const b=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
     size+=b.length;
-    if(size>MAX_ANSWER_BYTES) throw new Error(`answer stdin exceeds the ${MAX_ANSWER_BYTES} UTF-8 byte limit. Nothing was sent or saved; shorten it, it is never truncated`);
+    if(size>maxBytes) throw new Error(`${kind} stdin exceeds the ${maxBytes} UTF-8 byte limit. Nothing was sent or saved; shorten it, it is never truncated`);
     chunks.push(b);
   }
   let text;
   try { text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(Buffer.concat(chunks,size)); }
-  catch { throw new Error('answer stdin must be valid UTF-8. Nothing was sent or saved'); }
-  if(!text.trim()) throw new Error('answer text must not be blank');
+  catch { throw new Error(`${kind} stdin must be valid UTF-8. Nothing was sent or saved`); }
+  if(text.includes('\u0000')) throw new Error(`${kind} text must not contain NUL`);
+  if(!(allowWhitespace?text:text.trim())) throw new Error(`${kind} text must not be blank`);
   return text;
 }
 
@@ -1734,7 +1736,14 @@ async function main() {
           result.verification_evidence=verificationEvidence(job);
         } else result.verification_evidence=await jobVerification(job,headers);
       } catch(error) {if(forChecks)result.forge_follow={state:'not_run',reason:forgeObservationRouteMissing(error)?error.code:'forge_ci_unreadable'};} } waitOutput=true; process.exitCode=result.forge_follow?.reason==='forge_follow_timeout'?2:result.forge_follow?.state==='failed'?1:waitExitCode(result.status); if(!forChecks&&!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
-    case 'note': { const [id,...parts]=args.filter(a=>a!=='--json'); if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw new Error('note accepts only --json as an option'); const text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
+    case 'note': {
+      const stdinCount=args.filter(a=>a==='--stdin').length;
+      const [id,...parts]=args.filter(a=>!['--json','--stdin'].includes(a));
+      if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw new Error('note accepts only --json and --stdin as options');
+      if(!id||stdinCount>1||(stdinCount&&parts.length)||(!stdinCount&&!parts.join(' '))) throw new Error('note requires request id and exactly one of text or --stdin');
+      const text=stdinCount?await readAnswerStdin(process.stdin,{kind:'note',maxBytes:submissionLimits.note}):parts.join(' ');
+      result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break;
+    }
     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||!existingRequestId.test(ids[0])) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});result=ownerQuestionCommands(result,ids[0]);break; }
     case 'answer': {
       if(args.some((a,i)=>a.startsWith('-')&&!['--json','--stdin'].includes(a)&&!(i===0&&existingRequestId.test(a)))) throw new Error('answer accepts only --json and --stdin as options');
@@ -1769,11 +1778,12 @@ async function main() {
       const worker=option('--worker'), work=option('--work'), reply=option('--reply');
       if((parsedArgs.has('--worker')&&!worker)||(parsedArgs.has('--work')&&!work)||(parsedArgs.has('--reply')&&!reply)) throw new Error('tell options require a value');
       const rest=parsedArgs.positionals;
-      if(parsedArgs.unknown.length||parsedArgs.has('--help')||parsedArgs.has('-h')||rest.some(arg=>arg.startsWith('-'))) throw new Error('tell accepts --worker NAME, --work ID, --reply MESSAGE_ID and --json');
+      if(parsedArgs.unknown.length||parsedArgs.has('--help')||parsedArgs.has('-h')||rest.some(arg=>arg.startsWith('-'))) throw new Error('tell accepts --worker NAME, --work ID, --reply MESSAGE_ID, --stdin and --json');
       if(reply&&(worker||work)) throw new Error('--reply goes to the agent that wrote the message; leave out --worker and --work');
       if(reply&&!isAgentMessageId(reply)) throw new Error(`--reply needs the ID of a message from an agent (amsg_...); see: ${cli} inbox`);
-      const text=rest.join(' ');
-      if(!text) throw new Error('tell requires text');
+      const stdinCount=parsedArgs.values('--stdin').length;
+      if(stdinCount>1||(stdinCount&&rest.length)||(!stdinCount&&!rest.join(' '))) throw new Error('tell requires exactly one of text or --stdin');
+      const text=stdinCount?await readAnswerStdin(process.stdin,{kind:'tell',maxBytes:4096,allowWhitespace:true}):rest.join(' ');
       const headers=work?{'x-owner-capability':receipt(work).token}:{};
       result=await request('/tell','POST',{text,...(worker?{worker}:{}),...(work?{request_id:work}:{}),...(reply?{in_reply_to:reply}:{})},headers);
       if(!parsedArgs.has('--json')&&result?.unread?.count>1) process.stderr.write(`This worker has ${result.unread.count} unread messages, this one included. The oldest waits since ${result.unread.oldest_at}.\n`);

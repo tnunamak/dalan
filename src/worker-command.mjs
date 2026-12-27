@@ -23,7 +23,7 @@ function markOf(file, marker) {
   catch (error) { if (error.code === 'ENOENT' || error.code === 'ESRCH') throw error; return 'hidden'; }
 }
 
-// Every process as { pid, group, zombie, mark }, or null when the list cannot be read.
+// Every process as { pid, group, zombie, mark } and, where Linux hides the mark, its `cgroup`, or null when the list cannot be read.
 function processTable(platform, marker, ps) {
   if (platform !== 'linux') {
     const out = ps();
@@ -54,7 +54,10 @@ function processTable(platform, marker, ps) {
         if (zombie || leaving) missed = true;
         if (leaving && mark === 'hidden') mark = 'other';
         if (thread) mark = markOf(`/proc/${name}/task/${thread}/environ`, marker);
-        rows.push({ pid: Number(name), group: Number(fields[2]), zombie, mark });
+        const row = { pid: Number(name), group: Number(fields[2]), zombie, mark };
+        // Read now, because it tells a stranger from the command's own also after that process has ended.
+        if (mark === 'hidden') row.cgroup = fs.readFileSync(`/proc/${name}/cgroup`, 'utf8');
+        rows.push(row);
       } catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ESRCH') return null; missed = true; }
     }
     if (!missed) return rows;
@@ -71,17 +74,25 @@ const isAService = (record, pid) => {
   const service = record.cgroup ? serviceOf(cgroupOf(pid)) : null;
   return service !== null && service !== serviceOf(record.cgroup);
 };
+// The control group of version 2, the "0::" line, or null. The lines of version 1 prove nothing about a process that is ending:
+// they then show "/", whatever group it was in.
+const unifiedOf = cgroup => /^0::(.*?)(?: \(deleted\))?$/m.exec(cgroup ?? '')?.[1] ?? null;
 const cgroupOf = pid => { try { return fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8'); } catch { return null; } };
 // Linux: the present moment as /proc counts the start of a process, in hundredths of a second since the computer started. What
 // is started from now on is not older.
 const ticksNow = () => { try { return Math.floor(parseFloat(fs.readFileSync('/proc/uptime', 'utf8')) * 100) || null; } catch { return null; } };
 // Linux: whether a process that hid its mark in the list can be the start's: this user's, not older, and in the same control
-// group, which a process keeps when it leaves its parent and its process group. Answers 'no', 'ours', 'hidden' or 'gone'.
-// 'gone': it ended since the list was read, and can have started another process that is not in that list.
-function canBeOf(record, pid) {
+// group, which a process keeps when it leaves its parent and its process group. Answers 'no', 'ours', 'hidden', 'gone' or
+// 'stranger gone'. 'gone': it ended since the list was read, and can have started another process that is not in that list.
+// 'stranger gone': the same, but the list showed it in another control group: on a busy computer such programs end during
+// every look, so they are not waited for.
+function canBeOf(record, { pid, cgroup: listed }) {
   if (!record.cgroup) return 'no';
   const cgroup = cgroupOf(pid);
-  if (cgroup === null) return 'gone';
+  if (cgroup === null) {
+    const was = unifiedOf(listed), ours = unifiedOf(record.cgroup);
+    return was && ours && was !== ours ? 'stranger gone' : 'gone';
+  }
   if (cgroup !== record.cgroup) return 'no';
   try {
     // A program that is just being started shows nothing for a moment, so it is read once more.
@@ -159,15 +170,19 @@ const groupIsEmpty = group => { try { process.kill(-group, 0); return false; } c
 // what is in it is still that start's. A later process must prove it, and must also rule out what hides its mark.
 export function whatIsLeft(record, look = {}) {
   // A process that hid its mark can end, and start the next one, after the list was read. Then the list is read again.
+  // After strangers that ended, one more list is enough: it shows what they started. Those that end during that one do not count.
+  let strangersSeen = false;
   for (let turn = 0; turn < 100; turn++) {
     if (turn) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); // lets a busy computer finish what ends
     const left = lookOnce(record, look);
-    if (left) return left;
+    if (left?.strangersGone && !strangersSeen) { strangersSeen = true; continue; }
+    if (left) return left.strangersGone ?? left;
   }
   return { state: 'unknown', pids: [], why: 'its processes start and end faster than they can be listed' };
 }
 
-// One look, or null when the list was out of date before the look was over.
+// One look, or null when the list was out of date before the look was over. { strangersGone: answer } when only programs of
+// other control groups ended meanwhile.
 function lookOnce(record, { own = false, platform = process.platform, inspect = processCommand, ps = macProcesses, list = processTable, ...mac }) {
   const boot = bootId(platform);
   if (record.boot && boot && record.boot !== boot) return { state: 'ended' }; // the computer restarted since
@@ -205,11 +220,12 @@ function lookOnce(record, { own = false, platform = process.platform, inspect = 
     if (!left) return { state: 'unknown', pids: [], why: 'the system does not say which processes the command started' };
     return left.hidden.length ? { state: 'unknown', pids: left.hidden, why: 'the system does not show whether the command started it' } : { state: 'ended' };
   }
-  const answers = living('hidden').map(pid => [pid, canBeOf(record, pid)]), are = answer => answers.filter(([, a]) => a === answer).map(([pid]) => pid);
+  const answers = table.filter(row => !row.zombie && row.pid !== process.pid && row.mark === 'hidden').map(row => [row.pid, canBeOf(record, row)]), are = answer => answers.filter(([, a]) => a === answer).map(([pid]) => pid);
   if (are('ours').length) return { state: 'running', pids: are('ours'), group };
   if (are('gone').length) return null;
   const hidden = own ? [] : are('hidden');
-  return hidden.length ? { state: 'unknown', pids: hidden, why: 'the system does not show whether the command started it' } : { state: 'ended' };
+  const answer = hidden.length ? { state: 'unknown', pids: hidden, why: 'the system does not show whether the command started it' } : { state: 'ended' };
+  return are('stranger gone').length ? { strangersGone: answer } : answer;
 }
 
 // Stops what a start left: first the signal a program can act on, then the one it cannot ignore. Resolves { ended: true }

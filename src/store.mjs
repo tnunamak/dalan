@@ -868,6 +868,7 @@ export class Store {
     this.batchSettlements=new Map();
     this.unpreparedJobs=new Map(); // request ID -> {worker,until}: batch claims pass over a job that could not be prepared (listPending)
     this.limits=options.limits??{...defaultRedeliveryLimits};
+    this.observeOwnerLimit=options.observeOwnerLimit??null;
     this.w1Discovery=options.w1Discovery??null; // test-only override of the W1 discovery window and slices per call
     this.w1QualifiedReservationWidth=options.w1QualifiedReservationWidth??null; // fixtures modelling a qualified route (W1-03); never set by config
     this.w1PlanMemo=null; this.w1BatchMemos=new Map(); // W1.1 per-batch visibility answers (see claimBatch)
@@ -4601,8 +4602,12 @@ export class Store {
   assertUnstartedClaimRoom(subject,worker,id) {
     if(this.maxUnstartedClaims(worker)===0&&this.startWindowMs(worker)===null)return;
     if(!this.db.isTransaction)throw new Error('unstarted claim check requires a caller-owned transaction');
-    if(this.ordinaryUnstartedClaimRoom(subject,worker,id)===0)
-      throw Object.assign(new Error(`unstarted_claim_limit: ${this.unstartedClaimAdvice(subject,worker,id)}`),{code:'unstarted_claim_limit'});
+    if(this.ordinaryUnstartedClaimRoom(subject,worker,id)===0) {
+      const error=Object.assign(new Error(`unstarted_claim_limit: ${this.unstartedClaimAdvice(subject,worker,id)}`),{code:'unstarted_claim_limit'});
+      try { error.observedOwnerLimit=this.holdsUnworkedClaim(subject,worker,id)?'worker_start_window_ms':
+          Object.hasOwn(this.limits.workerMaxUnstartedClaims??{},worker)?'worker_max_unstarted_claims':'max_unstarted_claims'; } catch {}
+      throw error;
+    }
   }
   refreshClaimActivity(id,claimId) {
     const at=this.stamp(), claim=this.db.prepare('SELECT * FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
@@ -4911,6 +4916,38 @@ export class Store {
   hardDeadlineReached(claim) {
     return claim.run_timeout_ms!=null&&Date.parse(claim.lease_deadline_at)>=Date.parse(claim.claimed_at)+claim.run_timeout_ms;
   }
+  // Pure attribution from the same owner configuration and exact expired claim;
+  // caller deadlines, handoff protocol windows and unconfigured silence are not
+  // owner-limit observations. The actual takeback/finish refusal is unchanged.
+  expiredOwnerLimit(claim) {
+    if(this.workerRunCapEnded(claim))return Object.hasOwn(this.limits.workerRunCapMs??{},claim.worker)?'worker_run_cap_ms':null;
+    if(this.handoffAwaitingStart(claim))return null;
+    if(!this.deadlineExpired(claim)) {
+      if(this.unworkedExpired(claim)&&this.startWindowMs(claim.worker)!==null)return 'worker_start_window_ms';
+      if(this.silence(claim)) {
+        if(Object.hasOwn(this.limits.workerClaimSilenceMs??{},claim.worker))return 'worker_claim_silence_ms';
+        if(this.limits.claimSilenceMs&&!this.limits.claimSilenceDefault)return 'claim_silence_ms';
+      }
+      return null;
+    }
+    if(this.hardDeadlineReached(claim))return null;
+    if(Object.hasOwn(this.limits.workerClaimLeaseMs??{},claim.worker)&&claim.lease_ms===this.workerClaimLeaseCap(claim.worker))return 'worker_claim_lease_ms';
+    return claim.lease_ms===this.limits.leaseMs?'claim_lease_ms':null;
+  }
+  ownerLimitForJob(claim,setting,kind,{committed=false}={}) {
+    if(!this.observeOwnerLimit||!setting)return;
+    try {
+      const event={worker:claim.worker,kind,setting,requestId:claim.request_id};
+      // The assignment's already-authenticated owner digest is not exposed by the status projection.
+      const owner=this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(claim.request_id);
+      event.sender=owner?.owner_hash??'unattributed';
+      const write=()=>{try{this.observeOwnerLimit(event);}catch{}};
+      if(committed)this.afterCommit(write); else write();
+    } catch { /* never affect an existing refusal or transaction */ }
+  }
+  ownerLimitForExpiredClaim(claim,kind,options) {
+    if(this.observeOwnerLimit)try {this.ownerLimitForJob(claim,this.expiredOwnerLimit(claim),kind,options);} catch {}
+  }
   // The reason text of a lease or silence expiry (handoff-start expiry is separate).
   expiryReason(old,silent) {
     if(silent&&this.unworkedExpired(old)) return Store.expirySummary(old,'unworked');
@@ -4962,6 +4999,7 @@ export class Store {
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason='fenced_claim_drop_limit' WHERE request_id=? AND state='active'").run(at,id);
     this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
     const receipt_id=this.systemTerminalReportInTransaction(id,old,'failed',summary,[summary,'','Recorded reasons:',...details].join('\n'),'fenced_claim_drop_limit');
+    this.ownerLimitForJob(old,'max_fenced_claim_drops_per_job','job_ended',{committed:true});
     return {request_id:id,count:rows.length,max,receipt_id};
   }
   fencedClaimDropError(id,info) {
@@ -4982,7 +5020,9 @@ export class Store {
     const result=[summary+'.',
       notes.length?`Last progress notes from the worker:\n${notes.join('\n')}`:'The worker sent no progress notes.',
       artifacts.length?`Artifacts the worker uploaded before its last lease expired (still stored):\n${artifacts.join('\n')}`:'The worker uploaded no artifacts.'].join('\n\n');
-    return this.systemTerminalReportInTransaction(id,old,'failed',summary,result);
+    const receipt=this.systemTerminalReportInTransaction(id,old,'failed',summary,result);
+    this.ownerLimitForJob(old,'max_claim_expiries_per_job','job_ended',{committed:true});
+    return receipt;
   }
   // Ends the job as a report from the bridge, through the same tables and delivery as a worker's finish: a report row, a
   // completed lifecycle event, the result notification and the delegated result.
@@ -6917,7 +6957,8 @@ export class Store {
   }
   assertClaimGap(id,subject,worker,active) {
     const remaining=this.claimGapRemainingMs(id,subject,worker,active);
-    if(remaining>0)throw new Error(`claim_throttled: Work this claim and report it before you claim another. Retry after ${Math.ceil(remaining/1000)} seconds.`);
+    if(remaining>0)throw Object.assign(new Error(`claim_throttled: Work this claim and report it before you claim another. Retry after ${Math.ceil(remaining/1000)} seconds.`),
+      {observedOwnerLimit:'worker_claim_min_gap_ms',observedOwnerKind:'claim_throttled'});
   }
   // Owner messages first (oldest first), then assignments in queue order: waiting normal before other normal, then background; skipped items last in each class.
   // One bit for the public wake signal: eligible queued work targets one of these workers.
@@ -7022,7 +7063,8 @@ export class Store {
       await this.batchSettlements.get(key);
     } else {
       const settle=Promise.resolve().then(async()=>{
-        const refused=new Map();
+        const refused=new Map(), observedLimits=new Map();
+        const observe=(slot,id,setting,kind)=>{try{if(setting)observedLimits.set(slot,{sender:subject,worker,setting,kind,requestId:id});}catch{}};
         const recordConnectionRevocation=error=>{
           if(!plan.route_reservation||error?.destination?.error!=='connection_not_live')return;
           for(const slot of this.batchPlan(key).settlement.slots)
@@ -7046,6 +7088,11 @@ export class Store {
               !this.ordinaryBatchOriginalReady(id)?'claim_refused':null;
             if(preparationRefusal) {
               refused.set(slot,preparationRefusal);
+              try {
+                if(preparationRefusal==='unstarted_claim_limit')observe(slot,id,this.holdsUnworkedClaim(subject,worker,id)?'worker_start_window_ms':
+                  Object.hasOwn(this.limits.workerMaxUnstartedClaims??{},worker)?'worker_max_unstarted_claims':'max_unstarted_claims','unstarted_claim_limit');
+                else if(preparationRefusal==='capacity_unavailable')observe(slot,id,this.workerClaimSlotRefusal(worker,id)?.ownerLimit,'capacity_full');
+              } catch {}
               continue;
             }
             let unprepared=false;
@@ -7062,6 +7109,7 @@ export class Store {
               }
             } catch(error) {
               recordConnectionRevocation(error);
+              observe(slot,id,error?.observedOwnerLimit,error?.observedOwnerKind??error?.code);
               unprepared=error?.code==='DOT_BRIDGE_INFRASTRUCTURE';
               if(error?.code==='worker_low_disk') {
                 // A disk observation may arrive after the batch plan. Keep the very same bounded
@@ -7079,7 +7127,10 @@ export class Store {
             if(!refused.has(slot))refused.set(slot,'claim_refused');
           }
         } catch(error) {recordConnectionRevocation(error);throw error;}
-        finally {this.sealBatchPlan(key,refused);}
+        finally {
+          const sealed=this.sealBatchPlan(key,refused);
+          try {for(const [slot,event] of observedLimits) if(sealed.settlement.slots[slot]?.status==='not_granted')this.observeOwnerLimit?.(event);}catch{}
+        }
       });
       this.batchSettlements.set(key,settle);
       try {await settle;}
@@ -8193,8 +8244,9 @@ export class Store {
     const active=this.activeClaims(subject,worker,id);
     this.assertWorkerClaimSlot(worker,id);
     const claimLimit=this.laneClaimRefusal(subject,worker,id,capacity,active);
-    if(claimLimit!==null) throw capacityFull(worker,`Worker ${worker} already holds ${claimLimit} live claims for this principal.${this.cancelledPlaces(worker,subject)}`,
-      laneFix(claimLimit,this.admissionReservation(worker)?this.limits.laneCapacity??6:Infinity,capacity));
+    if(claimLimit!==null) throw Object.assign(capacityFull(worker,`Worker ${worker} already holds ${claimLimit} live claims for this principal.${this.cancelledPlaces(worker,subject)}`,
+      laneFix(claimLimit,this.admissionReservation(worker)?this.limits.laneCapacity??6:Infinity,capacity)),
+      {observedOwnerLimit:claimLimit<capacity?'worker_lane_capacity':'max_claimed_outer_assignments'});
     this.assertUnstartedClaimRoom(subject,worker,id);
     this.assertClaimGap(id,subject,worker,active);
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
@@ -8209,6 +8261,7 @@ export class Store {
       const why=ownerHeld??(capped?'run_cap_ended':unstarted?'handoff_start_expired':this.expiryReason(old,silent));
       this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id);
       this.lifecycle(id,'abandoned','system',why,old);
+      if(!ownerHeld)this.ownerLimitForExpiredClaim(old,'takeback',{committed:true});
       this.recordFencedRecovery(old,why,`worker:${subject}`);
       this.laneFreed();
       const fenced=this.fencedClaimDropLimit(id,old);
@@ -8470,6 +8523,7 @@ export class Store {
     this.db.prepare("UPDATE assignments SET status='queued',reserve_hold=0 WHERE request_id=?").run(id);
     this.lifecycle(id,'detach',actor,reason,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
     this.lifecycle(id,'abandoned',actor,reason,old);
+    if(expired&&!ownerHeld)this.ownerLimitForExpiredClaim(old,'takeback',{committed:true});
     this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
     const park=openPark(this.db,id);
     // The lease and job have independent lifetimes. Free this exact stopped
@@ -8831,13 +8885,13 @@ export class Store {
       const reserved=this.admissionReservation(worker);
       const held=reserved&&reserved.request_id!==id?1:0;
       const occupied=this.workerOccupiedClaims(worker,id);
-      if(occupied+held>=max) return {error:'capacity_full',worker,
+      if(occupied+held>=max) return Object.defineProperty({error:'capacity_full',worker,
         message:(occupied>=max?`Worker ${worker} has no free claim slots; live claims and unverified local host stops count.`:`Worker ${worker} has a lane reserved for another request.`)+this.cancelledPlaces(worker),
-        fix:`wait for a running job to finish, or raise worker_max_claims for ${worker} in limits.json`};
+        fix:`wait for a running job to finish, or raise worker_max_claims for ${worker} in limits.json`},'ownerLimit',{value:'worker_max_claims'});
     }
     if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.activeCallerReserve(worker)>0&&
       this.db.prepare("SELECT reserve_hold FROM assignments WHERE request_id=? AND status='queued'").get(id)?.reserve_hold!==1&&this.fillerRoom(worker,id)<=0)
-      return {error:'capacity_full',message:'No background lane is available because of the caller reserve.',worker};
+      return Object.defineProperty({error:'capacity_full',message:'No background lane is available because of the caller reserve.',worker},'ownerLimit',{value:'worker_caller_reserve'});
     return null;
   }
   // Every inactive-to-live transition must enforce the same worker cap.
@@ -8845,7 +8899,7 @@ export class Store {
   assertWorkerClaimSlot(worker,id) {
     if(!this.db.isTransaction)protocolError('transaction_required');
     const refusal=this.workerClaimSlotRefusal(worker,id);
-    if(refusal)throw Object.assign(new Error(JSON.stringify(refusal)),{code:'capacity_full'});
+    if(refusal)throw Object.assign(new Error(JSON.stringify(refusal)),{code:'capacity_full',observedOwnerLimit:refusal.ownerLimit});
   }
   callerCapacity(worker,limits=this.limits,capacity=this.capacity) {
     return Math.min(limits.laneCapacity??6,capacity,this.workerMaxClaims(worker,limits)??Infinity);
@@ -9074,8 +9128,8 @@ export class Store {
     const reserved=this.admissionReservation(worker);
     if(!reserved||reserved.request_id===id) return;
     const limit=Math.min(this.limits.laneCapacity??6,this.capacity);
-    if(this.ordinaryLaneOccupancy(subject,worker,id)+1>=limit) throw capacityFull(worker,`Worker ${worker} has a lane reserved for another request.${this.cancelledPlaces(worker,subject)}`,
-      laneFix(limit,this.limits.laneCapacity??6,this.capacity));
+    if(this.ordinaryLaneOccupancy(subject,worker,id)+1>=limit) throw Object.assign(capacityFull(worker,`Worker ${worker} has a lane reserved for another request.${this.cancelledPlaces(worker,subject)}`,
+      laneFix(limit,this.limits.laneCapacity??6,this.capacity)),{observedOwnerLimit:limit<this.capacity?'worker_lane_capacity':'max_claimed_outer_assignments'});
   }
   freeLanes(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null,stops=null) {
     stops??=this.chargesWithoutStopProof(worker);
@@ -9189,6 +9243,7 @@ export class Store {
       const silence=this.workerRunCapEnded(c)||this.deadlineExpired(c)?null:this.silence(c);
       const deadline=silence?iso(silence.at):this.leaseExpiresAt(c);
       const cancelled=this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='cancelled'").get(id);
+      if(finishing&&!cancelled)try { if(!this.ownerAbandonReason(id,claimId))this.ownerLimitForExpiredClaim(c,'result_refused'); } catch {}
       throw new Error(JSON.stringify({error:cancelled?'assignment_cancelled':'lease_expired',
         message:cancelled?`Assignment ${id} was cancelled. This expired claim cannot submit a result or late output.`:
           silence?`claim ${claimId} on assignment ${id} made no call for ${Math.round(silence.limitMs/1000)} s and ended at ${deadline}; it can no longer act. This affects only ${id}. Claim it again to continue; the sweep may already have requeued it.`:

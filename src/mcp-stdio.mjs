@@ -72,7 +72,7 @@ const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 
 // Existing jobs may carry a dash-leading ID (older submissions allowed one); lookup tools accept it so dalan_jobs results are usable.
 const existingRequestId = { type: 'string', pattern: '^[-\\w]{8,128}$', description: 'The request_id of an existing job; it may start with a dash.' };
 const inboxWorker = { type: 'string', minLength: 1, description: 'Optional worker name. If set, the CLI checks it.' };
-const inboxText = { type: 'string', minLength: 1, description: 'Message text. The CLI does not accept a leading dash.' };
+const inboxText = { type: 'string', minLength: 1, description: 'Message text.' };
 const messageId = { ...requestId, description: 'The message_id returned by dalan_tell.' };
 
 const workExecutionScopes = SUBMIT_SCOPES;
@@ -211,14 +211,14 @@ export const TOOLS = [
     inputSchema: { type: 'object', additionalProperties: false, required: ['id', 'question_id', 'text'], properties: {
       id: existingRequestId,
       question_id: { type: 'string', pattern: '^(?!-)[A-Za-z0-9_.:-]{1,128}$' },
-      text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
+      text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes.` } } },
     annotations: { title: 'Answer a job question', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_note', title: 'Add an owner note to a job',
     description: 'Add context to a job you submitted using its saved owner receipt in this bridge home. The reply carries a receipt (state queued). dalan_result shows owner_notes[].receipt turn delivered, with time and claim epoch, once the worker’s response carried it, or superseded if the job ended first; a worker can mark seen, applied, or not_applied (with reason) on its exact claim and epoch. A note on a finished or cancelled job is refused; use dalan_correct. A note is not an answer to an identified question; use dalan_answer for that.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'text'], properties: {
       request_id: existingRequestId,
       text: { type: 'string', minLength: 1, maxLength: submissionLimits.note,
-        description: `Nonblank note, at most ${submissionLimits.note} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
+        description: `Nonblank note, at most ${submissionLimits.note} UTF-8 bytes.` } } },
     annotations: { title: 'Add an owner note to a job', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
   { name: 'dalan_tools', title: 'List saved host tools',
     description: 'List the host tools the owner saved with `dalan tool save` (`dalan tool saved --json`): name, class and description. Attach one to a job by passing its name in dalan_submit tools.',
@@ -340,7 +340,8 @@ function validate(tool, args) {
     if (spec.type === 'array' && value.some(item => typeof item !== 'string' || !item || item.includes(',') || item.includes('\u0000'))) throw fail(`argument "${key}" must contain nonempty capability names`);
     if (spec.enum && !spec.enum.includes(value)) throw fail(`argument "${key}" must be one of ${spec.enum.join(', ')}`);
     if (spec.pattern && !new RegExp(spec.pattern).test(value)) throw fail(`argument "${key}" ${patternMessages.get(spec) ?? 'is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash)'}`);
-    if (spec.type === 'string' && value.startsWith('--')) throw fail(`argument "${key}" must not start with --`);
+    // `text` goes to the CLI on standard input, so there it is only text.
+    if (spec.type === 'string' && key !== 'text' && value.startsWith('--')) throw fail(`argument "${key}" must not start with --`);
   }
   if (args.assignment && Object.hasOwn(args.assignment,'attempts')) {
     try { validateAssignmentAttempts(args.assignment.attempts); }
@@ -733,8 +734,8 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   return error;
 }
 
-async function cliMutation(command, args, requestId) {
-  const run = await runCli([command, ...args]);
+async function cliMutation(command, args, requestId, options) {
+  const run = await runCli([command, ...args], options);
   const value = run.code === 0 ? parseJson(run.stdout) : undefined;
   return value !== undefined ? asResult({ value }) : asResult(cliError(run, command, requestId));
 }
@@ -819,8 +820,11 @@ const handlers = {
     return value!==undefined?inboxResult(value):asResult(cliError(run,'inbox'));
   },
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
-  dalan_tell: args => cliMutation('tell', [...messageWorkerFlags(args.worker),
-    ...(args.request_id === undefined ? [] : ['--work', args.request_id]), messagingArg('message text', args.text)], args.request_id),
+  dalan_tell: args => {
+    if(!args.text||args.text.includes('\u0000')||Buffer.byteLength(args.text)>4096) throw fail('message text is empty, contains NUL or exceeds 4096 UTF-8 bytes');
+    return cliMutation('tell', [...messageWorkerFlags(args.worker),
+      ...(args.request_id === undefined ? [] : ['--work', args.request_id]), '--stdin'], args.request_id, {input:args.text});
+  },
   dalan_untell: args => cliMutation('untell', [args.message_id, ...messageWorkerFlags(args.worker)]),
   dalan_accept: args => { if (args.note?.startsWith('-') || args.note?.includes('\u0000')) throw fail('note text must not start with a dash or contain NUL'); return cliMutation(args.verdict, [args.request_id, ...(args.note === undefined ? [] : ['--note', args.note]), '--actor-kind', 'agent', ...(args.expected_result_digest === undefined ? [] : ['--expected-result-digest', args.expected_result_digest])], args.request_id); },
   async dalan_wait(args,{signal}={}) {
@@ -896,18 +900,18 @@ const handlers = {
   async dalan_answer(args) {
     if (!args.text.trim()) throw fail('answer text must not be blank');
     if (Buffer.byteLength(args.text) > MAX_ANSWER_BYTES) throw fail(`answer text exceeds ${MAX_ANSWER_BYTES} UTF-8 bytes; nothing was sent or saved`);
-    // The CLI treats leading dashes as options and argv cannot carry NUL.
-    if (args.text.startsWith('-') || args.text.includes('\u0000')) throw fail('answer text must not start with a dash or contain NUL');
+    // Free text travels on stdin; retain the NUL and exact question ID checks.
+    if (args.text.includes('\u0000')) throw fail('answer text must not contain NUL');
     if (args.question_id.startsWith('-') || args.question_id.includes('\u0000')) throw fail('question_id must not start with a dash or contain NUL');
-    const run = await runCli(['answer', args.id, args.question_id, args.text], { env: { ...process.env, DALAN_ANSWERED_BY: 'model' } });
+    const run = await runCli(['answer', args.id, args.question_id, '--stdin'], { input: args.text, env: { ...process.env, DALAN_ANSWERED_BY: 'model' } });
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer', args.id));
   },
   async dalan_note(args) {
     if (!args.text.trim()) throw fail('note text must not be blank');
     if (Buffer.byteLength(args.text) > submissionLimits.note) throw fail(`note text exceeds ${submissionLimits.note} UTF-8 bytes; nothing was sent`);
-    if (args.text.startsWith('-') || args.text.includes('\u0000')) throw fail('note text must not start with a dash or contain NUL');
-    const run = await runCli(['note', args.request_id, args.text]);
+    if (args.text.includes('\u0000')) throw fail('note text must not contain NUL');
+    const run = await runCli(['note', args.request_id, '--stdin'], {input:args.text});
     if (run.code !== 0) return asResult(cliError(run, 'note', args.request_id));
     const value = parseJson(run.stdout);
     // A note appends. If the write reply is uncertain, read the original job before considering another.

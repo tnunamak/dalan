@@ -10,7 +10,7 @@ const commands={
   inbox:[['--notice','--turn','--all','--mark-read'],['--producer','--since','--before','--consumer','--installation','--repository']],
   approve:[['--decline'],['--revision']],
   wait:[['--drained','--for-checks'],['--consumer','--timeout','--timeout-ms','--producer-thread','--max-claimed','--max-queued']],
-  tell:[[],['--worker','--work','--reply']],
+  tell:[['--stdin'],['--worker','--work','--reply']],
   untell:[[],['--worker']],
   accept:[[],['--note','--actor-kind','--expected-result-digest']],
   reject:[[],['--note','--actor-kind','--expected-result-digest']],
