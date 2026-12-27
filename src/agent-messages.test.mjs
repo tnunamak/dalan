@@ -5,9 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store, loadRedeliveryLimits } from './store.mjs';
-import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
+import { ownerAttention, bindOwnerAttention, attentionRoute, workerNotesRoute } from './owner-attention.mjs';
 import { sanitizeAlertFields } from './alerts.mjs';
-import { agentMessages, UNDELIVERED_MAX } from './agent-messages.mjs';
+import { agentMessages, noteEvent, UNDELIVERED_MAX } from './agent-messages.mjs';
+import { sealOwnerPolicy } from './w2-owner-policy.mjs';
 
 const MINUTE=60_000, HOUR=60*MINUTE;
 function bench(t,{alerts='thread_alerts',notes=alerts}={}) {
@@ -171,6 +172,29 @@ test('a held message goes to a newly chosen thread once there is room; the new t
   assert.equal(b.unread().messages[0].state,'delivered');
 });
 
+test('the daily number of an agent goes on when its messages get another thread',async t=>{
+  const b=bench(t,{alerts:'thread_alerts',notes:'thread_notes'});
+  for(let i=0;i<4;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
+  b.restart('thread_other');
+  for(let i=4;i<6;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
+  assert.equal((await b.owner.notify('fern','note 6')).state,'held','four in the first thread and two in the second are six');
+  assert.equal((await b.owner.notify('moss','mine')).state,'delivered','another agent has its own number');
+  assert.deepEqual(b.sent.map(s=>s.threadId),[...Array(4).fill('thread_notes'),...Array(3).fill('thread_other')]);
+});
+
+test('with one thread for both, an alert takes no place of the daily number of an agent, and a message none of the alerts',async t=>{
+  const b=bench(t);
+  // The key of an alert may look like the event of a message; only the thread for messages counts.
+  for(let i=0;i<7;i++) assert.equal(await b.owner.alert('Dalan attention',`fault ${i}`,`notify:fern:fault-${i}`),true);
+  for(let i=0;i<6;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
+  assert.equal((await b.owner.notify('fern','note 6')).state,'held');
+  take(b,attentionRoute('thread_alerts'),ids(42,'alert:'));
+  assert.equal(await b.owner.alert('Dalan attention','a fault','the-50th'),true,'the six messages took none of the 50 places');
+  assert.equal(await b.owner.alert('Dalan attention','a fault','the-51st'),false);
+  assert.equal(total(b).used,50);
+  assert.deepEqual([...new Set(b.sent.map(s=>s.threadId))],['thread_alerts']);
+});
+
 test('Dalan stops after it prepared a send and before it began: the message is sent once and the place is free again',async t=>{
   const b=bench(t);
   // The process ends here: nothing after this line reaches the database.
@@ -207,6 +231,54 @@ test('over the daily number a message is held and goes out with the others in on
   assert.equal(b.sent.length,before+1);
   assert.match(b.sent.at(-1).message,/^2 messages from your agent "fern"[\s\S]*> seventh[\s\S]*> eighth/);
   assert.ok(b.unread().messages.every(m=>m.state==='delivered'));
+});
+
+/** Use places of the last 24 hours, as sent alerts or messages do. */
+const take=(b,route,ids)=>{for(const eventId of ids) {
+  const row=b.store.transaction(()=>b.store.w2Effects.reserve({owner:'owner',requestId:'',revision:0,eventId,kind:'attention',route,caller:'receiver',bodyDigest:'0'.repeat(64),cost:0}));
+  assert.equal(row.state,'reserved',row.reason);
+}};
+const ids=(n,name)=>Array.from({length:n},(_,i)=>`${name}${i}`);
+const total=b=>b.store.w2Effects.status('owner').attention.owner_24h;
+
+test('a day full of alerts holds no message back, and the message counts as no alert',async t=>{
+  const b=bench(t);
+  take(b,attentionRoute('thread_alerts'),ids(50,'alert:'));
+  assert.equal(await b.owner.alert('Dalan attention','a fault','one-more'),false);
+  assert.equal((await b.owner.notify('fern','hello')).state,'delivered');
+  assert.equal(total(b).used,50);
+});
+
+test('messages of many agents use up no place of an alert, and all together have a total',async t=>{
+  const b=bench(t,{notes:'thread_notes'});
+  for(let i=0;i<7;i++) take(b,workerNotesRoute('thread_notes'),ids(i<6?6:4,`notify:agent${i}:`));
+  assert.equal((await b.owner.notify('fern','one more')).state,'held');
+  assert.equal(total(b).used,0);
+  take(b,attentionRoute('thread_alerts'),ids(49,'alert:'));
+  assert.equal(await b.owner.alert('Dalan attention','a fault','the-50th'),true);
+});
+
+test('a total that the owner has set counts alerts and messages together',async t=>{
+  const b=bench(t);
+  b.store.transaction(()=>assert.equal(sealOwnerPolicy(b.store.db,{owner:'owner',timeZone:'UTC',caps:{attentionOwner24h:5},now:b.store.nowMs()}).ok,true));
+  take(b,attentionRoute('thread_alerts'),ids(4,'alert:'));
+  assert.equal((await b.owner.notify('fern','hello')).state,'held');
+  assert.equal(await b.owner.alert('Dalan attention','a fault','the-fifth'),true);
+  assert.equal(await b.owner.alert('Dalan attention','a fault','the-sixth'),false);
+});
+
+test('a message that an earlier version held behind a day of alerts goes out at the start of this one',async t=>{
+  const b=bench(t);
+  take(b,attentionRoute('thread_alerts'),ids(50,'alert:'));
+  b.up=false;await b.owner.notify('fern','waiting since before');b.up=true;
+  // The row as 0.9.135 left it: the send was refused because the shared total was used up.
+  const row=b.store.db.prepare("SELECT * FROM agent_messages").get(), event=noteEvent('fern','thread_alerts',[row]);
+  b.store.db.prepare("UPDATE agent_messages SET state='held',delivery_event=?,next_try_ms=?").run(event,b.store.nowMs()+HOUR);
+  take(b,workerNotesRoute('thread_alerts'),[event]);
+  b.store.db.prepare("UPDATE w2_effects SET state='suppressed',reason='suppressed:attention_cap_owner' WHERE event_id=?").run(event);
+  b.restart();await b.owner.flushNotes();
+  assert.equal(b.sent.length,1);assert.match(b.sent[0].message,/> waiting since before/);
+  assert.equal(b.unread().messages[0].state,'delivered');
 });
 
 test('too many unread messages that did not arrive: the next one is refused with a time, for that agent only',async t=>{

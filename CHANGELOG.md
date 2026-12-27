@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.137
+
+Jobs that wait for something start when it happens, and an agent always sees your newest message.
+
+- **A job that you chained behind another one no longer waits for ever.** That could happen when the first job was cancelled before an agent had taken it. One chained job that cannot start also no longer holds back the others.
+- **A chained job sent again with other content is refused.** Before, Dalan could run the old text without a word. Now it compares every part of the job. To change a waiting job, cancel it and send it under a new ID.
+- **A session that was busy when its result came is woken when it is free,** within the 15 minutes in which the wake is valid. Nothing is sent for a result that you have already read or decided.
+- **An agent's work is kept when you decline its question.** The job could be closed while the agent was still working on it.
+- **An agent always sees your newest message.** With more than 50 unread messages it got only the 50 oldest. Now it gets the newest first, and a message that you send again with the same words counts as new. The older ones are counted and come into view as it reads.
+- **One alert when jobs wait too long, not six.** You get one for each agent, and only when a job has waited longer than is usual for that agent; it names the late jobs. When Dalan can no longer wake the agent, the same alert says so and what to do. The time is never under your pickup limit and never over two hours; `worker_pickup_alert_ms` sets it by hand, and `dalan status --json` shows it.
+
+## 0.9.136
+
+What an agent writes to you reaches your chat also on a day with many alerts.
+
+- **A day full of alerts no longer holds back what an agent writes to you.** Alerts and messages shared one number of 50 in 24 hours. When alerts had used it up, a message was saved in your inbox but came to your chat hours later. Now alerts and messages are counted apart; each agent still gets six messages a day through, all together 40. A message that 0.9.135 held back for this reason goes out soon after the new version starts, if none of these numbers is used up. A total that you set yourself with `dalan wake policy --max-attention-per-owner-24h` still counts both together.
+- **A damaged record no longer silences an alert for good.** When the stored record of a group of alerts could not be read, an alert that belonged to it could stay silent for ever. Old records of alerts that can be read are now also cleared away, a few at a time.
+
 ## 0.9.135
 
 Your agents can write to you at any time and no message is lost, alerts of the same kind arrive together, and a job that only ran out of time goes on.

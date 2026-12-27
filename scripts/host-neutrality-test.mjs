@@ -9,6 +9,8 @@
 // Requester advice recognizes the legacy delivery label within owner receipts. Its allowance covers that label and its fixtures, with no connector import.
 // same-job-attempts.test.mjs budget: it drives the real T3 sender, so that a notice about a stopped job is not dropped there,
 // and the message that sender writes, so that a worker's text which was cut says so there too.
+// held-followups.mjs budget (1) and its test (3): the one refusal code that says a chained job may be tried later, and its fixtures.
+// held-wake-release.mjs budget (1): the names of the two ways a waiting session is woken, in the order they are tried.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
