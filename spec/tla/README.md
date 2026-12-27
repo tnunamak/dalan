@@ -283,3 +283,18 @@ delivery of job-view receipts. The model checks the exact terminal attempt
 snapshot and alternative set; it does not qualify implementation or display.
 The restart witness deliberately holds the horizon open and supplies the proof;
 outage, unproved stop, and real clocks are not assumed to terminate.
+
+## Messages from the owner to an agent
+
+`OwnerMessages.tla` models `tell`, `untell`, the newest-first page of unread messages, reading, acknowledging, jobs that crowd the page, and a restart. A page of two stands for the real page of fifty. Run each configuration with Everystate 0.4.2 and the option `-deadlock`:
+
+```sh
+npx -y everystate@0.4.2 -deadlock -config OwnerMessages.cfg OwnerMessages.tla
+```
+
+| Configuration | Expected |
+| --- | --- |
+| `OwnerMessages` | no error: 57,030 distinct states. The total is exact, nothing is listed after its end, and a repeated message is on the next page |
+| `OwnerMessagesLive` | no error: once the owner stops, every message is shown |
+| `OwnerMessagesOldestFirst`, `OwnerMessagesUntellNoRefusal` | violated: planted faults that the model must find |
+| `OwnerMessagesWitness`, `OwnerMessagesStarve` | violated on purpose: while new messages keep coming, the oldest unread one can stay off the page. The agent still sees the exact total, and the sender sees the number and the age of the oldest |
