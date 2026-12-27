@@ -1353,7 +1353,7 @@ function retirementFixture(t) {
   const sweep=(store=f.store)=>{
     const ws=Object.create(Workspace.prototype);
     Object.assign(ws,{store,activeChecks:new Set(),sweepMaterializedOrphans:async()=>0,
-      freeBytes:async()=>Number.MAX_SAFE_INTEGER,sweepSetAside:async()=>0,sweepOrphanCaches:async()=>0,
+      freeBytes:async()=>Number.MAX_SAFE_INTEGER,sweepUnfinishedRemovals:async()=>{},sweepSetAside:async()=>0,sweepOrphanCaches:async()=>0,
       sweepSharedCaches:async()=>0,sweepMirrors:async()=>0,sweepPreparedTombstones:()=>0});
     return ws.sweepExpired(()=>{});
   };
