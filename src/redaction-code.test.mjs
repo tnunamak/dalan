@@ -430,7 +430,7 @@ test('a list or record may hold anything beside its texts: nothing stops the fil
 });
 
 test('an address with a password is hidden and refused at the very start of a changed line', () => {
-  for (const scheme of ['https', 'postgres', 'git+ssh', 'svn+https']) {
+  for (const scheme of ['https', 'postgres', 'git+ssh', 'svn+https', 'HTTPS', 'Postgres', 'Git+SSH']) {
     const address = `${scheme}://bob:${secret}@api.acme.io/v1`;
     for (const sign of ['+', '-', '']) {
       const line = `${sign}${address}`, patch = `@@ -1 +1 @@\n${line}\n tail`;
@@ -441,5 +441,5 @@ test('an address with a password is hidden and refused at the very start of a ch
       }
     }
   }
-  for (const line of ['+https://api.acme.io/v1', '+postgres://user:pass@localhost/app']) assert.ok(!secretContent.test(`@@ -1 +1 @@\n${line}\n`), line);
+  for (const line of ['+https://api.acme.io/v1', '+postgres://user:pass@localhost/app', '+Postgres://user:pass@LOCALHOST/app', 'HTTPS://user:pass@Example.com/']) assert.ok(!secretContent.test(`@@ -1 +1 @@\n${line}\n`), line);
 });

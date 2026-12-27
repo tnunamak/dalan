@@ -12,14 +12,14 @@ import {replaceInJson} from './json-layout.mjs';
 // as msg.id or hf_hub_download is none.
 const tokenFamilies=/(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|\bsk-[A-Za-z0-9_-]{24,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|(?:xoxe\.)?(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}|xoxe-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|whsec_[A-Za-z0-9+/=_-]{8,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|(?:https:\/\/)?hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|GOCSPX-[A-Za-z0-9_-]{20,}|\bya29\.[A-Za-z0-9_-]{20,}|\b1\/\/[A-Za-z0-9_-]{30,}|\b\d{8,10}:[A-Za-z0-9_-]{35}|\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27})\b|(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])|hf_[A-Za-z0-9]{30,40}(?![A-Za-z0-9_])/i;
 // The sign that begins a changed line of a patch (+ or -) is not part of the address, so an address right after it counts.
-const passwordUrl=/(?:(?<![a-z0-9+.-])|(?<=(?:^|\n)[+-]))\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)(?:[-_][a-z0-9_-]*)?\.?(?=$|[\/:?#\s"'`)\]>,;])(?![^ \/?#]*@))[^\s\/]+/;
-const refusablePasswordUrl=/(?:(?<![a-z0-9+.-])|(?<=(?:^|\n)[+-]))\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)(?:[-_][a-z0-9_-]*)?\.?(?=$|[\/:?#\s"'`)\]>,;])|(?:[a-z0-9-]+\.)+(?:test|example|invalid|localhost)\.?(?=$|[\/:?#\s"'`)\]>,;]))(?![^ \/?#]*@))[^\s\/]+/;
+const passwordUrl=/(?:(?<![a-z0-9+.-])|(?<=(?:^|\n)[+-]))\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)(?:[-_][a-z0-9_-]*)?\.?(?=$|[\/:?#\s"'`)\]>,;])(?![^ \/?#]*@))[^\s\/]+/i;
+const refusablePasswordUrl=/(?:(?<![a-z0-9+.-])|(?<=(?:^|\n)[+-]))\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)(?:[-_][a-z0-9_-]*)?\.?(?=$|[\/:?#\s"'`)\]>,;])|(?:[a-z0-9-]+\.)+(?:test|example|invalid|localhost)\.?(?=$|[\/:?#\s"'`)\]>,;]))(?![^ \/?#]*@))[^\s\/]+/i;
 // A token in a known format that says itself that it is made up, as guides write it (EXAMPLE, sample, placeholder). The word has to
 // be part of the token: one that is complete without the word is a real token with a note. Only a refusal asks this. What a worker reads still has every such text hidden.
 const saysExample=/example|sample|synthetic|placeholder/gi;
 const everyTokenFamily=new RegExp(tokenFamilies.source,'gi');
 const hasRealToken=text=>{for(const [token] of text.matchAll(everyTokenFamily)) {const rest=token.replace(saysExample,'');if(rest===token||tokenFamilies.test(rest)) return true;}return false;};
-const tokenContent=new RegExp(`${tokenFamilies.source}|${passwordUrl.source}`,'');
+const tokenContent=new RegExp(`${tokenFamilies.source}|${passwordUrl.source}`,'i');
 
 function dashEnd(input,start) {
   let end=start+1;
