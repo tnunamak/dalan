@@ -136,7 +136,9 @@ class Digests {
     const dropped=new Set();
     for(const pages of groups.values()) {
       if(pages.every(page=>JSON.parse(page.members).every(key=>this.liveMember(key)))) continue;
-      for(const page of pages) {this.settle(page,{ok:false,disposition:'closed_before_send'});dropped.add(page.id);}
+      // All pages or none: one page left alone would hold back the jobs of the others.
+      this.store.inTransaction(()=>{for(const page of pages) this.settle(page,{ok:false,disposition:'closed_before_send'});});
+      for(const page of pages) dropped.add(page.id);
     }
     return pending.filter(attempt=>!dropped.has(attempt.id));
   }
@@ -171,6 +173,8 @@ class Digests {
     }
     // A valid past miss remains open; never send its page while that worker's places are all held.
     if(this.store.allDeadlineLanesStarted(attempt.worker)) return 'held';
+    // What the last try found says nothing about this one: after a crash during the send the page may have arrived.
+    if(attempt.disposition) this.db.prepare("UPDATE pickup_digest_attempts SET disposition=NULL WHERE id=? AND state='pending'").run(attempt.id);
     return this.settle(attempt,await this.send('Dalan attention',attempt.text,`alert:pickup-digest:${attempt.id}`,{routine:true}));
   }
   async run() {
