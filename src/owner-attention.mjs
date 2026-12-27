@@ -346,6 +346,7 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     }
     sweepFrom[kind]=rows.length===ALERT_GROUP_SWEEP_ROWS?rows.at(-1).key:'';
   }
+  const isGroup=g=>typeof g?.eventId==='string'&&Array.isArray(g.members)&&g.members.every(m=>typeof m?.index==='string')&&(g.selected===undefined||Array.isArray(g.selected));
   async function flushGroups(){
     const route=routeKey(), observed=seen;seen=null;
     if(!route||!observed||!available()||paused())return;
@@ -356,8 +357,8 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     let allReadable=true;
     for(const {key} of windows){
       const group=readable(key);
-      if(!group){allReadable=false;continue;}
-      for(const index of new Set([...(group.members??[]).map(m=>m.index),...(group.selected??[])])){
+      if(!isGroup(group)){allReadable=false;continue;}
+      for(const index of new Set([...group.members.map(m=>m.index),...(group.selected??[])])){
         const keys=refs.get(index)??new Set();keys.add(key);refs.set(index,keys);
       }
     }
@@ -384,7 +385,7 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
   async function flushGroup(key,route,observed,now,refs,allReadable){
     let group;
     // Reported once, then gone: a member that was sent with it still knows that send, and any other goes alone.
-    try{group=readState(key);}catch(error){dropState(key);throw error;}
+    try{group=readState(key);if(group!==null&&!isGroup(group))throw new Error('an alert group record has another shape');}catch(error){dropState(key);throw error;}
     if(!group)return;
     // A group of an earlier owner thread is never sent any more, so it goes after the same time, closed or not.
     const last=latest(group.eventId);

@@ -689,9 +689,6 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     const out={};
     for(const kind of ['continue','attention']) {
       const limits=kind==='continue'?continuationCaps(db,owner):attentionCaps(db,owner);
-      // For attention these are the alerts; the notes stand at their own binding.
-      const used=kind==='attention'?ownerTotal(owner,false,since,limits)
-        :db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).get(owner,kind,since).n;
       const ownerLimit=limits.owner24h, bindingLimit=limits.binding24h;
       const measured=kind==='attention'?attentionMeasured(owner,since):null;
       const bindings=db.prepare('SELECT * FROM w2_bindings WHERE owner_ref=? AND kind=? ORDER BY route').all(owner,kind).map(b=>{
@@ -703,6 +700,8 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
         return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,(notes?limits.notes24h:bindingLimit)-most),
           ...(measured?(measured.byBinding.get(b.binding_id)??{accepted_alerts_24h:0,cap_suppressed_24h:0}):{})};
       });
+      // For attention this is the total that ownerTotal counts for an alert: without the notes, unless the owner has set one total for both.
+      const used=bindings.reduce((sum,b)=>kind==='attention'&&limits.source.owner24h!=='policy'&&b.route.startsWith('t3-notes:')?sum:sum+b.used_24h,0);
       out[kind]={owner_24h:{used,limit:ownerLimit,remaining:Math.max(0,ownerLimit-used)},binding_limit_24h:bindingLimit,
         ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h,caps_source:limits.source,routine_binding_limit_24h:limits.routine24h,routine_owner_limit_24h:limits.routineOwner24h,...measured.total}),bindings};
     }

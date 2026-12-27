@@ -421,6 +421,18 @@ test('an unreadable group record never stops an alert: it is sent alone, once',a
   }
 });
 
+test('a stored record of another shape holds back no group; it is reported once and gone',async t=>{
+  for(const odd of ['{"members":"x"}','{"members":[null]}','{"selected":42}','{"members":[{"index":1}]}','[]','7']) {
+    const b=groupBench(t), a=b.to();
+    b.db.prepare("INSERT INTO bridge_state(key,value) VALUES('attention:group-window:0:odd',?)").run(odd);
+    await assert.rejects(b.pass(a,['first','second','third']),/another shape/);b.now+=11*60_000;
+    await b.pass(a,['first','second','third']);
+    for(const id of ['first','second','third'])assert.equal(b.times(id),1,`${odd}: ${id}`);
+    b.now+=11*60_000;await b.pass(a,['first','fourth','fifth']);b.now+=11*60_000;await b.pass(a,['first','fourth','fifth']);
+    for(const id of ['fourth','fifth'])assert.equal(b.times(id),1,`${odd}: ${id}`);
+  }
+});
+
 test('a damaged record never sends an alert again that its group has carried',async t=>{
   for(const lost of [false,true]) for(const kind of ['window','index']) {
     const b=groupBench(t), a=b.to(), ids=['first','second','third'];
