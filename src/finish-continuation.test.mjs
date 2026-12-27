@@ -19,8 +19,9 @@ function fixture(t,scope='implementation') {
   const release=()=>store.releaseWorkerClaim(id,claim.claim_id,claim.epoch,'Saved fixture work.',{subject,worker});
   const count=()=>store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(id).n;
   return {get store(){return store;},get claim(){return claim;},id,finish,release,count,
-    get:()=>store.get(id),checkpoint:(key)=>store.transaction(()=>saveWorkCheckpoint(store,{work:id,claimId:claim.claim_id,subject,worker,connectionId:null},'CHECKPOINT v1: '+JSON.stringify({key,summary:'Finished fixture step.',artifact_ids:[]}))),
-    reclaim:()=>{claim=store.claim(id,'fixture',subject,10,null,worker,'next',10000);return claim;},
+    get:()=>store.get(id),checkpoint:(key,summary='Finished fixture step.')=>store.transaction(()=>saveWorkCheckpoint(store,{work:id,claimId:claim.claim_id,subject,worker,connectionId:null},'CHECKPOINT v1: '+JSON.stringify({key,summary,artifact_ids:[]}))),
+    reclaim:()=>{claim=store.claim(id,'fixture',subject,10,null,worker,'next-'+claim.epoch,10000);return claim;},
+    resume:()=>{claim=store.resume(id,subject);return claim;},
     reopen:()=>{store.settlement.drain();store.db.close();store=new Store(file,{now:()=>now});},
     advance:ms=>{now+=ms;},sweep:()=>store.sweepStaleLeases()};
 }
@@ -136,5 +137,73 @@ test('a parked answer takes precedence over the first continuation',t=>{
   const done=f.finish('reason: other, still blocked','Second exact reason.');
   assert.ok(done.receipt_id);
   assert.equal(f.get().report.result,'Second exact reason.');
+  assert.equal(f.count(),1);
+});
+
+test('an expired answered park resumes only after verified stop and settles the prior reason',t=>{
+  const f=fixture(t);
+  assert.equal(f.finish().deferred,true);
+  const prior=f.claim.epoch;
+  f.store.askQuestion(f.id,f.claim.claim_id,'fixture-resume-q','Which fixture option?','fixture-subject','dot');
+  f.store.answerQuestion(f.id,'fixture-resume-q','Use fixture.',{key:'fixture-resume-key'});
+  f.store.transaction(()=>f.store.resolveStopUnprovedInTransaction(f.id,f.claim.claim_id,'stop_proved','observer:fixture'));
+  f.advance(11000);
+  f.resume();
+  f.store.consumeAnswer(f.id,f.claim.claim_id,'fixture-resume-q','fixture-subject','dot');
+  assert.equal(f.claim.epoch,prior+1);
+  assert.equal(f.get().continuation_reason.state,'continued');
+  assert.equal(f.count(),0);
+  f.checkpoint('step','A new fixture step.');
+  assert.equal(f.finish().deferred,true);
+  assert.ok(f.finish().receipt_id);
+});
+
+test('decline during a still held parked question keeps the first exact reason',t=>{
+  const f=fixture(t);
+  assert.equal(f.finish().deferred,true);
+  f.store.askQuestion(f.id,f.claim.claim_id,'fixture-q','Which fixture option?','fixture-subject','dot');
+  const hold=f.store.stopUnprovedHold(f.id,f.claim.claim_id);
+  assert.ok(hold);
+  f.store.declineContinuingQuestion(f.id,'fixture-owner','fixture-q');
+  assert.equal(f.get().status,'finished');
+  assert.match(f.get().report.result,/First exact reason\./);
+  assert.equal(f.count(),1);
+  assert.ok(f.store.stopUnprovedHold(f.id,f.claim.claim_id));
+});
+
+test('the same checkpoint under a new key does not continue a job',t=>{
+  const f=fixture(t);
+  f.checkpoint('one');
+  assert.equal(f.finish().deferred,true);
+  f.checkpoint('two');
+  f.release();
+  assert.equal(f.get().status,'finished');
+  assert.equal(f.get().report.result,'First exact reason.');
+});
+
+test('schema 92 with open work migrates to schema 93',t=>{
+  const f=fixture(t);
+  f.store.db.exec('DROP TABLE finish_continuations; PRAGMA user_version=92;');
+  f.reopen();
+  assert.equal(f.store.db.prepare('PRAGMA user_version').get().user_version,93);
+  assert.equal(f.get().status,'claimed');
+  assert.equal(f.finish().deferred,true);
+});
+
+test('distinct checkpoint evidence continues across many turns; repeating one ends with the saved reason',t=>{
+  const f=fixture(t);
+  f.store.limits={...f.store.limits,handbackCap:1};
+  for(let i=0;i<4;i++){
+    assert.equal(f.finish().deferred,true);
+    f.checkpoint('unique-'+i,'Finished independent fixture step '+i);
+    f.release();
+    assert.equal(f.get().status,'queued');
+    assert.equal(f.store.db.prepare('SELECT continued_with_checkpoint FROM finish_continuations WHERE request_id=? AND claim_id=?').get(f.id,f.claim.claim_id).continued_with_checkpoint,1);
+    f.reclaim();
+  }
+  assert.equal(f.finish().deferred,true);
+  f.checkpoint('repeat','Finished independent fixture step 3');
+  f.release();
+  assert.equal(f.get().status,'finished');
   assert.equal(f.count(),1);
 });

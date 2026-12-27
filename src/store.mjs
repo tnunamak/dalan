@@ -24,7 +24,7 @@ import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {completionFacts} from './build-test-summary.mjs';
 import {blockedReportReason,blockedSummary,checkBlockedReportReason,checkFinishResult,invalidFinishOutcome,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
-import {migrateFinishContinuations,keepFinishContinuation,continuationRow,continuationCheckpointNewer,continueFinish,dropFinishContinuations,continuationView,TIME_CONTINUATION_REPLY} from './finish-continuation.mjs';
+import {migrateFinishContinuations,keepFinishContinuation,continuationRow,continuationCheckpointNewer,continueFinish,settlePriorFinishForGrant,dropFinishContinuations,continuationView,TIME_CONTINUATION_REPLY} from './finish-continuation.mjs';
 import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,patchLeftOutNote,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,workFolder,workFolderCleanup,NOTE_TURN_BACK,PROTOCOL_NOTE_GUIDANCE,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema,starvationSampleMs} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
@@ -2149,12 +2149,10 @@ export class Store {
         migrateStatusAssignmentCounts(this.db);
         this.db.exec('PRAGMA user_version=92;');
       }
-      // Schema 93 also records genuine lease renewal, not a passive
-      // observation or restart credit. Unreleased schema-93 builds may
-      // already be open without this nullable additive field.
-      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='lease_renewed_at'").get())
-        this.db.exec('ALTER TABLE claims ADD COLUMN lease_renewed_at TEXT');
       if(version<93) {
+        // The last real renewal of a lease, not a look at it or time given back after a restart.
+        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='lease_renewed_at'").get())
+          this.db.exec('ALTER TABLE claims ADD COLUMN lease_renewed_at TEXT');
         migrateFinishContinuations(this.db);
         this.db.exec('PRAGMA user_version=93;');
       }
@@ -4989,6 +4987,11 @@ export class Store {
       if(saved?.state==='pending'&&claim&&!this.stopUnprovedHold(id,claim.claim_id)&&this.mayAct(claim.worker,id)) {
         const filed=this.fileSavedFinish(id,claim,saved);
         if(filed){this.afterCommit(()=>this.onSystemTerminal?.(id,filed.receipt_id,reason));return filed.receipt_id;}
+      }
+      if(saved?.state==='pending') {
+        const body=JSON.parse(saved.report_json);
+        // Context only: this is still the bridge's report, not a worker finish.
+        result += '\n\nFirst saved worker reason (quoted worker output): '+JSON.stringify(redactOutput({summary:body.summary,result:body.result}));
       }
     }
     dropFinishContinuations(this.db,id);
@@ -8179,10 +8182,6 @@ export class Store {
       laneFix(claimLimit,this.admissionReservation(worker)?this.limits.laneCapacity??6:Infinity,capacity));
     this.assertUnstartedClaimRoom(subject,worker,id);
     this.assertClaimGap(id,subject,worker,active);
-    if(park?.state==='input_ready'&&old) {
-      const parkedReason=continuationRow(this.db,id,old.claim_id);
-      if(parkedReason?.state==='pending')continueFinish(this.db,parkedReason);
-    }
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
     if(preflight) this.clearPrClaimMismatch(id,preflight);
     // v3 W1.1: a fresh grant of queued work passes the one transactional chooser, after every
@@ -8212,6 +8211,7 @@ export class Store {
     if(old) {
       this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,declared_expected_end_at=NULL,last_substantive_progress_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=?,transport_session_id=?,credential_generation=?,worker=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,currentTransportSession(),grantedCredentialGeneration(connectionId),worker,id);
       this.rebindClaim(id,claimId);
+      settlePriorFinishForGrant(this.db,old);
     } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id,transport_session_id,credential_generation) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null,currentTransportSession(),grantedCredentialGeneration(connectionId));
     this.recordNoteDeliveries(id,claimId,old?old.epoch+1:1);
     this.stampExposureInTransaction(id,claimId,'claim_grant');
@@ -8280,6 +8280,7 @@ export class Store {
     this.stampExposureInTransaction(id,claimId,'claim_next_epoch');
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs,runCap);
     this.rebindClaim(id,claimId);
+    settlePriorFinishForGrant(this.db,old);
     this.openStartDeadline(this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id),old.worker,claimId,at);
     sameJobAttempts.recordGrant(this,id,{claim_id:claimId,epoch,worker:old.worker});
     return {claimId,at,epoch};
@@ -8443,7 +8444,7 @@ export class Store {
           epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
       }
     }
-    if(continueSaved)continueFinish(this.db,savedFinish);
+    if(continueSaved)continueFinish(this.db,savedFinish,true);
     if(releaseRefused&&savedFinish?.state==='pending')dropFinishContinuations(this.db,id);
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(at,reason,id);
     // A silence expiry ends the grant now, so every later check sees the same expired lease (as a voluntary release does).
@@ -8481,7 +8482,7 @@ export class Store {
     }
     this.lifecycle(id,'queued',actor,'requeued',null);
     // Amendment 13: in this same transaction the job may pass to another allowed worker, or end.
-    const after=continueSaved?null:expired&&!ownerHeld&&!capped?sameJobAttempts.afterExpiry(this,old):requeued?.(old);
+    const after=expired&&!ownerHeld&&!capped?sameJobAttempts.afterExpiry(this,old):requeued?.(old,{continuedWithCheckpoint:continueSaved});
     if(after?.ended) {
       this.updatePickupClock(old.worker);
       this.laneFreed();

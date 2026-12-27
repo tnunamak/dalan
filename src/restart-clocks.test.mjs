@@ -163,14 +163,14 @@ test('passive observations and repeated progress do not replenish the restart al
   assert.equal(row(store,id).lease_deadline_at,credited,'the previous genuine renewal spent its allowance');
 });
 
-for(const version of [92,93])test(`schema ${version} without renewal column migrates null and preserves legacy credit`,t=>{
+test('a schema 92 database gets the renewal column empty and keeps its restart credit',t=>{
   const {clock,open,job,row}=fixture(t);
   let store=open();watchTick(store.db,clock.now);const id='req_legacy',grant=job(store,id);
   // Represent an older writer's claim and the absence of the new additive field.
   if(store.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='lease_renewed_at'").get())
     store.db.exec('ALTER TABLE claims DROP COLUMN lease_renewed_at');
-  if(version===92)store.db.exec('DROP TABLE IF EXISTS finish_continuations');
-  store.db.exec(`PRAGMA user_version=${version}`);
+  store.db.exec('DROP TABLE IF EXISTS finish_continuations');
+  store.db.exec('PRAGMA user_version=92');
   store=open();
   assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,93);
   assert.ok(store.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='lease_renewed_at'").get());
