@@ -123,6 +123,7 @@ import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import { loadMainThreadIds, t3ReadToolsOff, detachedQuestionRouteStatus, detachedQuestionRouteChange } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
+import { createOwnerLimitObservations, limitForSubmitRefusal } from './owner-limit-observations.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
 import {openResultsNote} from './open-results.mjs';
 import {movedFinishReplay,allowedNow,finishEnds,preferredWorkers,workerRecord as sameJobWorkerRecord,takeWaiting,handOverNote} from './same-job-attempts.mjs';
@@ -397,7 +398,9 @@ const bridgeWitness=witnessRootFor(home,{adopt:true});
 // a missing database beside other initialized files or restore leftovers refuses. A managed install never creates one here.
 if(!managedInstall)provisionEmptyBridgeDatabase(bridgeDb,{managedHome:home});
 assertBridgeDatabaseOpen(bridgeDb,{managedHome:home});
+const ownerLimitObservations=createOwnerLimitObservations({now:()=>store.nowMs()});
 const store = new Store(bridgeDb,{
+  observeOwnerLimit: event=>ownerLimitObservations.record(event),
   managedHome:home,
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
@@ -420,6 +423,35 @@ const store = new Store(bridgeDb,{
   ownerIssuer:ownerIssuerFingerprint(operatorKey)
 });
 ensureRecentOwnerInboxIndexes(store.db);
+function ownerLimitStatus(status) {
+  let allowance;
+  const currentAllowance=()=>{if(allowance===undefined)allowance=loadRequesterAllowance();return allowance;};
+  const entries=ownerLimitObservations.status((setting,worker)=>{
+    switch(setting) {
+      case 'requester_allowance.max_live': return currentAllowance()?.maxLive??'off';
+      case 'requester_allowance.max_per_window': return currentAllowance()?.maxPerWindow??'off';
+      case 'settlement_capacity': return status.settlement?.capacity;
+      case 'settlement_relationship_capacity': return redeliveryLimits.settlementRelationshipCapacity??'automatic';
+      case 'max_unstarted_claims': return redeliveryLimits.maxUnstartedClaims;
+      case 'claim_lease_ms': return redeliveryLimits.leaseMs;
+      case 'claim_silence_ms': return redeliveryLimits.claimSilenceMs;
+      case 'question_limit': return redeliveryLimits.questionLimit??2;
+      case 'worker_lane_capacity': return redeliveryLimits.laneCapacity;
+      case 'max_claimed_outer_assignments': return claimCapacity;
+      case 'max_claim_expiries_per_job': return redeliveryLimits.maxClaimExpiriesPerJob;
+      case 'max_fenced_claim_drops_per_job': return store.maxFencedClaimDrops();
+      default: {
+        const names={worker_longest_stated_minutes:'workerLongestStatedMinutes',worker_max_claims:'workerMaxClaims',
+          worker_caller_reserve:'workerCallerReserve',worker_max_unstarted_claims:'workerMaxUnstartedClaims',
+          worker_run_cap_ms:'workerRunCapMs',worker_start_window_ms:'workerStartWindowMs',
+          worker_claim_silence_ms:'workerClaimSilenceMs',worker_claim_lease_ms:'workerClaimLeaseMs',worker_claim_min_gap_ms:'workerClaimMinGapMs'};
+        return redeliveryLimits[names[setting]]?.[worker];
+      }
+    }
+  });
+  return entries.length?{owner_limit_observation_window:'last 24 hours since the service started',owner_limit_observations:entries}:{};
+}
+
 // Start backup observation before either listener. The independent updater
 // window still protects rollback, even when backup observation is report-only.
 const managedRecoveryPoint=['service-install.json','service-catalog.json'].some(name=>
@@ -2432,7 +2464,7 @@ function linkedSubmitTarget(requested,{follows,revises,supersedes},payload) {
 function refuseStatedMinutes(worker,minutes,payload) {
   const longest=redeliveryLimits.workerLongestStatedMinutes;
   if(worker===null||!tooLongFor(longest,worker,minutes)) return;
-  throw statedMinutesRefusal(longest,worker,minutes,payload===null?undefined:otherWorkersFor(worker,minutes,payload));
+  throw Object.assign(statedMinutesRefusal(longest,worker,minutes,payload===null?undefined:otherWorkersFor(worker,minutes,payload)),{observedLimitWorker:worker});
 }
 function otherWorkersFor(worker,minutes,payload) {
   return ownWorkers(workers).filter(name=>{
@@ -3342,6 +3374,13 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         }
         return {content:[{type:'text',text:JSON.stringify(redactOutput(result))}],isError:false};
       } catch(e) {
+        try {
+          const setting=p.name==='claim'?e.observedOwnerLimit:
+            p.name==='ask_question'&&e.code==='question_limit_reached'?'question_limit':null;
+          if(setting&&typeof args.request_id==='string')
+            ownerLimitObservations.record({sender:principal.subject,worker:principal.worker,
+              setting,kind:e.observedOwnerKind??e.code,requestId:args.request_id});
+        } catch { /* the refusal stands */ }
         traceBridge('refuse',p.arguments?.request_id,p.name);
         if(p.name==='call_tool_read'||p.name==='call_tool_write'){
           const registryRefusal=registryMcpErrorResult(e);
@@ -3630,7 +3669,7 @@ const sendsInPreparation=createSendsInPreparation();
 const adminServer=http.createServer(async(req,res)=>{
   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
   const requestStartedAt=Date.now();
-  let controlRequestId=null, rejected=null, sentId=null, preparing=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false, ownerActionPath=null, endTurn=null;
+  let controlRequestId=null, rejected=null, sentId=null, preparing=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false, ownerActionPath=null, endTurn=null, limitContext=null;
   try {
     const url=new URL(req.url,'http://localhost'), operation=ownerOperation(url.pathname,req.method);
     if(operation){
@@ -3748,6 +3787,13 @@ const adminServer=http.createServer(async(req,res)=>{
       controlRequestId=typeof requestId==='string'&&/^[-\w]{8,128}$/.test(requestId)?requestId:null;
       // Before anything reads whether the job is stored. The owner is part of the key: nobody waits for somebody else's send.
       if(!dryRequested&&controlRequestId) endTurn=await submitTurns.take(JSON.stringify([controlRequestId,String(body.owner_token)]));
+      // Retain only the minimal diagnostic context; never the submitted payload.
+      if(!dryRequested&&controlRequestId) try {
+        let sender='unattributed';
+        try { adminOperator(req); sender='local-owner'; } catch {}
+        limitContext={sender,requestId:controlRequestId,worker:body.routing!==undefined||body.continuing_worker_selection===true&&body.worker===undefined?'unassigned':namedWorker(body.worker)};
+      } catch { /* diagnostics must not affect submit */ }
+
     }
     // The T3 thread that waits for this job's result. It is not part of the job or of the offer's identity, so it leaves the body here. Only
     // a program of this user reaches this socket; the A2A requester writes its own body for another party and names no thread.
@@ -3998,7 +4044,11 @@ const adminServer=http.createServer(async(req,res)=>{
       // confirmation of this exact preview, never admitted silently and never left without a way forward. A home with no
       // workers.json has no standing scope yet, so its deny-by-default repository policy stays a refusal.
       const operatorPresented=(()=>{try{adminOperator(req);return true;}catch{return false;}})();
-      const homeOwnerPresented=resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)})!==ROUTE_UNLABELLED||store.homeOwnerSubmitting(body.assignment.request_id,owner,body.subagent_id);
+      const requesterRouteAtSubmit=resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)});
+      const homeOwnerPresented=requesterRouteAtSubmit!==ROUTE_UNLABELLED||store.homeOwnerSubmitting(body.assignment.request_id,owner,body.subagent_id);
+      if(limitContext&&limitContext.sender!=='local-owner')try {
+        limitContext.sender=requesterRouteAtSubmit==='work_offer'?'work-offer:'+createHash('sha256').update(body.subagent_id).digest('hex'):requesterRouteAtSubmit;
+      } catch {}
       const requesterScope=url.pathname==='/submit'&&!retry&&!operatorPresented&&!Object.hasOwn(payload,'protocol')&&supersedes===null&&revises===null&&follows===null;
       let scopeApproval=null;
       const scopePreview=(payload, worker, exceeds)=>{
@@ -4307,6 +4357,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // A concurrent exact submission may have committed while preflight ran.
       // Reuse that owner-authorized row; capacity is not immutable identity.
       let commitTarget=target;
+      if(limitContext)limitContext.worker=target??limitContext.worker;
       if((routed||unnamed)&&store.hasAssignment(payload.request_id)){
         store.owner(payload.request_id,owner);
         commitTarget=undefined;
@@ -4718,7 +4769,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),worker_unclaimed_ready_looks:(store.paused()||quiescing()?[]:readyLookWatch.status([...workers.workers.keys()]).filter(row=>(storeStatus.by_worker?.[row.worker]?.queued_live??0)>0)),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),worker_unclaimed_ready_looks:(store.paused()||quiescing()?[]:readyLookWatch.status([...workers.workers.keys()]).filter(row=>(storeStatus.by_worker?.[row.worker]?.queued_live??0)>0)),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,...ownerLimitStatus(storeStatus),recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -5251,6 +5302,14 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     json(res,404,{error:'not found'});
   } catch(e) {
+    // Observe the final actual refusal only, never a dry-run or a candidate probe.
+    try {
+      const setting=limitForSubmitRefusal(e);
+      if(setting&&limitContext&&!dryRequested&&!mutationMayHaveCommitted) {
+        const worker=e.observedLimitWorker??limitContext.worker;
+        if(worker)res.once('finish',()=>ownerLimitObservations.record({...limitContext,worker,setting,kind:e.code}));
+      }
+    } catch { /* the original response is authoritative */ }
     if(e.code==='confined_workspace_unavailable')return json(res,503,{code:e.code,error:e.message});
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
     if(e.code===RECOVERY_POINT_REQUIRED)return json(res,503,recoveryPoint.problem());

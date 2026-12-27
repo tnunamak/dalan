@@ -179,6 +179,15 @@ function unreadWorkerMessageLines(status, now) {
   return shown;
 }
 
+function ownerLimitLines(status) {
+  const byWorker=new Map();
+  for(const row of status?.owner_limit_observations??[]) {
+    if(!byWorker.has(row.worker)) byWorker.set(row.worker,[]);
+    byWorker.get(row.worker).push(`${row.setting}=${row.current_value??'unset'}: ${row.count_is_lower_bound?'at least ':''}${row.count} ${row.kind} (first ${row.first_at}; last ${row.last_at})`);
+  }
+  return [...byWorker].map(([worker,rows])=>terminalSafeLine(`Limits for ${worker} since the service started (last 24h): ${rows.join('; ')}`));
+}
+
 export function formatStatusSummary(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', envHome = null } = {}) {
   const byWorker = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b));
   // The bridge reports the oldest queued age for all workers together, so it is shown only when one worker has queued work.
@@ -229,6 +238,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   if(unseenLine) lines.push(unseenLine+countedAt(status?.owner_attention?.unseen?.computed_at));
   lines.push(...unreadWorkerMessageLines(status, now));
   lines.push(...(status?.worker_unclaimed_ready_looks??[]).map(row=>terminalSafeLine(formatReadyLook(row))));
+  lines.push(...ownerLimitLines(status));
   if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
   for(const [key,label] of PLUGIN_CLIENTS) if(status?.requester_plugins?.[key]) lines.push(`Requester plugin ${label}: ${pluginWords(status.requester_plugins[key],key,label)}`);
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
@@ -374,6 +384,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}${old ? ` (finished results counted ${age(now - countedMs)} ago)` : ''}`, `Do now: ${todo}`);
   const untaken = noAgentTookLine(status?.waiting_for_person, cli);
   if (untaken) lines.splice(-1, 0, untaken);
+  lines.push(...ownerLimitLines(status));
   // An agent with an old plugin works with old instructions and may lack a tool. Nothing else would tell its owner.
   for (const [key, label] of PLUGIN_CLIENTS) {
     const plugin = status?.requester_plugins?.[key];
