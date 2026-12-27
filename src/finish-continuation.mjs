@@ -10,6 +10,7 @@ export function migrateFinishContinuations(db) {
     claim_id TEXT NOT NULL, epoch INTEGER NOT NULL, worker TEXT NOT NULL,
     checkpoint_seq INTEGER NOT NULL, saved_at TEXT NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('pending','continued')),
+    continued_with_checkpoint INTEGER NOT NULL DEFAULT 0,
     report_json TEXT NOT NULL,
     PRIMARY KEY(request_id,claim_id)
   )`);
@@ -26,21 +27,35 @@ export function keepFinishContinuation(db,{id,claim,at,report}) {
   if(!db.isTransaction)throw new Error('finish continuation requires a transaction');
   if(continuationRow(db,id,claim.claim_id))return false;
   const previous=continuationRow(db,id), seq=checkpointSeq(db,id);
-  if(previous&&seq<=previous.checkpoint_seq)return false;
+  if(previous&&!hasDistinctCheckpoint(db,previous))return false;
   db.prepare(`INSERT INTO finish_continuations(request_id,claim_id,epoch,worker,checkpoint_seq,saved_at,state,report_json)
     VALUES(?,?,?,?,?,?,'pending',?)`).run(id,claim.claim_id,claim.epoch,claim.worker,seq,at,
     JSON.stringify(report));
   return true;
 }
 
+// The operation key and sequence are receipts, not evidence of new work.
+// Compare normalized text and the actual sealed artifact content, not its new ID.
+const checkpointContent=row=>JSON.stringify([
+  row.summary.trim().replace(/\s+/gu,' '),
+  JSON.parse(row.artifact_refs).map(a=>[a.sha256,a.size]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))
+]);
+function hasDistinctCheckpoint(db,row,sameEpoch=false) {
+  const all=db.prepare('SELECT seq,worker,epoch,summary,artifact_refs FROM work_checkpoints WHERE request_id=? ORDER BY seq').all(row.request_id);
+  const seen=new Set(all.filter(c=>c.seq<=row.checkpoint_seq).map(checkpointContent));
+  return all.some(c=>c.seq>row.checkpoint_seq&&(!sameEpoch||c.worker===row.worker&&c.epoch===row.epoch)&&!seen.has(checkpointContent(c)));
+}
 export function continuationCheckpointNewer(db,row) {
-  return !!db.prepare('SELECT 1 FROM work_checkpoints WHERE request_id=? AND worker=? AND epoch=? AND seq>?')
-    .get(row.request_id,row.worker,row.epoch,row.checkpoint_seq);
+  return hasDistinctCheckpoint(db,row,true);
 }
 
-export function continueFinish(db,row) {
-  db.prepare("UPDATE finish_continuations SET state='continued' WHERE request_id=? AND claim_id=? AND state='pending'")
-    .run(row.request_id,row.claim_id);
+export function continueFinish(db,row,withCheckpoint=false) {
+  db.prepare("UPDATE finish_continuations SET state='continued',continued_with_checkpoint=? WHERE request_id=? AND claim_id=? AND state='pending'")
+    .run(withCheckpoint?1:0,row.request_id,row.claim_id);
+}
+export function settlePriorFinishForGrant(db,old) {
+  const row=continuationRow(db,old.request_id,old.claim_id);
+  if(row?.state==='pending')continueFinish(db,row);
 }
 
 export function dropFinishContinuations(db,id) {

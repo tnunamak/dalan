@@ -1801,9 +1801,9 @@ test('a token or a left-out file in what an ended attempt changed keeps its fold
 // A read of one claim's or one row's own data needs neither, and nor does a read of reports alone: a job has one report, and it
 // is accepted only from the attempt that has the job or written by the bridge when the job ends.
 const EVERY_ATTEMPT={
-  'a saved blocked report compares the job checkpoint watermark across turns; its newer checkpoint proof is limited to the exact saved worker and epoch': [
+  'a saved blocked report compares the job checkpoint watermark across turns; a checkpoint that repeats the text and files of an older one of any turn is not new work, and only one of the exact saved worker and epoch lets the job go on': [
     ['finish-continuation','SELECT COALESCE(max(seq),0) seq FROM work_checkpoints WHERE request_id=?'],
-    ['finish-continuation','SELECT 1 FROM work_checkpoints WHERE request_id=? AND worker=? AND epoch=? AND seq>?']],
+    ['finish-continuation','SELECT seq,worker,epoch,summary,artifact_refs FROM work_checkpoints WHERE request_id=? ORDER BY seq']],
 
   'a recent self-reported disk measurement belongs to its authenticated worker, not to the current attempt of any job': [
     ['worker-commands','SELECT created_at,note AS body FROM progress WHERE worker=?']],
