@@ -32,18 +32,18 @@ function fixture(names) {
 }
 
 test('a channel is lost only when it was there before, ended, and nothing else replaces it',()=>{
-  const h=fixture(['never','live','expired','revoked','refused','chosen','signal','runner']);
+  const all=['never','live','expired','revoked','refused','chosen','signal','runner','stopped'], h=fixture(all);
   try {
-    for(const w of ['live','expired','revoked','refused','chosen','signal','runner']) h.subscribe(w,w==='live'?3_600_000:w==='revoked'||w==='refused'?3_600_000:1_000);
+    for(const w of all.slice(1)) h.subscribe(w,w==='live'?3_600_000:w==='revoked'||w==='refused'?3_600_000:1_000);
     h.store.unsubscribe('sub_revoked');
     h.store.db.prepare("UPDATE subscriptions SET auth_failures=3 WHERE id='sub_refused'").run();
     declareWorkerMode(h.store.db,'chosen','poll',h.now);
     h.store.signalPollSubject=worker=>worker==='signal'?'inert':null;
-    h.store.runnerState=worker=>worker==='runner'?'running':null;
+    h.store.runnerState=worker=>({runner:'running',stopped:'stopped'})[worker]??null;
     h.advance(2_000);
     h.store.recordWorkerCall(conn('never').subject,'list_pending','never');
-    const lost=['never','live','expired','revoked','refused','chosen','signal','runner'].filter(w=>h.store.lostWakeChannel(w));
-    assert.deepEqual(lost,['expired','revoked','refused']);
+    const lost=all.filter(w=>h.store.lostWakeChannel(w));
+    assert.deepEqual(lost,['expired','revoked','refused','stopped']);
     h.subscribe('expired',3_600_000);
     assert.equal(h.store.lostWakeChannel('expired'),null,'a new channel ends it');
   } finally {h.done();}
@@ -85,5 +85,31 @@ test('a job for a worker that lost its channel and says nothing gets one alert, 
     for(let i=0;i<20;i++) {await h.tick();h.advance(5*60_000);}
     assert.equal(pickup().length,1);
     assert.match(pickup()[0],/^w: .*j_w \(20 min\).*its wake-up channel no longer works/);
+  } finally {h.done();}
+});
+
+test('a worker whose runner stopped gets the alert too, and it names the runner',async()=>{
+  const h=fixture(['w']);
+  try {
+    h.subscribe('w',1_000);h.advance(2_000);h.submit('j1','w');
+    h.store.runnerState=()=>'stopped';
+    for(let i=0;i<8;i++) {await h.tick();h.advance(5*60_000);}
+    const sent=h.sent.filter(x=>/ready job\(s\) waiting/.test(x.message));
+    assert.equal(sent.length,1);
+    assert.match(sent[0].message,/`dalan worker run` is not running/);
+    assert.doesNotMatch(sent[0].message,/refresh its connection/);
+  } finally {h.done();}
+});
+
+test('a damaged worker costs only its own clock: the other one still gets its alert',async()=>{
+  const h=fixture(['bad','w']);
+  try {
+    for(const w of ['bad','w']) h.subscribe(w,1_000);
+    h.advance(2_000);
+    for(const w of ['bad','w']) h.submit('j_'+w,w);
+    const whole=h.store.lostWakeChannel.bind(h.store);
+    h.store.lostWakeChannel=worker=>{if(worker==='bad')throw new Error('inert damage');return whole(worker);};
+    for(let i=0;i<8;i++) {await h.tick();h.advance(5*60_000);}
+    assert.deepEqual(h.sent.filter(x=>/ready job\(s\) waiting/.test(x.message)).map(x=>x.message.split(':')[0]),['w']);
   } finally {h.done();}
 });

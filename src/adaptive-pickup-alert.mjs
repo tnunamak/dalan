@@ -67,8 +67,12 @@ function late(store,worker,afterMs) {
 }
 // The one cause that the owner can repair. It is only a hint, so its own fault must not cost the alert.
 function lostChannel(store,worker) {
-  try {return store.lostWakeChannel(worker)?' Dalan could wake this worker before and cannot now: its wake-up channel no longer works. It sees a job only when it asks by itself. Open the app where it runs and refresh its connection to Dalan there.':'';}
-  catch {return '';}
+  try {
+    const lost=store.lostWakeChannel(worker);
+    if(!lost)return '';
+    if(lost.runner==='stopped')return ' Dalan cannot start this worker now: its `dalan worker run` is not running. Start it again on the computer where the worker runs.';
+    return ' Dalan could wake this worker before and cannot now: its wake-up channel no longer works. It sees a job only when it asks by itself. Open the app where it runs and refresh its connection to Dalan there.';
+  } catch {return '';}
 }
 /**
  * The send ledger keeps one key from going out twice, whatever happens between two steps. So the episode is saved before the send, and

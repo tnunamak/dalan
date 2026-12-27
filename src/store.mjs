@@ -4151,14 +4151,15 @@ export class Store {
   workerMode(worker,{record=false}={}) {
     return (record?refreshWorkerMode:readOnlyWorkerMode)(this.db,worker,this.nowMs(),this.runnerState?.(worker)??null);
   }
-  // The newest wake-up channel of a worker that Dalan could wake before and cannot now: {principal}, else null. A worker that comes by
-  // itself, by the owner's choice or through its own runner or signal, has lost nothing.
+  // The newest wake-up channel of a worker that Dalan could wake before and cannot now: {principal, runner}, else null. A worker that
+  // comes by itself, by the owner's choice or through its own signal or running runner, has lost nothing. A stopped runner brings nobody.
   lostWakeChannel(worker) {
     if(this.signalPollSubject?.(worker)) return null;
     const mode=this.workerMode(worker);
-    if(mode.runner||['poll','manual'].includes(mode.declared_mode)) return null;
+    if(mode.runner==='running'||['poll','manual'].includes(mode.declared_mode)) return null;
     if(this.activeSubscriptions().some(sub=>sub.worker===worker&&sub.verified_at&&this.admissionSubscriptionReady(sub))) return null;
-    return this.db.prepare('SELECT principal FROM subscriptions WHERE worker=? AND verified_at IS NOT NULL ORDER BY verified_at DESC,id DESC LIMIT 1').get(worker)??null;
+    const last=this.db.prepare('SELECT principal FROM subscriptions WHERE worker=? AND verified_at IS NOT NULL ORDER BY verified_at DESC,id DESC LIMIT 1').get(worker);
+    return last?{principal:last.principal,runner:mode.runner??null}:null;
   }
   // Advice only: a verified pickup route, recent call, or an active held
   // claim suppresses the warning. Do not mutate claims; the mode's record
@@ -11393,10 +11394,11 @@ export class Store {
       !this.capacityHoldUntil(worker)&&this.pullQueue.w1OrderSelectable(candidate,worker,this.policyAdmit));
     return {ready:true,alternate};
   }
+  // No wake can start the clock of a job whose worker has lost its channel, so it starts here.
+  openLostChannelDeadlines(worker) { this.inTransaction(()=>{
+    if(this.lostWakeChannel(worker)) this.openPickupDeadlines(worker,`lost:${worker}:${this.stamp()}`,{unopenedOnly:true});
+  }); }
   sweepDispatchDeadlines(policy=this.limits.dotLivenessLadder) { return this.inTransaction(()=>{
-    // No wake can start the clock of a job whose worker has lost its channel, so it starts here.
-    for(const worker of this.workers.workers.keys())
-      if(this.lostWakeChannel(worker)) this.openPickupDeadlines(worker,`lost:${worker}:${this.stamp()}`,{unopenedOnly:true});
     const eligible=this.deadlineEligibility();
     this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
       claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.pickupClockStopped(worker)});

@@ -361,6 +361,11 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddre
   // Optional ntfy page settings cannot block recording deadlines or using the approved T3 route.
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
   const send=ownerAttention?.alert??((title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
+  // One transaction for each worker: a fault here costs only this worker's clock, never the other alerts.
+  const clockFault=worker=>log({kind:'pickup_alert_error',...(worker?{worker}:{}),error_class:'lost_channel_clock'});
+  try {
+    for(const worker of store.workers.workers.keys()) try {store.openLostChannelDeadlines(worker);} catch {clockFault(worker);}
+  } catch {clockFault();}
   const liveness=store.sweepDispatchDeadlines(limits.dotLivenessLadder??null);
   // Pickup alerts run first, so an earlier throwing alert cannot starve them, and their own fault stops no other alert.
   const sendResult=ownerAttention?.alertResult??(ownerAttention?.alert
