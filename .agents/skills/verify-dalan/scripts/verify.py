@@ -31,6 +31,21 @@ class Blocked(Exception): pass
 class Failed(Exception): pass
 
 
+NPM_NETWORK_CODES={"ETIMEDOUT","ENOTFOUND","ECONNRESET","EAI_AGAIN","ECONNREFUSED","ENETUNREACH","EHOSTUNREACH"}
+
+
+def npm_network_code(output):
+    # Only npm's terminal error code, not a mention in a package's output.
+    codes=re.findall(r"(?m)^npm (?:ERR!|error) code ([A-Z][A-Z0-9_]*)\s*$",output)
+    return codes[-1] if codes and codes[-1] in NPM_NETWORK_CODES else None
+
+
+def healthy_status(text):
+    try:status=json.loads(text)
+    except json.JSONDecodeError:return re.search(r"(?m)^Healthy\b",text) is not None
+    return isinstance(status,dict) and status.get("healthy") is True
+
+
 def claim(name, condition, expected, saw):
     print(f"PASS {name}" if condition else f"FAIL {name}: expected {expected}; saw {saw}",flush=True)
     if not condition: raise Failed(name)
@@ -117,21 +132,35 @@ class Run:
         self.hub=root/"hub"
         (self.home/"gitconfig").write_text(f'[url "file://{self.hub}/"]\n\tinsteadOf = https://github.com/\n')
         self.npm=npm;self.port=None
+        self.home_before_install=files_in(self.home)
         self.checkout=self.install(self.pack(ROOT,"checkout"),"checkout")
         self.cli=self.checkout
 
     def pack(self,source,name):
         out=self.root/("pack-"+name);out.mkdir()
-        self.call(self.npm,"pack",*([] if source==ROOT else [source]),"--pack-destination",str(out),cwd=ROOT if source==ROOT else self.root,timeout=180)
+        self.npm_call("pack",*([] if source==ROOT else [source]),"--pack-destination",str(out),cwd=ROOT if source==ROOT else self.root,network=source!=ROOT)
         packs=list(out.glob("*.tgz"))
         if len(packs)!=1:raise Blocked("expected exactly one package of "+name)
         return packs[0]
 
     def install(self,package,name):
         to=self.root/("installed-"+name)
-        self.call(self.npm,"install","--ignore-scripts","--prefix",str(to),str(package),timeout=180)
+        self.npm_call("install","--ignore-scripts","--prefix",str(to),str(package),network=True)
         cli=str(to/"node_modules/.bin/dalan");self.call(cli,"--version")
         return cli
+
+    def npm_call(self,*args,cwd=None,network,timeout=180):
+        # Install has no package lifecycle scripts and still fetches dependencies;
+        # packing the local checkout is not a registry fetch.
+        try:
+            code,output=self.call(self.npm,*args,cwd=cwd,timeout=timeout,expected=None)
+        except subprocess.TimeoutExpired:
+            if network:raise Blocked(f"npm {args[0]} did not finish within {timeout}s (network-dependent package acquisition)") from None
+            raise
+        if code:
+            reason=npm_network_code(output) if network else None
+            if reason:raise Blocked(f"npm {args[0]} network error {reason}")
+            raise Failed(f"npm {args[0]} exit {code}")
 
     def call(self,*args,cwd=None,timeout=40,expected=0):
         self.count+=1
@@ -267,7 +296,7 @@ def files_in(home):
 
 
 def install(run):
-    before=files_in(run.home)
+    before=run.home_before_install
     run.start_trial()
     claim("install-and-first-job/self-check","Self-check passed" in run.raw("trial"),"a passed self-check","none")
     status=json.loads(run.dalan("status","--json"))
@@ -617,7 +646,7 @@ def agent(run):
     needed={"dalan_"+n for n in ("submit","wait","result","inbox","status","jobs","cancel","questions","answer")}
     claim(name+"tools",needed<=tools,"the everyday tools",sorted(needed-tools))
     refused,said=a.tool("dalan_status")
-    claims([(name+"status",not refused and ('"healthy":true' in said.replace(" ","") or re.search(r"(?m)^Healthy\b",said) is not None),"a healthy bridge",said[:300])])
+    claims([(name+"status",not refused and healthy_status(said),"a healthy bridge",said[:300])])
     word="VERIFY_WORD_"+uuid.uuid4().hex[:16].upper();id="verify-"+uuid.uuid4().hex[:20]
     sha=run.second_repository()
     job={"request_id":id,"repo":DEMO,"base":sha,"execution":"none","brief":f"Replace README.md with exactly {word} and newline. Report the word.","worker":"local","execution_scope":"implementation"}
@@ -673,7 +702,56 @@ def slow(run):
     finally:bridge.close()
 
 
+def offline_npm_and_health():
+    assert healthy_status('{"healthy": true}')
+    assert healthy_status('{\n  "healthy":\n true\n}')
+    assert not healthy_status('{"healthy": false, "nested":{"healthy":true}}')
+    assert not healthy_status('{"healthy":"true"}')
+    assert not healthy_status('{"healthy":1}')
+    assert not healthy_status('[{"healthy":true}]')
+    assert healthy_status("Healthy bridge")
+    assert not healthy_status("Not healthy")
+    assert npm_network_code("npm ERR! code ETIMEDOUT\n")=="ETIMEDOUT"
+    assert npm_network_code("npm error code ENOTFOUND\n")=="ENOTFOUND"
+    assert npm_network_code("npm error code ECONNRESET\n")=="ECONNRESET"
+    assert npm_network_code("npm error code EAI_AGAIN\n")=="EAI_AGAIN"
+    assert npm_network_code("npm error code ETIMEDOUT\nnpm error code EINVAL\n") is None
+    assert npm_network_code("npm error package mentions ENOTFOUND\n") is None
+    with tempfile.TemporaryDirectory(prefix="dv-npm-unit-") as tmp:
+        root=Path(tmp);home=root/"home";home.mkdir()
+        bin=root/"bin";bin.mkdir()
+        evidence=root/"evidence";evidence.mkdir()
+        npm=bin/"npm"
+        npm.write_text("#!/bin/sh\ncase \"$2\" in\nslow) exec sleep 1;;\nmissing) echo 'npm error code ENOTFOUND' >&2; exit 1;;\npackage) echo 'npm error code EINVAL' >&2; exit 1;;\nesac\n")
+        npm.chmod(0o700)
+        run=Run.__new__(Run)
+        run.root=root;run.evidence=evidence;run.count=0
+        run.env={"HOME":str(home),"PATH":str(bin)+":/usr/bin:/bin"}
+        run.npm=str(npm)
+        for operation,case,network,wanted in (
+            ("install","slow",True,Blocked),("pack","slow",True,Blocked),
+            ("install","missing",True,Blocked),("pack","missing",True,Blocked),
+            ("install","package",True,Failed),("pack","package",True,Failed),
+            ("pack","slow",False,subprocess.TimeoutExpired),
+            ("pack","missing",False,Failed),
+        ):
+            try:run.npm_call(operation,case,network=network,timeout=.05 if case=="slow" else 2)
+            except wanted:pass
+            else:raise AssertionError((operation,case,network,wanted))
+        run.npm_call("install","ok",network=True)
+        (home/"cache").mkdir();(home/"tmp").mkdir()
+        before=files_in(home)
+        (home/"cache"/"npm-file").write_text("fixture")
+        (home/"tmp"/"temporary").write_text("fixture")
+        assert files_in(home)==before
+        (home/"unexpected-install-file").write_text("fixture")
+        assert files_in(home)!=before
+    print("PASS offline/npm-network-and-package-errors-health-json-and-home-snapshot")
+
+
 def offline():
+    offline_npm_and_health()
+
     assert matching_code("Code ABC123. Answer y","code        ABC123\n")=="ABC123"
     assert matching_code("Code ABC123. Answer y","code        XYZ999\n") is None
     assert matching_code("Code ABC123. Answer y","code        ABC123\ncode        XYZ999\n") is None
