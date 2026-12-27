@@ -1,6 +1,7 @@
 // How to tell the user to run this CLI again: `dalan` when that name on PATH is this same file (a normal npm install),
 // `npx @tnunamak/dalan` when this launcher is actually in npx's temporary cache. npm_command=exec may belong to a parent
-// program, and a project's node_modules/.bin is not the user's own PATH. Otherwise use node and the absolute path.
+// program, and a project's node_modules/.bin is not the user's own PATH. An installed service hands `dalan` over to its own newer
+// package (follow-current.mjs); the name on PATH still does the same then. Otherwise use node and the absolute path.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,6 +46,9 @@ function firstDalan(folders) {
   return null;
 }
 
+// Any Dalan package on PATH hands over the same way as the one that started this run.
+const isDalan = file => { try { return JSON.parse(fs.readFileSync(path.join(path.dirname(file), '..', 'package.json'), 'utf8')).name === '@tnunamak/dalan'; } catch { return false; } };
+
 // Whether this person has Dalan through npx only: npx started it (or started the program that started it, such as the MCP server
 // of a coding agent), and no `dalan` is installed. A bare `dalan` is then a command that their shell does not find.
 export function onlyThroughNpx(argv1, env = process.env) {
@@ -56,8 +60,9 @@ export function onlyThroughNpx(argv1, env = process.env) {
 
 export function cliCommand(argv1, env = process.env) {
   const self = real(path.resolve(argv1 ?? defaultBin));
-  if (self && !inNpxCache(self) && firstDalan((env.PATH ?? '').split(path.delimiter)) === self
-      && firstDalan(ownPathFolders(env)) === self) return 'dalan';
+  const typed = firstDalan(ownPathFolders(env));
+  if (self && !inNpxCache(self) && typed !== null && firstDalan((env.PATH ?? '').split(path.delimiter)) === typed
+      && (typed === self || (env.DALAN_FOLLOWED === '1' && !packageInNpxCache(path.dirname(typed)) && isDalan(typed)))) return 'dalan';
   // A path inside npx's cache ends when that cache is cleaned. And where an installed service handed this run to its own
   // package (follow-current.mjs), that package is not what the person typed.
   if (inNpxCache(self) || (env.DALAN_FOLLOWED === '1' && onlyThroughNpx(argv1, env))) return NPX_DALAN;

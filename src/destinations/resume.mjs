@@ -1,3 +1,4 @@
+import { preparationFailed } from './preparation-wait.mjs';
 import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -129,7 +130,7 @@ function runOwnerCommand(argv,args) {
 /** The digest of the result a wake points to: outcome, summary and result text. Never the text itself. */
 export const resultDigest=row=>createHash('sha256').update(JSON.stringify([row?.report?.outcome??null,row?.report?.summary??null,row?.report?.result??null])).digest('hex');
 export function createResumeDestination({store,ackLedger,resumeBridgeHome,resumeCommands,
-  inspectResumeSession,runResume,runnerClaims=false,wakeGate,readWakeBytes=null,notify=()=>{},log=()=>{},now=Date.now}={}) {
+  inspectResumeSession,runResume,runnerClaims=false,wakeGate,readWakeBytes=null,notify=()=>{},log=()=>{},alertOwner=()=>{},now=Date.now}={}) {
   const commands=new Map(Object.entries(resumeCommands??{}).filter(([name,argv])=>
     /^[a-z][a-z0-9-]{0,31}$/.test(name)&&validCommand(argv)).map(([name,argv])=>[name,[...argv]]));
   const runner=runResume??(args=>runOwnerCommand(resumeArgv(commands.get(args.harness),args),args));
@@ -220,14 +221,15 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     const n=e?Math.max(0,e.made-(e.state==='reserved'?0:1)):0;
     return ledger.key(item.id,effectFor(item),n===0?'resume:dispatch-started':`resume:dispatch-started:${n}`);
   };
-  const answer=(state,reason='',sendStarted=false)=>({state,reason,sendStarted});
+  const answer=(state,reason='',sendStarted=false,retryInMs=undefined)=>({state,reason,sendStarted,...(retryInMs?{retryInMs}:{})});
   function hold(item,reason) { store.holdDelivery(item.id,reason);notify(item.request_id);return answer('pending',reason); }
   function localFence(item,row,started) {
     const questionRefusal=questionDeliveryRefusal(store,item);
     if(questionRefusal) return answer('suppressed',questionRefusal);
     if(muted(row)) { store.quietDelivery(item.id,muted(row));notify(item.request_id);return answer('pending',muted(row)); }
     if(store.paused()) return answer('pending','bridge paused before send');
-    if(stopped(row,item)||resultSettled(row,item)||store.w2OccurrenceCurrent?.(item.request_id,item.id)===false||!recoverPrompt(item,row)) return answer('suppressed','request resolved or notification unavailable');
+    if(stopped(row,item)||resultSettled(row,item)||store.w2OccurrenceCurrent?.(item.request_id,item.id)===false) return answer('suppressed','request resolved');
+    if(!recoverPrompt(item,row)) return answer('suppressed','inbox_only:notification_unavailable');
     if(!started?.attempt_id||!store.deliveryAttemptIsCurrent?.(item.id,started.attempt_id))
       return answer('pending','delivery attempt changed before send');
     return null;
@@ -408,9 +410,12 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         if(result?.state!=='delivered') return uncertain(true);
         ledger.record(ack);
         return ledger.has(ack)?answer('delivered','',true):uncertain(true);
-      } catch {
+      } catch(error) {
         if(sendStarted&&store.w2Effects.get(effectKey)?.state==='sending') try { store.w2Effects.transition(effectKey,'sending','uncertain','resume_unconfirmed'); } catch {}
-        return sendStarted?uncertain(true):answer('pending','resume wake preparation failed');
+        if(sendStarted) return uncertain(true);
+        if(error?.message==='assignment not found') return answer('suppressed','inbox_only:assignment_gone');
+        const {reason,retryInMs}=preparationFailed(error,item,alertOwner);
+        return answer('pending',reason,false,retryInMs);
       }
     },
     reconcile,reconcilePositiveAck:reconcile,

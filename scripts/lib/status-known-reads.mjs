@@ -1,6 +1,8 @@
 // Status reads that the selectivity rules in scripts/lib/status-plan.mjs fail but that exist in the shipped code, each judged by
 // whole statement (optional: true marks a read that only some requests make, so its absence is not stale). They are known costs, not approvals: the live row count is in each reason so a reader can see what
 // the read costs today. A read that is fixed loses its entry here (a stale entry fails the test).
+import { ALERT_ROWS_SQL, STUCK_ALERT_SQL } from '../../src/owner-attention.mjs';
+import { waitIsOverSql } from '../../src/destinations/preparation-wait.mjs';
 export const KNOWN_READS = [
   { table: 'pickup_deadlines', cache: null, sql: "SELECT DISTINCT e.stage FROM pickup_notice_episodes e JOIN pickup_deadlines p ON p.id=e.pickup_id AND p.closed_at IS NULL WHERE e.audience='owner' AND e.family='pickup' AND e.closed_at IS NULL AND e.alerted_at IS NULL AND p.worker=?",
     reason: "open pickup deadlines of one worker joined to its open unpaged notices (pickup_digest readback, index pickup_current_worker); new 2026-12-15; a known cost kept visible here until it is bounded" },
@@ -14,9 +16,9 @@ export const KNOWN_READS = [
     reason: "open unpaged pickup notices of one worker (pickup_digest readback): walks the partial index pickup_notice_unsent, which holds only open rows not yet paged; new 2026-12-15; a known cost kept visible here until it is bounded" },
   { table: 'pickup_notice_episodes', cache: null, sql: "SELECT count(*) n FROM pickup_notice_episodes e WHERE e.audience=? AND e.family=? AND e.closed_at IS NULL AND e.alerted_at IS NULL AND NOT EXISTS(SELECT 1 FROM pickup_deadlines p WHERE p.id=e.pickup_id)",
     reason: "open unpaged pickup notices whose pickup row is gone (pickup_digest orphan_unsent): walks the partial index pickup_notice_unsent, which holds only open rows not yet paged; new 2026-12-15; a known cost kept visible here until it is bounded" },
-  { table: 'w2_effects', cache: null, sql: "SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.action_kind='attention' ORDER BY e.updated_ms DESC,e.effect_key LIMIT 20",
+  { table: 'w2_effects', cache: null, sql: ALERT_ROWS_SQL(waitIsOverSql('e.event_id')),
     reason: "W2 effects ledger read by owner window or attention kind (src/w2-*); one row per effect, indexed by owner; 43 rows live 2026-12-15; a known cost kept visible here until it is bounded" },
-  { table: 'w2_effects', cache: null, sql: "SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.action_kind='attention' AND e.state IN ('reserved','sending','uncertain','rejected_before_accept') AND NOT (e.state='rejected_before_accept' AND e.event_id GLOB 'notify:*:batch-*') ORDER BY e.updated_ms DESC,e.effect_key LIMIT 1",
+  { table: 'w2_effects', cache: null, sql: STUCK_ALERT_SQL(waitIsOverSql('e.event_id')),
     reason: "W2 effects ledger read by owner window or attention kind (src/w2-*); one row per effect, indexed by owner; 43 rows live 2026-12-15; a known cost kept visible here until it is bounded" },
   { table: 'w2_effects', cache: null, sql: "SELECT e.effect_key,e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.owner_ref=? ORDER BY e.updated_ms DESC,e.rowid DESC LIMIT 20",
     reason: "newest 20 effects of one owner (src/w2-effects.mjs, the status view's recent list): walks the index w2_effects_recent (owner_ref, updated_ms) backwards from its end and stops at LIMIT 20, with no sort of the ledger; at most 20 effect rows and their bindings are read however many effects exist" },

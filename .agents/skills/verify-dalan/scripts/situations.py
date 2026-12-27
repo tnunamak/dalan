@@ -30,7 +30,8 @@ def of_the_bridge():
     place={"request_id":"planted-place-1","taken":"until its lease ends"}
     return [
      ("message-not-read",BOTH,{"unread_worker_messages":[message(1)]},["local","planted message 1","3 days"]),
-     ("many-messages-not-read",BOTH,{"unread_worker_messages":[message(n) for n in range(1,8)]},["planted message 1","2 more"]),
+     ("many-messages-not-read",(STATUS,),{"unread_worker_messages":[message(n) for n in range(1,8)]},["local","7 of your messages","3 days"]),
+     ("many-messages-not-read",(FULL,),{"unread_worker_messages":[message(n) for n in range(1,8)]},["planted message 1","planted message 6","planted message 7"]),
      ("disk-almost-full",(FULL,),{"disk":{"free_bytes":12_300_000_000,"low_below_bytes":40_000_000_000}},["12.3 GB","40.0 GB"]),
      ("size-of-the-folder",(FULL,),{"folder_size":{"measured_at":ago(600),"total_bytes":7_700_000_000,"complete":True,"parts":[{"name":"backups","bytes":5_500_000_000}]}},["7.7 GB","backups","5.5 GB"]),
      ("paused",BOTH,{"paused":True,"pause_reason":"planted reason","paused_until":"2031-02-03T04:05:00.000Z"},["paused","planted reason","2031-02-03 04:05"," resume"]),

@@ -179,6 +179,12 @@
     "imports": [],
     "tokens": 0
   },
+  "src/destinations-preparation-wait.test.mjs": {
+    "imports": [
+      "./destinations/t3.mjs"
+    ],
+    "tokens": 11
+  },
   "src/destinations/index.mjs": {
     "imports": [],
     "tokens": 4

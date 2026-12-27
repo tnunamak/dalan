@@ -11443,15 +11443,16 @@ export class Store {
   openLostChannelDeadlines(worker) { this.inTransaction(()=>{
     if(this.lostWakeChannel(worker)) this.openPickupDeadlines(worker,`lost:${worker}:${this.stamp()}`,{unopenedOnly:true});
   }); }
-  // A fault in one worker's records stops only that worker's part: its rows stay open and its wait counts as unknown. `onFault` hears of it once.
+  // A fault in one worker's records undoes only that worker's part: its rows stay open and its wait counts as unknown. `onFault` hears of it once.
   sweepDispatchDeadlines(policy=this.limits.dotLivenessLadder,onFault=()=>{}) { return this.inTransaction(()=>{
     const eligible=this.deadlineEligibility(),faulty=new Set();
+    const fault=worker=>{if(!faulty.has(worker)){faulty.add(worker);onFault(worker);}};
     const of=(worker,read,otherwise)=>{
       if(faulty.has(worker))return otherwise;
-      try {return read();} catch {faulty.add(worker);onFault(worker);return otherwise;}
+      try {return read();} catch {fault(worker);return otherwise;}
     };
-    this.deadlines.sweep(this.stamp(),{pickupClosure:row=>of(row.worker,()=>this.pickupDeadlineClosure(row,eligible),null),
-      claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>of(worker,()=>this.pickupClockStopped(worker),false)});
+    this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
+      claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.pickupClockStopped(worker),onFault:fault});
     this.scanPickupNotices((worker,read)=>of(worker,read,'unknown'));
     const snapshot=of('dot',()=>this.dotLivenessSnapshot(eligible,policy),null);
     if(!snapshot)return null;
@@ -11710,6 +11711,11 @@ export class Store {
       const hold=this.holdingBreak(worker);
       const workerCapacity=this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity,
         workerSubscriptions.length||this.signalPollSubject?.(worker)?stopsFor(worker):null);
+      // Say what is wrong, not only that its free places are unknown.
+      if(workerCapacity.unknown_reason==='no_active_subscription') {
+        // This is only a better word, so a fault in it must not cost the whole status.
+        try {if(this.lostWakeChannel(worker)) workerCapacity.unknown_reason='connection_lost';} catch {}
+      }
       const eligibleJobs=this.deadlineEligibleJobs(worker,blocked),eligibleIds=new Set(eligibleJobs.map(row=>row.request_id));
       const oldestEligible=eligibleJobs.reduce((oldest,row)=>!oldest||row.created_at<oldest?row.created_at:oldest,null);
       stallEligibleByWorker.set(worker,{count:eligibleJobs.length,oldest:oldestEligible});

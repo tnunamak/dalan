@@ -21,7 +21,7 @@
 | --- | --- | --- |
 | `dalan try --local` | All journeys | `dalan try` with a hosted agent: needs a public address and an account |
 | `worker run`, `worker allow` | All journeys | Pools and learned limits: need several workers over a long time |
-| `submit`, `wait`, `get`, `apply`, `jobs` | Send a job, When it goes wrong | `offer` and `follow`: no journey yet |
+| `submit`, `wait`, `get`, `apply`, `jobs` | Send a job, When it goes wrong | `offer`, `follow` and `recent-jobs`: no journey yet |
 | `status`, `inbox` | The screens tell what matters | Situations that `situations.py` doesn't list |
 | `cancel`, `correct`, `note`, `tell`, `untell`, `decide` | Change your mind | `questions`, `answer`, `approve`: the stand-in worker asks nothing |
 | `dalan mcp` | An agent asks | Publishing and tool calls: need GitHub or a registered tool |

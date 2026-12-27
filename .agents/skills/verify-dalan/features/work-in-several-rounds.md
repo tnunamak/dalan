@@ -5,7 +5,7 @@ Work on one matter goes on for days. A person sends a job, then a further wish, 
 ## Sub-features
 
 - `--follows`: each round has its own report and patch, and its worker reads the result of the round before.
-- `pause`: the screen says that it is paused, why, until when and how to go on. New jobs wait.
+- `pause`: the screen says that it is paused, why, until when and how to go on. New jobs wait. A start during the pause says the same, and goes on when the pause ends.
 - `--after ... --pass-result`: a job that is held until another one has ended, and then reads its result.
 - `cancel-if-queued --command-key`: a job that nobody began is taken back, and the same question gets the same answer.
 - `backup` and `restore --archive`: a copy that an ordinary SQLite program can read, with every job.
@@ -24,5 +24,4 @@ python3 .agents/skills/verify-dalan/scripts/verify.py work-in-several-rounds --e
 ## Gotchas and limits
 
 - `restore --yes` needs a complete saved configuration, which a trial doesn't have. The automatic tests cover it.
-- A paused trial doesn't start again before the pause ends, so the journey ends the pause first.
 - A question from the worker and its answer need a worker that is connected over MCP. The stand-in is a plain program and can't ask.

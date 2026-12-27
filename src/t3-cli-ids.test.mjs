@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { callT3, threadSendArgs } from './t3.mjs';
@@ -287,4 +287,17 @@ test('a send is "not sent" only when it ended before the hand-over; after it, or
     view.settled.clear(); view.answer = true;
     for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
   }
+});
+
+test('the development T3, which answers while the main one is down, cannot say that a thread is gone', async () => {
+  const main = join(t3Home, 'userdata', 'server-runtime.json'), dev = join(t3Home, 'dev');
+  const inspect = thread => t3cli(['threads', 'inspect', '--thread', thread]);
+  assert.equal((await inspect('no-such-thread')).body.data.thread, null, 'the main T3 can');
+  mkdirSync(dev); renameSync(main, join(dev, 'server-runtime.json'));
+  try {
+    const unknown = await inspect('no-such-thread');
+    assert.notEqual(unknown.code, 0);
+    assert.equal(unknown.body.error.code, 'T3_PRE_DISPATCH');
+    assert.equal((await inspect(idle)).body.data.thread.id, idle, 'a thread that it knows is read as before');
+  } finally { renameSync(join(dev, 'server-runtime.json'), main); rmSync(dev, { recursive: true }); }
 });

@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import { eligibleWaitMs } from './pickup-evidence.mjs';
 import { classifyDisposition } from './pickup-digest.mjs';
+import { dotLivenessTold } from './dot-liveness.mjs';
 
 // One alert per worker about jobs that it could take and does not take. It changes no job and no deadline.
 const MINUTE=60_000, MAX=120*MINUTE, HISTORY_MS=14*24*60*MINUTE, MIN_SAMPLES=20, NAMED=20;
@@ -25,14 +26,16 @@ export function pickupAlertTime(db,worker,limits,nowMs) {
 }
 // {episode,settled,at,jobs,not_before?}: the alert that is open for this worker, or null. A damaged record cannot say which jobs were named. It then
 // stands for the jobs that are late now, which it may have named: silence about those, and about no job that becomes late afterwards when none is.
-const isText=value=>typeof value==='string';
-const sound=v=>isText(v?.episode)&&typeof v.settled==='boolean'&&Number.isFinite(Date.parse(v.at))&&Array.isArray(v.jobs)&&v.jobs.every(isText)&&
-  (v.not_before===undefined||Number.isFinite(Date.parse(v.not_before)));
+// No time in it lies further ahead than Dalan itself ever writes, so a wrong one cannot silence an alert for longer than that.
+const isText=value=>typeof value==='string'&&value!=='';
+const isTime=(value,nowMs)=>{const ms=Date.parse(value);return ms<=nowMs+AGAIN_MS&&new Date(ms).toISOString()===value;};
+const sound=(v,nowMs)=>isText(v?.episode)&&typeof v.settled==='boolean'&&isTime(v.at,nowMs)&&Array.isArray(v.jobs)&&v.jobs.every(isText)&&
+  (v.not_before===undefined||isTime(v.not_before,nowMs));
 function read(store,worker,afterMs) {
   const {db}=store;
   const raw=db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key(worker))?.value;
   if(raw===undefined)return null;
-  try {const v=JSON.parse(raw);if(sound(v))return v;}catch{}
+  try {const v=JSON.parse(raw);if(sound(v,store.nowMs()))return v;}catch{}
   const state={episode:randomUUID(),settled:true,at:store.stamp(),jobs:late(store,worker,afterMs).map(job=>job.id)};
   save(db,worker,state);
   return state;
@@ -64,7 +67,7 @@ function late(store,worker,afterMs) {
   if(capacity.state!=='known'||!(capacity.free_lanes>0)||store.allDeadlineLanesStarted(worker,capacity))return [];
   const eligible=store.deadlineEligibility()(worker), now=store.nowMs();
   return store.db.prepare("SELECT * FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL AND capacity_state='known' AND stage_state='eligible' AND paused_since IS NULL ORDER BY opened_at,id").all(worker)
-    .filter(row=>eligible.has(row.request_id)&&!store.pickupDeadlineClosure(row,()=>eligible))
+    .filter(row=>eligible.has(row.request_id)&&!store.pickupDeadlineClosure(row,()=>eligible)&&!dotLivenessTold(store.db,row.request_id,Date.parse(row.opened_at)))
     .map(row=>({id:row.request_id,ms:eligibleWaitMs(row,now)})).filter(row=>row.ms>=afterMs);
 }
 // The one cause that the owner can repair. It is only a hint, so its own fault must not cost the alert.
@@ -75,6 +78,13 @@ function lostChannel(store,worker) {
     if(lost.runner==='stopped')return ' Dalan cannot start this worker now: its `dalan worker run` is not running. Start it again on the computer where the worker runs.';
     return ' Dalan could wake this worker before and cannot now: its wake-up channel no longer works. It sees a job only when it asks by itself. Open the app where it runs and refresh its connection to Dalan there.';
   } catch {return '';}
+}
+/** Has the open alert of this worker gone out, or may have, with this job in it, and is this still the same wait? */
+export function pickupAlertNamed(store,worker,requestId) {
+  try {
+    const v=JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key(worker))?.value??'null');
+    return sound(v,store.nowMs())&&v.settled&&v.jobs.includes(requestId)&&stillWaiting(store.db,worker,{...v,jobs:[requestId]});
+  } catch {return false;}
 }
 /**
  * The send ledger keeps one key from going out twice, whatever happens between two steps. So the episode is saved before the send, and

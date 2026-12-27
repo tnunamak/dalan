@@ -1,3 +1,4 @@
+import { reasonsFromError } from './work-order.mjs';
 import {validateAssignmentAttemptControls} from './assignment-attempt-controls.mjs';
 import {isDeepStrictEqual} from 'node:util';
 import {INVALID_SUBMIT_CONTROLS,validateSubmitControls} from './submit-controls.mjs';
@@ -44,11 +45,21 @@ export const heldOwnerRow = (db, id) => {
 export const hasHeldFollowup = (db, id) => heldOwnerRow(db, id) !== undefined;
 
 // What the owner reads for a held or never-released follow-up; null once a real assignment exists.
+// A start refusal is kept in the held row's reason (no new column):
+// retry_after:<iso>:<refusals>:<code>. The legacy form has no suffix.
+const RETRY_AFTER=/^retry_after:(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)(?::(\d+):([a-z][a-z0-9_]*))?$/;
+export const followupWait = r => {
+  const m=RETRY_AFTER.exec(r?.reason??'');
+  return m?{retry_at:m[1],refusals:Number(m[2]??1),code:m[3]??'service_unavailable'}:null;
+};
 export function heldView(db, id) {
   const r = row(db, id);
   if (!r || r.state === 'released') return null;
   const base = { request_id: id, status: r.state === 'held' ? 'held' : 'cancelled', after: r.prior_id, pass_result: !!r.pass_result, on_failure: r.on_failure, created_at: r.created_at };
-  return r.state === 'held' ? base : { ...base, cancelled_reason: r.reason };
+  if (r.state !== 'held') return { ...base, cancelled_reason: r.reason };
+  const wait=followupWait(r);
+  return { ...base, waiting_for:r.prior_id,
+    ...(wait?{start_refused:{code:wait.code,refusals:wait.refusals,retry_at:wait.retry_at}}:{}) };
 }
 
 // Held rows have no assignment or worker progress yet. Report only facts
@@ -64,6 +75,7 @@ export function heldOwnerState(db, id) {
   const view = heldOwnerView(db, id);
   if (!view) return null;
   return {request_id:id,status:view.status,worker_break:false,blocker_count:0,last_blocker:null,
+    ...(view.waiting_for?{waiting_for:view.waiting_for}:{}),...(view.start_refused?{start_refused:view.start_refused}:{}),
     inbox:view.status==='held'?null:{
       cancelled_reason:view.cancelled_reason,
       cancelled_by_owner:view.cancelled_reason==='cancelled_by_owner'
@@ -322,20 +334,48 @@ export const dueFollowups = (db, limit = 20, nowMs = Date.now()) => db.prepare(`
   LEFT JOIN assignments a ON a.request_id=h.prior_id
   LEFT JOIN held_followups p ON p.request_id=h.prior_id
   LEFT JOIN policy_work_orders w ON w.request_id=h.prior_id AND w.child_request_id IS NULL
-  WHERE h.state='held' AND (h.reason IS NULL OR h.reason NOT LIKE 'retry_after:%' OR substr(h.reason,13)<=?) AND (a.status IN ('finished','cancelled') OR (a.request_id IS NULL AND
+  WHERE h.state='held' AND (h.reason IS NULL OR h.reason NOT LIKE 'retry_after:%' OR substr(h.reason,13,24)<=?) AND (a.status IN ('finished','cancelled') OR (a.request_id IS NULL AND
     (p.state='cancelled' OR w.state='cancelled' OR (w.state='queued' AND json_extract(w.routing,'$.deadline_at')<=?))))
   ORDER BY h.created_at,h.request_id LIMIT ?`).all(new Date(nowMs).toISOString(),new Date(nowMs).toISOString(),limit);
-// Only typed, job-local service refusals can be skipped. A global or
-// unclassified transport failure still ends the turn.
-export function localFollowup503(reply) {
-  return reply.status === 503 &&
-    ['confined_workspace_unavailable','t3_metadata_timeout'].includes(reply.body?.diagnostic_code ?? reply.body?.code);
+const waitCode=value=>typeof value==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(value)?value:'service_unavailable';
+// The one word a refused start waits under, whatever shape the 503 body took.
+export const followup503Code = reply => waitCode(reply.body?.diagnostic_code ?? reply.body?.code ?? reply.body?.error);
+// Refusals that sending a changed job would not cure. `refused` is the table's word for a text it does not know.
+const NOT_THE_JOB=new Set(['refused','w1_configuration_unverified','owner_verification_config_unavailable','agent_not_connected']);
+// The table reads every "invalid NAME" as a fault of the job, but NAME can also be a setting of this Dalan (limits.json). Only these are the job's.
+const JOB_FIELDS=new Set(['assignment','delivery','max_queued','review','background','allow_main','exclude_sensitive','required_capabilities',
+  'execution','sensitive_scope_override','dry_run','queue_anyway']);
+/** Why a refused start must wait, in one word, or null when the job ends. A job that ends here loses its text and nobody runs it, so it ends
+ *  only for a known fault of the job itself (it must be changed and sent again) or when its chat is gone. Everything else waits, also a
+ *  refusal that this function has never seen: the owner is told, and can cancel the job. */
+export function startWaitsFor(reply) {
+  if(reply.status>=500||reply.status===429) return followup503Code(reply);
+  const body=reply.body??{}, message=String(body.error??'');
+  if(message==='thread unavailable') return null;
+  const reasons=reasonsFromError(Object.assign(new Error(message),{code:body.code}));
+  const own=reasons.find(reason=>reason.verdict==='defer')?.code;
+  if(own||body.verdict==='defer') return waitCode(own??body.code);
+  if(!reasons.some(reason=>NOT_THE_JOB.has(reason.code)||reason.code==='invalid_schema'&&!JOB_FIELDS.has(reason.field))) return null;
+  return [body.code,/^([a-z][a-z0-9_]+):/.exec(message)?.[1]].find(code=>code&&waitCode(code)===code)??'start_refused';
 }
-export function deferHeldFollowup(store,id) {
-  // The held reason is not part of the released/cancelled receipt. Reuse it
-  // for a durable delay, avoiding a schema change or a busy retry loop.
-  const retryAt = new Date(store.nowMs()+30000).toISOString();
-  store.transaction(()=>store.db.prepare("UPDATE held_followups SET reason=? WHERE request_id=? AND state='held'").run('retry_after:'+retryAt,id));
+// Every refused start defers only its own job, with a growing pause (30s
+// doubling to five minutes), so jobs behind it are tried in the same turn and a
+// refusal that never ends is not retried every half second. The refusal
+// count is durable in the reason, so a restart keeps the pause and the
+// owner's one alert (keyed by job and code) is not sent again.
+// A refusal of Dalan as a whole ends by itself (a restart, an update, a backup that is not checked yet). Its pause is short and does
+// not grow. No pause is long: the job must not sit idle after Dalan takes jobs again.
+const PASSING=new Set(['bridge_quiescing','service_updating','recovery_point_unverified']), PASSING_MS=15000;
+export const endsByItself=code=>PASSING.has(code);
+export function deferHeldFollowup(store,id,code='service_unavailable') {
+  const held=row(store.db,id);
+  const passing=endsByItself(code), before=followupWait(held)?.refusals??0;
+  const refusals=passing?before:before+1;
+  const delayMs=passing?PASSING_MS:Math.min(300000,30000*2**Math.min(refusals-1,4));
+  const retryAt=new Date(store.nowMs()+delayMs).toISOString();
+  store.transaction(()=>store.db.prepare("UPDATE held_followups SET reason=? WHERE request_id=? AND state='held'")
+    .run(`retry_after:${retryAt}:${refusals}:${waitCode(code)}`,id));
+  return {refusals,delayMs,retryAt,code:waitCode(code)};
 }
 
 export function followupDeferralLog({now=Date.now,intervalMs=3600000}={}) {

@@ -119,7 +119,7 @@ try {
   // 2. A desktop app in the `t3` slot is refused loudly, not read as an empty answer.
   process.env.DALAN_T3_COMMAND = desktopApp;
   await assert.rejects(t3.callT3(['threads', 'inspect', '--thread', thread]), /matching T3 auth command is unavailable/);
-  await assert.rejects(t3.inspectThread(thread, env), /T3 metadata lookup requires supported threads inspect/);
+  await assert.rejects(t3.inspectThread(thread, env), /T3 did not answer; the destination was not verified\. Reason: .*matching T3 auth command is unavailable/);
   delete process.env.DALAN_T3_COMMAND;
   assert.equal(t3.t3Available(undefined, path.dirname(desktopApp)), false, 'a PATH with only t3code (the desktop app) means T3 is unavailable');
 

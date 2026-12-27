@@ -249,6 +249,8 @@ export async function run(argv, stdin = readStdin) {
   if (key === 'threads inspect') {
     return withSession(async s => {
       const projection = await bounded(s, flags.thread);
+      // The development T3 answers only while the main one does not. That it does not know a thread says nothing about the main one.
+      if (!projection && s.name === 'dev') throw new T3CliError('T3_PRE_DISPATCH', 'only the development T3 answers, and it does not know this thread; start the main T3');
       return { thread: projection ? threadMetadata(projection) : null, runtime: { environmentId: s.environmentId } };
     });
   }

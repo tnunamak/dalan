@@ -2,7 +2,7 @@
 // server, pairs a built-in demo worker through the real OAuth flow and finishes one job. Then it queues a second
 // job for the user's own worker, asks before approving that worker, and waits for its report.
 // Every bridge action is the ordinary `dalan` command or `src/server.mjs`, run as a child process with the trial home as HOME.
-import { terminalSafe, workerLines } from './terminal-safe.mjs';
+import { terminalSafe, terminalSafeLine, workerLines } from './terminal-safe.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -29,6 +29,7 @@ import { exampleLine, placeExample } from './trial-example.mjs';
 import { AGENTS } from './worker-signs.mjs';
 import { githubCloneOverrideKey } from './projects.mjs';
 import { clockStopRemedy, W4_CLOCK_REQUALIFY_MS } from './w4-clock.mjs';
+import { pauseEnds } from './status-summary.mjs';
 
 
 const repo = path.resolve(import.meta.dirname, '..');
@@ -712,6 +713,26 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     fs.chmodSync(urlFile, 0o600);
     writeWorkerInstructions(home);
 
+    // While a person may be using this trial, only these end it.
+    const endIfOver = () => {
+      if (stopRequested()) { if (!signal?.aborted) say('Input ended. Stopping the bridge.'); throw stoppedByOwner; }
+      if (exited) { const error = new Error('the bridge stopped unexpectedly'); error.tryKind = 'unexpected'; throw error; }
+    };
+    const keepTrying = patience({ clock, pause: () => Promise.race([clock.sleep(POLL_MS), untilStopRequested()]), endIfOver, say, logFile });
+    // A pause outlasts a restart, and no worker may take a job in it, the self-check's own one included. The bridge runs, so the owner
+    // can read results and end the pause; the trial goes on when it is over.
+    const pausedAt = clock.now();
+    for (let told = null; ;) {
+      const status = await keepTrying(async () => JSON.parse(await dalan(['status', '--json'])));
+      if (!status.paused) { if (told) say('The pause is over. The trial goes on.'); break; }
+      const line = `Dalan is paused${pauseEnds(status)}${status.pause_reason ? ` (${terminalSafeLine(status.pause_reason)})` : ''}, so no job is handed out. The trial goes on when the pause ends. To end it now, run in another terminal:`;
+      if (line !== told) say(`${line}\n${commandLine(ownCommand('resume'))}`);
+      told = line;
+      await Promise.race([clock.sleep(POLL_MS), untilStopRequested()]);
+      endIfOver();
+    }
+    const pausedMs = clock.now() - pausedAt;
+
     for (const pattern of [...DEFAULT_CALLBACKS, ...options.callbacks]) await dalan(['connect', 'allow-callback', pattern]);
     await dalan(['connect', 'stop']); // a window left from an earlier run cannot be extended
     await openSignIn({ dalan, worker: WORKER, say, clock });
@@ -756,7 +777,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       const done = await job(demoId);
       if (done.status !== 'finished' || done.report?.result !== REPORT) throw new Error(`demo job did not finish as expected: ${done.status}`);
       await dalan(['decide', demoId, 'accepted']);
-      const firstJobSeconds = ((clock.now() - started) / 1000).toFixed(1);
+      const firstJobSeconds = ((clock.now() - started - pausedMs) / 1000).toFixed(1);
       let selfCheck = `a demo worker, approved by this command, finished a job`;
 
       // 2. A repository job: refused before a grant, then finished by the same demo worker through the real claim path.
@@ -842,12 +863,6 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         say(`\nStill waiting for your worker to claim ${jobId}.${approved ? ` It was approved but has not claimed the job yet.${promptShown ? ' If you have not sent it the prompt above, send it now.' : ''} If its sign-in failed, a new attempt appears here for approval.` : ''} Check from another terminal:`);
         for (const words of [['connect', 'pending'], ['connect', 'start', '--worker', WORKER], ['status']]) say(commandLine(ownCommand(...words)));
       };
-      // From here a person may be using the URL, so only these end the trial.
-      const endIfOver = () => {
-        if (stopRequested()) { if (!signal?.aborted) say('Input ended. Stopping the bridge.'); throw stoppedByOwner; }
-        if (exited) { const error = new Error('the bridge stopped unexpectedly'); error.tryKind = 'unexpected'; throw error; }
-      };
-      const keepTrying = patience({ clock, pause: () => Promise.race([clock.sleep(POLL_MS), untilStopRequested()]), endIfOver, say, logFile });
       const pendingSoon = () => keepTrying(pendingNow);
       const deadlines = new Map();
       const showNext = () => { const sender = sendingAgent(env); claudeShown = sender?.program !== 'opencode'; say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent: sender, home, cli, ownCommand, example })}`); };

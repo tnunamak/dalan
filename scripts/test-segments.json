@@ -86,6 +86,7 @@
   "node --test src/owner-report-return.test.mjs src/progress-history.test.mjs src/a2a-owner-worker.test.mjs src/a2a-requester.test.mjs src/owner-wake-envelope.test.mjs src/owner-feed-cloud-events.test.mjs",
   "node --test src/durable-outcomes.test.mjs",
   "node --test src/worker-status-read.test.mjs",
+  "node --test src/status-screen-display.test.mjs",
   "node --test src/held-followups-carry.test.mjs",
   "node --test scripts/owner-http-v1-e2e.test.mjs src/owner-feed-cloud-events.socket.test.mjs",
   "node --test integrations/harnesses/amp/dalan-contract.test.mjs integrations/harnesses/goose/dalan-contract.test.mjs integrations/harnesses/kiro/dalan-contract.test.mjs integrations/harnesses/portable-contract.test.mjs integrations/harnesses/one-type-per-host.test.mjs integrations/harnesses/factory/peer-contract.test.mjs integrations/harnesses/cursor/contract.test.mjs",
@@ -1098,6 +1099,7 @@
   "node --test scripts/held-gone-512.test.mjs",
   "node --test scripts/workspace-size-bound.test.mjs",
   "node --test src/held-followups-routed.test.mjs",
+  "node --test src/destinations-preparation-wait.test.mjs",
   "node --test src/held-intent.test.mjs",
   "node --test src/inbox-newest-page.test.mjs",
   "node --test src/desktop-result-notice.test.mjs"

@@ -1,3 +1,4 @@
+import { preparationFailed } from './preparation-wait.mjs';
 import { resumeRouteOf } from './index.mjs';
 import { createHash } from 'node:crypto';
 import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
@@ -100,7 +101,7 @@ function rejectedT3Delivery(settlement,attempt,max,preAccept) {
   return {state:'uncertain',reason:'T3 send unconfirmed'};
 }
 
-export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT3,inspectThread=t3.inspectThread,reconcileMarker=t3.reconcileMarker,ackLedger=null,mainThreadIds=loadMainThreadIds,quiet=row=>quietReason(row,mainThreadIds),notify=()=>{},log=()=>{},crashAt=()=>false,exit=code=>process.exit(code),env=process.env,authRetryMax=t3.authRetryMax}={}) {
+export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT3,inspectThread=t3.inspectThread,reconcileMarker=t3.reconcileMarker,ackLedger=null,mainThreadIds=loadMainThreadIds,quiet=row=>quietReason(row,mainThreadIds),notify=()=>{},log=()=>{},alertOwner=()=>{},crashAt=()=>false,exit=code=>process.exit(code),env=process.env,authRetryMax=t3.authRetryMax}={}) {
   const quietItem=(item,reason)=>{ store.quietDelivery(item.id,reason); notify(item.request_id); };
   // A held parent keeps the wake in Dalan's durable wait queue, where dalan inbox and dalan wait still show it. releaseHeld
   // (below) puts it back for delivery when the parent runs again; until then nothing sends it.
@@ -310,7 +311,10 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
       } catch(error) {
         if(error instanceof InvalidDeliveryBody) { state='suppressed'; reason=error.message; }
         else if(sendStarted) { state='uncertain'; reason='T3 send unconfirmed'; }
-        else { state='pending'; reason='T3 delivery preparation failed'; }
+        else if(error?.message==='assignment not found') { state='suppressed'; reason='inbox_only:assignment_gone'; }
+        else {
+          state='pending'; ({reason,retryInMs}=preparationFailed(error,item,alertOwner));
+        }
         log({kind:'delivery_error',event_id:item.id,reason});
       }
       return {state,reason,sendStarted,...(state==='pending'&&Number.isSafeInteger(retryInMs)&&retryInMs>0?{retryInMs}:{})};

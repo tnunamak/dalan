@@ -21,7 +21,7 @@ function fixture(t,threadId) {
   const create=id=>(bindOwnerAttention(db,led.effects,id),ownerAttention({...led,db,threadId:id,log:x=>logs.push(x),sanitize:(title,message)=>({title,message}),
     stamp:()=>new Date(Date.now()+ahead).toISOString(),available:()=>available(),paused:()=>paused,send:async args=>{calls.push(args);if(reply instanceof Error)throw reply;return reply;}}));
   t.after(()=>db.close());
-  return {create,calls,logs,availability:fn=>{available=fn;},later:ms=>{ahead+=ms;},pause:value=>{paused=value;},route:create(threadId),reply:x=>{reply=x;}};
+  return {db,create,calls,logs,availability:fn=>{available=fn;},later:ms=>{ahead+=ms;},pause:value=>{paused=value;},route:create(threadId),reply:x=>{reply=x;}};
 }
 test('missing destination logs, stays unresolved, and never tries a fallback',async t=>{
   const h=fixture(t,null);
@@ -195,4 +195,17 @@ test('notes-only continuation alert leaves a job that only reads alone: its note
   for(let epoch=1;epoch<=5;epoch++)f.step(epoch);
   await f.tick();assert.equal(f.calls.length,0);
   f.scope('implementation');await f.tick();assert.equal(f.calls.length,1);
+});
+test('an alert about a message asks for nothing any more once that message has arrived',async t=>{
+  const h=fixture(t,'lead-thread');
+  h.db.exec("CREATE TABLE notifications(id TEXT PRIMARY KEY,kind TEXT,state TEXT);CREATE TABLE held_followups(request_id TEXT PRIMARY KEY,state TEXT);INSERT INTO notifications VALUES('evt_1','blocker','pending')");
+  h.reply(new Error('nobody answers'));
+  await h.route.alert('Attention','fixture','alert:delivery_preparation_failed:evt_1:unavailable');
+  const waits=h.route.status();
+  assert.equal(waits.state,'unresolved');assert.notEqual(waits.recovery.state,'unknown');
+  h.db.exec("UPDATE notifications SET state='delivered'");
+  const over=h.route.status();
+  assert.equal(over.state,'ready');assert.equal(over.reason,null);
+  assert.equal(over.recovery.state,'unknown','there is no send left to look into');
+  assert.equal(over.items.length,1,'the list still shows it');
 });

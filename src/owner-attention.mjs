@@ -1,6 +1,7 @@
 import { localAlertEvent } from './diagnostic-events.mjs';
 // An alert is not delivered until the one approved transport returns a receipt.
 import { createHash } from 'node:crypto';
+import { waitIsOverSql } from './destinations/preparation-wait.mjs';
 import { unseenView, statusUnseenCounts } from './owner-unseen.mjs';
 import { agentMessages, agentReceipt, deliveryText, noteEvent } from './agent-messages.mjs';
 
@@ -128,25 +129,26 @@ const isGroup=g=>[g?.eventId,g?.route,g?.kind].every(isText)&&Number.isFinite(g.
 const isMember=m=>isText(m?.group)&&(m.sent===undefined||isText(m.sent));
 const readableGroup=value=>{try{const group=JSON.parse(value);return isGroup(group)?group:null;}catch{return null;}};
 
+// The newest alerts, and the newest one that did not arrive. `over` says in SQL which alerts are about a wait that is over.
+export const ALERT_ROWS_SQL=over=>`SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route,${over} over FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
+  WHERE e.action_kind='attention' ORDER BY e.updated_ms DESC,e.effect_key LIMIT 20`;
+export const STUCK_ALERT_SQL=over=>`SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
+  WHERE e.action_kind='attention' AND e.state IN ('reserved','sending','uncertain','rejected_before_accept')
+    AND NOT (e.state='rejected_before_accept' AND e.event_id GLOB 'notify:*:batch-*') AND NOT ${over}
+  ORDER BY e.updated_ms DESC,e.effect_key LIMIT 1`;
 export function attentionStatus(db,threadId,available=true,effects=null,statusRead=exactRead) {
-  let rows=[];
-  try {
-    rows=db?.prepare(`SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
-      WHERE e.action_kind='attention' ORDER BY e.updated_ms DESC,e.effect_key LIMIT 20`).all()??[];
-  } catch { rows=[]; }
+  // Without the tables of messages and follow-ups nothing can prove that a wait is over, and the alert stays.
+  const read=(ask,none)=>{ for(const over of [waitIsOverSql('e.event_id'),'0']) try { return ask(over); } catch { /* the next, then none */ } return none; };
+  const rows=read(over=>db?.prepare(ALERT_ROWS_SQL(over)).all(),[])??[];
   const items=rows.map(itemOf);
-  let stuckRow;
+  // An alert whose wait is over stays in the list, but asks for nothing any more.
+  const open=items.filter((_,i)=>!rows[i].over);
   // A group of agent messages that did not arrive is no refused alert: each message itself says that it still waits.
   const waitingNote=row=>row.state==='rejected_before_accept'&&/^notify:.*:batch-/s.test(row.event_id);
-  try {
-    stuckRow=db?.prepare(`SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
-      WHERE e.action_kind='attention' AND e.state IN ('reserved','sending','uncertain','rejected_before_accept')
-        AND NOT (e.state='rejected_before_accept' AND e.event_id GLOB 'notify:*:batch-*')
-      ORDER BY e.updated_ms DESC,e.effect_key LIMIT 1`).get();
-  } catch { stuckRow=undefined; }
+  const stuckRow=read(over=>db?.prepare(STUCK_ALERT_SQL(over)).get());
   const stuck=stuckRow&&itemOf(stuckRow);
   // Suppression is visible in items and counters; it never reads as a failed or delivered send.
-  const statusItem=stuck??items.find((item,i)=>item.state!=='suppressed'&&!waitingNote(rows[i]));
+  const statusItem=stuck??items.find((item,i)=>!rows[i].over&&item.state!=='suppressed'&&!waitingNote(rows[i]));
   // A group is charged once in the effect ledger. Its member receipts are displayed separately,
   // so suppressing or acknowledging the group cannot fabricate individual sends or multiply the day debit.
   let grouped=[];
@@ -189,7 +191,7 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
   const channel=threadId?'t3':'none';
   return {channel,state:!threadId||!available?'unresolved':statusItem?.state??'ready',
     reason:!threadId?'no_owner_thread':!available?'t3_unavailable':statusItem?.reason??null,
-    items:items.map(publicReceipt),...(grouped.length?{grouped}:{}),suppressed,budget,...(agentMessagesView?{agent_messages:agentMessagesView}:{}),recovery:attentionRecovery(threadId,available,items,stuck),
+    items:items.map(publicReceipt),...(grouped.length?{grouped}:{}),suppressed,budget,...(agentMessagesView?{agent_messages:agentMessagesView}:{}),recovery:attentionRecovery(threadId,available,open,stuck),
     unseen:(read=>({...unseenView(read.value,Date.now(),{channel,suppressed:suppressed.length}),computed_at:read.computed_at}))(
       statusUnseenCounts(db,statusRead))};
 }

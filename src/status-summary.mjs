@@ -1,4 +1,5 @@
 import {formatReadyLook} from './ready-look-watch.mjs';
+import {screenWorkerRows, screenUnreadWorkerLines, fullUnreadWorkerLines} from './status-screen-display.mjs';
 // The short, plain `dalan status` output. Pure: it reads the /status document and returns text. `dalan status --json`
 // prints the full document instead, so nothing here is a contract for scripts.
 
@@ -79,7 +80,7 @@ function workerLine(name, w, { now, oldestMs }) {
   const stallReason={no_claims:'no claims',polls_with_free_lanes_without_claiming:'polls with free lanes but claims nothing'};
   const stall=w.stall?.state==='stalled'?`stalled ${age(w.stall.stalled_for_ms)}, ${stallReason[w.stall.reason]??w.stall.reason}, since ${w.stall.since}`:w.stall?.state==='unknown'?'stall evidence unknown':null;
   const handbacks=w.unworked_handbacks;
-  const parts = [connection, `${queued} queued${waitingDetail(queued && oldestMs != null ? oldestMs : null, w.pickup?.waiting_turn)}`,
+  const parts = [connection, ...(w.capacity?.unknown_reason==='connection_lost'?['connection lost: Dalan cannot wake it']:[]), `${queued} queued${waitingDetail(queued && oldestMs != null ? oldestMs : null, w.pickup?.waiting_turn)}`,
     ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[]),...(stall?[stall]:[]),
     ...(handbacks?.last_24h>0?[`hand-backs without work: ${handbacks.last_hour} in 1 h, ${handbacks.last_24h} in 24 h`]:[]),
     ...(w.pickup&&w.start?[`pickup: ${w.pickup.open} open, ${w.pickup.lapsed} lapsed, ${w.pickup.eligible_not_woken} eligible not woken`,
@@ -142,14 +143,14 @@ export function unreadByReaderLine(byReader) {
 export const routeLine=route=>`Route ${terminalSafeLine(route.name)}: ${route.qualification==='qualified'?'qualified route':'compatibility route'}, ${terminalSafeLine(route.summary)}`;
 
 // When a pause ends by itself, in words; a service older than 0.9.120 reports no end.
-const pauseEnds = status => Number.isNaN(Date.parse(status?.paused_until)) ? ''
+export const pauseEnds = status => Number.isNaN(Date.parse(status?.paused_until)) ? ''
   : ` until ${new Date(status.paused_until).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
 // What Dalan's own folders take on disk (home-size.mjs); null from a service that does not measure it.
 const gb = bytes => bytes < 1e8 ? `${Math.ceil(bytes / 1e6)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
 /** What no agent took in its time, and the questions that only a person may decide (src/work-owner.mjs), or null. A few are named. Many are
  *  one number, and only what waits for this person alone keeps its name. */
-export function noAgentTookLine(list,cli='dalan') {
+export function noAgentTookLine(list,cli='dalan',{steps=true}={}) {
   if(!(list?.count>0)) return null;
   const what=item=>item.question_id?item.only_a_person?'a question that only you may decide':'a question':item.outcome;
   const hasResult=list.items.some(item=>!item.question_id)||list.count>list.items.length;
@@ -160,8 +161,9 @@ export function noAgentTookLine(list,cli='dalan') {
   ].filter(Boolean).join(' ');
   if(list.count<=5) return terminalSafeLine(`No agent took: ${list.items.map(item=>`${item.request_id} (${what(item)})`).join(', ')}. ${advice(false)}`.trim());
   const mine=list.items.filter(item=>item.only_a_person), rest=list.count-mine.length, oldest=list.items.find(item=>!item.only_a_person)?.since;
+  const allOfIt=steps?`The list: ${cli} status --json. ${advice(true,list.items.filter(item=>!item.only_a_person))}`.trim():`The list and what to do: ${cli} status --all`;
   return terminalSafeLine([mine.length?`Only you may decide: ${mine.slice(0,5).map(item=>`${cli} questions ${item.request_id}`).join(', ')}${mine.length>5?` and ${mine.length-5} more`:''}.`:'',
-    rest?`No agent took ${rest} ${rest===1?'result or question':'results and questions'}${oldest?`, the oldest from ${oldest.slice(0,10)}`:''}. The list: ${cli} status --json. ${advice(true,list.items.filter(item=>!item.only_a_person))}`.trim():''].filter(Boolean).join(' '));
+    rest?`No agent took ${rest} ${rest===1?'result or question':'results and questions'}${oldest?`, the oldest from ${oldest.slice(0,10)}`:''}. ${allOfIt}`:''].filter(Boolean).join(' '));
 }
 
 export function folderSizeLine(size, { now = Date.now() } = {}) {
@@ -182,15 +184,12 @@ export function diskLowLine(disk) {
 // A finished job's folder that lost its link to the repository. Dalan removes it with its next clean-ups; it stops no other clean-up.
 export function damagedFolderLines(status) {
   const ids=status?.damaged_job_folders??[],copies=status?.stuck_repository_copies??[];
-  return [...(!copies.length?[]:[terminalSafeLine(`Dalan cannot read or remove ${copies.length===1?'1 unused repository copy':`${copies.length} unused repository copies`}: ${copies.slice(0,3).join(', ')}${copies.length>3?` and ${copies.length-3} more`:''}. Its log says why; everything else is cleaned as usual.`)]),
+  return [...(!copies.length?[]:[terminalSafeLine(`Dalan cannot read or remove ${copies.length===1?'1 repository copy':`${copies.length} repository copies`}: ${copies.slice(0,3).join(', ')}${copies.length>3?` and ${copies.length-3} more`:''}. Its log says why; everything else is cleaned as usual.`)]),
     ...(!ids.length?[]:[terminalSafeLine(`${ids.length===1?'The folder of 1 finished job is':`The folders of ${ids.length} finished jobs are`} damaged and still on disk: ${ids.slice(0,3).join(', ')}${ids.length>3?` and ${ids.length-3} more`:''}. The results are stored; everything else is cleaned as usual.`)])];
 }
 // A worker that asked for jobs or took one after the message was sent, and still has not confirmed it. Oldest first.
 function unreadWorkerMessageLines(status, now) {
-  const unread=status?.unread_worker_messages??[],shown=unread.slice(0,5).map(m=>terminalSafeLine(
-    `${m.worker} worked on, but has not read your message of ${age(now-Date.parse(m.created_at))} ago: ${m.preview??''}`));
-  if(unread.length>shown.length) shown.push(`And ${unread.length-shown.length} more unread; dalan status --json lists them.`);
-  return shown;
+  return fullUnreadWorkerLines(status?.unread_worker_messages??[],now,{age,terminalSafeLine});
 }
 
 const LIMIT_WORDS = {
@@ -324,7 +323,7 @@ function waitingDetail(oldestMs, background) {
 }
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 // Places that cancelled jobs still take: how many, for which workers, and what frees the ones that do not come free by themselves.
-function cancelledPlacesLine(status, cli) {
+function cancelledPlacesLine(status, cli, { steps = true } = {}) {
   const by = Object.entries(status?.lease_recovery?.by_worker ?? {}).map(([name, w]) => [terminalSafeLine(name), Array.isArray(w?.cancelled_places) ? w.cancelled_places : []])
     .filter(([, places]) => places.length);
   const places = by.flatMap(([, list]) => list), n = places.length, stay = places.filter(place => place.freed_by).length;
@@ -335,6 +334,7 @@ function cancelledPlacesLine(status, cli) {
   const held = !host ? '' : ` ${host < n ? host : host === 1 ? 'It' : 'They'} ${host === 1 ? 'stays' : 'stay'} taken until the host ${host === 1 ? 'check is' : 'checks are'} proved stopped.`;
   if (!stay) return `${taken}${held}${free ? ` ${free < n ? free : n === 1 ? 'It' : 'They'} ${free === 1 ? 'comes free by itself' : 'come free by themselves'}.` : ''}`;
   const one = stay === 1;
+  if (!steps) return `${taken}${held} ${stay < n ? stay : one ? 'It' : 'They'} ${one ? 'stays' : 'stay'} taken until you free ${one ? 'it' : 'them'}; how: ${cli} status --all`;
   return `${taken}${held} ${stay < n ? stay : one ? 'It' : 'They'} ${one ? 'stays' : 'stay'} taken because nothing proves that ${one ? 'its run' : 'their runs'} stopped; to free ${one ? 'it' : 'them'}: ${cli} retire list, then ${cli} retire decide REVIEW_ID --generation N. If retirement is off for the worker, turn it on first: ${cli} retire policy set --pool WORKER --generation N --enabled true.`;
 }
 const DAY_MS = 24 * 60 * 60_000;
@@ -408,23 +408,22 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   ];
   if (state === 'Dalan is working.' && forYou.length) todo = `look at what waits for you: ${cli} inbox --all`;
 
-  const width = Math.max(0, ...workers.map(w => w.name.length));
   const lines = [state, `Address: ${url ?? 'unknown'}${/^http:\/\/127\.0\.0\.1[:/]/.test(`${url ?? ''}/`) ? ' (this computer only)' : ''}`, `Home:    ${home}${trial ? ' (trial)' : ''}`];
-  if (workers.length) lines.push('', 'Workers', ...workers.map(w => `  ${w.name.padEnd(width)}  ${[
-    w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${waitingDetail(w.queued && waiting.length === 1 ? oldestMs : null, w.waitingTurn)}`,
-    `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
+  lines.push(...screenWorkerRows(workers,{age,waitingDetail,oldestMs,waitingCount:waiting.length}));
   // Nothing is broken here, so this is a line and never a message.
   for (const w of workers) if (!w.queued && !w.claimed && !w.silent && w.sinceAsk < DAY_MS && w.sinceJob >= DAY_MS) lines.push(`${w.name} asks for jobs and gets none: its last one was ${age(w.sinceJob)} ago.`);
   for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(w.noCommands.free_gb!==undefined?cannotRunWords(w.name,w.noCommands):`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
-  lines.push(...unreadWorkerMessageLines(status, now));
+  lines.push(...screenUnreadWorkerLines(status?.unread_worker_messages??[],now,{age,terminalSafeLine}));
+  const diskLow = diskLowLine(status?.disk);
+  if (diskLow) lines.push(diskLow);
   lines.push(...damagedFolderLines(status));
   lines.push(...(status?.worker_unclaimed_ready_looks??[]).map(row=>terminalSafeLine(formatReadyLook(row))));
-  const cancelled = cancelledPlacesLine(status, cli);
-  if (cancelled) lines.push('', cancelled);
+  const cancelled = cancelledPlacesLine(status, cli, { steps: false });
+  if (cancelled) lines.push(cancelled);
   // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
   const countedMs = Date.parse(status?.unconsumed_results_computed_at ?? ''), old = now - countedMs >= 90_000;
   lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}${old ? ` (finished results counted ${age(now - countedMs)} ago)` : ''}`, `Do now: ${todo}`);
-  const untaken = noAgentTookLine(status?.waiting_for_person, cli);
+  const untaken = noAgentTookLine(status?.waiting_for_person, cli, { steps: false });
   if (untaken) lines.splice(-1, 0, untaken);
   lines.push(...ownerLimitLines(status, now, { ordinary: false }));
   // An agent with an old plugin works with old instructions and may lack a tool. Nothing else would tell its owner.
