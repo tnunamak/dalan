@@ -119,6 +119,7 @@ import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerBuildRead, isExactOwnerArtifact, REPORT_NOTICE } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-consent.mjs';
+import {withReusedStatements} from './reused-statements.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,sessionNoticeOwnsRequest,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
 import {buildReceiptIndex} from './receipt-index.mjs';
 import {workArtifactProjection,bindWorkArtifact,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
@@ -4729,18 +4730,21 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/owner-states'&&req.method==='POST') {
       if(!Array.isArray(body.items)||body.items.length>500) throw new Error('items must be an array of at most 500');
       // Each row costs about a millisecond of the one thread that answers everybody, so others get a turn after every 20 rows.
-      const states=[];
-      for(const item of body.items) {
-        if(states.length&&states.length%20===0) await new Promise(resolve=>setImmediate(resolve));
-        if(res.destroyed) return; // the caller hung up
+      const states=[], statements=new Map();
+      const stateOf=item=>{
         const requestId=id(item?.id);
-        states.push(readOwnedState(store,requestId,item.capability,() => {
+        return readOwnedState(store,requestId,item.capability,() => {
           if(Object.hasOwn(body,'notice_consumer')) {
             if(!sessionNoticeOwnsRequest(store.db,requestId,body.notice_consumer)) return {request_id:requestId,error:'not_owned'};
             return {...ownerStateRow(requestId),notice_consumer:body.notice_consumer};
           }
           return ownerStateRow(requestId);
-        }));
+        });
+      };
+      for(let from=0;from<body.items.length;from+=20) {
+        if(from) await new Promise(resolve=>setImmediate(resolve));
+        if(res.destroyed) return; // the caller hung up
+        states.push(...withReusedStatements(store.db,statements,()=>body.items.slice(from,from+20).map(stateOf)));
       }
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.
       const paused=store.paused(), dotBreak=!!store.holdingBreak();
