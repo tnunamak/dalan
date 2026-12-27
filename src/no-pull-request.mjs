@@ -4,6 +4,7 @@ import { OWNER_SETTING } from './delegated-frozen-requirements.mjs';
 import { changesGithubFiles } from './publication-binding.mjs';
 import { redactOutput, stripAbsolutePaths } from './redaction.mjs';
 import { hasSealedWorkspacePatch } from './implementation-patch-guidance.mjs';
+import { implementationPatchNote } from './implementation-completion-words.mjs';
 import { endedUnchanged } from './patch-evidence-binding.mjs';
 import { openedByWorker, toldToOpen, workerNoPullRequestReason } from './worker-self-push.mjs';
 
@@ -77,7 +78,11 @@ export function noPullRequestLine(job, { steward = null } = {}) {
   const worker = reason ? said(reason) : toldToOpen(job) ? 'the worker gave no reason' : null;
   const line = why => `No pull request: ${[worker, why].filter(Boolean).join('; ')}.`;
   // A worker whose patch was refused can still finish. Then what was asked for is missing, and the message must not read as if it were there.
-  if (asked?.publication === 'patch_only') return endedUnchanged(report.workspace_evidence) ? 'No patch: the job ended without a changed file, so nothing is attached.' : 'No pull request: patch only was asked for.';
+  if (asked?.publication === 'patch_only' && endedUnchanged(report.workspace_evidence)) {
+    // A job reported as completed carries its own note about the missing patch; once is enough.
+    return implementationPatchNote(report, { stableNotice: true }) ? null : 'No patch: the job ended without a changed file, so nothing is attached.';
+  }
+  if (asked?.publication === 'patch_only') return 'No pull request: patch only was asked for.';
   if (!hasSealedWorkspacePatch(report.workspace_evidence)) return line(WORDS.no_patch());
   if (!['completed', 'done'].includes(report.outcome)) return line('the worker did not report the job as completed');
   if (asked?.publication === 'branch') return line('the job asked for a branch only');

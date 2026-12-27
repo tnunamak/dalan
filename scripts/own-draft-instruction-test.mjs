@@ -90,7 +90,8 @@ try {
   await worker('apply_patch', { request_id: only, claim_id: onlyGrant.claim_id, patch }); await finish(onlyGrant);
   assert.equal(why(only), 'No pull request: patch only was asked for.');
   const unchanged = await submit('patch_only'); await finish(await patchOnly('patch only, and none came', unchanged));
-  assert.equal(why(unchanged), 'No patch: the job ended without a changed file, so nothing is attached.');
+  assert.equal(why(unchanged), undefined, 'the note about the missing patch says it');
+  assert.match(JSON.parse(dalan('wait', unchanged, '--timeout', '5').out).implementation_patch_note, /^No patch came with this result/);
   trust('muse');
   await finish(await patchOnly('silent, a worker that is not trusted', await submit()));
   await finish(await patchOnly('explicit draft, a worker that is not trusted', await submit('draft')));
