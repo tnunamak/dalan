@@ -6698,7 +6698,8 @@ export class Store {
   // Retained closed rows therefore cost no per-row mayAct/messageClosed/binding queries, and the
   // page bound applies after exclusion, so closed rows cannot crowd unread messages off the page.
   // canSee is worker===target_worker for a configured worker, so both checks fold into the query.
-  unreadInbox(worker='dot',limit=50) {
+  // The worker sees the newest page; the owner tell receipt explicitly asks for the oldest.
+  unreadInbox(worker='dot',limit=50,{oldest=false}={}) {
     if(!canSee(this.workers,worker,worker)) return {messages:[],total:0};
     const rows=this.db.prepare(`SELECT m.message_id,m.preview,m.created_at,m.told_count,m.last_told_at,m.in_reply_to,w.request_id AS bound_request_id,
         a.target_worker AS bound_target_worker,COUNT(*) OVER() AS total
@@ -6706,7 +6707,7 @@ export class Store {
       LEFT JOIN work_messages w ON w.message_id=m.message_id
       LEFT JOIN assignments a ON a.request_id=w.request_id
       WHERE m.status='pending' AND m.target_worker=? AND (a.request_id IS NULL OR a.status IN ('queued','claimed'))
-      ORDER BY m.created_at,m.message_id LIMIT ?`).all(worker,limit);
+      ORDER BY m.created_at ${oldest?'ASC':'DESC'},m.message_id ${oldest?'ASC':'DESC'} LIMIT ?`).all(worker,limit);
     return {total:rows[0]?.total??0,messages:rows.map(({bound_request_id,bound_target_worker,total,told_count,last_told_at,in_reply_to,...r})=>{const m={...r,...Store.repeatFields(told_count,last_told_at),...(in_reply_to?{in_reply_to}:{})};return bound_request_id&&bound_target_worker===worker?{...m,bound_request_id,stale:false}:m;})};
   }
   // Owner socket only: messages older than thirty minutes that a worker has not read, although it has asked for jobs or
@@ -6732,7 +6733,7 @@ export class Store {
   // Add this to the private owner tell receipt, not to the worker's messages.
   ownerTellReceipt(result) {
     const worker=this.db.prepare('SELECT target_worker FROM messages WHERE message_id=?').get(result.message_id)?.target_worker;
-    const inbox=worker?this.unreadInbox(worker,1):{total:0,messages:[]};
+    const inbox=worker?this.unreadInbox(worker,1,{oldest:true}):{total:0,messages:[]};
     return {...result,unread:{count:inbox.total,oldest_at:inbox.messages[0]?.created_at??null}};
   }
   // Unread counts by message kind for the inbox (list_pending) reply: every unread message, not just
@@ -6959,7 +6960,6 @@ export class Store {
     if(remaining>0)throw Object.assign(new Error(`claim_throttled: Work this claim and report it before you claim another. Retry after ${Math.ceil(remaining/1000)} seconds.`),
       {observedOwnerLimit:'worker_claim_min_gap_ms',observedOwnerKind:'claim_throttled'});
   }
-  // Owner messages first (oldest first), then assignments in queue order: waiting normal before other normal, then background; skipped items last in each class.
   // One bit for the public wake signal: eligible queued work targets one of these workers.
   hasQueuedFor(workerNames) { return this.waitingFor(workerNames).some(()=>true); }
   // Since when the oldest job that this worker could take waits, or null.
@@ -7805,7 +7805,7 @@ export class Store {
     // unset on the early-return paths above, where the caller falls back to unreadByKind.
     const inboxPage=withMessages?this.unreadInbox(worker):{messages:[],total:0};
     if(inbox&&withMessages) inbox.unread=inboxPage.total;
-    const messages=inboxPage.messages.map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
+    const messages=inboxPage.messages.map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m}));
     const resumes=this.pendingResumeOffers(worker,generation,blocked).filter(row=>!workerPoll||!row.blocked);
     if(handoffExclusions!==null) {
       const eligible=resumes.filter(row=>!row.blocked&&row.request_id!==reservedId&&
@@ -7814,8 +7814,15 @@ export class Store {
     }
     // rel91: claimable jobs come ahead of inbox messages, so a crowded inbox never pushes them off the first page; blocked rows last.
     const pageRank=row=>row.blocked?2:row.kind==='message'?1:0;
-    return [...(scoped?resumes.filter(row=>!row.blocked):resumes),...messages,...offer(false)].sort((a,b)=>pageRank(a)-pageRank(b)||reserveOrder(a,b)||
-      (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0)).slice(0,50);
+    const page=[...(scoped?resumes.filter(row=>!row.blocked):resumes),...messages,...offer(false)].sort((a,b)=>pageRank(a)-pageRank(b)||
+      // Stable sort retains the inbox's SQL order, independent of job pickup priorities.
+      (a.kind==='message'&&b.kind==='message'?0:reserveOrder(a,b)||
+      (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0))).slice(0,50);
+    // If ready jobs occupy all fifty places, keep the first 49 in their exact order
+    // and reserve the last place for the newest unread message. Job-only paths above
+    // keep all their places; a poll's unread total still counts every eligible row.
+    if(messages.length&&page.length===50&&!page.some(row=>row.kind==='message')) page[49]=messages[0];
+    return page;
   }
   pendingResumeOffers(worker,generation,blocked=this.destinationBlockRecheck()) {
     // A poll's scan is bounded by its indexed query, so the held population is loaded only for an

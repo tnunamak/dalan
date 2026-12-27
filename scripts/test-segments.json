@@ -1092,5 +1092,6 @@
   "node --test src/try-startup-wait.test.mjs",
   "node --test scripts/held-wake-release-test.mjs",
   "node --test src/held-followups-routed.test.mjs",
-  "node --test src/held-intent.test.mjs"
+  "node --test src/held-intent.test.mjs",
+  "node --test src/inbox-newest-page.test.mjs"
 ]
