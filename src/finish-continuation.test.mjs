@@ -150,6 +150,36 @@ test('a saved step, then an answered question: the job goes on and can give one 
   assert.equal(f.finish().deferred,true);
   assert.equal(f.count(),0);
 });
+for(const saved of [false,true]) test(`an answer that comes before the asking run lets go is not lost${saved?', also after a saved step':''}`,t=>{
+  const f=fixture(t);
+  assert.equal(f.finish().deferred,true);
+  if(saved)f.checkpoint('after');
+  f.store.askQuestion(f.id,f.claim.claim_id,'fixture-q','Which fixture option?','fixture-subject','dot');
+  f.store.answerQuestion(f.id,'fixture-q','Use the fixture.',{key:'fixture-key'});
+  f.release();
+  assert.equal(f.get().status,'queued');
+  assert.equal(f.count(),0);
+  assert.equal(f.get().continuation_reason.result,'First exact reason.');
+  assert.equal(f.get().continuation_reason.state,'pending');
+  f.reclaim();
+  assert.equal(f.store.consumeAnswer(f.id,f.claim.claim_id,'fixture-q','fixture-subject','dot').answer,'Use the fixture.');
+  assert.equal(f.get().continuation_reason.state,'continued');
+});
+test('an answer that nobody reads in time ends with the first reason, whichever came first, answer or release',t=>{
+  for(const saved of [false,true]) for(const answerFirst of [false,true]) {
+    const f=fixture(t);
+    f.finish();
+    if(saved)f.checkpoint('after');
+    f.store.askQuestion(f.id,f.claim.claim_id,'fixture-q','Which fixture option?','fixture-subject','dot');
+    const answer=()=>f.store.answerQuestion(f.id,'fixture-q','Use the fixture.',{key:'fixture-key'});
+    if(answerFirst){answer();f.release();}else{f.release();answer();}
+    f.advance(f.store.settlement.config.horizonMs+60*60*1000);
+    f.store.settlement.drain();
+    assert.equal(f.get().status,'finished',`${saved} ${answerFirst}`);
+    assert.match(f.get().report.result,/First exact reason\./);
+    assert.equal(f.count(),1);
+  }
+});
 test('a parked answer takes precedence over the first continuation',t=>{
   const f=fixture(t);
   assert.equal(f.finish().deferred,true);

@@ -8498,10 +8498,13 @@ export class Store {
     else if(this.leaseExpired(old)&&this.expiredEpochReleasable(old)) this.recordFencedRecovery(old,`${actor}: ${reason}`,actor);
     else if(hold) this.resolveStopUnprovedInTransaction(id,old.claim_id,'worker_released',`${actor}: ${reason}`);
     const savedFinish=continuationRow(this.db,id,old.claim_id);
-    const parkAfterAnswer=openPark(this.db,id)?.state==='parked';
+    // The owner may answer before the run that asked lets go: that question is still open until the next run reads the answer.
+    const askedPark=openPark(this.db,id);
+    const answeredBeforeRelease=askedPark?.state==='input_ready'&&askedPark.claim_id===old.claim_id;
+    const parkAfterAnswer=askedPark?.state==='parked'||answeredBeforeRelease;
     // A known safety refusal must keep its existing terminal path even if
     // it follows an earlier ordinary time-continuation answer.
-    // While the job waits for an answer the reason stays open: the question can still end the job.
+    // While a question is open the reason stays open: the question can still end the job.
     const continueSaved=!!savedFinish&&savedFinish.state==='pending'&&!releaseRefused&&!parkAfterAnswer&&actor.startsWith('worker:')&&reason==='worker_released'&&
       continuationCheckpointNewer(this.db,savedFinish);
     if(savedFinish?.state==='pending'&&!releaseRefused&&!parkAfterAnswer&&!continueSaved&&!this.endedExecutionUnknown(id)&&
@@ -8552,7 +8555,7 @@ export class Store {
     }
     this.lifecycle(id,'queued',actor,'requeued',null);
     // Amendment 13: in this same transaction the job may pass to another allowed worker, or end.
-    const after=expired&&!ownerHeld&&!capped?sameJobAttempts.afterExpiry(this,old):requeued?.(old,{continuedWithCheckpoint:continueSaved});
+    const after=expired&&!ownerHeld&&!capped?sameJobAttempts.afterExpiry(this,old):requeued?.(old,{parked:answeredBeforeRelease,continuedWithCheckpoint:continueSaved});
     if(after?.ended) {
       this.updatePickupClock(old.worker);
       this.laneFreed();
