@@ -1096,6 +1096,7 @@
   "node --test src/try-startup-wait.test.mjs",
   "node --test scripts/held-wake-release-test.mjs",
   "node --test scripts/held-gone-512.test.mjs",
+  "node --test scripts/workspace-size-bound.test.mjs",
   "node --test src/held-followups-routed.test.mjs",
   "node --test src/held-intent.test.mjs",
   "node --test src/inbox-newest-page.test.mjs",

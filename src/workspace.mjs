@@ -183,6 +183,10 @@ async function removeCache(dir) {
   await spawnAsync('chmod',['-R','u+w',dir]);
   try{await fs.promises.rm(dir,{recursive:true,force:true});}catch(error){console.error(`cache cleanup failed for ${dir}: ${error.message}`);}
 }
+// A check of a finished result that never got an answer is not tried again (only an open one is), so its folder is kept a week for the owner.
+const UNANSWERED_CHECK_MS=7*86400000;
+// Each fetch leaves a pack or loose files. Past these counts a mirror is packed into one: 447 MB became 53, with every object kept.
+const MIRROR_PACKS=20, MIRROR_LOOSE=2000, PACK_SWEEP_MS=60000, PACK_ONE_MS=5*60000;
 const IDLE_CACHE_MS=7*86400000, MIRROR_IDLE_MS=7*86400000, mirrors=path.join(root,'mirrors');
 // The commit a job's checkout starts at: a review and a read-only job look at the head, any other job starts from the base.
 const checkoutShaOf=(a,input)=>(a.assignment.execution_scope==='read-only'||a.review)&&input.head_sha?input.head_sha:input.base_sha;
@@ -199,6 +203,10 @@ export function savedWorkspaceMirror(workspaceDir,requestId) {
     const actual=fs.realpathSync(common),allowed=fs.realpathSync(mirrors);
     return actual.startsWith(allowed+path.sep)?actual:null;
   } catch { return null; }
+}
+// True only when the folder certainly has no .git: then it depends on no mirror. An inspection that fails for another reason says nothing.
+export function hasNoGitPointer(workspaceDir) {
+  try { fs.lstatSync(path.join(workspaceDir,'.git'));return false; } catch(error) { return error.code==='ENOENT'; }
 }
 // The same for a folder kept in set-aside, whose name is not that of its checkout.
 const keptFolderMirror=dir=>{ try { return savedWorkspaceMirror(dir,path.basename(fs.readFileSync(path.join(dir,'.git'),'utf8').trim())); } catch { return null; } };
@@ -1953,9 +1961,9 @@ export class Workspace {
     return removed;
   }
   // A bare mirror goes when no active assignment or live workspace uses it and it was unused for 7 days, or the disk is low
-  // (oldest first, until space is back). The clock starts when the first sweep sees a mirror without a marker.
-  async sweepMirrors(pressure,minFree) {
-    const db=this.store.db;
+  // (oldest first, until space is back). A mirror without a marker was last used when it last changed.
+  async sweepMirrors(pressure,minFree,failed=()=>{}) {
+    const db=this.store.db;let unreadable=null;
     const mirrorsInUse=()=>{
       const paths=new Set();
       const jobs=db.prepare(`SELECT payload,target_worker FROM assignments WHERE status IN ('queued','claimed')
@@ -1965,9 +1973,9 @@ export class Workspace {
       }
       for(const row of db.prepare('SELECT request_id,path FROM workspaces').all()) {
         const common=savedWorkspaceMirror(row.path,row.request_id);
-        // An unreadable .git pointer could depend on any mirror.
-        if(!common)return null;
-        paths.add(common);
+        if(common) { paths.add(common);continue; }
+        // An unreadable .git pointer could depend on any mirror. One that is not there depends on none.
+        if(!hasNoGitPointer(row.path)) { unreadable=row.request_id;return null; }
       }
       // Git shows what changed in a kept folder only with its mirror.
       const kept=path.join(root,'set-aside');
@@ -1978,14 +1986,19 @@ export class Workspace {
       return paths;
     };
     const inUse=mirrorsInUse();
-    if(!inUse)return 0;
+    if(!inUse) { failed({request_id:unreadable,scope:'mirrors'},new Error('the folder of this job cannot be read, so no repository copy was removed'));return 0; }
     const found=[];
     const visit=async dir=>{
       if(path.basename(dir).includes('.evicting-')) { await removeCache(dir);return; }
       let entries;try{entries=await fs.promises.readdir(dir,{withFileTypes:true});}catch{return;}
       if(path.basename(dir).endsWith('.git')&&entries.some(entry=>entry.name==='HEAD')) {
         const marker=path.join(dir,'dot-last-used');let used;
-        try{used=fs.statSync(marker).mtimeMs;}catch{touch(marker);return;}
+        try{used=fs.statSync(marker).mtimeMs;}
+        catch {
+          used=Math.max(0,...[dir,path.join(dir,'objects'),path.join(dir,'objects','pack')].map(name=>{try{return fs.statSync(name).mtimeMs;}catch{return 0;}}));
+          touch(marker);
+          try{fs.utimesSync(marker,new Date(used),new Date(used));}catch{return;}
+        }
         found.push({dir,used});
         return;
       }
@@ -2005,6 +2018,41 @@ export class Workspace {
       try{await evictDir(dir);removed++;}catch(error){console.error(`mirror cleanup failed for ${dir}: ${error.message}`);}
     }
     return removed;
+  }
+  // Fetches never pack (src/mirror-fetch.mjs turns Git's own clean-up off, which would also drop checkouts and objects that jobs still
+  // use), so a mirror grew by a pack or by loose files with each fetch. This writes one new pack and then removes what it holds; objects
+  // that no branch names are kept too (-k). Jobs can read and fetch meanwhile. The most scattered go first, for a minute in each sweep.
+  async packMirrors(minFree,failed=()=>{},budgetMs=PACK_SWEEP_MS) {
+    const found=[],until=performance.now()+budgetMs;
+    const visit=async dir=>{
+      let entries;try{entries=await fs.promises.readdir(dir,{withFileTypes:true});}catch{return;}
+      if(!path.basename(dir).endsWith('.git')||!entries.some(entry=>entry.name==='HEAD')) {
+        for(const entry of entries) if(entry.isDirectory()) await visit(path.join(dir,entry.name));
+        return;
+      }
+      const packDir=path.join(dir,'objects','pack');let packs=0,bytes=0;
+      for(const name of await fs.promises.readdir(packDir).catch(()=>[])) {
+        let stat;try{stat=fs.statSync(path.join(packDir,name));}catch{continue;}
+        // The unfinished pack of a run that was stopped serves nobody.
+        if(name.startsWith('tmp_')&&Date.now()-stat.mtimeMs>=86400000) { try{fs.unlinkSync(path.join(packDir,name));}catch{}continue; }
+        if(name.endsWith('.pack')) { packs++;bytes+=stat.size; }
+      }
+      // Object names are spread evenly, so one of the 256 folders tells how many there are (Git counts the same way).
+      const loose=(await fs.promises.readdir(path.join(dir,'objects','17')).catch(()=>[])).length*256;
+      if(packs>MIRROR_PACKS||loose>MIRROR_LOOSE) found.push({dir,packs,bytes,weight:packs/MIRROR_PACKS+loose/MIRROR_LOOSE});
+    };
+    await visit(mirrors);
+    let packed=0;
+    for(const {dir,bytes} of found.sort((x,y)=>y.weight-x.weight)) {
+      if(this.restarting||performance.now()>=until) break;
+      // The old packs go only after the new one is complete, so both need room for a while.
+      if(fs.existsSync(dir+'.fetch-lock')||await this.freeBytes()<minFree+2*bytes+2**30) continue;
+      const run=await spawnAsync('nice',['-n','19','git','-C',dir,'-c','pack.threads=2','-c','pack.windowMemory=100m','-c','pack.deltaCacheSize=64m',
+        'repack','-a','-d','-k','-q'],PACK_ONE_MS,gitEnv());
+      if(run.status===0) packed++;
+      else failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be packed: ${run.stderr.slice(0,200)}`));
+    }
+    return packed;
   }
   // A per-assignment cache whose assignment is not queued or claimed (terminal, or its workspace row already gone) serves nothing.
   async sweepOrphanCaches() {
@@ -2045,8 +2093,8 @@ export class Workspace {
     if(!this.store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status IN ('finished','cancelled')").get(requestId)) return null;
     if(!cacheOnly&&this.cleanupInFlight.has(requestId)) return null;
     if(!cacheOnly&&this.materializationInFlight?.has(requestId)) return null;
-    if(!cacheOnly&&(this.verificationInFlight?.has(requestId)||this.store.db.prepare(`SELECT 1 FROM delegated_result_obligations WHERE kind='verification' AND state IN ('open','unresolved')
-      AND report_id=(SELECT receipt_id FROM reports WHERE request_id=?)`).get(requestId))) return null;
+    if(!cacheOnly&&(this.verificationInFlight?.has(requestId)||this.store.db.prepare(`SELECT 1 FROM delegated_result_obligations WHERE kind='verification' AND (state='open' OR state='unresolved' AND updated_at>?)
+      AND report_id=(SELECT receipt_id FROM reports WHERE request_id=?)`).get(new Date(Date.now()-UNANSWERED_CHECK_MS).toISOString(),requestId))) return null;
     if(!cacheOnly) this.cleanupInFlight.add(requestId);
     try {
       const row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
@@ -2062,19 +2110,21 @@ export class Workspace {
         catch(error) { treeAbsent=error.code==='ENOENT'&&fs.lstatSync(worktrees,{throwIfNoEntry:false})?.isDirectory()===true; }
       }
       const mirror=treeAbsent?null:savedWorkspaceMirror(row.path,requestId);
-      if(!treeAbsent&&!mirror) return null;
+      // A checkout that lost its .git has no way back to a mirror. What Dalan itself ended stays: nobody can tell any more what changed in it.
+      const lostGit=!treeAbsent&&!mirror&&hasNoGitPointer(row.path)&&!this.endedByDalan(requestId);
+      if(!treeAbsent&&!mirror&&!lostGit) return null;
       const cache=path.join(caches,requestId);
       if(fs.existsSync(cache)) { await removeCache(cache); if(!fs.existsSync(cache)&&cacheOnly) return 'cache'; }
       if(cacheOnly) return null;
       if(row.path!==expectedPath) throw Object.assign(new Error('workspace cleanup path mismatch'),{request_id:requestId,cleanup_integrity:true});
       if(treeAbsent&&(pathExistsOrThrow(row.path)||fs.lstatSync(worktrees,{throwIfNoEntry:false})?.isDirectory()!==true)) return null;
       // When this throws, the tree stays, and the hourly sweep tries again.
-      if(!treeAbsent&&pathExistsOrThrow(row.path)&&this.endedByDalan(requestId)) this.setAsideChanges(requestId,row,row.path);
+      if(!treeAbsent&&!lostGit&&pathExistsOrThrow(row.path)&&this.endedByDalan(requestId)) this.setAsideChanges(requestId,row,row.path);
       const movedAside=!treeAbsent&&!pathExistsOrThrow(row.path);
       // Renamed first: a stop during the slow delete then leaves a folder that the hourly sweep finishes by its name, and never a
       // half-removed one in the job's place, which has no way back to its mirror and looks as if the worker had deleted files.
       const tomb=!treeAbsent&&pathExistsOrThrow(row.path)?`${row.path}.evicting-${randomUUID().slice(0,8)}`:null;
-      if(tomb) { fs.renameSync(row.path,tomb); await gitAsync(['-C',mirror,'worktree','remove','--force',row.path]); } // now only Git's own record of it
+      if(tomb) { fs.renameSync(row.path,tomb); if(mirror) await gitAsync(['-C',mirror,'worktree','remove','--force',row.path]); } // now only Git's own record of it
       this.forgetCheckout(requestId);
       if(tomb) await removeCache(tomb);
       return movedAside?'moved_aside':'removed';
@@ -2228,7 +2278,8 @@ export class Workspace {
     summary.workspaces_removed+=await this.sweepSetAside(failed);
     summary.caches_removed+=await this.sweepOrphanCaches();
     if(!pressure) summary.shared_caches_removed+=await this.sweepSharedCaches(false);
-    summary.mirrors_removed=await this.sweepMirrors(pressure,minFree);
+    summary.mirrors_removed=await this.sweepMirrors(pressure,minFree,failed);
+    summary.mirrors_packed=pressure?0:await this.packMirrors(minFree,failed);
     summary.prepared_tombstones_removed=this.sweepPreparedTombstones(failed);
     return summary;
   }

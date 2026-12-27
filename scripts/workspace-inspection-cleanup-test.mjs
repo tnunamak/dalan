@@ -110,6 +110,7 @@ try {
       sweepOrphanCaches: async () => 0,
       sweepSharedCaches: async () => 0,
       sweepMirrors: async () => 0,
+      packMirrors: async () => 0,
       sweepPreparedTombstones: () => 0,
     };
     const summary = await Workspace.prototype.sweepExpired.call(receiver, () => {});
