@@ -1,6 +1,7 @@
 import { localAlertEvent } from './diagnostic-events.mjs';
 import { beginDotLivenessAlert, skipDotLivenessAlert, settleDotLiveness } from './dot-liveness.mjs';
 import { defaultPath } from './paths.mjs';
+import { closedAddressText } from './service-address.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { readEnv } from './env.mjs';
 import fs from 'node:fs';
@@ -110,6 +111,8 @@ export function ownerAlertChannel() {
 const minutes=ms=>Math.round(ms/60000);
 // Transient worker pauses are normal; page only after 30 minutes on the trusted OS clock.
 const ALERT_ATTENTION_DELAY_MS=30*60_000;
+// Nothing opens a closed address by itself. The wait only covers a provider that is just starting.
+const ADDRESS_ATTENTION_DELAY_MS=2*60_000;
 export function redactNote(text) {
   // Known values, strong formats and credential fields only: commit hashes and long identifiers stay readable.
   return terminalSafeLine(redactSinkText(String(text)).replace(/\s+/g,' ').trim());
@@ -366,13 +369,13 @@ export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log)
 
 const activeChecks=new WeakMap();
 /** `recoveryPoint` is the state of the automatic backup check (service-recovery-point.mjs), or null for a bridge without one. */
-export function checkAlerts(store,log,ownerAttention,{recoveryPoint=null}={}) {
+export function checkAlerts(store,log,ownerAttention,{recoveryPoint=null,publicAddress=null,home=null}={}) {
   if(activeChecks.has(store)) return activeChecks.get(store);
-  const run=checkAlertsNow(store,log,ownerAttention,recoveryPoint).finally(()=>activeChecks.delete(store));
+  const run=checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddress,home).finally(()=>activeChecks.delete(store));
   activeChecks.set(store,run);
   return run;
 }
-async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
+async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddress,home) {
   ownerAttention?.beginGroupPass?.();
   const limits=loadRedeliveryLimits();
   // Optional ntfy page settings cannot block recording deadlines or using the approved T3 route.
@@ -468,6 +471,9 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
     if(!recoveryPoint.interrupted) conditions.backup_unproved={active:recoveryPoint.state==='held',
       message:()=>`backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};
   }
+  // Unknown (just started, or the provider cannot be asked) neither opens nor ends an episode.
+  if(publicAddress) conditions.public_address_closed={active:publicAddress.state==='closed',delayMs:ADDRESS_ATTENTION_DELAY_MS,
+    message:()=>`public_address_closed: ${closedAddressText(publicAddress.origin,home)}`};
   Object.assign(conditions,workerPushMissingConditions(store,status),workerSilentConditions(store,status),workerCannotWorkConditions(store,status),deliveryBlocksJobConditions(store));
   for(const [name,{active,message,delayMs=ALERT_ATTENTION_DELAY_MS,hold=false,unsaid=false,routine=false}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);

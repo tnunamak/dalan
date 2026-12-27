@@ -30,6 +30,7 @@ import { acquirePrivateLock, acquireUpdateLock } from './service-update-lock.mjs
 import { autoUpdateUnits, previousAutoUpdateFiles, setAutoUpdate } from './service-auto-update.mjs';
 import { installTrust, trustLines, SAME_UID_PLAN_LINE } from './service-trust.mjs';
 import { setSteward } from './service-steward.mjs';
+import { closedAddressText, isClosedAddress, isRemovedAddress, openServiceAddress } from './service-address.mjs';
 import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
 import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME, findLostKeys } from './lost-keys.mjs';
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
@@ -929,7 +930,11 @@ async function installServiceLocked(o, seams) {
   const existingHandle = allocated ?? previous?.route_handle;
   try {
     if (!o.useGozar) routeReply = { origin: o.origin, published: o.origin };
-    else routeReply = existingHandle ? await gozar.routeStatus({ home: routeHome, handle: existingHandle }) : await allocateRoute(o.origin);
+    else {
+      try { routeReply = existingHandle ? await gozar.routeStatus({ home: routeHome, handle: existingHandle }) : await allocateRoute(o.origin); }
+      catch (error) { if (previous?.route_handle && isRemovedAddress(error, existingHandle)) fail(closedAddressText(o.origin, o.home)); throw error; }
+      if (previous?.route_handle && isClosedAddress(routeReply)) fail(closedAddressText(o.origin, o.home));
+    }
     if (o.useGozar && external) requireExternalRoute(routeReply, o.origin, o.target.value);
     if (routeReply.origin !== o.origin) throw routeFailure(routeReply, 'Gozar returned a different address from the saved service origin.');
   } catch (error) {
@@ -1154,6 +1159,13 @@ export async function serviceMain(argv, seams = {}) {
     if (!parsed['--quiet']) (seams.out ?? console.log)(JSON.stringify(result));
     return result;
   }
+  if (action === 'open-address') {
+    const parsed = parseArgs(args, { values: ['--home'], flags: ['--help'] });
+    if (parsed['--help']) return serviceMain(['help'], seams);
+    if (parsed._.length) fail(`unexpected argument ${parsed._[0]}`);
+    const env = seams.env ?? process.env, home = path.resolve(parsed['--home'] ?? serviceHomeFor(env));
+    return withRouteInstallLock(env, home, () => openServiceAddress({ home }, seams));
+  }
   if (action === 'workspace') {
     const parsed = parseArgs(args, { values: ['--home'], flags: ['--json', '--help'] });
     if (parsed['--help']) return serviceMain(['help'], seams);
@@ -1199,7 +1211,7 @@ export async function serviceMain(argv, seams = {}) {
     return result;
   }
   if (action === 'help' || action === '--help' || !action) {
-    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--accept-same-uid] [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR] [--revoke workers|requesters ...]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--rehearsal-timeout-seconds N] [--home DIR] [--json]\n       dalan service go-back [--yes] [--home DIR] [--json]   (after an update that changed the format of your data)\n       dalan service auto-update on|off [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service steward on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nInstall first asks you to accept that tools running as your user can reach the bridge owner key (--accept-same-uid accepts it without a terminal). New installs leave automatic updates off unless you pass --auto-update. Enabled checks run daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
+    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--accept-same-uid] [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR] [--revoke workers|requesters ...]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--rehearsal-timeout-seconds N] [--home DIR] [--json]\n       dalan service go-back [--yes] [--home DIR] [--json]   (after an update that changed the format of your data)\n       dalan service auto-update on|off [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service steward on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service open-address [--home DIR]   (after somebody closed the public address; asks you in the terminal)\n       dalan service recover --home DIR [--quiet]\nInstall first asks you to accept that tools running as your user can reach the bridge owner key (--accept-same-uid accepts it without a terminal). New installs leave automatic updates off unless you pass --auto-update. Enabled checks run daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
     return null;
   }
   if (action === 'uninstall') {
@@ -1233,7 +1245,7 @@ export async function serviceMain(argv, seams = {}) {
     }
     return result;
   }
-  if (action !== 'install') fail('use dalan service install, uninstall, update, auto-update, workspace, steward, status, recover or migrate-workers');
+  if (action !== 'install') fail('use dalan service install, uninstall, update, auto-update, workspace, steward, status, open-address, recover or migrate-workers');
   if(args.includes('--repair-restored-home')) {
     const parsed=parseArgs(args,{values:['--home'],flags:['--repair-restored-home','--confirm-same-home']});
     const home=parsed['--home'];

@@ -954,6 +954,7 @@
     "node --test src/acp-wait-estimate.test.mjs",
     "node --test src/record-use.test.mjs",
     "node --test src/route-publication.test.mjs",
+    "node --test src/service-address.test.mjs",
     "node --test scripts/w2-return-admission-test.mjs",
     "node --test src/t3-wait-transport.test.mjs",
     "node --test scripts/retirement-guidance-test.mjs",

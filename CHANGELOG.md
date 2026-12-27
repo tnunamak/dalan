@@ -9,6 +9,7 @@
 - **A repair that Dalan could not send because too many jobs were open is tried again for up to a day.** After three tries it gave up and asked you to look. Any other refusal still ends after three tries.
 - **An agent that asks for several jobs at once is told when a full disk holds a build job back,** and what to do. If the disk filled up in that moment, the answer gave no reason.
 - **Checking a backup no longer writes a copy of the big tables to the disk first.** On a database of 486 MB that was about 630 MB each time.
+- **A public address that somebody closed opens again only after a person says yes.** Closing it with another program, for example Tailscale's own command, used to last only until the next setup. Dalan keeps running without the address, `dalan status` and one alert say that it is closed, and `dalan service open-address` opens it: the command shows the address and its terms, and you type the characters it shows. (Gozar 0.7.6.)
 
 ## 0.9.134
 

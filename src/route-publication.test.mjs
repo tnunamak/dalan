@@ -9,6 +9,7 @@ registerHooks({
   load(url, context, nextLoad) {
     if (url.endsWith('/gozar-routes.mjs')) return { format: 'module', shortCircuit: true, source: `
       export const isPublished = view => view?.state === 'published';
+      export const RouteError = null, approvalFor = null, buildQuery = null, chooseRoute = null, describeCandidate = null, describeDisclosure = null, explainRouteError = null;
       export async function resolveGozar() { return globalThis.__routePublicationStub.runtime; }` };
     if (url.endsWith('/as-files.mjs')) return { format: 'module', shortCircuit: true, source: `
       import fs from 'node:fs';
@@ -60,4 +61,27 @@ test('chooses the target each refresh and withdraws on a reference without home/
   fs.writeFileSync(path.join(configDir, 'service-install.json'), '{}');
   await sleep(700); state.active = false;
   assert.equal(fs.existsSync(urlFile), false);
+});
+
+test('says closed only when the address itself is gone, and takes over a new handle', async () => {
+  const { configDir, state, watch } = setup();
+  const file = path.join(configDir, 'service-install.json'), write = generation => fs.writeFileSync(file, JSON.stringify({ gozar_home: '/gozar', route_handle: { kind: 'durable', id: 'd', generation } }));
+  const views = { 1: { state: 'lost' }, 2: { state: 'published', published: origin, verification: { validUntil: { known: true, value: new Date(Date.now() + 300).toISOString() } } }, 3: { state: 'unverified' } };
+  globalThis.__routePublicationStub = { runtime: { async routeStatus({ handle }) {
+    if (handle.generation === 4) throw Object.assign(new Error('gone'), { code: 'route_not_found' });
+    if (handle.generation === 5) throw Object.assign(new Error('away'), { code: 'provider_unavailable' });
+    return { handle, ...views[handle.generation] };
+  } } };
+  const seen = async generation => { write(generation); const read = watch(); await sleep(60); return read(); };
+  assert.equal(await seen(5), null);
+  assert.equal(await seen(3), null);
+  assert.deepEqual(await seen(1), { state: 'closed', origin });
+  assert.deepEqual(await seen(4), { state: 'closed', origin });
+  write(1); const read = watch(); await sleep(60);
+  assert.equal(read().state, 'closed');
+  write(5); await sleep(1100);
+  assert.equal(read().state, 'closed');
+  write(2); await sleep(1100);
+  assert.equal(read().state, 'open');
+  state.active = false;
 });

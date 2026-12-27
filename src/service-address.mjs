@@ -1,0 +1,92 @@
+// The lasting public address of an installed service, when it is closed. Dalan never opens one by itself: the service only watches
+// it, `dalan status` and an alert say that it is closed, and a person opens it again with `dalan service open-address`.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { writeAtomic } from './as-files.mjs';
+import { shellQuote } from './cli-name.mjs';
+import { sentBy } from './consumer.mjs';
+import { RouteError, approvalFor, buildQuery, chooseRoute, describeCandidate, describeDisclosure, explainRouteError, isPublished, resolveGozar } from './gozar-routes.mjs';
+import { humanSeam, requireHuman } from './human-confirmation.mjs';
+import { defaultPath } from './paths.mjs';
+
+// The home is always named, so that the line works in every terminal and for a second install.
+export const openAddressCommand = (home, cli = 'dalan') => `${cli} service open-address --home ${shellQuote(home)}`;
+export const closedAddressText = (origin, home) => `The public address ${origin} is closed, so agents outside this computer cannot reach Dalan. Dalan itself keeps running with all its jobs. Somebody may have closed the address with another program, or its provider dropped it. Only a person can open it again, in their own terminal: ${openAddressCommand(home)}`;
+
+// Only an address that Gozar keeps for Dalan can be opened again here. `lost`: its entry at the provider is gone. `suspended`: Gozar
+// noted that somebody ended it. `uncertain`: another entry stands in its place. A provider that cannot be asked says none of these.
+const CLOSED = new Set(['lost', 'suspended', 'uncertain']);
+export const isClosedAddress = view => view?.handle?.kind === 'durable' && CLOSED.has(view.state);
+// The user's own `gozar stop` removes the whole record.
+export const isRemovedAddress = (error, handle) => handle?.kind === 'durable' && error?.code === 'route_not_found';
+
+// Signs that a coding agent runs this command. An agent never answers for the person. This is a hurdle, not a wall: a program under the
+// same account can still act as the person, as for every other approval in Dalan.
+const AGENT_SIGNS = ['CLAUDECODE', 'CODEX_SANDBOX', 'GEMINI_CLI', 'OPENCODE', 'CURSOR_AGENT', 'AI_AGENT'];
+export const runByAgent = env => { const by = sentBy(env); return Boolean(by.session || by.thread) || AGENT_SIGNS.some(name => env[name]); };
+
+const readJson = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
+
+// `dalan service install` keeps the reference in its receipt, the setup of one worker in a file of its own.
+function savedAddress(home) {
+  const dir = defaultPath(home, '.config/dot-bridge');
+  const receiptFile = path.join(dir, 'service-install.json'), referenceFile = path.join(dir, 'route-reference.json');
+  const receipt = readJson(receiptFile);
+  if (receipt) return receipt.route_handle && { home: receipt.gozar_home, handle: receipt.route_handle, custody: receipt.route_custody, origin: receipt.origin, target: receipt.target,
+    save: handle => writeAtomic(receiptFile, `${JSON.stringify({ ...readJson(receiptFile), route_handle: handle }, null, 2)}\n`) };
+  const reference = readJson(referenceFile);
+  return reference?.handle && { ...reference, save: handle => writeAtomic(referenceFile, JSON.stringify({ ...readJson(referenceFile), handle })) };
+}
+
+export async function openServiceAddress({ home }, { env = process.env, gozar, human = humanSeam, out = console.log } = {}) {
+  const saved = savedAddress(home);
+  if (!saved || saved.handle.kind !== 'durable') throw new Error(`Dalan keeps no public address for the install in ${home}, so there is nothing to open. An address of your own is opened where you set it up.`);
+  const command = openAddressCommand(home);
+  // Before anything is asked or changed at the provider.
+  if (runByAgent(env) || !human.interactive(env)) {
+    throw Object.assign(new Error(`Not approved. Opening a public address needs a person. Ask the person to run this command in their own terminal: ${command}`), { code: 'human_confirmation_required' });
+  }
+  gozar ??= await resolveGozar({ env: { HOME: os.homedir(), ...env }, home: saved.home, custody: saved.custody });
+  let view = null;
+  try { view = await gozar.routeStatus({ home: saved.home, handle: saved.handle }); }
+  catch (error) {
+    // `route_conflict`: this command was cut off after it opened the address and before it saved the new handle.
+    if (error?.code !== 'route_conflict' && !isRemovedAddress(error, saved.handle)) throw refused(error);
+  }
+  const origin = view?.origin ?? saved.origin, target = view?.hostConfiguration?.target?.value ?? saved.target;
+  if (!origin || !target) throw new Error('Gozar no longer knows this address, and Dalan did not save what it needs to ask for it again. Run the setup of this install again.');
+  if (view && !isClosedAddress(view)) {
+    out(isPublished(view) ? `The public address ${origin} is already open. Nothing was changed.`
+      : `The public address ${origin} is not closed, but Gozar cannot confirm it right now (${view.state}). Nothing was changed; dalan status shows when it works again.`);
+    return { origin, opened: false, published: isPublished(view) };
+  }
+  const query = buildQuery({ home: saved.home, target, usage: { kind: 'durable', routeId: saved.handle.id }, origin, address: 'stable' });
+  try {
+    // Gozar first notes that the address was ended. Where its record says that nobody ended it, the approval still counts and this opens it.
+    try { view = await gozar.ensureRoute(query); }
+    catch (error) {
+      if (!['stopped_by_user', 'route_conflict', 'consent_required'].includes(error?.code)) throw error;
+      const { candidate } = await chooseRoute({ gozar, query });
+      const approval = approvalFor(candidate);
+      // The token inside is good for one use, so the typed answer counts for this address, this provider and this one approval.
+      const digest = createHash('sha256').update(JSON.stringify(['open-address', origin, target, candidate.providerId, approval])).digest('hex');
+      await requireHuman({ digest, what: `open ${origin} again`, human,
+        preview: [`Public address: ${origin}`, 'If you go on, this computer can be reached from the internet at this address again.', ...describeCandidate(candidate), ...describeDisclosure(candidate), `Digest: ${digest}`].join('\n') });
+      view = await gozar.ensureRoute({ ...query, approval, reconsent: true });
+    }
+  } catch (error) { throw refused(error); }
+  if (view.origin !== origin) throw new RouteError('address_changed', 'Gozar returned a different address. Dalan did not take it over.');
+  if (JSON.stringify(view.handle) !== JSON.stringify(saved.handle)) saved.save(view.handle);
+  const published = isPublished(view);
+  out(published ? `The public address ${origin} is open again. Dalan notices it within a few seconds.`
+    : `The public address ${origin} is open again, but Gozar has not confirmed yet that it reaches Dalan. dalan status shows when it does.`);
+  return { origin, opened: true, published };
+}
+
+function refused(error) {
+  if (!error?.code || String(error.code).startsWith('human_')) return error;
+  const { line, fix } = explainRouteError(error);
+  return Object.assign(new Error(`The public address stays closed. ${[line, fix].filter(Boolean).join(' ')}`, { cause: error }), { code: error.code });
+}
