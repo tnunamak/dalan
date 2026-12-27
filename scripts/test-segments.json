@@ -256,6 +256,7 @@
   "node scripts/question-relationship-e2e.mjs",
   "node scripts/grant-lease-test.mjs",
   "node scripts/grant-lease-http-e2e.mjs",
+  "node --test src/grant-lease-oracle.test.mjs",
   "node scripts/submit-command-key-test.mjs",
   "node scripts/submit-command-key-http-e2e.mjs",
   "node scripts/claim-epoch-test.mjs",
