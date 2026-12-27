@@ -6,7 +6,7 @@ import { formatStatusScreen, formatStatusSummary } from './status-summary.mjs';
 test('actual refusals group by sender, worker, limit and kind; repeat counts once', () => {
   let now = 10;
   const observations = createOwnerLimitObservations({ now: () => now });
-  const item = { sender: 'sample-private-sender', worker: 'dot', setting: 'worker_longest_stated_minutes',
+  const item = { sender: 'sample-private-sender', worker: 'fixture', setting: 'worker_longest_stated_minutes',
     kind: 'stated_minutes_too_long', requestId: 'example-job-1' };
   observations.record(item);
   now++;
@@ -15,7 +15,7 @@ test('actual refusals group by sender, worker, limit and kind; repeat counts onc
   observations.record({ ...item, requestId: 'example-job-2' });
   const data = observations.status(() => 10);
   assert.equal(data.length, 1);
-  assert.deepEqual(data[0], {worker:'dot', setting:item.setting, kind:item.kind, first_at:new Date(10).toISOString(),
+  assert.deepEqual(data[0], {worker:'fixture', setting:item.setting, kind:item.kind, first_at:new Date(10).toISOString(),
     last_at:new Date(12).toISOString(), count:2, last_request_id:'example-job-2', current_value:10});
   observations.record({...item,sender:'another-sender'});
   assert.equal(observations.status(() => 10).length, 2);
@@ -23,7 +23,7 @@ test('actual refusals group by sender, worker, limit and kind; repeat counts onc
   const status = { owner_limit_observations: observations.status(() => 10) };
   for (const render of [formatStatusScreen, formatStatusSummary]) {
     const line = render(status, {home:'/tmp/example', now:60_012}).split('\n').find(x=>x.startsWith('Your limits'));
-    assert.equal(line, 'Your limits for dot, last 24 hours or since the service started: '+
+    assert.equal(line, 'Your limits for fixture, last 24 hours or since the service started: '+
       'worker_longest_stated_minutes (now 10) refused 3 jobs stated as longer, last 60 s ago', 'two senders, one entry');
   }
   const busy = { owner_limit_observations: [{...data[0], setting:'worker_max_claims', kind:'capacity_full'}] };
@@ -36,13 +36,13 @@ test('actual refusals group by sender, worker, limit and kind; repeat counts onc
 test('bounded diagnostic storage and failures do not change caller result', () => {
   let now = 100;
   const observations = createOwnerLimitObservations({now:()=>now});
-  for (let i=0;i<3000;i++) observations.record({sender:'sender',worker:'dot',setting:'worker_max_claims',
+  for (let i=0;i<3000;i++) observations.record({sender:'sender',worker:'fixture',setting:'worker_max_claims',
     kind:'capacity_full',requestId:'job-'+i});
   const data=observations.status(()=>1);
   assert.equal(data.length,1);
   assert.ok(data[0].count <= 2000);
   assert.equal(data[0].count_is_lower_bound,true);
-  for(let i=0;i<100;i++) observations.record({sender:'sender-'+i,worker:'dot',setting:'worker_max_claims',
+  for(let i=0;i<100;i++) observations.record({sender:'sender-'+i,worker:'fixture',setting:'worker_max_claims',
     kind:'capacity_full',requestId:'job-example'});
   assert.ok(observations.status(()=>1).length<=50);
   assert.doesNotThrow(()=>observations.record({get sender(){throw Error('hidden text')}}));
