@@ -16,6 +16,9 @@ const CASES = {
   key_downwards: ['id TEXT, body TEXT, n', 'CREATE UNIQUE INDEX down ON key_downwards(id DESC)', ['a', 'x', 1], ['c', 'y', 2], ['b', 'z', 3]],
   key_of_some_rows: ['id TEXT, body TEXT, n', "CREATE UNIQUE INDEX some ON key_of_some_rows(id) WHERE n>1", ['a', 'z', 1], ['a', 'x', 2], ['b', 'y', 3]],
   own_sort_rule: ['id TEXT COLLATE NOCASE, body TEXT, n', 'CREATE UNIQUE INDEX strict ON own_sort_rule(id COLLATE BINARY)', ['a', 'b', 1], ['A', 'z', 2], ['B', 'c', 3]],
+  no_rowid: ['id TEXT PRIMARY KEY, body TEXT, n', 'WITHOUT ROWID', ['b', 'x', 1], ['a', 'y', 2], ['C', 'z', 3]],
+  no_rowid_key_second: ['body TEXT, id TEXT PRIMARY KEY, n', 'WITHOUT ROWID', ['z', 'a', 1], ['a', 'b', 2], ['m', 'c', 3]],
+  own_sort_rule_key: ['id TEXT COLLATE NOCASE PRIMARY KEY, body TEXT, n', '', ['b', 'x', 1], ['A', 'y', 2], ['C', 'z', 3]],
   mixed_types: ['id PRIMARY KEY, body, n', '', ['10', 'x', 1], [10, 'y', 2], [new Uint8Array([49, 48]), 'z', 3]],
   'odd "name"': ['"key ""1""" TEXT PRIMARY KEY, body TEXT, n', '', ['b', 'x', 1], ['a', 'y', 2], ['c', 'z', 3]],
 };
@@ -24,8 +27,9 @@ const database = (file, keyed) => {
   for (const [name, [columns, index, ...rows]] of Object.entries(CASES)) {
     const table = `"${name.replaceAll('"', '""')}"`;
     const bare = columns.replace(/, PRIMARY KEY\(.*\)$/, '').replace(/ PRIMARY KEY| UNIQUE/g, '');
-    db.exec(`CREATE TABLE ${table} (${keyed ? columns : bare})`);
-    if (keyed && index) db.exec(index);
+    const noRowid = index === 'WITHOUT ROWID';
+    db.exec(`CREATE TABLE ${table} (${keyed ? columns : bare})${keyed && noRowid ? ' WITHOUT ROWID' : ''}`);
+    if (keyed && index && !noRowid) db.exec(index);
     const add = db.prepare(`INSERT INTO ${table} VALUES(?,?,?)`);
     for (const row of rows) add.run(...row);
   }
