@@ -373,6 +373,7 @@ export function checkAlerts(store,log,ownerAttention,{recoveryPoint=null}={}) {
   return run;
 }
 async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
+  ownerAttention?.beginGroupPass?.();
   const limits=loadRedeliveryLimits();
   // Optional ntfy page settings cannot block recording deadlines or using the approved T3 route.
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
@@ -399,8 +400,10 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
     const reason=String(h.reason??'');
     const why=[reason.startsWith('cancelled:')?'cancelled':reason,h.fence_refused].filter(Boolean).join(': ');
     const message=`held_stop_unproved: job ${h.request_id} (worker ${h.worker}, epoch ${h.epoch}) is held and keeps its lane: ${why}. It is freed when the host shows the run stopped, or when you retire the charge${h.review_id?` (review ${h.review_id}; dalan retire list, then dalan retire decide ${h.review_id} --generation N)`:' (dalan retire list)'}.`;
-    if(await send('Dalan attention',message,`alert:held_stop_unproved:${h.request_id}:${h.claim_id}:${h.epoch}:${h.held_at}`)) store.markStopUnprovedHoldsAlerted([h]);
-    else store.deferStopUnprovedHoldAlert(h);
+    const notice=await sendResult('Dalan attention',message,`alert:held_stop_unproved:${h.request_id}:${h.claim_id}:${h.epoch}:${h.held_at}`,
+      {groupKind:'held_stop_unproved'});
+    if(notice.ok)store.markStopUnprovedHoldsAlerted([h]);
+    else if(notice.disposition!=='collected')store.deferStopUnprovedHoldAlert(h);
   }
   // R-13b: a queued legacy job stranded by the cutover will never be granted; tell the owner once per job (ids only).
   // The alert_episodes row remembers delivery; a declined send defers the retry, as held_stop_unproved does.
@@ -413,10 +416,11 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
     const retryAfter=Number(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(retryKey)?.value??0);
     if(retryAfter>store.nowMs())continue;
     const message=`legacy_stranded: job ${job.request_id} was queued before the cutover with no named consumer, so it will never be granted. Cancel it, or resubmit it with a named consumer.`;
-    if(await send('Dalan attention',message,`alert:legacy_stranded:${job.request_id}`)) {
+    const notice=await sendResult('Dalan attention',message,`alert:legacy_stranded:${job.request_id}`,{groupKind:'legacy_stranded'});
+    if(notice.ok) {
       store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,0,NULL,?,?) ON CONFLICT(condition) DO UPDATE SET attention_sent_at=excluded.attention_sent_at').run(condition,store.stamp(),store.stamp());
       store.db.prepare('DELETE FROM bridge_state WHERE key=?').run(retryKey);
-    } else store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(retryKey,String(store.nowMs()+600000));
+    } else if(notice.disposition!=='collected')store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(retryKey,String(store.nowMs()+600000));
   }
   // W4: each open settlement incident's notice, acknowledgement reminder (5 min) and backup escalation (15 min) (src/w4-clock.mjs).
   for(const n of store.settlement.pendingIncidentNotices())
@@ -474,7 +478,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
       if(store.nowMs()-Date.parse(started)>=delayMs&&!old?.attention_sent_at&&!hold) {
         // The episode start is stored before publishing; use it to reproduce the same key after any retry or restart.
         const idempotencyKey=`alert:attention:${name}:${started}`;
-        const published=await send('Dalan attention',message?message():`${name}: inspect dalan status --json`,idempotencyKey,{routine});
+        const published=await send('Dalan attention',message?message():`${name}: inspect dalan status --json`,idempotencyKey,{routine,...(name.includes(':')?{groupKind:name.split(':')[0]}:{})});
         if(published)store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND active=1 AND attention_sent_at IS NULL').run(store.stamp(),name);
       }
     } else if(old?.active) {
@@ -497,4 +501,10 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
     log({kind:'alert',alert_class:'denial_mentioned',matched_count:denials.matches.length});
   }
   store.ackDenialNotes(denials);
+  // The status already provides a sanitized bounded preview; only that same owner-alert route receives it.
+  for(const warning of store.ownerUnreadMessageWarnings?.()??[]) {
+    await send('Dalan attention',`worker_unread_message: ${warning.worker} has not read a message since ${warning.created_at}: ${warning.preview}`,
+      `alert:worker_unread_message:${warning.message_id}`,{groupKind:'worker_unread_message',routine:true});
+  }
+  await ownerAttention?.flushGroups?.();
 }
