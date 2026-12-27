@@ -119,9 +119,9 @@ for(const n of [21,50]) {
     for(const text of notes(n)) await b.owner.notify('fern',text);
     let looks=0;const reserve=b.store.w2Effects.reserve;
     b.store.w2Effects.reserve=(...args)=>{looks++;return reserve(...args);};
-    await minutes(b,23*60);
-    assert.equal(b.sent.length,6);assert.ok(looks<=24,`${looks} tries in a day`);
-    await minutes(b,70);
+    await minutes(b,59);
+    assert.equal(b.sent.length,6);assert.ok(looks<=1,`${looks} tries in an hour`);
+    await minutes(b,60*Math.ceil(n/20)+10);
     assert.deepEqual(words(b,6),notes(n));assert.equal(b.sent.length-6,Math.ceil(n/20));
   });
 }
@@ -165,9 +165,9 @@ test('a held message goes to a newly chosen thread once there is room; the new t
   const b=bench(t);
   for(let i=0;i<6;i++) await b.owner.notify('fern',`note ${i}`);
   assert.equal((await b.owner.notify('fern','seventh')).state,'held');
-  b.restart('thread_new');await minutes(b,60);
+  b.restart('thread_new');await minutes(b,50);
   assert.equal(b.sent.length,6);assert.equal(b.unread().messages[0].state,'held');
-  b.pass(23*HOUR);await minutes(b,10);
+  await minutes(b,20);
   assert.deepEqual(b.sent.slice(6).map(s=>s.threadId),['thread_new']);
   assert.equal(b.unread().messages[0].state,'delivered');
 });
@@ -222,14 +222,16 @@ test('over the daily number a message is held and goes out with the others in on
   for(let i=0;i<6;i++) {assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');b.pass(MINUTE);}
   for(const text of ['seventh','eighth']) {
     const held=await b.owner.notify('fern',text);
-    assert.equal(held.state,'held');assert.equal(held.retry_after,'2026-01-03T03:00:00.001Z');
+    assert.equal(held.state,'held');assert.equal(held.retry_after,'2026-01-02T04:05:00.001Z');
   }
   assert.equal((await b.owner.notify('moss','mine')).state,'delivered');
   assert.equal(await b.owner.alert('Dalan attention','a fault','alert-1'),true);
   await b.owner.flushNotes();const before=b.sent.length;
-  b.pass(24*HOUR-5*MINUTE);await b.owner.flushNotes();
-  assert.equal(b.sent.length,before+1);
+  b.pass(HOUR);await b.owner.flushNotes();
+  assert.equal(b.sent.length,before+1,'an hour after its last one, and not a day');
   assert.match(b.sent.at(-1).message,/^2 messages from your agent "fern"[\s\S]*> seventh[\s\S]*> eighth/);
+  const ninth=await b.owner.notify('fern','ninth');assert.equal(ninth.state,'held','one bundle an hour');
+  b.pass(HOUR+MINUTE);await b.owner.flushNotes();assert.equal(b.sent.length,before+2);
   assert.ok(b.unread().messages.every(m=>m.state==='delivered'));
 });
 
