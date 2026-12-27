@@ -113,9 +113,9 @@ try {
   // One notify scenario: concurrent/sequential retries replay the first success.
   const notices=(await Promise.all([rpc(secret,'notify_owner',{text:'short alert'}),rpc(secret,'notify_owner',{text:'short alert'})])).map(toolResult);
   notices.push(toolResult(await rpc(secret,'notify_owner',{text:'short alert'})));
-  assert(notices.every(result=>JSON.stringify(result)==='{"notified":true}'),'notify identical first result');
+  assert(notices.every(result=>result.state==='delivered'&&JSON.stringify(result)===JSON.stringify(notices[0])),'notify identical first result');
   const [first,...duplicates]=await ownerNotices();
-  assert(duplicates.length===0&&first.stdin==='Dalan message\nshort alert'&&first.args[first.args.indexOf('--if-busy')+1]==='queue','notify does not queue exactly once');
+  assert(duplicates.length===0&&first.stdin.startsWith(`Message from your agent "dot" (${notices[0].message_id}). `)&&first.stdin.includes('\n> short alert\n')&&first.args[first.args.indexOf('--if-busy')+1]==='queue','notify does not queue exactly once');
   const meta={'dot-bridge/idempotencyKey':'fixture-notice'};
   const keyed=toolResult(await rpc(secret,'notify_owner',{text:'keyed alert'},meta));
   const replay=toolResult(await rpc(secret,'notify_owner',{text:'changed payload for same key'},meta));
@@ -167,7 +167,7 @@ try {
   for(const [tool,args] of [['t3_thread_list',{status:'all'}],['t3_thread_read',{threadId:'thread_fake'}]]) {
     const response=await rpc(secret,tool,args);
     assert(response.result.content[0].text.length<=130,`${tool} stub is ${response.result.content[0].text.length} bytes`);
-    assert(toolResult(response).message==='T3 thread tools are off; the needed context is inlined in your assignment.',`${tool} stub text`);
+    assert(toolResult(response).message==='T3 thread tools are off; your job holds the context. To tell your owner something, use notify_owner.',`${tool} stub text`);
   }
   assert(await invocations()===ranBefore,'t3code ran while t3_read_tools=off');
   const blocked=JSON.parse((await run([process.execPath,'bin/dot-worker.mjs','audit','--json'])).stdout).entries.filter(row=>row.result_status==='blocked: t3_read_tools=off');

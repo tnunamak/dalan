@@ -26,8 +26,8 @@ async function checkWorkerApi(manifest, jobs, token) {
   const names = listed.body?.result?.tools?.map(tool => tool.name) ?? [];
   expect(names.length > 0, 'worker tools/list returned no tools');
   expect(!names.some(name => /^t3_/.test(name)) && names.includes('notify_owner'), 'fixture-a receives the process-wide T3-off catalog');
-  const notifyDenied = await mcpTool(manifest, token, 'notify_owner', { text: 'synthetic denied call' });
-  expect(notifyDenied.isError && /worker_capability_denied/.test(notifyDenied.text), 'advertised notify_owner remains denied without the worker capability');
+  const note = await mcpTool(manifest, token, 'notify_owner', { text: 'synthetic message' });
+  expect(!note.isError && /amsg_/.test(note.text), 'notify_owner saves a message for the owner without a T3 right');
 
   const pending = await mcpTool(manifest, token, 'list_pending');
   expect(pending.status === 200 && !pending.isError, 'worker list_pending failed');

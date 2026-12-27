@@ -123,6 +123,8 @@ export const ALLOWED = [
     cache: null, reason: 'uncertain deliveries (Store.status): a transient state that settles to uncertain_terminal; 0 rows live' },
   { table: 'notifications', sql: "SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20",
     cache: null, reason: 'released deliveries (Store.status): only deliveries that ended unconfirmed reach this state, 37 rows live' },
+  { table: 'agent_messages', sql: "SELECT count(*) n,min(created_at) oldest FROM agent_messages WHERE read_at IS NULL AND state<>'delivered'",
+    cache: unseen.OWNER_UNSEEN_CACHE_KEY, reason: 'messages of agents that did not reach the owner (src/agent-messages.mjs): the partial index agent_messages_undelivered holds only these, at most 50 for each worker' },
   // W1 pool charges (src/w1-pool.mjs): status reads open stop-unproved holds per worker only with the W1 chooser on
   // (DALAN_W1_LIVE=1), so the entry exists only then; otherwise the unused-entry check would refuse it.
   ...(chooser.w1Live?.() ? [{ table: 'stop_unproved_holds', sql: 'SELECT request_id,subject FROM stop_unproved_holds WHERE worker=? AND resolved_at IS NULL',

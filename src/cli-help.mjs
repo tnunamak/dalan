@@ -205,7 +205,7 @@ export const COMMANDS = [
   { name: 'answer', summary: 'Answer a worker question', usage: 'dalan answer ID QUESTION_ID TEXT [--json]' },
   { name: 'decline', summary: 'Decline a worker question so it is no longer asked', usage: 'dalan decline ID QUESTION_ID [--json]',
     detail: ['Ends an open clarification without an answer. A running worker sees the decline and can report what it has; a job parked on the question ends blocked as question_declined.', 'Example: dalan decline REQUEST_ID QUESTION_ID'] },
-  { name: 'tell', summary: 'Send a worker-inbox message, optionally linked to open work', usage: 'dalan tell [--worker NAME] [--work ID] TEXT [--json]' },
+  { name: 'tell', summary: 'Send a worker-inbox message, linked to open work or as the answer to a message from an agent', usage: 'dalan tell [--worker NAME] [--work ID | --reply MESSAGE_ID] TEXT [--json]' },
   { name: 'untell', summary: 'Withdraw a message', usage: 'dalan untell MESSAGE_ID [--worker NAME] [--json]' },
   { name: 'audit', summary: 'Show the audit trail', usage: 'dalan audit [--since RFC3339]' },
   { name: 'claims', summary: 'List active worker claims', usage: 'dalan claims [--json]' },
@@ -307,7 +307,7 @@ export function suggest(name) {
 const FREE_TEXT = new Map([
   ['note', {flags:['--json'], values:[]}],
   ['answer', {flags:['--json','--stdin'], values:[]}],
-  ['tell', {flags:['--json'], values:['--worker','--work']}],
+  ['tell', {flags:['--json'], values:['--worker','--work','--reply']}],
 ]);
 
 function wantsHelp(command, rest, freeTextCommandHelp) {

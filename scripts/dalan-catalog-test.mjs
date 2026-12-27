@@ -91,7 +91,7 @@ test('explicit T3 opt-in allows only announced schema changes; default refuses r
    if(beforeTools)assert.deepEqual(actualTools.filter(tool=>!['release','checkpoint','notify_owner','list_tools','call_tool_read','call_tool_write'].includes(tool.name)).map(v1Surface),beforeTools,profile+' changed an existing tool field despite explicit T3 opt-in');
    if(profile==='stable') {
     const replay=await notice(enabled,'notify_owner','changed text after upgrade');
-    assert.equal(replay.isError,false);assert.deepEqual(JSON.parse(replay.content[0].text),{notified:true});assert.equal(fs.readFileSync(path.join(home,'owner-notices'),'utf8').trim().split('\n').length,1,'duplicate owner notice after restart');assert.equal(notices.length,0,'owner notice fell back to ntfy');
+    assert.equal(replay.isError,false);assert.equal(JSON.parse(replay.content[0].text).state,'delivered');assert.equal(fs.readFileSync(path.join(home,'owner-notices'),'utf8').trim().split('\n').length,1,'duplicate owner notice after restart');assert.equal(notices.length,0,'owner notice fell back to ntfy');
     const db=new DatabaseSync(path.join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
     try {for(const name of ['notify_owner'])assert(db.prepare("SELECT 1 FROM t3_audit WHERE tool=? AND result_status='success'").get(name),name+' missing audit');}finally{db.close();}
    }

@@ -102,7 +102,7 @@ export function ownerAttentionLine(attention) {
   const state=attention.state==='unknown'?`not observed: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state==='unresolved'?`unresolved: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state;
   return `Owner alerts: ${route} (${state})`;
 }
-const UNSEEN_LABELS={blocked_notes:['blocked note','blocked notes'],blocked_results:['blocked result','blocked results'],open_questions:['question','questions'],held:['job on hold','jobs on hold'],unresolved_alerts:['alert that could not be sent','alerts that could not be sent'],parked_effects:['automatic step that could not start','automatic steps that could not start'],refused_notes:['refused note','refused notes'],failed_commands:['job whose command failed at once','jobs whose command failed at once']};
+const UNSEEN_LABELS={blocked_notes:['blocked note','blocked notes'],blocked_results:['blocked result','blocked results'],open_questions:['question','questions'],held:['job on hold','jobs on hold'],unresolved_alerts:['alert that could not be sent','alerts that could not be sent'],parked_effects:['automatic step that could not start','automatic steps that could not start'],refused_notes:['refused note','refused notes'],failed_commands:['job whose command failed at once','jobs whose command failed at once'],agent_messages:['unread message from an agent','unread messages from agents']};
 const UNSEEN_WHY={no_owner_thread:'no alert channel set',suppressed:'alerts were suppressed',unread:'not yet read'};
 // One short line when the owner has alerts they have not seen, whether or not anything was sent. Null when there are none.
 export function ownerUnseenLine(unseen,{cli='dalan'}={}) {
@@ -347,7 +347,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   const forYou = [
     ...(untakenCount > 0 ? [plural(untakenCount, 'result or question', 'results and questions') + ' that no agent took'] : []),
     ...[['open_questions', 'question from a worker', 'questions from workers'], ['blocked_notes', 'note that a worker is blocked', 'notes that a worker is blocked'],
-      ['failed_commands', 'job whose command failed at once', 'jobs whose command failed at once'], ['refused_notes', 'refused note', 'refused notes'], ['held', 'job on hold', 'jobs on hold'], ['unresolved_alerts', 'alert that could not be sent', 'alerts that could not be sent'], ['parked_effects', 'automatic step that could not start', 'automatic steps that could not start']].filter(([kind]) => counts[kind] > 0).map(([kind, one, many]) => plural(counts[kind], one, many)),
+      ['failed_commands', 'job whose command failed at once', 'jobs whose command failed at once'], ['agent_messages', 'unread message from an agent', 'unread messages from agents'], ['refused_notes', 'refused note', 'refused notes'], ['held', 'job on hold', 'jobs on hold'], ['unresolved_alerts', 'alert that could not be sent', 'alerts that could not be sent'], ['parked_effects', 'automatic step that could not start', 'automatic steps that could not start']].filter(([kind]) => counts[kind] > 0).map(([kind, one, many]) => plural(counts[kind], one, many)),
     ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),
     ...(!(decisions?.undecided > 0) && unread > 0 ? [plural(unread, 'finished result') + ' nobody has read'] : []),
     ...(decisions?.undecided > 0 ? [undecidedWords(decisions)] : []),

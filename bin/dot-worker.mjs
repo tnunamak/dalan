@@ -42,7 +42,8 @@ import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
 import { formatUnread, isRepository, repositoryOf, takeDailyTurn, turnTaken, unreadLine } from '../src/unread-in-repository.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, decideWordList, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
+import { isAgentMessageId } from '../src/agent-messages.mjs';
+import { buildInbox, formatInbox, withAgentWords, parseWhen, decideWords, decideWordList, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -835,13 +836,20 @@ async function inbox() {
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.
     await acknowledgeOwnerInboxStream(stream);
-    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
+    return {...box,...await readAgentMessages(),...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
   const due=buildInbox(read.states,all?'all':producer).items.filter(i=>!['question','undecided','running'].includes(i.group)&&Date.parse(i.updated_at)<beforeCutoff);
   const byId=new Map(receiptsInScope.map(r=>[r.id,r]));
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
+}
+// What agents wrote to the owner. A bridge that cannot answer costs the inbox only this part, and the inbox says so.
+async function readAgentMessages() {
+  try {
+    const got=await request('/agent-messages','GET',null,{'x-operator-key':operator()});
+    return got.total?{agent_messages:{total:got.total,items:got.messages.map(withAgentWords)}}:{};
+  } catch(error) { return {agent_messages:{error:String(error?.message??error).slice(0,200)}}; }
 }
 // One line for this session’s own finished jobs, not announced before. Best effort:
 // with no bridge or no receipts it returns no notice and never fails, so a session-start hook stays quiet.
@@ -1543,6 +1551,10 @@ async function main() {
         if(!json&&process.stdout.isTTY){result=formatW2Inbox(result);plainOutput=true;}
         break;
       }
+      if(isAgentMessageId(id)) { // a message from an agent: opening it marks it read, --peek does not
+        result=withAgentWords(await request('/agent-messages?id='+encodeURIComponent(id)+(args.includes('--peek')?'&peek=1':''),'GET',null,{'x-operator-key':operator()}));
+        break;
+      }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+readerQuery({peek:Boolean(headers['x-operator-key'])||args.includes('--peek')}),'GET',null,headers); if(!id.startsWith('msg_')) { indexArtifacts(id,result); if(!headers['x-operator-key']) warnAnonymousRead(result); }
       if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=await jobVerification(result,headers,{recordForge:args.includes('--record-forge')});
       // Only a read with the job's own capability may decide it.
@@ -1754,14 +1766,16 @@ async function main() {
       result=await request('/continuing/decline','POST',{id,question_id:questionId},{'x-owner-capability':receipt(id).token});
       break; }
     case 'tell': {
-      const worker=option('--worker'), work=option('--work');
-      if((parsedArgs.has('--worker')&&!worker)||(parsedArgs.has('--work')&&!work)) throw new Error('tell options require a value');
+      const worker=option('--worker'), work=option('--work'), reply=option('--reply');
+      if((parsedArgs.has('--worker')&&!worker)||(parsedArgs.has('--work')&&!work)||(parsedArgs.has('--reply')&&!reply)) throw new Error('tell options require a value');
       const rest=parsedArgs.positionals;
-      if(parsedArgs.unknown.length||parsedArgs.has('--help')||parsedArgs.has('-h')||rest.some(arg=>arg.startsWith('-'))) throw new Error('tell accepts --worker NAME, --work ID and --json');
+      if(parsedArgs.unknown.length||parsedArgs.has('--help')||parsedArgs.has('-h')||rest.some(arg=>arg.startsWith('-'))) throw new Error('tell accepts --worker NAME, --work ID, --reply MESSAGE_ID and --json');
+      if(reply&&(worker||work)) throw new Error('--reply goes to the agent that wrote the message; leave out --worker and --work');
+      if(reply&&!isAgentMessageId(reply)) throw new Error(`--reply needs the ID of a message from an agent (amsg_...); see: ${cli} inbox`);
       const text=rest.join(' ');
       if(!text) throw new Error('tell requires text');
       const headers=work?{'x-owner-capability':receipt(work).token}:{};
-      result=await request('/tell','POST',{text,...(worker?{worker}:{}),...(work?{request_id:work}:{})},headers);
+      result=await request('/tell','POST',{text,...(worker?{worker}:{}),...(work?{request_id:work}:{}),...(reply?{in_reply_to:reply}:{})},headers);
       if(!parsedArgs.has('--json')&&result?.unread?.count>1) process.stderr.write(`This worker has ${result.unread.count} unread messages, this one included. The oldest waits since ${result.unread.oldest_at}.\n`);
       break;
     }

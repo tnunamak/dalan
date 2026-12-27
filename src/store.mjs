@@ -24,6 +24,7 @@ import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {completionFacts} from './build-test-summary.mjs';
 import {blockedReportReason,blockedSummary,checkBlockedReportReason,checkFinishResult,invalidFinishOutcome,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
+import {agentMessages,migrateAgentMessages} from './agent-messages.mjs';
 import {migrateFinishContinuations,keepFinishContinuation,continuationRow,continuationCheckpointNewer,continueFinish,dropFinishContinuations,continuationView,TIME_CONTINUATION_REPLY} from './finish-continuation.mjs';
 import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,patchLeftOutNote,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,workFolder,workFolderCleanup,NOTE_TURN_BACK,PROTOCOL_NOTE_GUIDANCE,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema,starvationSampleMs} from './worker-starvation.mjs';
@@ -503,6 +504,7 @@ export const matchesDenial=text=>denialPattern.test(text);
 const capacityHoldMaxMs=30*60000;
 const claimDenial=/\b(?:denied|rejected|refused|not approved)\b/i;
 
+const T3_THREAD_ID=/^[a-zA-Z0-9][a-zA-Z0-9._:%-]{0,1023}$/; // the forms of a T3 thread ID
 export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-bridge/limits.json')) {
   if(!fs.existsSync(file)) return {...defaultRedeliveryLimits,...sameJobAttempts.parseCarrySettings({})};
   if((fs.statSync(file).mode&0o777)!==0o600) throw new Error('limits policy must be mode 0600');
@@ -660,8 +662,11 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
     Object.entries(heldRunRetirement).some(([worker,flag])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||typeof flag!=='boolean'))
     throw new Error('invalid held_run_retirement');
   const ownerThreadId=value.owner_thread_id??null;
-  if(ownerThreadId!==null&&(typeof ownerThreadId!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9._:%-]{0,1023}$/.test(ownerThreadId))) // the forms of a T3 thread ID
+  if(ownerThreadId!==null&&!T3_THREAD_ID.test(typeof ownerThreadId==='string'?ownerThreadId:''))
     throw new Error('invalid owner_thread_id');
+  // Who gets the messages that agents write with notify_owner: this thread, else the one for alerts. null: only the inbox.
+  const workerNotesThreadId=value.worker_notes_thread_id===undefined?ownerThreadId:value.worker_notes_thread_id;
+  if(workerNotesThreadId!==null&&!T3_THREAD_ID.test(typeof workerNotesThreadId==='string'?workerNotesThreadId:'')) throw new Error('invalid worker_notes_thread_id');
   // W4 settlement: how many jobs may be open at once, and how long after submit a job is ended if nothing else ended it.
   const settlementCapacity=value.settlement_capacity;
   // Each submit charges the job and its reserved transitions at once, so a smaller capacity could not admit any job.
@@ -678,7 +683,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   }
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
-  return {...carrySettings,maxFencedClaimDropsPerJob,...(value.question_limit===undefined?{}:{questionLimit}),...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementRelationshipCapacity===undefined?{}:{settlementRelationshipCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,...(Object.keys(workerMaxUnstartedClaims).length?{workerMaxUnstartedClaims}:{}),...(Object.keys(workerLongestStatedMinutes).length?{workerLongestStatedMinutes}:{}),workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(sameJobAttemptsSetting?{sameJobAttempts:sameJobAttemptsSetting}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {...carrySettings,maxFencedClaimDropsPerJob,...(value.question_limit===undefined?{}:{questionLimit}),...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementRelationshipCapacity===undefined?{}:{settlementRelationshipCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,workerNotesThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,...(Object.keys(workerMaxUnstartedClaims).length?{workerMaxUnstartedClaims}:{}),...(Object.keys(workerLongestStatedMinutes).length?{workerLongestStatedMinutes}:{}),workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(sameJobAttemptsSetting?{sameJobAttempts:sameJobAttemptsSetting}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -2151,6 +2156,7 @@ export class Store {
       }
       if(version<93) {
         migrateFinishContinuations(this.db);
+        migrateAgentMessages(this.db);
         this.db.exec('PRAGMA user_version=93;');
       }
     });
@@ -6566,7 +6572,14 @@ export class Store {
     const note=this.noteInTransaction(priorId,text,'bridge');
     this.db.prepare('INSERT INTO note_correction_kind(note_id,revises_request_id,corrected_by) VALUES(?,?,?)').run(note.id,priorId,successorId);
   }
-  tell(text,worker=null,work=null) { return this.transaction(() => {
+  /** The owner's answer to a message from an agent. It goes to that agent, and the message counts as read. */
+  answerAgentMessage(id,text) { return this.transaction(() => {
+    const {worker}=agentMessages(this.db).open(id,this.stamp());
+    if(!canSee(this.workers,worker,worker)) throw new Error(`the agent "${worker}" is no longer connected, so it cannot get an answer`);
+    return this.tellInTransaction(text,worker,null,id);
+  }); }
+  tell(text,worker=null,work=null) { return this.transaction(()=>this.tellInTransaction(text,worker,work)); }
+  tellInTransaction(text,worker=null,work=null,inReplyTo=null) {
     if(work) {
       this.owner(work.requestId,work.capability);
       const row=this.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(work.requestId);
@@ -6580,8 +6593,8 @@ export class Store {
     // Only unbound notices merge (a work-bound message belongs to its job); a merged repeat queues no second wake event.
     if(!work) {
       const same=this.db.prepare(`SELECT message_id,created_at,told_count FROM messages m WHERE m.status='pending' AND m.target_worker=?
-        AND m.text_sha256=? AND m.text=? AND NOT EXISTS(SELECT 1 FROM work_messages w WHERE w.message_id=m.message_id)
-        ORDER BY m.created_at,m.message_id LIMIT 1`).get(worker,hash(text),text);
+        AND m.text_sha256=? AND m.text=? AND m.in_reply_to IS ? AND NOT EXISTS(SELECT 1 FROM work_messages w WHERE w.message_id=m.message_id)
+        ORDER BY m.created_at,m.message_id LIMIT 1`).get(worker,hash(text),text,inReplyTo);
       if(same) {
         const toldAt=this.stamp();
         this.db.prepare('UPDATE messages SET told_count=told_count+1,last_told_at=? WHERE message_id=?').run(toldAt,same.message_id);
@@ -6590,11 +6603,11 @@ export class Store {
       }
     }
     const messageId=`msg_${randomUUID()}`, preview=text.slice(0,200), createdAt=this.stamp();
-    this.db.prepare('INSERT INTO messages(message_id,text,text_sha256,preview,created_at,target_worker) VALUES(?,?,?,?,?,?)').run(messageId,text,hash(text),preview,createdAt,worker);
+    this.db.prepare('INSERT INTO messages(message_id,text,text_sha256,preview,created_at,target_worker,in_reply_to) VALUES(?,?,?,?,?,?,?)').run(messageId,text,hash(text),preview,createdAt,worker,inReplyTo);
     if(work) this.db.prepare('INSERT INTO work_messages(message_id,request_id) VALUES(?,?)').run(messageId,work.requestId);
     for(const sub of this.activeSubscriptions()) this.queueMessageEvent(messageId,preview,sub);
-    return {message_id:messageId,status:'pending',created_at:createdAt,text_sha256:hash(text),preview,...(work?{request_id:work.requestId}:{})};
-  }); }
+    return {message_id:messageId,status:'pending',created_at:createdAt,text_sha256:hash(text),preview,...(work?{request_id:work.requestId}:{}),...(inReplyTo?{in_reply_to:inReplyTo}:{})};
+  }
   queueMessageEvent(messageId,title,sub) {
     sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(sub.id);
     if(!this.subscriptionActive(sub)||!this.mayAct(sub.worker,messageId)) return null;
@@ -6628,14 +6641,14 @@ export class Store {
   // canSee is worker===target_worker for a configured worker, so both checks fold into the query.
   unreadInbox(worker='dot',limit=50) {
     if(!canSee(this.workers,worker,worker)) return {messages:[],total:0};
-    const rows=this.db.prepare(`SELECT m.message_id,m.preview,m.created_at,m.told_count,m.last_told_at,w.request_id AS bound_request_id,
+    const rows=this.db.prepare(`SELECT m.message_id,m.preview,m.created_at,m.told_count,m.last_told_at,m.in_reply_to,w.request_id AS bound_request_id,
         a.target_worker AS bound_target_worker,COUNT(*) OVER() AS total
       FROM messages m
       LEFT JOIN work_messages w ON w.message_id=m.message_id
       LEFT JOIN assignments a ON a.request_id=w.request_id
       WHERE m.status='pending' AND m.target_worker=? AND (a.request_id IS NULL OR a.status IN ('queued','claimed'))
       ORDER BY m.created_at,m.message_id LIMIT ?`).all(worker,limit);
-    return {total:rows[0]?.total??0,messages:rows.map(({bound_request_id,bound_target_worker,total,told_count,last_told_at,...r})=>{const m={...r,...Store.repeatFields(told_count,last_told_at)};return bound_request_id&&bound_target_worker===worker?{...m,bound_request_id,stale:false}:m;})};
+    return {total:rows[0]?.total??0,messages:rows.map(({bound_request_id,bound_target_worker,total,told_count,last_told_at,in_reply_to,...r})=>{const m={...r,...Store.repeatFields(told_count,last_told_at),...(in_reply_to?{in_reply_to}:{})};return bound_request_id&&bound_target_worker===worker?{...m,bound_request_id,stale:false}:m;})};
   }
   // Owner socket only: messages older than thirty minutes that a worker has not read, although it has asked for jobs or
   // taken one since. Reading this writes nothing. Every /status runs it, so it never walks all messages or claims: one row
@@ -6669,9 +6682,11 @@ export class Store {
   listMessages(worker='dot') { return this.unreadInbox(worker).messages; }
   getMessage(id,worker=null) {
     if(worker!==null&&!this.mayAct(worker,id)) throw new Error('message not found');
-    const found=this.db.prepare('SELECT message_id,text,text_sha256,preview,status,created_at,acknowledged_at,told_count,last_told_at FROM messages WHERE message_id=?').get(id);
+    const found=this.db.prepare('SELECT message_id,text,text_sha256,preview,status,created_at,acknowledged_at,told_count,last_told_at,in_reply_to FROM messages WHERE message_id=?').get(id);
     if(!found) throw new Error('message not found');
-    const {told_count,last_told_at,...rest}=found, row={...rest,...Store.repeatFields(told_count,last_told_at)};
+    // An agent that comes back has no memory of what it wrote, so its own words stand beside the answer.
+    const {told_count,last_told_at,in_reply_to,...rest}=found;
+    const row={...rest,...Store.repeatFields(told_count,last_told_at),...(in_reply_to?{in_reply_to,you_wrote:agentMessages(this.db).get(in_reply_to)?.text??null}:{})};
     return worker===null?row:{...row,...this.messageBindingForWorker(id,worker)};
   }
   // rel91: a notice told more than once shows how often and when last; a notice told once reads as before.

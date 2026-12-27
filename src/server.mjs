@@ -105,6 +105,7 @@ import { noPullRequestLine, stewardWord } from './no-pull-request.mjs';
 import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf, repoPolicy, trustsWorkerAnywhere } from './steward-policy.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
+import { agentMessages } from './agent-messages.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
@@ -494,12 +495,12 @@ successorGate.announce([...workers.workers].filter(([,w])=>w.finishHandoff).map(
 const successorSetting=(worker,requestId)=>successorGate.offered(worker,requesterRouteOf(requestId))?workers.workers.get(worker)?.finishHandoff:undefined;
 { const declared=backfillOrdinaryRetention(store); if(declared)log({kind:'ordinary_retention_backfill',declared}); }
 // Load the thread transport only when an owner thread is configured, so a bridge without one never loads it.
-const ownerT3=redeliveryLimits.ownerThreadId?await import('./t3.mjs'):null;
+const ownerT3=redeliveryLimits.ownerThreadId||redeliveryLimits.workerNotesThreadId?await import('./t3.mjs'):null;
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
-store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId));
-const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
+store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId,undefined,redeliveryLimits.workerNotesThreadId));
+const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,notesThreadId:redeliveryLimits.workerNotesThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
   statusRead:(key,compute,options)=>store.cachedStatusRead(key,compute,options),
-  available:()=>ownerT3?.t3Available()===true,ledger:notifyLedger,sanitize:sanitizeAlertFields,
+  available:()=>ownerT3?.t3Available()===true,sanitize:sanitizeAlertFields,
   paused:()=>store.paused(),
   // callT3 resolves only on the thread command's own ok:true reply (it throws on a non-zero exit or ok:false), so a resolved
   // send is the thread service's acceptance of the message; its data has no state field of its own.
@@ -1017,7 +1018,7 @@ function projectedOwnerRead(response,exactOwner=false) {
   return out;
 }
 function crashAt(point, requestId) { return readFixtureEnv('DALAN_CRASH_AT')===point && (!readFixtureEnv('DALAN_CRASH_REQUEST_ID') || readFixtureEnv('DALAN_CRASH_REQUEST_ID')===requestId); }
-const T3_READ_TOOLS_OFF={off:true,message:'T3 thread tools are off; the needed context is inlined in your assignment.'};
+const T3_READ_TOOLS_OFF={off:true,message:'T3 thread tools are off; your job holds the context. To tell your owner something, use notify_owner.'};
 // The final boundary for every HTTP response: error text and error data pass the redactor whatever path built them.
 function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(res,status,value))return; if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of ['error', 'reason', 'check_metadata_error']) if (value[key] !== undefined) value = { ...value, [key]: redactOutput(value[key]) };
   const problem = !eventStream && isProblemCandidate(status,value); if(problem) value = problemDocument(status,value);
@@ -2009,6 +2010,8 @@ const pendingWaitsInFlight=new Map();
 const PENDING_WAIT_RESCAN_MS=5000, PENDING_WAITERS_PER_WORKER=4;
 const pendingGate=pendingWaitGate({scan:worker=>store.signalPendingCount(worker)>0,stamp:()=>store.changeStamp(),
   rescanMs:PENDING_WAIT_RESCAN_MS,maxWaiters:PENDING_WAITERS_PER_WORKER,now:()=>performance.now()});
+const tellOwnerGuidance='To tell your owner something, call notify_owner; you need no job for it.';
+const notifyAdvertised=availableWorkerTools.some(tool=>tool.name==='notify_owner');
 const emptyWaitGuidance='Nothing arrived during the wait: end your turn now. On a later turn, poll again after a short random pause, and keep the waiting in one turn within a small budget, such as two waits.';
 async function waitForPending(principal,a,signal) {
   if(!Number.isInteger(a.wait_ms)||a.wait_ms<=0) return null;
@@ -2670,7 +2673,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     // an argument-bearing audit until capability, scope and schema all pass.
     let denial='worker_capability_denied',notificationKey;
     try {
-      if(!hasCapability(workers,principal.worker,'t3')) throw new Error(denial);
+      // Every agent may write to its owner: joining the bridge is the consent. The threads of the owner need the t3 right.
+      if(t3Tools.has(name)&&!hasCapability(workers,principal.worker,'t3')) throw new Error(denial);
       denial='insufficient_scope';
       if(oauth) needScope(principal,scopeFor(name));
       denial='invalid_arguments';
@@ -2854,7 +2858,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
       const resumeGuidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
       // R-33: a long poll that came back empty is the end of a chat worker's turn, not a reason to poll again at once.
-      const guidance=waited_ms>0&&!assignments.length?`${resumeGuidance} ${emptyWaitGuidance}`:resumeGuidance;
+      const waitGuidance=waited_ms>0&&!assignments.length?`${resumeGuidance} ${emptyWaitGuidance}`:resumeGuidance;
+      // Said when the agent has nothing else to read here, and beside an answer from its owner.
+      const guidance=notifyAdvertised&&(!assignments.length||assignments.some(item=>item.in_reply_to))?`${waitGuidance} ${tellOwnerGuidance}`:waitGuidance;
       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
       const claims_accepted=!quiescing()&&!store.paused();
       if(!departed) store.recordPickupPoll({worker,freeSlots:a.free_slots});
@@ -4892,11 +4898,21 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,{request_id:requestId,bridge_time:store.stamp(),questions:store.ownerQuestions(requestId),...(store.advertisedQuestionLimit(requestId)?{question_limit:store.advertisedQuestionLimit(requestId)}:{}),...store.continuingAttribution(requestId)}); }
     if(url.pathname==='/tell'&&req.method==='POST') {
       const text=str(body.text,'text',4096);
+      if(body.in_reply_to!==undefined) {
+        if(body.request_id!==undefined||body.worker!==undefined) throw new Error('an answer goes to the agent that wrote the message; leave out the worker and the job');
+        return json(res,200,store.ownerTellReceipt(store.answerAgentMessage(id(body.in_reply_to,'in_reply_to'),text)));
+      }
       if(body.request_id!==undefined) {
         const worker=body.worker===undefined?null:assertTarget(workers,body.worker);
         return json(res,200,store.ownerTellReceipt(store.tell(text,worker,{requestId:id(body.request_id),capability:req.headers['x-owner-capability']})));
       }
       return json(res,200,store.ownerTellReceipt(store.tell(text,body.worker===undefined&&workers.workers.has('dot')?'dot':submitTarget(workers,body.worker)??assertTarget(workers,'dot'))));
+    }
+    if(url.pathname==='/agent-messages'&&req.method==='GET') { // what agents wrote to the owner with notify_owner
+      adminOperator(req);
+      const message=url.searchParams.get('id');
+      return json(res,200,message===null?agentMessages(store.db).unread():
+        store.transaction(()=>agentMessages(store.db).open(id(message,'message_id'),store.stamp(),{peek:url.searchParams.get('peek')==='1'})));
     }
     if(url.pathname==='/untell'&&req.method==='POST') return json(res,200,store.untell(id(body.message_id,'message_id'),body.worker===undefined?null:assertTarget(workers,body.worker)));
     if(url.pathname==='/workers/modes'&&req.method==='GET') { adminOperator(req); return json(res,200,{modes:Object.fromEntries([...workers.workers.keys()].sort().map(name=>[name,store.workerMode(name)]))}); }
@@ -5650,6 +5666,8 @@ sweepW2Notices(); setInterval(sweepW2Notices,3600000).unref();
 // A crash between a delete's commit and its unlinks leaves tombstoned files; retry at start and hourly, inside the artifact directory only.
 const retryDeletedFiles=()=>{if(sealing())return;try{const r=store.retryDeletedFileUnlinks(path.join(workspaceRoot(home),'artifacts'));if(r.removed||r.refused.length||r.failed.length)log({kind:'deleted_file_retry',removed:r.removed,refused:r.refused.length,failed:r.failed.length});}catch(error){log({kind:'deleted_file_retry_error',reason:error.message});}};
 retryDeletedFiles(); setInterval(retryDeletedFiles,3600000).unref();
+const deliverAgentMessages=()=>{if(!sealing())void trackRestartEffect(()=>ownerNotices.flushNotes()).catch(error=>log({kind:'agent_message_delivery_error',reason:String(error?.message).slice(0,200)}));};
+deliverAgentMessages(); setInterval(deliverAgentMessages,60000).unref();
 setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log,ownerNotices,{recoveryPoint:recoveryPoint.status()})).catch(e=>log({kind:'alert_error',error_class:'attention_unconfirmed'}));},60000).unref();
 setInterval(()=>{
   if(sealing())return;
