@@ -3,6 +3,7 @@
 ## 0.9.135 (not released)
 
 - **An alert that was held back by the daily limit is still true when it arrives.** Dalan could tell you a day late that jobs were waiting for an agent, although they had ended long before. It now looks again before it sends: it says nothing when no job waits any more, and otherwise names only those that still do. An agent that builds on its own machine is no longer reported as not started after it has saved its first progress.
+- **A repair no longer comes back empty only because your computer cannot run its tests.** The agent is now told what to do then: run the tests on its own computer if it has one, hand in the change anyway, and say what was not tested.
 - **Alerts of the same kind arrive together.** The first one comes at once, as before. Those of the next ten minutes come in one message that lists up to twenty of them. Before, ten jobs that stood still for the same reason were ten messages.
 - **You hear about a message that a remote agent does not read.** When it has waited for half an hour and the agent has asked for work since, you get one alert with its first words. Before, only `dalan status` showed it.
 - **The advice after a held-back patch now works.** When Dalan holds back a worker's patch because it seems to hold a password, it says to ask for a correction. That correction was refused, and you had to send the whole job again. Now the worker gets it, once for each job. A patch that you can apply is still protected from being replaced.
