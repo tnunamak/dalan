@@ -9,7 +9,7 @@ import test, { after, before, describe } from 'node:test';
 import { AsStore } from '../src/as-store.mjs';
 import { APP_LINE_ERRORS } from '../src/app-line-messages.mjs';
 import { serveAppLine } from '../src/app-approval.mjs';
-import { claimQueued } from '../src/demo-worker.mjs';
+import { claimQueued, openSession } from '../src/demo-worker.mjs';
 import { every, until } from '../src/test-support/until.mjs';
 import { openWitnessedDb } from '../src/test-support/witnessed-db.mjs';
 import { appWorld, job, lender, pairHostedWorker, pass, passRequest, rpc, session, submitJob } from '../src/test-support/app-line-fixture.mjs';
@@ -133,6 +133,21 @@ describe('the app ends an approval', () => {
     assert.equal(await status(world, who, token), 401);
     await refused(world, who);
     assert.equal((await app.approve(who.one)).error, 'ended_click');
+  });
+
+  test('notify_owner without a job is for the owner\'s own agents: another sign-in is refused and nothing is saved', async () => {
+    const saved = () => { const db = openWitnessedDb(path.join(world.home, '.local/share/dalan/bridge.db')); try { return db.prepare('SELECT worker,text FROM agent_messages').all().map(row => ({ ...row })); } finally { db.close(); } };
+    const who = await approved(app, lender('lender-a9'));
+    const id = submitJob(world, 'lender-a9'), call = await session(world, who.approval, await pass(world, who.approval, who.one));
+    assert.doesNotMatch(JSON.stringify(await call('list_pending', {})), /notify_owner/, 'it is not told to use it');
+    await assert.rejects(call('notify_owner', { text: 'from outside' }), /not available to this sign-in/);
+    const { claim_id } = await claimQueued(call, id, 'lender');
+    await assert.rejects(call('notify_owner', { text: 'from outside' }), /not available to this sign-in/);
+    await call('progress', { request_id: id, claim_id, note: 'its job goes on as before' });
+    assert.deepEqual(saved(), []);
+    const own = await openSession(`${world.origin}/${world.secret()}/mcp`, await pairHostedWorker(world, 'local'));
+    assert.equal((await own('notify_owner', { text: 'from my own agent' })).state, 'stored');
+    assert.deepEqual(saved(), [{ worker: 'local', text: 'from my own agent' }]);
   });
 
   test('a list that is broken means closed, not empty: lenders are refused until a good one arrives', async () => {

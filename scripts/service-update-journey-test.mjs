@@ -67,7 +67,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     const selected = fs.realpathSync(path.join(home, 'current'));
     child = spawn(process.execPath, [path.join(selected, 'src/server.mjs')], { cwd: selected, env: {
       PATH: process.env.PATH, HOME: home, NODE_ENV: 'test', DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_PORT: '0',
-      DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: '1', DALAN_ENABLE_T3_TOOLS: '1',
+      DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: '1', DALAN_ENABLE_T3_TOOLS: '1', DALAN_GOZAR_SERVICE: '1',
     }, stdio: ['ignore', 'ignore', 'pipe'] });
     errors = ''; child.stderr.on('data', b => { errors = (errors + b).slice(-3000); });
     // The first recovery point is a separate backup run; give it room on a loaded machine.
@@ -120,6 +120,9 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.equal(reviewed.length, 1, 'the initial install asks for consent');
     assert.deepEqual(approvals, reviewed, 'the initial allocation consumes the reviewed digest');
     const receipt = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json')));
+    // The service keeps a lasting address that Gozar does not know any more, as after `gozar stop`: it starts, says so, and updates.
+    receipt.route_handle = { kind: 'durable', id: 'dalan-main', generation: 1 };
+    fs.writeFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), JSON.stringify(receipt), { mode: 0o600 });
     let unverifiedFixture;
     if(!MANAGED_RECOVERY_POINT_ENFORCED) {
       const data=managedServiceDataPath(home,defaultPath(home,'.local/share/dot-bridge'),receipt);
@@ -142,6 +145,8 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       assert.equal(status.enforced,false);
       assert.equal(Object.hasOwn(status,'code'),false);
     }
+    const publicAddress = () => cli(['status']).public_address, closed = { state: 'closed', origin: installOptions.origin };
+    assert.deepEqual(await pollUntil(100, async () => publicAddress() ?? undefined), closed);
     const originalVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'))).version;
     const [major, minor, patch] = originalVersion.split(/[+-]/, 1)[0].split('.').map(Number);
     const candidateVersion = `${major}.${minor}.${patch + 1}`;
@@ -201,6 +206,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, candidateVersion);
     assert.equal(serviceStatus({ home }).version, candidateVersion);
     assertOwnedJob(observeOwnedJob());
+    assert.deepEqual(await pollUntil(100, async () => publicAddress() ?? undefined), closed, 'the update succeeded although the public address stayed closed');
     const sentinel = path.join(defaultPath(home, '.local/share/dot-bridge'), 'migration-sentinel');
     fs.writeFileSync(sentinel, 'saved'); failRestart = true;
     const obstructedResult = path.join(home, 'update-result.json');

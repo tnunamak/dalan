@@ -195,9 +195,9 @@ try {
 
     assert.ok(catalog.tools.some(t=>t.name==='dalan_note'),
       'the ordinary stdio requester must expose the existing owner note command');
-    const noteText='Fictional owner context for this same job.';
+    const noteText='--Fictional owner context for this same job.';
     const beforeNoteCount=adapter.q('SELECT count(*) n FROM owner_notes WHERE request_id=?',stdioId)[0].n;
-    for(const text of [' ', '--option-shaped-text', '\u0000', 'Ω'.repeat(2049)]) {
+    for(const text of [' ', '\u0000', 'Ω'.repeat(2049)]) {
       assert.equal((await call('dalan_note',{request_id:stdioId,text})).isError,true);
     }
     assert.equal(adapter.q('SELECT count(*) n FROM owner_notes WHERE request_id=?',stdioId)[0].n,beforeNoteCount);

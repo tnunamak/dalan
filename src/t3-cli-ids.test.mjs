@@ -3,6 +3,7 @@
 //   2. Another notice, or the same marker with other text, gets other ids.
 //   3. A caller's --idempotency-key decides the ids; a send with neither key nor marker draws fresh ids.
 //   4. threads wait refuses a timeout that is not a positive whole number instead of polling forever.
+//   5. `not_sent` is said only when the command ended before it handed the message over.
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
 import { spawn } from 'node:child_process';
@@ -12,7 +13,7 @@ import { once } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { threadSendArgs } from './t3.mjs';
+import { callT3, threadSendArgs } from './t3.mjs';
 import { scopedIdempotencyKey } from './t3-control.mjs';
 
 const cli = new URL('./t3-cli.mjs', import.meta.url).pathname;
@@ -22,7 +23,7 @@ const root = mkdtempSync(join(tmpdir(), 't3-cli-ids-'));
 const commands = [], posted = new Map(), sockets = new Set();
 let wsConnections = 0, httpReads = 0;
 // The thread view lists the messages T3 has accepted only when a test turns this on; `settled` marks threads as settled.
-const view = { exposeMessages: false, settled: new Set() };
+const view = { exposeMessages: false, settled: new Set(), answer: true };
 
 const projection = id => ({ projection: {
   thread: { id, projectId: 'p1', title: 'T', archivedAt: null, deletedAt: null, settledAt: view.settled.has(id) ? '2026-01-01T00:00:00.000Z' : null },
@@ -64,6 +65,8 @@ server.on('upgrade', (req, socket) => {
     commands.push(rpc.payload);
     // T3's own rule (docs/t3-wake-fence-r4.md finding 3): a seen command id returns the first receipt and posts nothing.
     if (!posted.has(rpc.payload.commandId)) posted.set(rpc.payload.commandId, { sequence: posted.size + 1, text: rpc.payload.text, threadId: rpc.payload.threadId, messageId: rpc.payload.messageId });
+    if (view.answer === 'lost') return socket.destroy();
+    if (view.answer === 'never') return;
     socket.write(frame({ _tag: 'Exit', requestId: rpc.id, exit: { _tag: 'Success', value: { sequence: posted.get(rpc.payload.commandId).sequence } } }));
   });
 });
@@ -257,5 +260,31 @@ test('R-078: a --timeout beyond the documented bound, or too long to be a safe i
     assert.equal(result.killed, false, `--timeout ${value.slice(0, 12)}… kept polling until killed`);
     assert.equal(result.body?.error?.code, 'T3_USAGE');
     assert.equal(httpReads, reads);
+  }
+});
+
+test('a send is "not sent" only when it ended before the hand-over; after it, or when it was killed, nobody knows', async () => {
+  const saved = Object.fromEntries(['T3CODE_HOME', 'DALAN_T3_COMMAND', 'DALAN_T3CODE_BIN', 'DOT_BRIDGE_T3CODE_BIN'].map(name => [name, process.env[name]]));
+  for (const name of Object.keys(saved)) delete process.env[name];
+  Object.assign(process.env, { T3CODE_HOME: t3Home, DALAN_T3_COMMAND: authCommand });
+  const failed = async (text, options) => {
+    const before = commands.length;
+    const error = await callT3(threadSendArgs({ thread: idle, if_busy: 'queue' }), text, options).then(() => assert.fail('the send succeeded'), error => error);
+    return { notSent: error.notSent, handedOver: commands.length - before };
+  };
+  try {
+    view.settled.add(idle);
+    assert.deepEqual(await failed('for a settled thread'), { notSent: true, handedOver: 0 });
+    view.settled.clear();
+    process.env.T3CODE_HOME = join(root, 'no-t3-here');
+    assert.deepEqual(await failed('while T3 is not running'), { notSent: true, handedOver: 0 });
+    process.env.T3CODE_HOME = t3Home;
+    view.answer = 'lost';
+    assert.deepEqual(await failed('the connection ends after the hand-over'), { notSent: undefined, handedOver: 1 });
+    view.answer = 'never';
+    assert.deepEqual(await failed('killed while it waits for the answer', { timeoutMs: 4000 }), { notSent: undefined, handedOver: 1 });
+  } finally {
+    view.settled.clear(); view.answer = true;
+    for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
   }
 });

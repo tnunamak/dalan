@@ -159,6 +159,27 @@ The bridge and the worker come back by separate rules:
 
 A schedule or hook in the worker's vendor tool is outside Dalan's supported path; [pull workers](pull-workers.md#ways-to-start-a-run) lists the patterns and what they cost. A queued job still expires under the [preparation-expiry rule](pull-workers.md#jobs-the-worker-never-takes) if no worker claims it in time.
 
+## When the public address is closed
+
+Somebody can close the public address of the service with another program: with the command of its provider, for example, or with `gozar stop`. Dalan keeps running and keeps its jobs, and updates work as before. Only agents outside this computer cannot reach it. `dalan status` says that the address is closed, and you get one alert.
+
+Dalan does not open the address again by itself. To open it, run this command in your own terminal:
+
+```sh
+dalan service open-address
+```
+
+It shows the address and its terms, and asks you to type the first characters of a code that it shows. That approval counts for this address, this provider and this one time. Without a terminal, and in an agent's session, the command refuses and prints the line for you to run. This keeps an agent from opening the address by accident. It is not a wall: a program that runs under your account can still act as you.
+
+If the opening or a pause (`gozar suspend`) is cut off halfway, `dalan status` says so and the same command finishes it. If the address stays without a proof for several minutes, `dalan status` says that as well. If the address was removed and another program on this computer uses it now, for example a second install of Dalan, `dalan status` says that too, and the command leaves it alone.
+
+Where Gozar's own record says that nobody closed the address, or that it was only paused with `gozar suspend`, your earlier approval still counts, and the command opens it without a question.
+
+Two other cases look alike, and `dalan status` and the alert tell them apart:
+
+- **The provider knows this computer by another name**, for example after you signed in with another account. Give the computer its old name or account back. The command cannot help before that.
+- **Another entry stands at the address.** Dalan cannot say whether the address is open then. Remove the entry with the provider's own program, and run the command.
+
 ## Service updates
 
 New installs leave automatic updates off. Pass `--auto-update` to enable a daily update check: a systemd user timer on Linux (daily, up to one hour of random delay) and a launchd agent on macOS (every day at a fixed minute between 03:00 and 03:59 that depends on the home). On Linux, a missed run can run when the user manager next starts. On macOS, a check missed while the Mac is shut down or you are logged out is not caught up at the next login; run `dalan service update --check` yourself or wait for the next scheduled check. The install receipt records the installed version as `approved_release`. Reinstalling preserves the saved update preference unless you pass `--auto-update` or `--no-auto-update`. On Linux, the timer needs your systemd user manager to run; it does not configure login lingering.

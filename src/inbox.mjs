@@ -199,6 +199,17 @@ export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrenc
 }
 
 // `own` puts the reader's own Dalan command in the fixed advice, and only there: a title or a question is not Dalan's text.
+// What an agent wrote with notify_owner, for the CLI: marked as its words, with the two things the owner can do.
+export const withAgentWords=message=>({...message,text_is:REPORT_NOTICE,
+  next:[`dalan get ${message.message_id}`,`dalan tell --reply ${message.message_id} "..."`]});
+function agentMessageLines(found,own) {
+  if(!found) return [];
+  if(found.error) return [terminalSafeLine(`messages from agents could not be read: ${found.error}`)];
+  const lines=found.items.map(m=>`${terminalSafeLine(`message  ${m.message_id}  ${m.worker}  ${m.state}  ${m.written_at}  ${quoted(firstLine(m.text))}`)}  read: ${own(m.next[0])}  answer: ${own(m.next[1])}`);
+  if(found.total>found.items.length) lines.push(`and ${found.total-found.items.length} older unread messages from agents`);
+  return lines;
+}
+
 export function formatInbox(inbox,own=text=>text) {
   const hidden=inbox.hidden_older?`${inbox.hidden_older} older item${inbox.hidden_older===1?'':'s'} hidden (--since all to show)`:'';
   const continuation=inbox.older_unread_continuation&&!inbox.hidden_older?
@@ -213,6 +224,7 @@ export function formatInbox(inbox,own=text=>text) {
   // A wake or alert the bridge could not send stays parked with the reason it recorded; the result itself is still listed.
   gaps.push(...(inbox.inbox_parked_effects??[]).map(p=>terminalSafeLine(`parked  ${p.requestId??'-'}  ${p.state}  ${p.reason}  (a ${p.kind} the bridge did not send; the result is not lost)`)));
   if(Number.isSafeInteger(inbox.inbox_parked_more)&&inbox.inbox_parked_more>0) gaps.push(`and ${inbox.inbox_parked_more} more parked`);
+  gaps.push(...agentMessageLines(inbox.agent_messages,own));
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
   const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
   const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';

@@ -134,6 +134,22 @@ function factShape(db) {
   for (const table of tables) shape[table] = db.prepare(`PRAGMA table_info(${quote(table)})`).all().map(column => column.name);
   return shape;
 }
+// The shortest order that gives the same rows in the same order as all columns: when the first columns are a unique key without NULL, the others
+// never decide. SQLite then walks the key's index. An order over all columns writes every row of a big table to a temporary file first.
+function rowOrder(db, table, columns, have) {
+  const whole = { by: columns.map((_, i) => i + 1).join(','), from: quote(table) };
+  if (columns.some(column => !have.has(column))) return whole;
+  // A column with its own sort rule orders by that rule here, not by the index's.
+  if (/\bcollate\b/i.test(db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(table)?.sql ?? '')) return whole;
+  for (const index of db.prepare(`PRAGMA index_list(${quote(table)})`).all()) {
+    if (!index.unique || index.partial) continue;
+    const key = db.prepare(`PRAGMA index_xinfo(${quote(index.name)})`).all().filter(column => column.key);
+    if (key.some((column, i) => column.name !== columns[i] || column.desc || column.coll !== 'BINARY')) continue;
+    if (db.prepare(`SELECT 1 FROM ${quote(table)} WHERE ${key.map(column => `${quote(column.name)} IS NULL`).join(' OR ')} LIMIT 1`).get()) continue;
+    return { by: key.map((_, i) => i + 1).join(','), from: `${quote(table)} INDEXED BY ${quote(index.name)}` };
+  }
+  return whole;
+}
 // The version 2 digest of `db` over `shape`: per table, its rows in full-row order. `shape` is the database's own, or the copy's when the live database
 // is compared with a copy at another schema: a table or column the live database lacks reads as empty or NULL, and what only the live database has is not
 // compared, because an upgrade adds tables and columns (see checkRestore).
@@ -150,7 +166,8 @@ function factDigest(db, shape) {
     if (present.has(table) && columns.length) {
       const have = new Set(db.prepare(`PRAGMA table_info(${quote(table)})`).all().map(column => column.name));
       const select = columns.map(column => have.has(column) ? quote(column) : 'NULL').join(',');
-      const statement = db.prepare(`SELECT ${select} FROM ${quote(table)} ORDER BY ${columns.map((_, i) => i + 1).join(',')}`);
+      const order = rowOrder(db, table, columns, have);
+      const statement = db.prepare(`SELECT ${select} FROM ${order.from} ORDER BY ${order.by}`);
       statement.setReturnArrays?.(true);
       for (const row of statement.iterate()) {
         const values = Array.isArray(row) ? row : Object.values(row);

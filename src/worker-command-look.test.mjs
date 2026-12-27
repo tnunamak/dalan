@@ -40,3 +40,34 @@ test('processes that never stop starting and ending are not said to be over', { 
   const left = whatIsLeft({ pid: null, after: 0, marker: randomUUID(), cgroup }, { list: () => [row(gone, 'hidden')] });
   assert.equal(left.state, 'unknown');
 });
+
+// The control groups as version 2 alone shows them, and as a computer does that also has a part of version 1.
+for (const [form, before] of [['one line', ''], ['two lines', '1:net_cls:/\n']]) {
+  const mine = `${before}0::/user.slice/runner.scope\n`, record = () => ({ pid: null, after: 0, marker: randomUUID(), cgroup: mine });
+  for (const own of [false, true]) {
+    test(`programs of other services that end during every look do not keep a command from being over (${form}, own: ${own})`, { skip: linuxOnly }, async () => {
+      const stranger = { ...row(await ended(), 'hidden'), cgroup: `${before}0::/another.service\n` };
+      const list = lists([stranger]);
+      assert.deepEqual(whatIsLeft(record(), { own, list }), { state: 'ended' });
+      assert.equal(list.times, 2);
+    });
+  }
+  test(`a program that ended and can be the command's still counts (${form})`, { skip: linuxOnly }, async () => {
+    const gone = row(await ended(), 'hidden');
+    // The command's own group; the same after it was removed; and only version 1, which shows "/" for any process that ends.
+    for (const cgroup of [mine, mine.replace(/\n$/, ' (deleted)\n'), '1:net_cls:/\n', '1:name=systemd:/\n'])
+      assert.equal(whatIsLeft(record(), { list: () => [{ ...gone, cgroup }] }).state, 'unknown', cgroup);
+  });
+}
+
+test('where every process is in the group "/", an ended one still counts', { skip: linuxOnly }, async () => {
+  const everyone = '1:name=systemd:/\n0::/\n', gone = { ...row(await ended(), 'hidden'), cgroup: everyone };
+  assert.equal(whatIsLeft({ pid: null, after: 0, marker: randomUUID(), cgroup: everyone }, { list: () => [gone] }).state, 'unknown');
+});
+
+test('what a program of another service started just before it ended is found', { skip: linuxOnly }, async () => {
+  const stranger = { ...row(await ended(), 'hidden'), cgroup: cgroup.replace(/^0::.*$/m, '0::/another.service') };
+  const list = lists([stranger], [row(process.ppid, 'ours')]);
+  assert.deepEqual(whatIsLeft({ pid: null, after: 0, marker: randomUUID(), cgroup }, { list }), { state: 'running', pids: [process.ppid], group: false });
+  assert.equal(list.times, 2);
+});

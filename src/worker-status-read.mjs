@@ -20,7 +20,7 @@ function holderResponse(response,questions) {
   }
   if(response.owner_notes)response={...response,owner_notes:response.owner_notes.map(({receipt,...note})=>note)};
   if(questions.length)response={...response,questions:questions.map(({claim_id,subject,...question})=>question)};
-  const {assignment,publication_authority,publication_source,worker_push,outcome_stages,progress_history,...rest}=response;
+  const {assignment,publication_authority,publication_source,worker_push,outcome_stages,progress_history,continuation_reason,...rest}=response;
   if(progress_history) {
     const {next_before,...counts}=progress_history;
     rest.progress_history=counts;

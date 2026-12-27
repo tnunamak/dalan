@@ -199,7 +199,7 @@ if (!process.argv.includes('--store-only')) {
     ownerQuestionFields:()=>({}),
   };
   const {attachTerminalWaiter,attachWaiter}=runInNewContext(handlers,{
-    store,waiters,performance:{now:()=>now},ownerWaitResponses:{check:()=>true,current:()=>true},requesterStatus:status=>status,verificationFields:()=>({}),log:entry=>logged.push({...entry}),queuedRepositoryBlocker:()=>null,sealing:()=>false,
+    store,waiters,performance:{now:()=>now},ownerWaitResponses:{check:()=>true,current:()=>true},requesterStatus:status=>status,verificationFields:()=>({}),requesterReadyLook:()=>({}),log:entry=>logged.push({...entry}),queuedRepositoryBlocker:()=>null,sealing:()=>false,
     breakWaitReply:()=>({status:'break',report_summary:'worker usage break'}),
     destinations:{for(){enteredDestination=true;return destination;}},
     json:(res,code,value)=>replies.push([code,value.status,value.report_summary]),
@@ -277,7 +277,7 @@ if (!process.argv.includes('--store-only')) {
     const destination=path==='post-destination'?new Promise(resolve=>{resolveDestination=resolve;}):{};
     const {attachTerminalWaiter,attachWaiter,notifyAttachedWaiter}=runInNewContext(handlers,{
       store,waiters,performance:{now:()=>0},queuedRepositoryBlocker:()=>null,activeBreakWait:()=>null,sealing:()=>false,admittedInFlight:0,
-      ownerWaitResponses:{check:()=>true,current:()=>true},requesterStatus:status=>status,verificationFields:()=>({}),log:()=>{},
+      ownerWaitResponses:{check:()=>true,current:()=>true},requesterStatus:status=>status,verificationFields:()=>({}),requesterReadyLook:()=>({}),log:()=>{},
       destinations:{for:()=>destination},readEnv:()=>undefined,runDrain:()=>{},
       json:(res,code,value)=>{replies.push([code,value]);res.emit('finish');},
       waitSummary:()=>{if(failSummary){failSummary=false;throw Error('fixture summary read failed');}return report;},
