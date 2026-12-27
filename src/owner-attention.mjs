@@ -127,15 +127,17 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
   } catch { rows=[]; }
   const items=rows.map(itemOf);
   let stuckRow;
+  // A group of agent messages that did not arrive is no refused alert: each message itself says that it still waits.
+  const waitingNote=row=>row.state==='rejected_before_accept'&&/^notify:.*:batch-/s.test(row.event_id);
   try {
     stuckRow=db?.prepare(`SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
       WHERE e.action_kind='attention' AND e.state IN ('reserved','sending','uncertain','rejected_before_accept')
-        AND NOT (e.state='rejected_before_accept' AND e.event_id GLOB 'notify:*:batch-*') /* the message itself says that it still waits */
+        AND NOT (e.state='rejected_before_accept' AND e.event_id GLOB 'notify:*:batch-*')
       ORDER BY e.updated_ms DESC,e.effect_key LIMIT 1`).get();
   } catch { stuckRow=undefined; }
   const stuck=stuckRow&&itemOf(stuckRow);
   // Suppression is visible in items and counters; it never reads as a failed or delivered send.
-  const statusItem=stuck??items.find(item=>item.state!=='suppressed');
+  const statusItem=stuck??items.find((item,i)=>item.state!=='suppressed'&&!waitingNote(rows[i]));
   // A group is charged once in the effect ledger. Its member receipts are displayed separately,
   // so suppressing or acknowledging the group cannot fabricate individual sends or multiply the day debit.
   let grouped=[];
@@ -394,7 +396,7 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
   const ledgerState=event=>{
     const row=db.prepare(`SELECT state FROM w2_effects WHERE owner_ref=? AND request_id='' AND event_id=? AND action_kind='attention'
       ORDER BY revision DESC LIMIT 1`).get(owner,attentionEventId(event));
-    return accepted.has(row?.state)?'delivered':!row||['reserved','retired','rejected_before_accept','suppressed','held'].includes(row.state)?'stored':'uncertain';
+    return accepted.has(row?.state)?'delivered':row?.state==='suppressed'?'held':!row||['reserved','retired','rejected_before_accept','held'].includes(row.state)?'stored':'uncertain';
   };
   function settleNotes(event,state) {
     const now=nowMs(), roomAt=state==='held'?effects.noteRoomAt(owner,attentionEventId(event),now)??now+NOTE_HELD_RETRY_MS:null;
@@ -420,7 +422,8 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
       try {
         const result=await effect(event,deliveryText(worker,rows),workerNotesRoute(notesThreadId),'',false,false,null,notesThreadId);
         state=result.ok?'delivered':unresolved.has(result.disposition)||result.disposition==='conflict'?'uncertain':
-          result.disposition.startsWith('suppressed:suppressed:attention_cap')?'held':'stored';
+          // Only a daily number suppresses. A repeated answer of the ledger says so without the reason.
+          result.disposition==='suppressed'||result.disposition.startsWith('suppressed:suppressed:attention_cap')?'held':'stored';
       } catch(error) { log?.({kind:'agent_message_delivery_error',reason:String(error?.message).slice(0,200)}); state=ledgerState(event); }
       settleNotes(event,state);
     })();
