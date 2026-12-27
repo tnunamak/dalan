@@ -620,11 +620,13 @@ try {
     [{ id: 'req_unknown_validation', question_id: '../q1', text: 'ok' }, /question_id/],
     [{ id: 'req_unknown_validation', text: 'ok' }, /question_id/],
     [{ id: 'req_unknown_validation', question_id: 'q1', text: 42 }, /text/],
-    [{ id: 'req_unknown_validation', question_id: 'q1', text: '-option' }, /dash/],
+    [{ id: 'req_unknown_validation', question_id: 'q1', text: 'a\u0000b' }, /NUL/],
   ]) {
     const invalid = await call('dalan_answer', args);
     assert.equal(invalid.isError, true); assert.match(invalid.content[0].text, message);
   }
+  // A text may begin with a dash: it gets as far as the job, which is not there.
+  assert.match((await call('dalan_answer', { id: 'req_unknown_validation', question_id: 'q1', text: '-option' })).content[0].text, /no job/);
   assert.equal((await call('dalan_questions', {})).isError, true);
   assert.equal((await call('dalan_questions', { id: 'bad/id' })).isError, true);
   assert.equal((await call('dalan_questions', { id: 'req_unknown_validation', extra: true })).isError, true);

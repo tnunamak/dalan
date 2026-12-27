@@ -9,6 +9,9 @@
 - **A repair that Dalan could not send because too many jobs were open is tried again for up to a day.** After three tries it gave up and asked you to look. Any other refusal still ends after three tries.
 - **An agent that asks for several jobs at once is told when a full disk holds a build job back,** and what to do. If the disk filled up in that moment, the answer gave no reason.
 - **Checking a backup no longer writes a copy of the big tables to the disk first.** On a database of 486 MB that was about 630 MB each time.
+- **You see when a remote agent asks for jobs and takes none.** After five such calls in ten minutes, although jobs were ready for it, `dalan status` says so, and so do `dalan get` and `dalan wait` for a job that waits there. One odd job can make an agent leave all the others.
+- **What you write to a remote agent stays out of the list of processes.** `dalan note`, `answer` and `tell` take the text from standard input with `--stdin`, and an agent that writes through its Dalan tools always does it that way. The text may now begin with a dash.
+- **The folder of a finished job goes away completely,** also when Dalan stopped in the middle of deleting it. Before, a part of it could stay on the disk for good.
 
 ## 0.9.134
 
