@@ -49,7 +49,7 @@ export function deliveryText(worker,rows) {
 const STATE_NOTE=Object.freeze({
   stored:'Saved in your owner\'s inbox. It was not delivered yet.',
   delivered:'Saved in your owner\'s inbox, and delivered.',
-  held:'Saved in your owner\'s inbox. You reached the daily number of deliveries, so it goes out later, together with your other waiting messages.',
+  held:'Saved in your owner\'s inbox. You have written often today, so it goes out within the hour, together with your other waiting messages.',
   uncertain:'Saved in your owner\'s inbox. Nobody knows whether the delivery arrived, so Dalan does not send it again.',
 });
 /** What the agent gets back for its message. */

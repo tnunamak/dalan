@@ -13,7 +13,8 @@ export const W2_LIMITS=Object.freeze({
   continue:Object.freeze({chain:2,binding24h:4,owner24h:8,windowMs:15*60*1000}),
   // A routine alert may take a place only while fewer than four fifths are taken, so the others are kept for real faults.
   // Missed deadlines are real faults, but many can come at once: they take at most half of those kept places (attentionCaps).
-  // notes24h: the messages one agent sends its owner, counted for each agent. Beside it, a note counts as routine.
+  // notes24h: the messages one agent sends its owner that go out at once, counted for each agent; what it writes after them goes
+  // out in one bundle an hour. Beside it, a note counts as routine.
   // Alerts and notes have separate totals of owner24h, so neither uses up the other's (ownerTotal). Only a total that the
   // owner has set counts both together.
   attention:Object.freeze({chain24h:2,binding24h:50,routine24h:40,owner24h:50,notes24h:6}),
@@ -58,6 +59,8 @@ export function attentionCaps(db,owner) {
 /** The bridge has one owner (v3 one-owner bridge); every ledger row names it. */
 export const W2_OWNER='owner';
 export const DAY_MS=24*60*60*1000;
+/** After the messages of the day, an agent's further ones go out together, one bundle in this time. */
+const NOTE_BUNDLE_MS=60*60*1000;
 /** v3-silent default (named): how long an attention effect stays valid after it is raised. */
 export const ATTENTION_WINDOW_MS=DAY_MS;
 /** v3:358 states that count against a cap. rejected_before_accept releases credit; held, suppressed and expired never counted. */
@@ -373,17 +376,20 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
   // A note counts against the agent that wrote it: its event ID is notify:AGENT:KEY (src/agent-messages.mjs).
   const noteAuthor=eventId=>String(eventId).slice(0,String(eventId).lastIndexOf(':')+1);
   // Over all threads for messages, so a new thread brings no new places; an alert is never counted as a message.
-  const notesOf=(owner,author,since)=>db.prepare(`SELECT count(*) n,min(reserved_ms) oldest FROM w2_effects WHERE owner_ref=? AND action_kind='attention'
+  const notesOf=(owner,author,since)=>db.prepare(`SELECT count(*) n,min(reserved_ms) oldest,max(reserved_ms) newest FROM w2_effects WHERE owner_ref=? AND action_kind='attention'
     AND state IN (${COUNTING_SQL}) AND reserved_ms>? AND substr(event_id,1,?)=?
     AND binding_id IN (SELECT binding_id FROM w2_bindings WHERE owner_ref=? AND kind='attention' AND route GLOB 't3-notes:*')`).get(owner,since,author.length,author,owner);
   /** What counts against owner24h for a note or for an alert. */
   const ownerTotal=(owner,note,since,limits)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind='attention'
     AND state IN (${COUNTING_SQL}) AND reserved_ms>? AND (?=1 OR (binding_id IN (SELECT binding_id FROM w2_bindings WHERE owner_ref=? AND kind='attention'
     AND route GLOB 't3-notes:*'))=?)`).get(owner,since,limits.source.owner24h==='policy'?1:0,owner,note?1:0).n;
-  /** When the author of this note may have one delivered again. Null when its own number is not what is used up. */
+  /** When the author of this note may have one delivered again: when a place of its day is free, or an hour after its last one.
+   *  An agent that has something urgent to say is then late by an hour at most, and never by a day. Null when there is room now. */
   function noteRoomAt(owner,eventId,now=clock()) {
     const used=notesOf(owner,noteAuthor(eventId),now-DAY_MS);
-    return used.n>=attentionCaps(db,owner).notes24h?used.oldest+DAY_MS+1:null;
+    if(used.n<attentionCaps(db,owner).notes24h) return null;
+    const at=Math.min(used.oldest+DAY_MS,used.newest+NOTE_BUNDLE_MS)+1;
+    return at>now?at:null;
   }
   function capRefusal({owner,kind,binding,rootRef,eventId,now,cost=0,routine=false,deadline=false}) {
     const limits=kind==='continue'?continuationCaps(db,owner):attentionCaps(db,owner);
@@ -406,7 +412,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       if(count('root_ref=? AND reserved_ms>?',[rootRef,since])>=limits.chain24h) return 'suppressed:attention_cap_chain';
       const note=binding.route.startsWith('t3-notes:'), low=routine||note;
       const onBinding=count('binding_id=? AND reserved_ms>?',[binding.binding_id,since]), onOwner=ownerTotal(owner,note,since,limits);
-      if(note?notesOf(owner,noteAuthor(eventId),since).n>=limits.notes24h:onBinding>=limits.binding24h) return 'suppressed:attention_cap_binding';
+      if(note?noteRoomAt(owner,eventId,now)!==null:onBinding>=limits.binding24h) return 'suppressed:attention_cap_binding';
       if(low&&onBinding>=limits.routine24h) return 'suppressed:attention_cap_routine';
       if(deadline&&onBinding>=limits.deadline24h) return 'suppressed:attention_cap_deadline';
       if(onOwner>=limits.owner24h) return 'suppressed:attention_cap_owner';

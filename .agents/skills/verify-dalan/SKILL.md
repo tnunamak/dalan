@@ -3,6 +3,8 @@ name: verify-dalan
 description: Prove Dalan's main user journeys through the real command on throwaway data. A first start, connecting a worker, sending a job and getting its patch, what the screens say, cancelling and correcting, refusals, the tools for agents, a slow computer, work in several rounds, drafts on GitHub, and keeping jobs over an update. Use when a change affects something a person or an agent sees or does in Dalan.
 ---
 
+**This recipe checks that the main paths work. It does not replace looking at the page that was changed.** So do both: run the journeys, then open what you changed, at phone and desktop size (for text in a terminal: in a narrow and a wide window), and compare it with the version before.
+
 ## Launch
 
 From the repository root, with Node.js 24 or newer, npm, Git and Python 3:

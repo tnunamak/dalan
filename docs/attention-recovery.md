@@ -26,7 +26,8 @@ used-up estimate, a job that an unknown delivery blocks) are sent only while
 fewer than 40 of these places are used, so ten stay free for real faults, among
 them a missed pickup or start deadline. Missed deadlines take at most five of
 those ten, so that many at once can't hide another fault. Each of your agents can
-have six messages a day delivered, all together 40.
+have six messages a day delivered at once; what it writes after them arrives
+together, once an hour. All agents together have 40 deliveries a day.
 Change the two limits with `dalan wake policy --max-attention-per-binding-24h N
 --max-attention-per-owner-24h N`; the share for repeating alerts is always four
 fifths. Messages from your agents have a count of their own, so alerts never use
