@@ -616,7 +616,7 @@ test('after a day of too many open jobs the owner is asked', async () => {
 
 test('any other refusal, and room held for repair, still ends after three tries', async () => {
   for (const [id, said] of [['job-other-code', { error: 'too many open jobs', code: 'scope_denied' }],
-    ['job-room-held', { error: 'held for repair', subreason: 'repair_held_capacity' }], ['job-room-unsure', { error: 'full', request_certainty: 'unconfirmed' }]]) {
+    ['job-room-held', { subreason: 'repair_held_capacity' }], ['job-room-unsure', { request_certainty: 'unconfirmed' }]]) {
     const { w, state } = await refusedSends(id, () => tooManyOpenJobs(said));
     for (let i = 0; i < 3; i++) { await w.pass(); w.advance(3600_000); }
     assert.equal(state(), 'terminal', id);

@@ -1059,10 +1059,11 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       // A transport break, timeout, or upstream error is not a refusal.
       if (definiteAnswer(error)) {
         const previous=parse(row.detail);
-        const capacity=waitsForRoom(error); // Its message counts the open jobs, so it differs from one hour to the next.
-        const equal=previous.reason==='fix_not_sent'&&(capacity ? previous.capacity===true : !previous.capacity&&previous.message===message);
-        const refusals=equal?(previous.refusals??0)+1:1;
-        const detail={message,refusals,...(capacity?{capacity}:{})};
+        const capacity=waitsForRoom(error);
+        // The same refusal again: by its code when it has one, because its text can hold a number that changes from hour to hour.
+        const refusal=error.code?`${error.code}:${error.subreason??''}`:message;
+        const refusals=previous.reason==='fix_not_sent'&&(previous.refusal??previous.message)===refusal?(previous.refusals??0)+1:1;
+        const detail={message,refusal,refusals};
         if (refusals>=(capacity?FIX_CAPACITY_MAX:3)) {
           record.settle(key,'terminal',JSON.stringify({reason:'fix_not_sent',...detail}));
           state('needs_owner'); act(obj,'needs_owner',key,message,'needs_owner');
