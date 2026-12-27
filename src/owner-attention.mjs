@@ -258,10 +258,17 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
   // Group only explicit owner-alert occurrences, not requester messages, existing digest pages or worker notes.
   // The state lives in existing durable bridge_state records; the transport/quiet-hours and all daily caps remain in effect().
   const readState=key=>{const value=db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key)?.value;return value?JSON.parse(value):null;};
+  // An unreadable record counts as absent where one alert is decided: that alert joins its group again or goes alone, and either
+  // way is told once.
+  const readable=key=>{try{return readState(key);}catch{return null;}};
   const saveState=(key,value)=>db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,JSON.stringify(value));
   const dropState=key=>db.prepare('DELETE FROM bridge_state WHERE key=?').run(key);
-  const latest=eventId=>db.prepare(`SELECT state FROM w2_effects WHERE owner_ref=? AND request_id=''
+  const latest=eventId=>db.prepare(`SELECT effect_key,state FROM w2_effects WHERE owner_ref=? AND request_id=''
     AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1`).get(owner,eventId);
+  // effect() starts a reservation in the same step or never, so a row found `reserved` later proves that no send began.
+  const unknown=new Set(['sending','uncertain']);
+  const neverBegan=row=>row?.state==='reserved'||row?.state==='retired';
+  const retire=row=>{if(row.state==='reserved')effects.transition(row.effect_key,'reserved','retired','never_started');};
   const routeKey=()=>{
     const b=db.prepare("SELECT binding_id,generation FROM w2_bindings WHERE owner_ref=? AND kind='attention' AND route=? AND enabled=1").get(owner,attentionRoute(threadId));
     return b?digest(JSON.stringify([owner,b.binding_id,b.generation])):null;
@@ -275,26 +282,28 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     if(!route) return alone();
     seen?.add(index);
     const decision=transact(()=>{
-      const prior=readState(index);
+      const prior=readable(index);
       if(prior){
-        const group=readState(prior.group), result=group&&latest(group.eventId);
+        const group=readable(prior.group), result=group&&latest(group.eventId);
         if(result&&accepted.has(result.state)){
           if(group.selected?.includes(index))return {ok:true,disposition:'host_accepted'};
           dropState(index);return null;
         }
-        if(result&&unresolved.has(result.state)){
+        if(result&&unknown.has(result.state)){
           if(group.selected?.includes(index))return {ok:false,disposition:'uncertain'};
           dropState(index);return null;
         }
-        if(group&&!group.closed&&prior.route===route)return {ok:false,disposition:'collected'};
+        if(!group){dropState(index);return null;}
+        if(!group.closed&&prior.route===route)return {ok:false,disposition:'collected'};
         // Collected for an owner thread that is not the present one, and never sent: it starts again here, and the old group forgets it.
-        if(group&&!group.closed){group.members=group.members.filter(m=>m.index!==index);saveState(prior.group,group);}
+        if(neverBegan(result))retire(result);
+        if(!group.closed){group.members=group.members.filter(m=>m.index!==index);saveState(prior.group,group);}
         dropState(index);
       }
       // A direct earlier occurrence keeps its original ledger identity, even if another window has begun.
       if(latest(eid)||seen===null)return null;
       const now=Date.parse(stamp()), prefix=`attention:group-window:${route}:${digest(groupKind)}:`, pointer='attention:group-current:'+prefix;
-      let key=readState(pointer), group=key&&readState(key);
+      let key=readable(pointer), group=key&&readable(key);
       if(!group||group.closed||now>=group.due){
         key=`attention:group-window:${route}:${String(now).padStart(13,'0')}:${digest(JSON.stringify([groupKind,eid]))}`;
         group={eventId:'alert:group:'+digest(key),route,kind:groupKind,due:now+ALERT_GROUP_WINDOW_MS,first:eid,members:[],selected:[]};
@@ -302,7 +311,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
       }
       if(group.first===eid)return null;
       const member={index,eid,at:now,line:fields.message.replace(/\s+/g,' ').trim(),routine};
-      group.members.push(member);saveState(key,group);saveState(index,{group:key,route});
+      group.members=[...group.members.filter(m=>m.index!==index),member];saveState(key,group);saveState(index,{group:key,route});
       return {ok:false,disposition:'collected'};
     });
     return decision??alone();
@@ -320,20 +329,28 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     if(failed.length)throw failed[0];
   }
   async function flushGroup(key,route,observed,now){
-    const group=readState(key);
+    let group;
+    // Reported once, then gone: its members no longer find it and go alone, and the send ledger keeps what was sent.
+    try{group=readState(key);}catch(error){dropState(key);throw error;}
     if(!group)return;
     // A group of an earlier owner thread is never sent any more, so it goes after the same time, closed or not.
-    if((group.closed||group.route!==route)&&now-group.due>ALERT_GROUP_KEEP_MS&&!unresolved.has(latest(group.eventId)?.state)) {
+    if((group.closed||group.route!==route)&&now-group.due>ALERT_GROUP_KEEP_MS&&!unknown.has(latest(group.eventId)?.state)) {
       const pointer=`attention:group-current:attention:group-window:${group.route}:${digest(group.kind)}:`;
-      transact(()=>{for(const m of group.members)if(readState(m.index)?.group===key)dropState(m.index);if(readState(pointer)===key)dropState(pointer);dropState(key);});return;
+      transact(()=>{for(const m of group.members)if(readable(m.index)?.group===key)dropState(m.index);if(readable(pointer)===key)dropState(pointer);dropState(key);});return;
     }
     if(group.route!==route||group.closed||group.due>now)return;
     const prior=latest(group.eventId);
-    if(prior&&(accepted.has(prior.state)||unresolved.has(prior.state))){closeGroup(key,group);return;}
+    // Stopped between reserving and sending: close that row for good and send the group under a new identity.
+    if(neverBegan(prior))transact(()=>{
+      retire(prior);group.tries=(group.tries??0)+1;group.eventId='alert:group:'+digest(JSON.stringify([key,group.tries]));group.selected=[];saveState(key,group);
+    });
+    else if(prior&&(accepted.has(prior.state)||unknown.has(prior.state))){closeGroup(key,group);return;}
     // A complete alert pass re-raises each still-active unsent occurrence. Unlike a lost send, an unsent stale member can be discarded.
-    const current=group.members.filter(m=>observed.has(m.index));
-    const stale=group.members.filter(m=>!observed.has(m.index));
-    if(stale.length)transact(()=>{for(const m of stale)dropState(m.index);group.members=current;saveState(key,group);});
+    // A member whose own record no longer names this group went alone or into another one.
+    const mine=m=>readable(m.index)?.group===key;
+    const current=group.members.filter(m=>observed.has(m.index)&&mine(m));
+    const stale=group.members.filter(m=>!current.includes(m));
+    if(stale.length)transact(()=>{for(const m of stale)if(mine(m))dropState(m.index);group.members=current;saveState(key,group);});
     if(!current.length){transact(()=>{group.closed=true;saveState(key,group);});return;}
     const sent=await effect(group.eventId,'',attentionRoute(threadId),'',current.every(m=>m.routine),false,()=>{
       if(routeKey()!==route)return null;
@@ -344,7 +361,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
         group.selected=current.map(m=>m.index);saveState(key,group);
       }};
     });
-    if(sent.ok||unresolved.has(sent.disposition))closeGroup(key,group);
+    if(sent.ok||unknown.has(sent.disposition))closeGroup(key,group);
   }
   // Same send as alert(), but reports the ledger's disposition so a caller can tell a definite non-send from an unconfirmed one.
   /** `requestId` names the job an alert is about, so the Store's chain root applies and the per-chain cap (2) can bind.

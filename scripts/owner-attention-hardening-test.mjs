@@ -394,6 +394,50 @@ test('one group that cannot be read does not hold back the others, and its fault
   await assert.rejects(a.flushGroups(),SyntaxError);assert.equal(sent.length,3);assert.match(sent[2],/kind_b: two/);
 });
 
+const groupBench=t=>{
+  const db=memory(t), sent=[], ledger=ledgerFor(db,()=>bench.now);
+  const bench={db,sent,ledger,now:Date.UTC(2026,11,1),
+    to:(threadId='fixture-approved',effects=ledger.effects)=>ownerAttention({db,log,sanitize,stamp:()=>new Date(bench.now).toISOString(),...ledger,effects,threadId,
+      send:async({message})=>{sent.push(`${threadId} ${message}`);return {accepted:true};}}),
+    raise:(a,id)=>a.alertResult('Dalan attention',`worker_silent: ${id}.`,`alert:worker_silent:${id}`,{groupKind:'worker_silent'}),
+    async pass(a,ids){a.beginGroupPass();for(const id of ids)await bench.raise(a,id);await a.flushGroups();},
+    times:id=>sent.join('\n').split(`worker_silent: ${id}.`).length-1,
+    record:kind=>db.prepare('SELECT key FROM bridge_state WHERE key GLOB ? ORDER BY key').all(`attention:group-${kind}:*`)[0].key,
+    spoil:kind=>db.prepare("UPDATE bridge_state SET value='{' WHERE key=?").run(bench.record(kind))};
+  return bench;
+};
+
+test('an unreadable group record never stops an alert: it is sent alone, once',async t=>{
+  for(const kind of ['window','current','index']) {
+    const b=groupBench(t), a=b.to();
+    await b.pass(a,['first','second']);assert.equal(b.sent.length,1);
+    b.spoil(kind);
+    // Reported at most once by the pass itself; raising an alert never throws.
+    a.beginGroupPass();for(const id of ['first','second','third'])await b.raise(a,id);
+    if(kind==='window')await assert.rejects(a.flushGroups(),SyntaxError);else await a.flushGroups();
+    for(let n=0;n<3;n++){b.now+=11*60_000;await b.pass(a,['first','second','third','fourth']);}
+    for(const id of ['first','second','third','fourth'])assert.equal(b.times(id),1,`${kind}: ${id}`);
+  }
+});
+
+test('a group that was reserved but never sent goes out later, once, and its records go after thirty days',async t=>{
+  // `stop` ends the process between the two steps; `fence` is a route that was changed between them.
+  for(const how of ['stop','fence']) for(const next of ['fixture-approved','fixture-other']) {
+    const b=groupBench(t);
+    await b.pass(b.to(),['first','second','third']);b.now+=11*60_000;
+    const startSending=()=>{if(how==='stop')throw new Error('stopped');return {ok:false,reason:'epoch_fenced'};};
+    const broken=b.pass(b.to('fixture-approved',{...b.ledger.effects,startSending}),['first','second','third']);
+    if(how==='stop')await assert.rejects(broken,/stopped/);else await broken;
+    assert.equal(b.sent.length,1);
+    const a=b.to(next);
+    for(let n=0;n<4;n++){await b.pass(a,['first','second','third']);b.now+=11*60_000;}
+    for(const id of ['second','third'])assert.equal(b.times(id),1,`${how} ${next}: ${id}`);
+    assert.equal(b.db.prepare("SELECT count(*) n FROM w2_effects WHERE state='reserved'").get().n,0);
+    b.now+=31*24*60*60_000;await b.pass(a,[]);
+    assert.equal(b.db.prepare("SELECT count(*) n FROM bridge_state WHERE key GLOB 'attention:group-*'").get().n,0,`${how} ${next}`);
+  }
+});
+
 test('a lone unread message alerts exactly once over repeated passes with unchanged key', async t=>{
   const db=memory(t);let now=Date.UTC(2026,11,1),calls=0;
   const options={db,log,sanitize,stamp:()=>new Date(now).toISOString(),...ledgerFor(db,()=>now),threadId:'fixture-approved',send:async()=>{calls++;return {accepted:true};}};
