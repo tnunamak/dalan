@@ -2,6 +2,7 @@
 // Fixture worker: no tools, credentials or network. The runner appends the job text.
 import { readFileSync, writeFileSync } from 'node:fs';
 const brief = process.argv.at(-1) ?? '';
+if (brief.includes('VERIFY_FAIL')) { console.error('fixture failure'); process.exit(7); }
 const matches = [...new Set(brief.match(/VERIFY_WORD_[A-F0-9]{16}/g) ?? [])];
 if (matches.length > 1) throw new Error('ambiguous fixture word');
 if (!matches.length) {

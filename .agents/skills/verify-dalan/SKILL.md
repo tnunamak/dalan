@@ -1,6 +1,6 @@
 ---
 name: verify-dalan
-description: Prove Dalan's main user journeys through the real command on throwaway data. A first start, connecting a worker, sending a job and getting its patch, and keeping jobs over an update. Use when a change affects one of these journeys.
+description: Prove Dalan's main user journeys through the real command on throwaway data. A first start, connecting a worker, sending a job and getting its patch, what the screens say, cancelling and correcting, refusals, the tools for agents, a slow computer, and keeping jobs over an update. Use when a change affects something a person or an agent sees or does in Dalan.
 ---
 
 ## Launch
@@ -21,13 +21,13 @@ Each journey packs this checkout, installs the package into a new folder and sta
 
 ## Drive
 
-See [the feature map](features/README.md). Each journey runs alone, with its name in place of `all`. Allow about a minute for each, and two for the update.
+See [the feature map](features/README.md). The map also lists what no journey covers. Each journey runs alone, with its name in place of `all`. Allow about a minute for each, and two for the update. For a change to words or states on a screen, start with `screens-tell-what-matters`. For a change to a tool for agents, start with `an-agent-asks`.
 
 Don't add `--unconfined`: the worker must run in its normal confinement. The script approves a connection only when both of its own terminals show the same code.
 
 ## What this doesn't prove
 
-The worker is a small program, not a model. Hosted workers, a public address, publishing a pull request, and the installed background service with its own update command aren't driven.
+The worker is a small program, not a model. The rare situations on the screens come from a changed answer, not from a bridge that has really got into them. Hosted workers, a public address, publishing a pull request, and the installed background service with its own update command aren't driven.
 
 ## Evidence & cleanup
 
