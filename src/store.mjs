@@ -11420,12 +11420,19 @@ export class Store {
   openLostChannelDeadlines(worker) { this.inTransaction(()=>{
     if(this.lostWakeChannel(worker)) this.openPickupDeadlines(worker,`lost:${worker}:${this.stamp()}`,{unopenedOnly:true});
   }); }
-  sweepDispatchDeadlines(policy=this.limits.dotLivenessLadder) { return this.inTransaction(()=>{
-    const eligible=this.deadlineEligibility();
-    this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
-      claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.pickupClockStopped(worker)});
-    this.scanPickupNotices();
-    const {ready,capacity}=this.dotLivenessSnapshot(eligible,policy);
+  // A fault in one worker's records stops only that worker's part: its rows stay open and its wait counts as unknown. `onFault` hears of it once.
+  sweepDispatchDeadlines(policy=this.limits.dotLivenessLadder,onFault=()=>{}) { return this.inTransaction(()=>{
+    const eligible=this.deadlineEligibility(),faulty=new Set();
+    const of=(worker,read,otherwise)=>{
+      if(faulty.has(worker))return otherwise;
+      try {return read();} catch {faulty.add(worker);onFault(worker);return otherwise;}
+    };
+    this.deadlines.sweep(this.stamp(),{pickupClosure:row=>of(row.worker,()=>this.pickupDeadlineClosure(row,eligible),null),
+      claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>of(worker,()=>this.pickupClockStopped(worker),false)});
+    this.scanPickupNotices((worker,read)=>of(worker,read,'unknown'));
+    const snapshot=of('dot',()=>this.dotLivenessSnapshot(eligible,policy),null);
+    if(!snapshot)return null;
+    const {ready,capacity}=snapshot;
     return observeDotLiveness(this,{policy,ready,capacity,recheck:id=>this.dotLivenessRecheck(id,eligible('dot').has(id))});
   }); }
   // Why a waiting job's pickup clock is or is not running now. Only 'eligible' can count toward a pickup notice.
@@ -11440,13 +11447,13 @@ export class Store {
     return 'eligible';
   }
   // Bounded due scan for the 180 s / 360 s pickup notices. It records notice intents only; it never moves work.
-  scanPickupNotices() {
+  scanPickupNotices(of=(_worker,read)=>read()) {
     if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE closed_at IS NULL LIMIT 1').get())return;
     this.inTransaction(()=>{
       // The stage is worker-wide: check occupancy just once per worker per scan.
       const stages=new Map();
       const result=this.deadlines.evidence.scan(this.stamp(),row=>{
-        if(!stages.has(row.worker)) stages.set(row.worker,this.pickupStageState(row,worker=>this.deadlineCapacity(worker)));
+        if(!stages.has(row.worker)) stages.set(row.worker,of(row.worker,()=>this.pickupStageState(row,worker=>this.deadlineCapacity(worker))));
         return stages.get(row.worker);
       });
       this.db.prepare(`INSERT INTO bridge_state(key,value) VALUES('pickup_scan',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(JSON.stringify(result));

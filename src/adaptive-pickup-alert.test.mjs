@@ -101,10 +101,19 @@ test('a busy worker does not push the pickups of a quiet one out of the history'
   assert.deepEqual(pickupAlertTime(f.db,'dot',{dispatchBoundMs:20*MIN},time),{after_ms:40*MIN,basis:'pickups',pickups:20});
   assert.equal(pickupAlertTime(f.db,'busy',{dispatchBoundMs:20*MIN},time).pickups,1000,'the read of a busy worker is bounded');
 });
-test('a damaged record is silent about the jobs that wait now, not for ever',async t=>{
+test('a damaged record is silent about the jobs that are late now, not for ever',async t=>{
   const f=fixture(t);f.add('waiting',31);f.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(['pickup_alert_v1','dot'].join(':'),'{broken');
   await f.run();assert.equal(f.sends.length,0);f.taken('waiting');f.add('fresh',31);await f.run();
   assert.equal(f.sends.length,1);assert.match(f.sends[0].message,/fresh/);
+});
+test('a damaged record does not silence a job that becomes late afterwards',async t=>{
+  const sound={episode:'e',settled:true,at:new Date(time).toISOString(),jobs:['early']};
+  for(const odd of ['{broken','null','[]',{...sound,jobs:[1]},{...sound,jobs:'early'},{...sound,at:'odd'},{...sound,at:undefined},{...sound,not_before:'odd'}]){
+    const name=JSON.stringify(odd),f=fixture(t);f.add('early',1);
+    f.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(['pickup_alert_v1','dot'].join(':'),typeof odd==='string'?odd:name);
+    await f.run();assert.equal(f.sends.length,0,name);f.advance(20);await f.run();
+    assert.equal(f.sends.length,1,name);assert.match(f.sends[0].message,/early/);
+  }
 });
 test('a job that a damaged record stands for starts a new wait when it was taken and came back',async t=>{
   const f=fixture(t);f.add('returns',31);f.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(['pickup_alert_v1','dot'].join(':'),'{broken');

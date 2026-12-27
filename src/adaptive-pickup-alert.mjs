@@ -24,14 +24,16 @@ export function pickupAlertTime(db,worker,limits,nowMs) {
   return {after_ms:Math.max(floor,Math.min(MAX,waits[Math.ceil(waits.length*.95)-1])),basis:'pickups',pickups:waits.length};
 }
 // {episode,settled,at,jobs,not_before?}: the alert that is open for this worker, or null. A damaged record cannot say which jobs were named. It then
-// stands for every job that waits now: silence about those, and not for ever.
-function read(store,worker) {
+// stands for the jobs that are late now, which it may have named: silence about those, and about no job that becomes late afterwards when none is.
+const isText=value=>typeof value==='string';
+const sound=v=>isText(v?.episode)&&typeof v.settled==='boolean'&&Number.isFinite(Date.parse(v.at))&&Array.isArray(v.jobs)&&v.jobs.every(isText)&&
+  (v.not_before===undefined||Number.isFinite(Date.parse(v.not_before)));
+function read(store,worker,afterMs) {
   const {db}=store;
   const raw=db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key(worker))?.value;
   if(raw===undefined)return null;
-  try {const v=JSON.parse(raw);if(typeof v.episode==='string'&&typeof v.settled==='boolean'&&Array.isArray(v.jobs))return v;}catch{}
-  const jobs=db.prepare('SELECT DISTINCT request_id FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL').all(worker).map(r=>r.request_id);
-  const state={episode:randomUUID(),settled:true,at:store.stamp(),jobs};
+  try {const v=JSON.parse(raw);if(sound(v))return v;}catch{}
+  const state={episode:randomUUID(),settled:true,at:store.stamp(),jobs:late(store,worker,afterMs).map(job=>job.id)};
   save(db,worker,state);
   return state;
 }
@@ -43,7 +45,7 @@ const drop=(db,worker)=>db.prepare('DELETE FROM bridge_state WHERE key=?').run(k
 function stillWaiting(db,worker,state) {
   const queued=db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND target_worker=? AND status='queued' AND cancelled_at IS NULL");
   const taken=db.prepare("SELECT 1 FROM pickup_deadlines WHERE request_id=? AND closed_reason IN ('claimed','claimed_elsewhere') AND closed_at>=? LIMIT 1");
-  return state.jobs.some(id=>queued.get(id,worker)&&!(state.at&&taken.get(id,state.at)));
+  return state.jobs.some(id=>queued.get(id,worker)&&!taken.get(id,state.at));
 }
 // What the send means for the alert: 'settled' when it arrived or may have, 'retry' when the same key may still send, and 'again' when
 // this key certainly did not send and never will (held for quiet hours, out of attempts, or reserved by a run that stopped before the
@@ -85,7 +87,7 @@ export async function sendAdaptivePickupAlerts(store,limits,send,log=()=>{}) {
     try {
       const usual=pickupAlertTime(db,worker,limits,store.nowMs());
       const alert=store.inTransaction(()=>{
-        let state=read(store,worker);
+        let state=read(store,worker,usual.after_ms);
         if(state&&!stillWaiting(db,worker,state)) {drop(db,worker);state=null;}
         if(state?.settled||state?.not_before>store.stamp())return null;
         const jobs=late(store,worker,usual.after_ms);
@@ -100,7 +102,7 @@ export async function sendAdaptivePickupAlerts(store,limits,send,log=()=>{}) {
       const outcome=result(await send('Dalan attention',text,`alert:adaptive_pickup:${worker}:${state.episode}`,{routine:false,deadline:true}));
       if(outcome==='retry')continue;
       store.inTransaction(()=>{
-        if(read(store,worker)?.episode!==state.episode)return;
+        if(read(store,worker,usual.after_ms)?.episode!==state.episode)return;
         save(db,worker,outcome==='settled'?{...state,settled:true}:
           {...state,episode:randomUUID(),not_before:new Date(store.nowMs()+AGAIN_MS).toISOString()});
       });

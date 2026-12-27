@@ -11,11 +11,11 @@
 - **A repair that the worker may not do any more asks for you.** After you took a repository away from a worker, Dalan tried to send the repair every hour and said nothing. Now the list shows the reason, and after three refusals it says that it needs you.
 - **An agent's patch is no longer refused because one line of Git's own is missing.** A plain diff without the line `diff --git` was refused, and the finished work could come back empty. Dalan now adds the line and then checks the patch like any other.
 - **The warning about a held-back file now says when it is a link,** and how to get the tests on your computer back.
-- **One alert when jobs wait too long, not six.** You get one for each agent, and only when a job has waited longer than is usual for that agent; it names the late jobs. When Dalan can no longer wake the agent, the same alert says so and what to do. The time is never under your pickup limit and never over two hours; `worker_pickup_alert_ms` sets it by hand, and `dalan status --json` shows it.
+- **One alert when jobs wait too long, not six.** You get one for each agent, and only when a job has waited longer than is usual for that agent; it names the late jobs. When Dalan can no longer wake the agent, the same alert says so and what to do. The time is learned from the agent's last two weeks: at least your pickup limit, and at most two hours unless that limit is longer. `worker_pickup_alert_ms` sets it by hand, and `dalan status --json` shows it.
 - **An agent that works without Dalan's checks is no longer reported as not started** once it has saved a note about its work.
 - **An agent that may only read is no longer asked to hand in a change.**
 - **A job that rightly ended without a change no longer reads like a fault.** Dalan now says plainly that no patch came with the result, and that nothing is missing if no change was needed.
-- **An agent whose test record is refused is told what is wrong.** It got only a code and left its tests out. Now it reads which field is wrong, and that it can send the same result without that part.
+- **An agent whose test record is refused is told what is wrong.** It got only a code and left its tests out. Now it reads what is wrong, and for a badly formed record also that it can send the same result without that part.
 - **`dalan status` still lists your grouped alerts when the record of one group is damaged.**
 
 ## 0.9.137

@@ -113,3 +113,39 @@ test('a damaged worker costs only its own clock: the other one still gets its al
     assert.deepEqual(h.sent.filter(x=>/ready job\(s\) waiting/.test(x.message)).map(x=>x.message.split(':')[0]),['w']);
   } finally {h.done();}
 });
+
+test('records that are damaged while a job waits stop neither the alert nor the clocks of another worker',async()=>{
+  const damages={
+    channel:h=>{const whole=h.store.lostWakeChannel.bind(h.store);h.store.lostWakeChannel=worker=>{if(worker==='bad')throw new Error('inert damage');return whole(worker);};},
+    eligibility:h=>{const whole=h.store.deadlineEligibleJobs.bind(h.store);h.store.deadlineEligibleJobs=(worker,...rest)=>{if(worker==='bad')throw new Error('inert damage');return whole(worker,...rest);};}};
+  for(const [name,damage] of Object.entries(damages)) {
+    const h=fixture(['bad','w']);
+    try {
+      for(const w of ['bad','w']) h.subscribe(w,1_000);
+      h.advance(2_000);
+      for(const w of ['bad','w']) h.submit('j_'+w,w);
+      await h.tick();
+      assert.equal(h.store.db.prepare('SELECT count(*) n FROM pickup_deadlines WHERE closed_at IS NULL').get().n,2,name+': both wait');
+      damage(h);
+      // The status page cannot be read with such a record, and the alerts after it need that page. The pickup alerts come before.
+      const pass=()=>h.tick().catch(error=>{if(error.message!=='inert damage')throw error;});
+      for(let i=0;i<8;i++) {h.advance(5*60_000);await pass();}
+      assert.deepEqual(h.sent.filter(x=>/ready job\(s\) waiting/.test(x.message)).map(x=>x.message.split(':')[0]),['w'],name);
+      const lapsed=h.store.db.prepare('SELECT lapsed_at FROM pickup_deadlines WHERE worker=?');
+      h.advance(60*60_000);await pass();
+      assert.ok(lapsed.get('w').lapsed_at,name+': the sweep still runs for the other worker');
+      const faults=[];h.store.sweepDispatchDeadlines(null,worker=>faults.push(worker));
+      assert.deepEqual(faults,['bad'],name+': reported once in a pass');
+    } finally {h.done();}
+  }
+});
+
+test('a sweep that fails as a whole costs no pickup alert',async()=>{
+  const h=fixture(['w']);
+  try {
+    h.subscribe('w',1_000);h.advance(2_000);h.submit('j_w','w');await h.tick();
+    h.store.sweepDispatchDeadlines=()=>{throw new Error('inert damage');};
+    for(let i=0;i<8;i++) {h.advance(5*60_000);await h.tick();}
+    assert.equal(h.sent.filter(x=>/ready job\(s\) waiting/.test(x.message)).length,1);
+  } finally {h.done();}
+});

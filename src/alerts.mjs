@@ -436,11 +436,12 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddre
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
   const send=ownerAttention?.alert??((title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
   // One transaction for each worker: a fault here costs only this worker's clock, never the other alerts.
-  const clockFault=worker=>log({kind:'pickup_alert_error',...(worker?{worker}:{}),error_class:'lost_channel_clock'});
+  const pickupFault=(error_class,worker)=>log({kind:'pickup_alert_error',...(worker?{worker}:{}),error_class});
   try {
-    for(const worker of store.workers.workers.keys()) try {store.openLostChannelDeadlines(worker);} catch {clockFault(worker);}
-  } catch {clockFault();}
-  const liveness=store.sweepDispatchDeadlines(limits.dotLivenessLadder??null);
+    for(const worker of store.workers.workers.keys()) try {store.openLostChannelDeadlines(worker);} catch {pickupFault('lost_channel_clock',worker);}
+  } catch {pickupFault('lost_channel_clock');}
+  let liveness=null;
+  try {liveness=store.sweepDispatchDeadlines(limits.dotLivenessLadder??null,worker=>pickupFault('deadline_sweep',worker));} catch {pickupFault('deadline_sweep');}
   // Pickup alerts run first, so an earlier throwing alert cannot starve them, and their own fault stops no other alert.
   const sendResult=ownerAttention?.alertResult??(ownerAttention?.alert
     ?async(...args)=>{const ok=await ownerAttention.alert(...args);return {ok,disposition:ok?'host_accepted':'unconfirmed'};}
