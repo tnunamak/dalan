@@ -1461,6 +1461,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       }
       snapshot(home, txDir, backups);
       if (formatChange) requireExactSavedCopy(home, tx);
+      else syncRollbackTree(path.dirname(tx.snapshot));
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
       // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.
       snapshotMs = now() - snapshotStarted;

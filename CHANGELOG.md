@@ -4,6 +4,7 @@
 
 - **Your computer can tell you that a result is ready, also when your coding agent is closed.** Turn it on with `dalan desktop-notices on`. You then get a notice such as "Dalan: 3 results ready. Run `dalan inbox`." Results that arrive within a minute come as one notice. It names no job and sends nothing over the network. It works on Linux with `notify-send` and on macOS, and it is off until you turn it on.
 - **An update that fails goes back by itself.** When a new version started but failed its health check, Dalan said that your data was newer and left you with the faulty version, although nobody had done any work. Now the new version writes nothing until it is confirmed, so the old one comes back with your jobs as they were. Real new work still stops the way back.
+- **A power cut right after an update no longer keeps Dalan from starting.** The saved copy and the new version's folder are now safely on the disk before Dalan switches over.
 - **The warning about a held-back file now says when it is a link,** and how to get the tests on your computer back.
 
 ## 0.9.137

@@ -56,6 +56,7 @@
   "node --test src/service-update-exit.test.mjs",
   "node --test scripts/service-update-test.mjs",
   "node --test scripts/service-update-runtime-test.mjs",
+  "node --test scripts/service-update-durability-test.mjs",
   "node --test scripts/service-update-journey-test.mjs",
   "node --test scripts/activation-crash-model.mjs scripts/activation-crash-cuts-test.mjs",
   "node scripts/service-update-gate-test.mjs",
