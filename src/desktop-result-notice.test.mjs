@@ -75,24 +75,27 @@ test('mac notifier uses fixed script and only fixed message argument',t=>{
   assert.ok(!f.calls[0].args.join(' ').includes('worker-text'));
 });
 
-const until=async pred=>{for(let attempt=0;attempt<140;attempt++){if(pred())return;await new Promise(resolve=>setTimeout(resolve,50));}assert.fail('notifier callback did not settle');};
+// The end of the notifier program: resolved after the controller has written down how it ended.
+const ending=()=>{let end;const ended=new Promise(resolve=>{end=resolve;});return {ended,tell:done=>(...args)=>{done(...args);end();}};};
 for(const platform of ['linux','darwin'])test(`actual fake notifier binary (${platform}) receives only fixed arguments`,async t=>{
   const f=fixture(t); const name=platform==='linux'?'notify-send':'osascript';
   const executable=path.join(f.folder,name),capture=path.join(f.folder,'captured');
   fs.writeFileSync(executable,'#!/bin/sh\nprintf "%s\\n" "$@" > "$NOTICE_CAPTURE"\n',{mode:0o700});
+  const {ended,tell}=ending();
   const c=f.controller({platform,run:(command,args,options,done)=>{
     assert.equal(command,name);
-    execFile(executable,args,{...options,env:{NOTICE_CAPTURE:capture}},done);
+    execFile(executable,args,{...options,env:{NOTICE_CAPTURE:capture}},tell(done));
   }});
-  f.enable();f.finish('private-job-title');f.advance(61);c.poll();await until(()=>c.status().last_attempt==='program_succeeded');
+  f.enable();f.finish('private-job-title');f.advance(61);c.poll();await ended;assert.equal(c.status().last_attempt,'program_succeeded');
   const argv=fs.readFileSync(capture,'utf8');assert.ok(argv.includes('Dalan: 1 result ready. Run `dalan inbox`.'));assert.ok(!argv.includes('private-job-title'));
 });
 test('hung fake never blocks nudge/finish path, timed out and not retried',async t=>{
   const f=fixture(t), executable=path.join(f.folder,'notify-send');
-  fs.writeFileSync(executable,'#!/bin/sh\nexec /bin/sleep 30\n',{mode:0o700});
-  let triggers=0;
-  const c=f.controller({run:(command,args,options,done)=>{triggers++;execFile(executable,args,options,done);}});
+  fs.writeFileSync(executable,'#!/bin/sh\nexec tail -f /dev/null\n',{mode:0o700});
+  let triggers=0; const {ended,tell}=ending();
+  // The real limit is five seconds; the test proves the kill with a short one.
+  const c=f.controller({run:(command,args,options,done)=>{triggers++;assert.equal(options.timeout,5000);execFile(executable,args,{...options,timeout:200},tell(done));}});
   f.enable();f.finish('one');f.advance(61);const start=performance.now();c.poll();assert.ok(performance.now()-start<1000);
-  assert.equal(c.status().last_attempt,'outcome_unknown');await until(()=>c.status().last_attempt==='failed_or_unknown');
+  assert.equal(c.status().last_attempt,'outcome_unknown');await ended;assert.equal(c.status().last_attempt,'failed_or_unknown');
   c.poll();assert.equal(triggers,1);assert.equal(f.reports(),1);
 });
