@@ -398,7 +398,7 @@ const groupBench=t=>{
   const db=memory(t), sent=[], ledger=ledgerFor(db,()=>bench.now);
   const bench={db,sent,ledger,now:Date.UTC(2026,11,1),
     to:(threadId='fixture-approved',effects=ledger.effects)=>ownerAttention({db,log,sanitize,stamp:()=>new Date(bench.now).toISOString(),...ledger,effects,threadId,
-      send:async({message})=>{sent.push(`${threadId} ${message}`);return {accepted:true};}}),
+      send:async({message})=>{sent.push(`${threadId} ${message}`);if(bench.lost)throw new Error('no answer');return {accepted:true};}}),
     raise:(a,id)=>a.alertResult('Dalan attention',`worker_silent: ${id}.`,`alert:worker_silent:${id}`,{groupKind:'worker_silent'}),
     async pass(a,ids){a.beginGroupPass();for(const id of ids)await bench.raise(a,id);await a.flushGroups();},
     times:id=>sent.join('\n').split(`worker_silent: ${id}.`).length-1,
@@ -417,6 +417,19 @@ test('an unreadable group record never stops an alert: it is sent alone, once',a
     if(kind==='window')await assert.rejects(a.flushGroups(),SyntaxError);else await a.flushGroups();
     for(let n=0;n<3;n++){b.now+=11*60_000;await b.pass(a,['first','second','third','fourth']);}
     for(const id of ['first','second','third','fourth'])assert.equal(b.times(id),1,`${kind}: ${id}`);
+  }
+});
+
+test('a damaged record never sends an alert again that its group has carried',async t=>{
+  for(const lost of [false,true]) for(const kind of ['window','index']) {
+    const b=groupBench(t), a=b.to(), ids=['first','second','third'];
+    await b.pass(a,ids);b.now+=11*60_000;b.lost=lost;await b.pass(a,ids);b.lost=false;
+    assert.equal(b.sent.length,2);b.spoil(kind);
+    a.beginGroupPass();
+    for(const id of ids)assert.equal((await b.raise(a,id)).disposition,lost&&id!=='first'?'uncertain':'host_accepted',`${kind}: ${id}`);
+    if(kind==='window')await assert.rejects(a.flushGroups(),SyntaxError);else await a.flushGroups();
+    for(let n=0;n<3;n++){b.now+=11*60_000;await b.pass(a,ids);}
+    assert.equal(b.sent.length,2,`${kind} ${lost}`);
   }
 });
 

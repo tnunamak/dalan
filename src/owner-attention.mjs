@@ -258,8 +258,8 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
   // Group only explicit owner-alert occurrences, not requester messages, existing digest pages or worker notes.
   // The state lives in existing durable bridge_state records; the transport/quiet-hours and all daily caps remain in effect().
   const readState=key=>{const value=db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key)?.value;return value?JSON.parse(value):null;};
-  // An unreadable record counts as absent where one alert is decided: that alert joins its group again or goes alone, and either
-  // way is told once.
+  // An unreadable record counts as absent where one alert is decided: that alert joins its group again or goes alone. A group that
+  // was sent is named in both records (`selected` in its own, `sent` in each member's), so one damaged record repeats nothing.
   const readable=key=>{try{return readState(key);}catch{return null;}};
   const saveState=(key,value)=>db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,JSON.stringify(value));
   const dropState=key=>db.prepare('DELETE FROM bridge_state WHERE key=?').run(key);
@@ -274,6 +274,16 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     return b?digest(JSON.stringify([owner,b.binding_id,b.generation])):null;
   };
   const memberIndex=eventId=>'attention:group-index:'+digest(JSON.stringify([owner,eventId]));
+  const settled=eventId=>{const row=latest(eventId);return Boolean(row)&&(accepted.has(row.state)||unknown.has(row.state));};
+  const memberOf=index=>{
+    const own=readable(index);
+    if(own||!db.prepare('SELECT 1 FROM bridge_state WHERE key=?').get(index))return own;
+    for(const {key} of db.prepare("SELECT key FROM bridge_state WHERE key GLOB 'attention:group-window:*'").all()){
+      const group=readable(key);
+      if(group?.selected?.includes(index)&&settled(group.eventId))return {group:key,route:group.route,sent:group.eventId};
+    }
+    return null;
+  };
   let seen=null;
   function beginGroupPass(){seen=new Set();}
   async function groupedAlert(fields,eventId,{groupKind,routine}) {
@@ -282,15 +292,16 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     if(!route) return alone();
     seen?.add(index);
     const decision=transact(()=>{
-      const prior=readable(index);
+      const prior=memberOf(index);
       if(prior){
-        const group=readable(prior.group), result=group&&latest(group.eventId);
+        const group=readable(prior.group), eventId=group?group.eventId:prior.sent, result=eventId&&latest(eventId);
+        const selected=group?group.selected?.includes(index):true;
         if(result&&accepted.has(result.state)){
-          if(group.selected?.includes(index))return {ok:true,disposition:'host_accepted'};
+          if(selected)return {ok:true,disposition:'host_accepted'};
           dropState(index);return null;
         }
         if(result&&unknown.has(result.state)){
-          if(group.selected?.includes(index))return {ok:false,disposition:'uncertain'};
+          if(selected)return {ok:false,disposition:'uncertain'};
           dropState(index);return null;
         }
         if(!group){dropState(index);return null;}
@@ -330,7 +341,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
   }
   async function flushGroup(key,route,observed,now){
     let group;
-    // Reported once, then gone: its members no longer find it and go alone, and the send ledger keeps what was sent.
+    // Reported once, then gone: a member that was sent with it still knows that send, and any other goes alone.
     try{group=readState(key);}catch(error){dropState(key);throw error;}
     if(!group)return;
     // A group of an earlier owner thread is never sent any more, so it goes after the same time, closed or not.
@@ -359,6 +370,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
       const body=sanitize('Dalan attention',`${group.kind}: ${current.length} more ${current.length===1?'alert':'alerts'}\n${listed.join('\n')}`);
       return {body:`${body.title}\n${body.message}`,record:()=>{
         group.selected=current.map(m=>m.index);saveState(key,group);
+        for(const m of current)saveState(m.index,{group:key,route,sent:group.eventId});
       }};
     });
     if(sent.ok||unknown.has(sent.disposition))closeGroup(key,group);
