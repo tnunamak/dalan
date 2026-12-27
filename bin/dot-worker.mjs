@@ -1353,16 +1353,20 @@ async function main() {
         }
         // In a trial the user may name the connected agent, for any kind of job; the bridge decides (trial-agent.mjs).
         const agentName=!routing&&bridgeKnowsName(home,policy,worker);
-        const targets=routing?.allowed_workers??(unnamed
+        // This command says no itself, before anything is sent: whoever runs it (the steward) must be able to tell that from a lost answer.
+        const refuse=error=>{ throw Object.assign(error,{local_code:'refused_before_send'}); };
+        const chosen=()=>routing?.allowed_workers??(unnamed
           ?(repoAsked===undefined?ownWorkers(policy):ownWorkers(policy).filter(name=>policy.allowsRepo(name,repoAsked))).slice(0,1)
-          :[(agentName?ownWorkers(policy)[0]:freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']),inputs=body.inputs;
-        if(unnamed&&!targets.length) throw new Error(`repository ${repoAsked} is not allowed for any worker; update one with dalan worker allow NAME OWNER/REPO`);
+          :[(agentName?ownWorkers(policy)[0]:freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']);
+        let targets; try { targets=chosen(); } catch(error) { refuse(error); }
+        const inputs=body.inputs;
+        if(unnamed&&!targets.length) refuse(new Error(`repository ${repoAsked} is not allowed for any worker; update one with dalan worker allow NAME OWNER/REPO`));
         for(const target of targets) {
           if(routing&&!policy.workers.has(target))throw new Error('unknown eligible worker '+target);
           if(Array.isArray(inputs)&&inputs.some(input=>input?.github_repo!==undefined)) {
             const repoName=inputs[0]?.github_repo;
             if(inputs.length!==1) throw new Error('one repository input per job; submit separate jobs for multiple repositories');
-            if(typeof repoName!=='string'||!policy.allowsRepo(target,repoName)) throw new Error(`repository ${typeof repoName==='string'?repoName:'(invalid repository)'} is not allowed for worker "${target}"; update it with dalan worker allow ${target} OWNER/REPO, or choose another worker`);
+            if(typeof repoName!=='string'||!policy.allowsRepo(target,repoName)) refuse(new Error(`repository ${typeof repoName==='string'?repoName:'(invalid repository)'} is not allowed for worker "${target}"; update it with dalan worker allow ${target} OWNER/REPO, or choose another worker`));
           }
         }
       }
