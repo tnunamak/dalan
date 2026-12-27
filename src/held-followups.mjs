@@ -183,6 +183,32 @@ function validateAfter(body) {
 // deliberately erased the body: their existing receipt-only retry remains.
 // The ordinary retry checks immutable material, route and explicit controls,
 // not waiter/producer metadata. A replay must never replace the retained body.
+// POST /submit field inventory. Exact fields also use the default below;
+// new, unclassified envelope fields fail closed automatically. The tests
+// check that a newly read route field has been deliberately classified.
+export const heldIntentFields = Object.freeze({
+  exact: Object.freeze([
+    'continuing_worker_selection','destination_revisions','overlap','revises',
+    'routing','subagent_id','supersedes','w2_return',
+  ]),
+  byRule: Object.freeze([
+    'assignment','worker','delivery','review','background','execution','required_capabilities',
+    'caller_waiting','consumer','action','meta','tools','tool_names','command_key',
+    'destination_revision','relationship_id','return_mode','return_route','environment_id',
+    'sensitive_scope_override','allow_main','exclude_sensitive',
+    // These are checked separately by the unchanged owner / after checks;
+    // the stored envelope has follows in place of after.
+    'owner_token','after','follows',
+  ]),
+  mayDiffer: Object.freeze([
+    // Response waiting/attribution; the retained body is never rewritten.
+    'consumer_waits','requester_thread','return_binding_reason','producer',
+    // Admission/preview controls, not new material for an existing job.
+    'minutes','queue_anyway','refuse_defer','max_queued','defer_queued','dry_run','facade_submit_until',
+  ]),
+});
+const speciallyComparedHeldFields = new Set([...heldIntentFields.byRule,...heldIntentFields.mayDiffer]);
+
 function sameHeldIntent(store, stored, incoming) {
   if (!isDeepStrictEqual(renderAssignment(stored.assignment),renderAssignment(incoming.assignment))) return false;
   const oldWorker=stored.worker ?? (store.workers?.workers?.size===1 ? [...store.workers.workers.keys()][0] : 'dot');
@@ -207,6 +233,15 @@ function sameHeldIntent(store, stored, incoming) {
     if(incoming[key]!==undefined&&!isDeepStrictEqual(incoming[key],stored[key])) return false;
   }
   for(const key of ['allow_main','exclude_sensitive']) if(incoming[key]!==undefined&&!!incoming[key]!==!!stored[key]) return false;
+  // A field not covered by an existing special rule or by admission-only
+  // metadata must match on both sends. This deliberately includes fields a
+  // future /submit handler starts using before its inventory is updated.
+  for(const key of new Set([...Object.keys(stored),...Object.keys(incoming)])) {
+    if(speciallyComparedHeldFields.has(key)) continue;
+    const before=Object.hasOwn(stored,key)?stored[key]:undefined;
+    const after=Object.hasOwn(incoming,key)?incoming[key]:undefined;
+    if(!isDeepStrictEqual(before,after)) return false;
+  }
   return true;
 }
 export function assertHeldRetryContent(store, body, controls = null) {
