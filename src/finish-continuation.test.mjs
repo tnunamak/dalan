@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,readdirSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from './store.mjs';
@@ -18,7 +18,7 @@ function fixture(t,scope='implementation') {
   const finish=(summary='reason: other, time ran out',result='First exact reason.',outcome='blocked')=>store.finish(id,claim.claim_id,outcome,summary,result,subject,null,worker);
   const release=()=>store.releaseWorkerClaim(id,claim.claim_id,claim.epoch,'Saved fixture work.',{subject,worker});
   const count=()=>store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(id).n;
-  return {get store(){return store;},get claim(){return claim;},id,finish,release,count,
+  return {get store(){return store;},get claim(){return claim;},dir,id,finish,release,count,
     get:()=>store.get(id),checkpoint:(key,summary='Finished fixture step.')=>store.transaction(()=>saveWorkCheckpoint(store,{work:id,claimId:claim.claim_id,subject,worker,connectionId:null},'CHECKPOINT v1: '+JSON.stringify({key,summary,artifact_ids:[]}))),
     reclaim:()=>{claim=store.claim(id,'fixture',subject,10,null,worker,'next-'+claim.epoch,10000);return claim;},
     resume:()=>{claim=store.resume(id,subject);return claim;},
@@ -235,13 +235,35 @@ test('the same checkpoint under a new key does not continue a job',t=>{
   assert.equal(f.get().report.result,'First exact reason.');
 });
 
-test('schema 92 with open work migrates to schema 93',t=>{
+test('a schema 92 database from an earlier release gets the additions, keeps its number and is not copied first',t=>{
   const f=fixture(t);
-  f.store.db.exec('DROP TABLE finish_continuations; PRAGMA user_version=92;');
+  f.store.db.exec("DROP TABLE finish_continuations; DROP TABLE agent_messages; ALTER TABLE messages DROP COLUMN in_reply_to; ALTER TABLE claims DROP COLUMN lease_renewed_at; PRAGMA user_version=92;");
   f.reopen();
-  assert.equal(f.store.db.prepare('PRAGMA user_version').get().user_version,93);
+  const db=()=>f.store.db, version=()=>db().prepare('PRAGMA user_version').get().user_version, shape=()=>db().prepare('PRAGMA schema_version').get().schema_version;
+  assert.equal(version(),92);
+  for(const [table,column] of [['finish_continuations','report_json'],['agent_messages','message_id'],['messages','in_reply_to'],['claims','lease_renewed_at']])
+    assert.ok(db().prepare('SELECT 1 FROM pragma_table_info(?) WHERE name=?').get(table,column),`${table}.${column}`);
+  assert.deepEqual(readdirSync(f.dir).filter(name=>name.endsWith('.bak')),[]);
   assert.equal(f.get().status,'claimed');
   assert.equal(f.finish().deferred,true);
+  const before=shape();
+  f.reopen();
+  assert.equal(shape(),before,'a later start adds nothing');
+  assert.equal(f.get().continuation_reason.result,'First exact reason.');
+});
+
+test('a job that an earlier release ended does not show its old reason as open',t=>{
+  const f=fixture(t), rows=()=>f.store.db.prepare('SELECT count(*) n FROM finish_continuations').get().n;
+  assert.equal(f.finish().deferred,true);
+  // An earlier release files the report and does not know the table.
+  const row=f.store.db.prepare('SELECT * FROM finish_continuations').get();
+  f.finish('reason: tests_not_runnable, fixture','Second reason.');
+  assert.equal(rows(),0);
+  f.store.db.prepare(`INSERT INTO finish_continuations(${Object.keys(row).join()}) VALUES(${Object.keys(row).map(()=>'?').join()})`).run(...Object.values(row));
+  f.reopen();
+  assert.equal(rows(),0);
+  assert.equal(f.get().continuation_reason,undefined);
+  assert.equal(f.get().report.result,'Second reason.');
 });
 
 test('distinct checkpoint evidence continues across many turns; repeating one ends with the saved reason',t=>{
