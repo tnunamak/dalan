@@ -21,7 +21,7 @@ Each journey packs this checkout, installs the package into a new folder and sta
 
 ## Drive
 
-See [the feature map](features/README.md). The map also lists what no journey covers. Each journey runs alone, with its name in place of `all`. Allow about a minute for each, and two for the update. For a change to words or states on a screen, start with `screens-tell-what-matters`. For a change to a tool for agents, start with `an-agent-asks`.
+See [the feature map in `.agents/skills/verify-dalan/features/README.md`](features/README.md). The map also lists what no journey covers. Each journey runs alone, with its name in place of `all`. Allow about a minute for each, and two for the update. For a change to words or states on a screen, start with `screens-tell-what-matters`. For a change to a tool for agents, start with `an-agent-asks`.
 
 Don't add `--unconfined`: the worker must run in its normal confinement. The script approves a connection only when both of its own terminals show the same code.
 
