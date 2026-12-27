@@ -17,7 +17,7 @@ registerHooks({
     return nextLoad(url, context);
   },
 });
-const { watchServicePublication } = await import('./route-publication.mjs');
+const { UNCONFIRMED_AFTER_MS, watchServicePublication } = await import('./route-publication.mjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const origin = 'https://example.invalid';
 
@@ -61,6 +61,27 @@ test('chooses the target each refresh and withdraws on a reference without home/
   fs.writeFileSync(path.join(configDir, 'service-install.json'), '{}');
   await sleep(700); state.active = false;
   assert.equal(fs.existsSync(urlFile), false);
+});
+
+test('an address that stays unconfirmed is told after some minutes, and a proof in between starts the time again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { configDir, state } = setup();
+  fs.writeFileSync(path.join(configDir, 'service-install.json'), JSON.stringify({ gozar_home: '/gozar', route_handle: { kind: 'durable', id: 'd', generation: 1 } }));
+  const proved = { state: 'published', published: origin, verification: { validUntil: { known: false } } };
+  let view = { state: 'unverified' }, now = 0;
+  globalThis.__routePublicationStub = { runtime: { async routeStatus({ handle }) { return { handle, ...view }; } } };
+  const looked = () => new Promise(resolve => setImmediate(resolve));
+  const at = async (minutes, next) => { now = minutes * 60_000; view = next; t.mock.timers.tick(5000); await looked(); return read()?.state ?? null; };
+  const read = watchServicePublication({ home: path.join(configDir, '..', 'home'), configDir, origin, secret: 's', canWrite: () => state.active, clock: () => now });
+  await looked();
+  const minutes = UNCONFIRMED_AFTER_MS / 60_000;
+  assert.equal(await at(minutes - 1, { state: 'unverified' }), null);
+  assert.equal(await at(minutes - 0.5, proved), 'open');
+  assert.equal(await at(minutes + 1, { state: 'unverified' }), 'open');
+  assert.equal(await at(2 * minutes, { state: 'unknown' }), 'open');
+  assert.equal(await at(2 * minutes + 1, { state: 'unverified' }), 'unconfirmed');
+  assert.equal(await at(2 * minutes + 2, proved), 'open');
+  state.active = false;
 });
 
 test('says closed only when the address itself is gone, and takes over a new handle', async t => {

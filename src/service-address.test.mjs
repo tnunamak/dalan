@@ -44,11 +44,11 @@ async function world(t, { old = true } = {}) {
   // Every write at the provider fails while this folder stands in its way.
   const refuseWrites = on => on ? fs.mkdirSync(`${store}.tmp`) : fs.rmdirSync(`${store}.tmp`);
   // From the next write on the provider does what it is told, but nobody hears from it any more, until the returned function is called.
-  const loseAnswer = () => {
+  const loseAnswer = code => {
     const mock = t.mock.method(fs, 'renameSync', function rename(from, to) {
       mock.mock.restore(); syncBuiltinESMExports();
       fs.renameSync(from, to); fs.chmodSync(store, 0);
-      throw new Error('no answer from the provider');
+      throw Object.assign(new Error('no answer from the provider'), code && { code });
     });
     syncBuiltinESMExports();
     return () => fs.chmodSync(store, 0o600);
@@ -161,7 +161,8 @@ test('an opening whose answer never came is told apart, and the same command fin
   const w = await world(t);
   w.closeOutside();
   let hear;
-  await assert.rejects(w.run(w.human(expected => { hear = w.loseAnswer(); return expected; })));
+  // While the provider is silent nobody can say that the address is closed.
+  await assert.rejects(w.run(w.human(expected => { hear = w.loseAnswer(); return expected; })), /cannot tell whether the public address/);
   hear();
   // The entry stands at the provider, but Gozar does not know it as its own finished work.
   assert.equal(w.rules().length, 1);
@@ -169,6 +170,38 @@ test('an opening whose answer never came is told apart, and the same command fin
   assert.deepEqual(await w.run(), { origin: w.saved.origin, opened: true, published: true });
   assert.equal(w.asked.length, 2);
   assert.equal(addressProblem(await w.status()), null);
+});
+
+test('an opening that is cut off during its last check is finished by the same command with one more yes', async t => {
+  const w = await world(t);
+  w.closeOutside();
+  // The process ends before Gozar takes back its note that the address was ended.
+  const { unlink } = fs.promises;
+  const cut = t.mock.method(fs.promises, 'unlink', async file => { if (String(file).endsWith('.stopped')) throw new Error('cut off'); return unlink(file); });
+  syncBuiltinESMExports();
+  await assert.rejects(w.run());
+  cut.mock.restore(); syncBuiltinESMExports();
+  assert.equal(w.rules().length, 1);
+  assert.equal((await w.read()).state, 'unverified');
+  assert.equal(addressProblem(await w.read()), null);
+  await assert.rejects(w.run(w.human(() => 'n')), { code: 'human_confirmation_mismatch' });
+  assert.deepEqual(await w.run(), { origin: w.saved.origin, opened: true, published: true });
+  assert.equal(w.asked.length, 3);
+  assert.equal((await w.status()).state, 'usable');
+});
+
+test('a paused address whose opening got no answer says how to open it again', async t => {
+  const w = await world(t);
+  await w.gozar.suspendRoute({ home: w.query.home, handle: w.saved.handle });
+  const hear = w.loseAnswer('provider_failed');
+  await assert.rejects(w.run());
+  hear();
+  assert.equal(addressProblem(await w.read()), 'unfinished');
+  await assert.rejects(w.run(), /cannot finish it from here.*gozar stop/);
+  const { handle } = await w.read();
+  await w.gozar.closeRoute({ home: w.query.home, handle, mode: 'remove' });
+  assert.equal((await w.run()).published, true);
+  assert.equal(w.asked.length, 1);
 });
 
 test('the address of another install is not taken over, also with the same reference', async t => {
