@@ -3,7 +3,7 @@
 // It must read inside tracked .tgz archives, including members with names longer than 100 bytes.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -115,4 +115,14 @@ test('a tracked-file read error stops the scan without repeating raw error detai
   assert.throws(() => readTrackedFile('/fixture', 'notes.md', () => {
     throw Object.assign(new Error('omit untrusted diagnostic'), { code: 'EIO' });
   }), { message: 'cannot read tracked file "notes.md" (EIO)' });
+});
+
+test('a link is scanned by the path it names, also when that is a folder', t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'scan-link-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(path.join(dir, 'folder'));
+  symlinkSync('folder', path.join(dir, 'link'));
+  symlinkSync('/nowhere/private-name', path.join(dir, 'broken'));
+  assert.equal(readTrackedFile(dir, 'link').toString(), 'folder');
+  assert.equal(readTrackedFile(dir, 'broken').toString(), '/nowhere/private-name');
 });
