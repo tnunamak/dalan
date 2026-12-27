@@ -577,6 +577,58 @@ test('a failing pull request gets one fix job per head, and a retry resends the 
   assert.equal(w.record.get(fixKey(head)).state, 'done');
 });
 
+test('a typed temporarily full queue waits beyond three equal refuses, then sends the same job', async () => {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  const head = await publishAndWatch(w, 'job-wait-queue', { checks: [check('unit')] });
+  const normal = w.ops.submit;
+  let refused = 0;
+  const payloads = [];
+  w.ops.submit = async args => {
+    payloads.push(args.payload);
+    if (refused++ < 4) throw Object.assign(new Error('queue busy'), {
+      http_status:400, refusal_code:'worker_queue_full', request_certainty:'declined',
+    });
+    return normal(args);
+  };
+  for (let i=0;i<4;i++) {
+    await w.pass();
+    assert.equal(w.record.get(fixKey(head)).state,'retry');
+    await w.pass();
+    assert.equal(payloads.length,i+1,'preserve one-hour pause');
+    w.advance(3600_000);
+  }
+  const result = await w.pass();
+  assert.equal(result.counts.fix_submitted,1);
+  assert.equal(payloads.length,5);
+  assert.equal(new Set(payloads).size,1);
+});
+
+test('a persistently full queue has a finite 24-refusal budget', async () => {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  const head = await publishAndWatch(w, 'job-queue-bound', { checks: [check('unit')] });
+  let attempts=0;
+  w.ops.submit = async () => { attempts++;throw Object.assign(new Error('capacity busy'), {
+    http_status:409, refusal_code:'worker_queue_full', request_certainty:'declined',
+  }); };
+  for(let i=0;i<24;i++){
+    await w.pass();
+    assert.equal(w.record.get(fixKey(head)).state,i===23?'terminal':'retry');
+    w.advance(3600_000);
+  }
+  await w.pass();
+  assert.equal(attempts,24);
+});
+
+test('queue-like words with a different refusal code do not extend the normal limit', async () => {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  const head = await publishAndWatch(w, 'job-queue-words', { checks: [check('unit')] });
+  w.ops.submit = async () => { throw Object.assign(new Error('queue busy'), {
+    http_status:400, refusal_code:'scope_denied', request_certainty:'declined',
+  }); };
+  for(let i=0;i<3;i++){await w.pass();w.advance(3600_000);}
+  assert.equal(w.record.get(fixKey(head)).state,'terminal');
+});
+
 test('a fix job is never sent without failure evidence', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair({ max_fix_attempts: 1 }) }) } });
   const head = await publishAndWatch(w, 'job-noevidence-1', { checks: [check('unit')] });
