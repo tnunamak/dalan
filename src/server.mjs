@@ -936,7 +936,9 @@ const jobEnded=response=>['finished','cancelled'].includes(response.status);
 function withAvailableChecks(response,workerSurface=false,worker='dot',...rest) {
   const reply=withJobFacts(response,workerSurface,worker,...rest);
   const own=workerSurface&&reply.assignment?store.ownPullRequest(worker,reply.assignment,reply.claim_id??reply.claim?.claim_id):null;
-  return own?{...reply,assignment:withOwnPullRequest(reply.assignment,own)}:reply;
+  if(!workerSurface||!reply.assignment)return reply;
+  const assignment=own?withOwnPullRequest(reply.assignment,own):reply.assignment;
+  return {...reply,assignment:store.workerFolderView(assignment,reply.claim_id??reply.claim?.claim_id,rest[0],worker,rest[2]??null)};
 }
 function withJobFacts(response,workerSurface,worker,subject=null,workspaceAllowed=null,connectionId=null) {
   response=withoutT3(response);

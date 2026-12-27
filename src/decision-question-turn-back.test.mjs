@@ -82,10 +82,12 @@ test('(d) with a sealed patch the decision turn-back comes first and the capture
   assert.equal(reportOf(f),undefined);
 });
 
-test('(e) other blocked reasons are stored at once',t=>{
+test('(e) other blocked reasons without a patch get continuation advice once; scope denial is stored at once',t=>{
   for(const reason of ['tests_not_runnable','scope_denied']) {
     const f=fixture(t);
-    const stored=finish(f,'blocked',`reason: ${reason}, detail`,empty);
+    const first=finish(f,'blocked',`reason: ${reason}, detail`,empty);
+    if(reason==='tests_not_runnable')assert.equal(first.reason,'unfinished_implementation');
+    const stored=reason==='tests_not_runnable'?finish(f,'blocked',`reason: ${reason}, detail`,empty):first;
     assert.ok(stored.receipt_id,reason);
     assert.equal(reportOf(f).outcome,'blocked',reason);
   }
