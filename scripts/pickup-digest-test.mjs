@@ -8,6 +8,7 @@ const db=new DatabaseSync(':memory:');migrateDispatchDeadlines(db);
 const at='2026-12-01T00:00:00.000Z';
 db.prepare("INSERT INTO pickup_digest_attempts(worker,stage,created_at,members,text,state,disposition) VALUES('dot','180s',?,'[]','historical','pending',NULL)").run(at);
 const view=pickupDigestView(db,'dot',Date.parse(at));
+assert.equal(view['180s'].retired,true);
 assert.equal(view['180s'].pending_attempt.retired,true);
 assert.equal(view['180s'].pending_attempt.id,1);
 assert.equal(classifyDisposition({ok:false,disposition:'uncertain'}),'uncertain');

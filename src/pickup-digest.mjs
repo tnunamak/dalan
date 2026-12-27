@@ -66,7 +66,7 @@ export function pickupDigestView(db,worker,nowMs) {
   if(orphans&&!stages.size) for(const stage of ['180s','360s']) stages.add(stage);
   for(const stage of [...stages].sort()) {
     const pending=db.prepare("SELECT id,disposition FROM pickup_digest_attempts WHERE worker=? AND stage=? AND state='pending' ORDER BY id LIMIT 1").get(worker,stage);
-    out[stage]={
+    out[stage]={retired:true, // nothing is sent from these notices any more; the counts are readback
       last_paged_at:db.prepare('SELECT last_paged_at FROM pickup_digest WHERE worker=? AND stage=?').get(worker,stage)?.last_paged_at??null,
       open_unsent:db.prepare(`SELECT count(DISTINCT e.request_id) n ${OPEN_UNSENT} AND p.worker=? AND e.stage=?`).get(worker,stage).n,
       pending_attempt:pending?{id:pending.id,disposition:pending.disposition,retired:true}:null,
@@ -76,10 +76,6 @@ export function pickupDigestView(db,worker,nowMs) {
       scan_capped:capped,orphan_unsent:orphans};
   }
   return out;
-}
-// Historical open notice episodes of open pickup rows, not marked by the retired sender.
-export function openUnsentEpisodes(db) {
-  return db.prepare(`SELECT e.* ${OPEN_UNSENT} ORDER BY e.opened_at,e.pickup_id,e.stage`).all();
 }
 // Notices whose pickup row is gone are never silently dropped from the readback.
 export function orphanUnsent(db) {

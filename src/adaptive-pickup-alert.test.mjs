@@ -85,8 +85,31 @@ test('a named job that was taken and came back starts a new wait',async t=>{
   f.db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms) VALUES('returns','dot','again','known',?,1200000)").run(new Date(time+MIN).toISOString());
   await f.run();assert.equal(f.sends.length,1);f.advance(21);await f.run();assert.equal(f.sends.length,2);
 });
+test('an alert that certainly did not go out goes out later under a new key, not every minute',async t=>{
+  for(const disposition of ['reserved','not_sending','held:inbox_only:quiet_hours','held','refused:retry_attempts_exhausted','refused:retry_route_limit']){
+    const f=fixture(t),keys=[];let answer={ok:false,disposition};f.add('waiting',31);
+    const send=async(_t,_message,key)=>{keys.push(key);return answer;};
+    await f.run({},send);f.advance(9);await f.run({},send);assert.equal(keys.length,1,disposition);
+    answer={ok:true,disposition:'host_accepted'};f.advance(1);await f.run({},send);f.advance(30);await f.run({},send);
+    assert.equal(keys.length,2,disposition);assert.notEqual(keys[0],keys[1],disposition);
+  }
+});
+test('a busy worker does not push the pickups of a quiet one out of the history',t=>{
+  const f=fixture(t);f.history(40*MIN);
+  const row=f.db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,closed_at,closed_reason) VALUES('b','busy','w','known',?,1200000,?,'claimed')");
+  f.db.exec('BEGIN');for(let i=0;i<10_001;i++)row.run(new Date(time-MIN).toISOString(),new Date(time).toISOString());f.db.exec('COMMIT');
+  assert.deepEqual(pickupAlertTime(f.db,'dot',{dispatchBoundMs:20*MIN},time),{after_ms:40*MIN,basis:'pickups',pickups:20});
+  assert.equal(pickupAlertTime(f.db,'busy',{dispatchBoundMs:20*MIN},time).pickups,1000,'the read of a busy worker is bounded');
+});
 test('a damaged record is silent about the jobs that wait now, not for ever',async t=>{
   const f=fixture(t);f.add('waiting',31);f.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(['pickup_alert_v1','dot'].join(':'),'{broken');
   await f.run();assert.equal(f.sends.length,0);f.taken('waiting');f.add('fresh',31);await f.run();
   assert.equal(f.sends.length,1);assert.match(f.sends[0].message,/fresh/);
+});
+test('a job that a damaged record stands for starts a new wait when it was taken and came back',async t=>{
+  const f=fixture(t);f.add('returns',31);f.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(['pickup_alert_v1','dot'].join(':'),'{broken');
+  await f.run();assert.equal(f.sends.length,0);f.advance(1);f.taken('returns');
+  f.db.prepare("UPDATE assignments SET status='queued' WHERE request_id='returns'").run();
+  f.db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms) VALUES('returns','dot','again','known',?,1200000)").run(new Date(time+MIN).toISOString());
+  f.advance(21);await f.run();assert.equal(f.sends.length,1);
 });

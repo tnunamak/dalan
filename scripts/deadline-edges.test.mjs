@@ -59,7 +59,7 @@ test('start and claim-denial episodes deliver once through a fake owner thread a
     return {...base,by_worker:{dot:{start:{lapsed:lapse}}},claim_denied:{count:denied,request_ids:denied?['fixture-denied']:[]},
       subscriptions_active:1,subscription:{...base.subscription,auth_failures:0,expires_at:null}};
   };
-  store.deadlines.lapsedJobs=()=>lapse?[{request_id:'fixture-wait',deadline:'start',opened_at:stamp(origin-MIN)}]:[];
+  store.deadlines.lapsedStarts=()=>lapse?[{request_id:'fixture-wait',opened_at:stamp(origin-MIN)}]:[];
   const sent=[];
   const send=async envelope=>{sent.push(envelope);return {state:'accepted'};};
   const attention=threadId=>ownerAttention({db:store.db,threadId,send,log:()=>{},

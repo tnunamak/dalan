@@ -4,8 +4,10 @@ import { classifyDisposition } from './pickup-digest.mjs';
 
 // One alert per worker about jobs that it could take and does not take. It changes no job and no deadline.
 const MINUTE=60_000, MAX=120*MINUTE, HISTORY_MS=14*24*60*MINUTE, MIN_SAMPLES=20, NAMED=20;
-// The newest rows of all workers that are read for the history: 14 days on a busy bridge, and a fixed cost on any other.
-const HISTORY_ROWS=10_000;
+// The worker's newest pickups that are read for its history, so that the cost stays fixed however busy it is.
+const HISTORY_ROWS=1_000;
+// How long after an alert that certainly did not go out, and cannot go out under its key any more, the next one is tried.
+const AGAIN_MS=10*MINUTE;
 const key=worker=>'pickup_alert_v1:'+worker;
 /**
  * How long a ready job of this worker may wait before the owner is told: {after_ms,basis,pickups}. The owner's own time comes first.
@@ -15,20 +17,21 @@ const key=worker=>'pickup_alert_v1:'+worker;
 export function pickupAlertTime(db,worker,limits,nowMs) {
   const configured=limits.workerPickupAlertMs?.[worker], floor=limits.dispatchBoundMs??20*MINUTE;
   if(configured!==undefined)return {after_ms:configured,basis:'worker_pickup_alert_ms',pickups:null};
-  const waits=db.prepare(`SELECT * FROM pickup_deadlines WHERE id>(SELECT max(id) FROM pickup_deadlines)-${HISTORY_ROWS} AND worker=? AND closed_reason='claimed'
-    AND capacity_state='known' AND closed_at>=?`).all(worker,new Date(nowMs-HISTORY_MS).toISOString())
+  const waits=db.prepare(`SELECT * FROM pickup_deadlines WHERE worker=? AND closed_reason='claimed' AND closed_at>=? AND capacity_state='known'
+    ORDER BY closed_at DESC LIMIT ${HISTORY_ROWS}`).all(worker,new Date(nowMs-HISTORY_MS).toISOString())
     .map(row=>eligibleWaitMs(row,Date.parse(row.closed_at))).filter(n=>Number.isFinite(n)&&n>=0).sort((a,b)=>a-b);
   if(waits.length<MIN_SAMPLES)return {after_ms:floor,basis:'dispatch_bound_ms',pickups:waits.length};
   return {after_ms:Math.max(floor,Math.min(MAX,waits[Math.ceil(waits.length*.95)-1])),basis:'pickups',pickups:waits.length};
 }
-// {episode,settled,jobs}: the alert that is open for this worker, or null. A damaged record cannot say which jobs were named. It then
+// {episode,settled,at,jobs,not_before?}: the alert that is open for this worker, or null. A damaged record cannot say which jobs were named. It then
 // stands for every job that waits now: silence about those, and not for ever.
-function read(db,worker) {
+function read(store,worker) {
+  const {db}=store;
   const raw=db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key(worker))?.value;
   if(raw===undefined)return null;
   try {const v=JSON.parse(raw);if(typeof v.episode==='string'&&typeof v.settled==='boolean'&&Array.isArray(v.jobs))return v;}catch{}
   const jobs=db.prepare('SELECT DISTINCT request_id FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL').all(worker).map(r=>r.request_id);
-  const state={episode:randomUUID(),settled:true,jobs};
+  const state={episode:randomUUID(),settled:true,at:store.stamp(),jobs};
   save(db,worker,state);
   return state;
 }
@@ -42,6 +45,14 @@ function stillWaiting(db,worker,state) {
   const taken=db.prepare("SELECT 1 FROM pickup_deadlines WHERE request_id=? AND closed_reason IN ('claimed','claimed_elsewhere') AND closed_at>=? LIMIT 1");
   return state.jobs.some(id=>queued.get(id,worker)&&!(state.at&&taken.get(id,state.at)));
 }
+// What the send means for the alert: 'settled' when it arrived or may have, 'retry' when the same key may still send, and 'again' when
+// this key certainly did not send and never will (held for quiet hours, out of attempts, or reserved by a run that stopped before the
+// send). This is the only sender of these keys and sends one at a time, so a row found `reserved` proves that no send began.
+function result(answer) {
+  if(['reserved','not_sending'].includes(answer.disposition))return 'again';
+  const kind=classifyDisposition(answer);
+  return kind==='retry'?'retry':kind==='abandon'?'again':'settled';
+}
 // Eligibility and free places are read again immediately before the alert.
 function late(store,worker,afterMs) {
   if(store.paused()||store.holdingBreak(worker)||store.capacityHoldUntil(worker))return [];
@@ -54,7 +65,8 @@ function late(store,worker,afterMs) {
 }
 /**
  * The send ledger keeps one key from going out twice, whatever happens between two steps. So the episode is saved before the send, and
- * an episode without an outcome is sent again under its own key, with the jobs that wait then.
+ * an episode without an outcome is sent again under its own key, with the jobs that wait then. A key that can never send gives way to a
+ * new one after ten minutes: an alert is late then, never lost.
  */
 export async function sendAdaptivePickupAlerts(store,limits,send,log=()=>{}) {
   const {db}=store;
@@ -62,9 +74,9 @@ export async function sendAdaptivePickupAlerts(store,limits,send,log=()=>{}) {
     try {
       const usual=pickupAlertTime(db,worker,limits,store.nowMs());
       const alert=store.inTransaction(()=>{
-        let state=read(db,worker);
+        let state=read(store,worker);
         if(state&&!stillWaiting(db,worker,state)) {drop(db,worker);state=null;}
-        if(state?.settled)return null;
+        if(state?.settled||state?.not_before>store.stamp())return null;
         const jobs=late(store,worker,usual.after_ms);
         if(!jobs.length)return null;
         state={episode:state?.episode??randomUUID(),settled:false,at:store.stamp(),jobs:[...new Set([...state?.jobs??[],...jobs.map(job=>job.id)])]};
@@ -74,11 +86,12 @@ export async function sendAdaptivePickupAlerts(store,limits,send,log=()=>{}) {
       if(!alert)continue;
       const {state,jobs}=alert, names=jobs.slice(0,NAMED).map(job=>`${job.id} (${Math.floor(job.ms/MINUTE)} min)`).join(', ');
       const text=`${worker}: ${jobs.length} ready job(s) waiting to be taken: ${names}${jobs.length>NAMED?` (+${jobs.length-NAMED} more)`:''}. ${usual.basis==='pickups'?'Usual for this worker: up to':'You are told after'} ${Math.round(usual.after_ms/MINUTE)} min.`;
-      const outcome=classifyDisposition(await send('Dalan attention',text,`alert:adaptive_pickup:${worker}:${state.episode}`,{routine:false,deadline:true}));
+      const outcome=result(await send('Dalan attention',text,`alert:adaptive_pickup:${worker}:${state.episode}`,{routine:false,deadline:true}));
       if(outcome==='retry')continue;
       store.inTransaction(()=>{
-        if(read(db,worker)?.episode!==state.episode)return;
-        if(outcome==='abandon')drop(db,worker); else save(db,worker,{...state,settled:true});
+        if(read(store,worker)?.episode!==state.episode)return;
+        save(db,worker,outcome==='settled'?{...state,settled:true}:
+          {...state,episode:randomUUID(),not_before:new Date(store.nowMs()+AGAIN_MS).toISOString()});
       });
     } catch {log({kind:'pickup_alert_unconfirmed',worker});}
   }

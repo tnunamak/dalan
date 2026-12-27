@@ -7,11 +7,15 @@ import { join } from 'node:path';
 import { DispatchDeadlines, migrateDispatchDeadlines } from './dispatch-deadlines.mjs';
 import { PICKUP_NOTICE_THRESHOLDS_MS, FRESH_CAPACITY_MS, eligibleWaitMs } from './pickup-evidence.mjs';
 import { checkAlerts } from './alerts.mjs';
-import { openUnsentEpisodes } from './pickup-digest.mjs';
+import { sendAdaptivePickupAlerts } from './adaptive-pickup-alert.mjs';
+import { bindOwnerAttention, ownerAttention } from './owner-attention.mjs';
 import { Store } from './store.mjs';
 import { AckLedger } from './ack-ledger.mjs';
 import { createWorkerCallbackEvidence, RECENT_CALLBACKS_SQL, webhookAckBinding } from './worker-callback-evidence.mjs';
 
+// Open notices of rows that still wait, not marked by the sender of earlier versions.
+const openUnsentEpisodes=db=>db.prepare(`SELECT e.* FROM pickup_notice_episodes e JOIN pickup_deadlines p ON p.id=e.pickup_id AND p.closed_at IS NULL
+  WHERE e.closed_at IS NULL AND e.alerted_at IS NULL ORDER BY e.opened_at,e.pickup_id,e.stage`).all();
 const origin=Date.parse('2026-12-14T08:00:00Z'), S=1000, BOUND=3_600_000;
 function fixture(t) {
   const db=new DatabaseSync(':memory:');
@@ -54,7 +58,7 @@ test('declared width stops background pickup alerts at two held normal jobs desp
   const capacity={state:'known',free_lanes:6,lane_capacity:8,scope:'worker'};
   const worker={finishHandoff:{maxJobs:2,declaredMaxJobs:2}};
   const store={workers:{workers:new Map([['dot',worker]])},deadlineCapacity:()=>capacity,
-    db:{prepare:()=>({all:()=>claims})},leaseExpired:()=>false,paused:()=>false,
+    db:{prepare:()=>({all:()=>claims})},leaseExpired:()=>false,paused:()=>false,holdingBreak:()=>null,capacityHoldUntil:()=>null,
     allDeadlineLanesStarted:Store.prototype.allDeadlineLanesStarted};
   const refresh=()=>{
     h.d.clock('dot',h.at(),Store.prototype.pickupClockStopped.call(store,'dot'));
@@ -288,6 +292,45 @@ test('Store: the due scan, the lazy owner read and the alert path share one epis
   await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:adaptive_pickup:'))pages.push({message,key});return true;}});
   assert.equal(pages.length,1,'adaptive alert once');
   assert.match(pages[0].message,/job-wait/);
+});
+
+test('Store: a break and a capacity hold are no wait, and the pickup deadline runs on',t=>{
+  for(const hold of ['holdingBreak','capacityHoldUntil']){
+    const root=mkdtempSync(join(tmpdir(),'dalan-pickup-hold-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+    let now=origin,held=null;
+    const store=new Store(join(root,'bridge.db'),{now:()=>now});t.after(()=>store.db.close());
+    const job={schema_version:1,request_id:'job-hold',brief:'fixture waiting job',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
+    store.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,'dot');
+    store.db.prepare('INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms) VALUES(?,?,?,?,?,?)')
+      .run('job-hold','dot','wake-1','known',new Date(now).toISOString(),BOUND);
+    store.deadlineCapacity=()=>({state:'known',free_lanes:2});store.allDeadlineLanesStarted=()=>false;store[hold]=()=>held;
+    const row=()=>store.db.prepare("SELECT * FROM pickup_deadlines WHERE request_id='job-hold'").get();
+    now+=60*S;held={source:'owner'};store.sweepDispatchDeadlines();
+    now+=BOUND;store.sweepDispatchDeadlines();held=null;now+=60*S;store.sweepDispatchDeadlines();
+    now+=60*S;assert.equal(eligibleWaitMs(row(),now),120*S,`${hold}: the wait up to the hold and after it (a sweep sees a change when it runs)`);
+    assert.ok(row().lapsed_at,`${hold}: the deadline itself did not move`);
+  }
+});
+
+test('Store: a stop between the reservation and the send loses no pickup alert',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'dalan-pickup-stop-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+  let now=origin,stop=true;
+  const store=new Store(join(root,'bridge.db'),{now:()=>now});t.after(()=>store.db.close());
+  const job={schema_version:1,request_id:'job-stop',brief:'fixture waiting job',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
+  store.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,'dot');
+  store.db.prepare('INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms) VALUES(?,?,?,?,?,?)')
+    .run('job-stop','dot','wake-1','known',new Date(now).toISOString(),BOUND);
+  store.deadlineCapacity=()=>({state:'known',free_lanes:2});store.allDeadlineLanesStarted=()=>false;
+  store.inTransaction(()=>bindOwnerAttention(store.db,store.w2Effects,'fixture-thread'));
+  const sent=[];
+  const owner=()=>ownerAttention({db:store.db,threadId:'fixture-thread',log:()=>{},stamp:()=>store.stamp(),transact:fn=>store.inTransaction(fn),
+    sanitize:(title,message)=>({title,message}),send:async envelope=>{sent.push(JSON.stringify(envelope));return {state:'accepted'};},
+    effects:{...store.w2Effects,startSending:(...args)=>{if(stop)throw new Error('stopped after the reservation');return store.w2Effects.startSending(...args);}}});
+  const pass=async()=>{store.sweepDispatchDeadlines();await sendAdaptivePickupAlerts(store,store.limits,(...args)=>owner().alertResult(...args));};
+  now+=BOUND+S;await pass();stop=false;
+  now+=60*S;await pass();assert.equal(sent.length,0,'the reservation is answered for, and proves that nothing was sent');
+  now+=600*S;await pass();now+=60*S;await pass();
+  assert.equal(sent.length,1);assert.match(sent[0],/job-stop/);
 });
 
 test('Store: a poll-only worker (no subscription, no wake) gets pickup rows and stall notices from polling alone',t=>{

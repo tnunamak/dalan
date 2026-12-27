@@ -169,7 +169,7 @@ test('local dispatch observation does not count a heartbeat, lapse or empty rere
   assert.equal(lapsed.pickup_pending,true);
   assert.equal(lapsed.start_pending,true);
   assert.equal(lapsed.closure_sequence,0);
-  assert.equal(store.deadlines.lapsedJobs('dot').length,2);
+  assert.equal(store.deadlines.lapsedStarts('dot').length,1,'the missed pickup has its own alert and fills no place here');
   advance(1100);
   store.sweepDispatchDeadlines();
   assert.deepEqual(observation(),lapsed);
@@ -180,7 +180,7 @@ test('local dispatch observation does not count a heartbeat, lapse or empty rere
   assert.deepEqual(closed.last_closure,{at:store.stamp(),pickup_closed:1,start_closed:1});
   assert.equal(closed.pickup_pending,false);
   assert.equal(closed.start_pending,false);
-  assert.deepEqual(store.deadlines.lapsedJobs('dot'),[]);
+  assert.deepEqual(store.deadlines.lapsedStarts('dot'),[]);
   advance(1200);
   store.sweepDispatchDeadlines();
   assert.deepEqual(observation(),closed);

@@ -22,6 +22,7 @@ export function migrateDispatchDeadlines(db) {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS pickup_current_job ON pickup_deadlines(request_id) WHERE closed_at IS NULL;
     CREATE INDEX IF NOT EXISTS pickup_current_worker ON pickup_deadlines(worker,opened_at,id) WHERE closed_at IS NULL;
+    CREATE INDEX IF NOT EXISTS pickup_taken_worker ON pickup_deadlines(worker,closed_at) WHERE closed_reason='claimed';
     CREATE TABLE IF NOT EXISTS start_deadlines (
       claim_id TEXT PRIMARY KEY,
       request_id TEXT NOT NULL,
@@ -533,11 +534,10 @@ export class DispatchDeadlines {
       woken_not_claimed:rows.length,claimed_not_started:starts.length-notObservable,
     };
   }
-  lapsedJobs(worker) {
-    return this.db.prepare(`SELECT request_id,opened_at,lapsed_at,'pickup' AS deadline FROM pickup_deadlines
-      WHERE worker=? AND lapsed_at IS NOT NULL AND closed_at IS NULL
-      UNION ALL SELECT request_id,opened_at,lapsed_at,'start' AS deadline FROM start_deadlines
+  // Missed starts only: missed pickups have their own alert (adaptive-pickup-alert.mjs) and must not fill these 20 places.
+  lapsedStarts(worker) {
+    return this.db.prepare(`SELECT request_id,opened_at,lapsed_at FROM start_deadlines
       WHERE worker=? AND lapsed_at IS NOT NULL AND closed_at IS NULL AND started_at IS NULL
-      ORDER BY lapsed_at,request_id LIMIT 20`).all(worker,worker);
+      ORDER BY lapsed_at,request_id LIMIT 20`).all(worker);
   }
 }

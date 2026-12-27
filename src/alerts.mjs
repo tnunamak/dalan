@@ -152,7 +152,7 @@ async function dispatchDeadlineAlerts(store,status,send) {
     const condition='dispatch_deadline:'+worker;
     const growthKey=condition+':page_count';
     const writeGrowth=state=>store.db.prepare(`INSERT INTO bridge_state(key,value) VALUES(?,?)
-      ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(growthKey,JSON.stringify(state));
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(growthKey,JSON.stringify({...state,of:'start'}));
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(condition);
     const now=store.stamp();
     const count=view.start?.lapsed??0;
@@ -170,16 +170,16 @@ async function dispatchDeadlineAlerts(store,status,send) {
     if(old?.active&&old.attention_sent_at) {
       let growth;
       try {growth=JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(growthKey)?.value??'null');} catch {}
-      // Existing episodes have no previous count. Learn it without re-paging.
-      if(growth?.started!==started||!Number.isSafeInteger(growth?.sent)||growth.sent<1) {
-        if(store.deadlines.lapsedJobs(worker).some(row=>row.deadline==='start'))writeGrowth({started,sent:count});
+      // Existing episodes have no previous count, or one that held missed pickups too. Learn it without re-paging.
+      if(growth?.of!=='start'||growth.started!==started||!Number.isSafeInteger(growth.sent)||growth.sent<1) {
+        if(store.deadlines.lapsedStarts(worker).length)writeGrowth({started,sent:count});
         continue;
       }
       const increase=Math.max(1,Math.ceil(growth.sent*DISPATCH_LAPSE_GROWTH_FRACTION));
       if(count<growth.sent+increase)continue;
       // Keep the original false-page guard. Freeze the observed count for retries;
       // the episode can shrink and still qualify relative to the previous page.
-      if(!store.deadlines.lapsedJobs(worker).some(row=>row.deadline==='start'))continue;
+      if(!store.deadlines.lapsedStarts(worker).length)continue;
       const pending=growth.pending??count;
       if(growth.pending===undefined)writeGrowth({...growth,pending});
       if(await send('Dalan attention',`${worker}: this lapse reached ${pending} missed start deadlines, up from the previous alert at ${growth.sent}. Inspect with dalan status --json for the current count.`,
@@ -188,9 +188,9 @@ async function dispatchDeadlineAlerts(store,status,send) {
       }
       continue;
     }
-    const items=store.deadlines.lapsedJobs(worker).filter(row=>row.deadline==='start');
+    const items=store.deadlines.lapsedStarts(worker);
     if(!items.length)continue;
-    const details=items.map(row=>`${row.request_id} (${row.deadline}, ${minutes(Date.parse(now)-Date.parse(row.opened_at))} min)`).join(', ');
+    const details=items.map(row=>`${row.request_id} (${minutes(Date.parse(now)-Date.parse(row.opened_at))} min)`).join(', ');
     if(await send('Dalan attention',`${worker}: ${count} missed start deadline(s): ${details}${count>items.length?` (+${count-items.length} more)`:''}.`,
       `alert:${condition}:${started}`,{routine:false,deadline:true}))store.inTransaction(()=>{ // a fault, but never all of the places kept for faults
         const changed=store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND started_at=? AND active=1').run(store.stamp(),condition,started).changes;

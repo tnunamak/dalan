@@ -11394,6 +11394,8 @@ export class Store {
     const capacity=capacityOf(row.worker);
     if(capacity.state!=='known') return 'unknown';
     if(this.allDeadlineLanesStarted(row.worker,capacity)) return 'held';
+    // On a break or a capacity hold nobody is asked to take the job. That is no wait; the deadlines themselves run on as before.
+    if(this.holdingBreak(row.worker)||this.capacityHoldUntil(row.worker)) return 'blocked';
     if(!(capacity.free_lanes>0)) return 'full';
     return 'eligible';
   }
