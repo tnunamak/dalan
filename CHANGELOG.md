@@ -9,6 +9,7 @@
 - **A repair that Dalan could not send because too many jobs were open is tried again for up to a day.** After three tries it gave up and asked you to look. Any other refusal still ends after three tries.
 - **An agent that asks for several jobs at once is told when a full disk holds a build job back,** and what to do. If the disk filled up in that moment, the answer gave no reason.
 - **Checking a backup no longer writes a copy of the big tables to the disk first.** On a database of 486 MB that was about 630 MB each time.
+- **A build that only ran out of time goes on, and an agent's reason for stopping is not lost.** An agent often ended such a job as blocked, and you had to send it again. Now Dalan keeps the reason and asks once more: the agent names what is missing, or it saves its state and goes on in its next turn. If it does not answer, its first reason is the result.
 
 ## 0.9.134
 

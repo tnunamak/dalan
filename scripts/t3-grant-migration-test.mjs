@@ -29,7 +29,7 @@ try {
   store.settlement.drain();store.db.close();
   store=new Store(file);
   const after=snapshot(store.db);
-  assert.equal(after.version,92,'schema 68 must advance through the current migrations to 92');
+  assert.equal(after.version,93,'schema 68 must advance through the current migrations to 93');
   const grant=after.tables.tool_grants[0];
   assert.equal(grant.scope,null);
   assert.deepEqual(after.tables.tool_grants.map(({scope,...row})=>row),before.tables.tool_grants);
@@ -41,6 +41,6 @@ try {
   const closed=snapshot(store.db);
   store.db.close();
   store=new Store(file);
-  assert.deepEqual(snapshot(store.db),closed,'reopening schema 92 must change nothing');
+  assert.deepEqual(snapshot(store.db),closed,'reopening schema 93 must change nothing');
   console.log(`MIGRATION: 68 -> ${after.version}; scope added; ${after.tables.tool_grants.length} existing grant preserved; reopen 92 unchanged`);
 } finally {store?.db.close();fs.rmSync(home,{recursive:true,force:true});}
