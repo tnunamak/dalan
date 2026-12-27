@@ -6,6 +6,8 @@
 - **An update that fails goes back by itself.** When a new version started but failed its health check, Dalan said that your data was newer and left you with the faulty version, although nobody had done any work. Now the new version writes nothing until it is confirmed, so the old one comes back with your jobs as they were. Real new work still stops the way back.
 - **A power cut right after an update no longer keeps Dalan from starting.** The saved copy and the new version's folder are now safely on the disk before Dalan switches over.
 - **`dalan inbox --all` lists every unread message from your agents.** Before, only the newest 20 were shown, and no command listed the older ones.
+- **You are told once when a job that changes code goes on three times without a new patch or file.** The message says when its last note was saved. Dalan does not stop the job for this.
+- **`dalan steward status` says why a repair of your pull request is still waiting.** Before, it only said that it was waiting.
 - **The warning about a held-back file now says when it is a link,** and how to get the tests on your computer back.
 
 ## 0.9.137

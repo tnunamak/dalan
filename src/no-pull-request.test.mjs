@@ -95,3 +95,42 @@ test('the steward status names each job of the week and its reason, from the rec
   assert.equal(stewardWord(record, 'job_opened').opened, true); assert.equal(stewardWord(record, 'job_unknown'), null);
   assert.deepEqual(record.stateCounts(), { retry: 1, done: 4 }, 'the kept facts are not counted as actions');
 });
+
+test('fix waiting displays only the latest recorded unconfirmed repair detail as bounded plain text', async t => {
+  const { stewardCommand } = await import('./steward-cli.mjs');
+  const { stewardDir } = await import('./steward-record.mjs');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'status-display-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  // Only synthetic recorded observations: no steward pass, CLI submit or external request.
+  let tick = 0;
+  const record = openRecord(stewardDir(home), { now: () => new Date(1760000000000 + tick++ * 1000) });
+  const note = (object, state) => record.note('pr_state:' + object, object, 'pr_state', state);
+  const repair = (object, suffix, reason, message, state = 'retry') => {
+    const key = 'fix:' + object + ':' + suffix;
+    record.begin({ key, object, action: 'fix_job', input: 'fixture' });
+    record.settle(key, state, JSON.stringify({ reason, message }));
+  };
+  const a = repo + '#10', b = repo + '#11', c = repo + '#12', d = repo + '#13';
+  repair(a, 'old', 'repair_readback_unverified', 'old detail');
+  repair(a, 'new', 'repair_readback_unverified', 'later initial detail');
+  repair(a, 'old', 'repair_readback_unverified', 'latest detail\n\x1b[31m' + 'x'.repeat(600));
+  note(a, 'fix_waiting');
+  repair(b, 'old', 'repair_readback_unverified', 'stale detail');
+  repair(b, 'new', 'other_reason', 'different detail');
+  note(b, 'fix_waiting');
+  repair(c, 'old', 'repair_readback_unverified', 'already finished detail', 'done');
+  note(c, 'fix_waiting');
+  repair(d, 'old', 'repair_readback_unverified', 'unrelated state detail');
+  note(d, 'fix_running');
+  record.close();
+  const deps = { home };
+  const { result } = await stewardCommand(['status', '--json'], deps);
+  const got = new Map(result.pull_requests.map(pr => [pr.pull_request, pr]));
+  const reason = got.get(a).reason;
+  assert.match(reason, /^Repair status unconfirmed: latest detail\\x0a\\x1b\[31m/);
+  assert.ok(reason.length <= 300 && reason.endsWith('…'));
+  assert.ok(!/[\n\x1b]/.test(reason));
+  for (const object of [b, c, d]) assert.equal(got.get(object).reason, undefined);
+  const plain = (await stewardCommand(['status'], deps)).result;
+  assert.ok(plain.split('\n').includes(a + '  fix waiting: ' + reason));
+});
