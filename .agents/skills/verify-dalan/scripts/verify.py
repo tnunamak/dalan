@@ -16,6 +16,7 @@ import tempfile
 import time
 import uuid
 
+import github
 import situations
 from stand_in import Agent, Bridge, terminal
 
@@ -473,6 +474,92 @@ def rounds(run):
     returned(run,name+"job-after-it-in-the-end",held,held_word,waiting_word)
 
 
+def pull_requests(run):
+    """The owner lets Dalan open drafts for finished work and look after them. GitHub is a stand-in; the branches and Dalan's pass over them are real."""
+    name="from-patch-to-pull-request/"
+    if not shutil.which("jq"):raise Blocked("jq required")
+    forge=github.Forge(run.root,run.hub);run.env.update(DALAN_GH=str(forge.gh),DALAN_GITHUB_REPO_URL_DALAN_HDEMO_SSECOND=str(run.hub/OTHER))
+    run.start_trial();run.worker();sha=run.second_repository()
+    (run.hub/(OTHER+".git")).symlink_to(run.hub/OTHER)
+    clone=run.root/"owners-clone";run.call("git","clone",str(run.hub/OTHER),str(clone))
+    run.call("git","-C",str(clone),"remote","set-url","origin",f"https://github.com/{OTHER}.git")
+    settings=run.trial/".config/dalan"
+    def setting(file,value):(settings/file).write_text(value if isinstance(value,str) else json.dumps(value));(settings/file).chmod(0o600)
+    # The settings that the owner writes once: docs/features/publish-pr.md and steward.md. The key is no key; the stand-in never reads it.
+    setting("materialize.json",{"mode":"standing","grant":["repo:"+OTHER],"draft":True,"audience":"public","policy_revision":"fixture-1"})
+    (settings/"publisher-gh").mkdir(mode=0o700);setting("publisher-gh/hosts.yml",f"github.com:\n    oauth_token: fixture-placeholder\n    user: {github.LOGIN}\n")
+    setting("publisher.json",{"schema":"dalan.publisher_credential.v1","service":"fixture publisher","custody":"single","principal":github.LOGIN,"credential_kind":"github_fine_grained_pat",
+        "credential_id":"sha256:0123456789abcdef","generation":1,"repositories":[OTHER],"permissions":["contents:write","pull_requests:write"],"reserved_namespace":"refs/heads/dalan/v1/"})
+    setting("steward.json",{"schema_version":1,"publish_since":"2026-01-01T00:00:00Z","repos":{OTHER:{"clone":str(clone),"publish":True,
+        "auto_draft":{"branches":["main"],"trusted_workers":["local"]},"repair":{"worker":"local","execution":"none","max_fix_attempts":3}}}})
+    # There is no timer in this run. Its settings say that there is one, and the journey makes each pass itself.
+    installed=settings/"service-install.json";setting("service-install.json",{**(json.loads(installed.read_text()) if installed.exists() else {}),"steward":True})
+    related=json.loads(run.dalan("relationships","list","--json"));related=related.get("relationships",related)
+    run.dalan("relationships","publish",related[0]["relationship_id"],"--grant","repo:"+OTHER)
+    run.env.update(DALAN_GIT=str(forge.git))
+
+    def tick(*more):
+        code,said=run.dalan("steward","tick","--json",*more,expected=None,timeout=120)
+        return json.loads(said[said.index("{"):said.rindex("}")+1])
+    def done_about(answer,thing):return "; ".join(str(a.get("result")) for a in answer.get("actions",[]) if a.get("object")==thing)
+    def listed(number):
+        """The line of a pull request on the screen of a person."""
+        return next((x for x in run.dalan("steward","status").splitlines() if x.startswith(f"{OTHER}#{number} ")),"")
+    def draft():
+        id,word=send(run,inputs=[{"github_repo":OTHER,"base_sha":sha,"base_ref":"main"}],publication="draft",title="Change the first page")
+        run.finish(id);return id,word
+
+    one,word=draft()
+    seen=tick("--dry-run")
+    claims([(name+"preview-names-the-job",done_about(seen,one)=="would_publish","would_publish",(done_about(seen,one),seen.get("errors"))),
+            (name+"preview-changes-nothing",not forge.pulls() and forge.branches(OTHER)==["main"],"no branch and no pull request",forge.branches(OTHER))])
+    seen=tick();pulls=forge.pulls()
+    claim(name+"one-draft",len(pulls)==1 and pulls[0]["state"]=="OPEN" and pulls[0]["base"]=="main","one draft against main",(done_about(seen,one),seen.get("errors"),len(pulls),forge.problems()))
+    pull=pulls[0];there=run.hub/OTHER;branch="refs/heads/"+pull["head"]
+    claims([(name+"branch-holds-only-the-patch",(github.git(there,"rev-parse",branch+"^"),github.git(there,"diff","--name-only",sha,branch),github.git(there,"show",branch+":README.md"))==(sha,"README.md",word),
+             "one commit on the job's own commit, with README.md changed to this job's word",github.git(there,"log","--format=%h %s","-3",branch)),
+            (name+"text-is-dalans-own",pull["title"]=="Change README.md" and "has not verified this change" in pull["body"] and not any(x in pull["body"] for x in (word,"Fixture report","Change the first page")),
+             "the changed file, a warning that nobody tested it, and nothing from the job or the report",(pull["title"],pull["body"])),
+            (name+"own-clone-untouched",run.call("git","-C",str(clone),"status","--porcelain","--branch").strip().splitlines()==["## main...origin/main"],"the clone as it was",run.call("git","-C",str(clone),"status","--short"))])
+    tick();claim(name+"a-second-pass-opens-no-second",len(forge.pulls())==1 and len(forge.branches(OTHER))==2,"still one draft and one branch",(len(forge.pulls()),forge.branches(OTHER)))
+
+    # What the checks on GitHub say, and what the owner reads about it.
+    rows=[]
+    forge.set(1,checks=[["unit",None]]);tick();rows.append(says(name+"checks-that-run",listed(1),"waiting checks"))
+    forge.set(1,checks=[["unit","SUCCESS"]]);tick();rows.append(says(name+"checks-that-passed",listed(1),"passing"))
+    forge.set(1,checks=[["unit","FAILURE"]]);forge.base_fails("unit");tick();rows.append(says(name+"a-check-that-main-fails-too",listed(1),"blocked by default branch"))
+    forge.base_fails()
+    claims(rows)
+
+    # A check fails because of the patch: Dalan sends a repair, and pushes nothing.
+    better="VERIFY_WORD_"+uuid.uuid4().hex[:16].upper()
+    forge.set(1,log=f"unit test begins\nerror: README.md must be {better}\nexit 1")
+    before=github.git(there,"rev-parse",branch);seen=tick()
+    sent=re.search(r"submitted (\S+)",done_about(seen,OTHER+"#1"))
+    claim(name+"repair-is-sent",bool(sent),"one repair job",(done_about(seen,OTHER+"#1"),seen.get("errors")))
+    fix=sent.group(1);claims([says(name+"repair-runs",listed(1),"fix running")])
+    run.finish(fix);seen=tick();again=tick()
+    claims([(name+"repair-is-ready",fix in json.dumps(seen["actions"]) and "Fixture report "+better==(run.job(fix).get("report") or {}).get("result","").strip(),"the finished repair is named",seen["actions"]),
+            (name+"repair-is-not-pushed",github.git(there,"rev-parse",branch)==before,"the branch as it was","another commit"),
+            (name+"no-second-repair","submitted" not in done_about(again,OTHER+"#1"),"no other repair job",done_about(again,OTHER+"#1"))])
+
+    # The next draft fails too, but the bridge refuses the repair: it takes this line of the log for an order about its workers. Then the list says why nothing happens.
+    two,_=draft();tick()
+    claim(name+"second-draft",[p["number"] for p in forge.pulls()]==[1,2],"a draft of its own for the second job",len(forge.pulls()))
+    forge.set(2,checks=[["unit","FAILURE"]],log="error: 3 workers idle, expected 4")
+    seen=tick()
+    reason=str(next((e.get("message") for e in seen.get("errors",[]) if e.get("object")==OTHER+"#2"),""))
+    claims([(name+"repair-that-cannot-be-sent",len(reason)>10,"an error with the bridge's reason",seen),
+            says(name+"list-says-why-it-waits",listed(2),"fix not sent",reason)])
+
+    # The person closes one and merges the other.
+    forge.set(2,state="CLOSED");merged=forge.merge(OTHER,1);tick()
+    state=run.job(one)
+    claims([(name+"merged-work-counts-as-used",(state.get("decision") or {}).get("decision")=="applied","applied",state.get("decision")),
+            (name+"merge-is-named",merged in json.dumps(state) or f"{OTHER}/pull/1" in json.dumps(state.get("decision")),"the merge or its pull request",state.get("decision")),
+            (name+"list-lets-go",not listed(1) and not listed(2),"neither of the two",(listed(1),listed(2)))])
+
+
 def goes_wrong(run):
     """A person's mistakes and an unlucky moment. Each answer says that nothing was sent and what to do, and the same job can be sent afterwards."""
     name="when-it-goes-wrong/"
@@ -603,6 +690,7 @@ def offline():
 
 JOURNEYS={"install-and-first-job":install,"connect-a-worker":connect,"send-a-job-and-get-the-result":result,
           "update-keeps-jobs":update,"screens-tell-what-matters":screens,"change-your-mind":change_mind,"work-in-several-rounds":rounds,
+          "from-patch-to-pull-request":pull_requests,
           "when-it-goes-wrong":goes_wrong,"an-agent-asks":agent,"on-a-slow-computer":slow}
 
 

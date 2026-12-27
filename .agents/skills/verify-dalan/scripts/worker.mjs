@@ -11,7 +11,7 @@ if (!matches.length) {
   console.log('bridge first report');
 } else {
   const old=readFileSync('README.md','utf8');
-  if (!old.startsWith('# Hello from the Dalan demo repository')) throw new Error('not the synthetic trial repo');
+  if (!/^(# Hello from the Dalan demo repository|VERIFY_WORD_)/.test(old)) throw new Error('not the synthetic trial repo');
   writeFileSync('README.md',matches[0]+'\n');
   console.log('Fixture report '+matches[0]+(before ? ' after '+before : ''));
 }
