@@ -8764,6 +8764,20 @@ export class Store {
           this.resolveStopUnprovedInTransaction(id,claimId,'worker_released',`${actor}: gave back a cancelled job`)) this.laneFreed();
         return {cancelledPlace:this.cancelledPlaceUntil(cancelled)};
       }
+      // The question ended the job (declined, ran out, or its deadline with the answer unread) before the asking
+      // run's release arrived. That release is still the holder's word that it stopped, so it frees the place,
+      // except where only stop proof does, as after a cancel. Only the run that holds the place can do this.
+      const parkEnded=this.db.prepare(`SELECT c.* FROM assignments a JOIN claims c USING(request_id)
+        JOIN question_parks p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
+        WHERE a.request_id=? AND a.status='finished' AND p.state IN ('declined','expired','no_successor')
+        AND c.claim_id=? AND c.epoch=? AND c.subject=? AND c.worker=?`).get(id,claimId,epoch,subject,worker);
+      if(parkEnded&&this.mayAct(worker,id)) {
+        this.assertMutationConnection(id,parkEnded,connectionId);
+        const onlyStopProof=!!this.ownerAbandonReason(id,claimId)||this.endedExecutionUnknown(id);
+        if(!onlyStopProof&&
+          this.resolveStopUnprovedInTransaction(id,claimId,'worker_released',`${actor}: gave back a job ended by its question`)) this.laneFreed();
+        return {endedPlace:this.stopUnprovedHold(id,claimId)?onlyStopProof?STOP_UNPROVED_PLACE:this.cancelledPlaceUntil(parkEnded):null};
+      }
       // The reason of such a release is not kept, so the answer does not repeat it.
       if(this.takenBackForQuestion(id,claimId,epoch,subject,worker,connectionId))
         return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true};
@@ -8805,6 +8819,7 @@ export class Store {
     catch(error) { this.keepLateReleaseNote(id,claimId,epoch,continuity,{subject,worker,connectionId}); throw error; }
     // Said only now, because an error inside the transaction would take the freed place back.
     if('cancelledPlace' in done) throw new Error(`This job was cancelled. Nothing more to do; its place is ${done.cancelledPlace?`taken ${done.cancelledPlace}`:'free'}.`);
+    if('endedPlace' in done) throw new Error(`This job has ended. Nothing more to do; its place is ${done.endedPlace?`taken ${done.endedPlace}`:'free'}.`);
     return done;
   }
   // Result hints for list_pending and claim. Free lanes are bounded by both the lane capacity and the claim cap, so the

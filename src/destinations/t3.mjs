@@ -1,3 +1,4 @@
+import { resumeRouteOf } from './index.mjs';
 import { createHash } from 'node:crypto';
 import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
 import { fixtureRuntimeEnabled, t3DeliveryDryRun } from '../env.mjs';
@@ -315,18 +316,20 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
     // result and goes out through the next drain, on the same stable command id as any first send. One inspect per thread.
     // Each call looks at one page of held rows and the next call starts after it, wrapping to the oldest at the end. A fixed
     // oldest-first page would never reach the 21st wake while the first 20 parents stay held.
-    async releaseHeld({limit=20}={}) {
-      if(t3DeliveryDryRun(env)) return [];
+    async releaseHeld({limit=20,canRelease=()=>true}={}) {
+      if(t3DeliveryDryRun(env)||!canRelease()) return [];
       const released=[], seen=new Map();
       let page=store.heldDeliveries(limit,heldCursor);
       if(page.length<limit&&heldCursor) page=page.concat(store.heldDeliveries(limit-page.length).filter(row=>!page.some(p=>p.id===row.id)));
       heldCursor=page.length===limit?{created_at:page.at(-1).created_at,id:page.at(-1).id}:null;
       for(const item of page) {
+        if(!canRelease()) break;
         try {
           const original={...item,kind:item.held_kind};
           let row;
           try { const found=store.get(item.request_id); row=found&&{...found}; }
           catch(error) { if(error.message!=='assignment not found') throw error; }
+          if(resumeRouteOf(row)) continue;
           if(!row||resolvedBeforeSend(row,original)) {
             store.retireHeld(item.id,'request resolved');
             continue;
@@ -334,6 +337,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
           if(quiet(row)) continue;
           const key=`${row.environment_id}\0${row.thread_id}`;
           if(!seen.has(key)) seen.set(key,await inspectThread(row.thread_id,row.environment_id));
+          if(!canRelease()) break;
           const target=seen.get(key);
           const current=store.get(item.request_id);
           if(!sameParent(row,current)) { store.retireHeld(item.id,'inbox_only:parent_binding_changed',{keepWait:true}); continue; }

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { assignmentDeliveryMuted, parseResumeAddress, resumeRouteOf } from './index.mjs';
-import { W2_OWNER } from '../w2-effects.mjs';
+import { W2_OWNER, W2_LIMITS } from '../w2-effects.mjs';
 import {proveW2WakeArchive} from '../w2-artifact-retention.mjs';
 import { MASTER_ROUTE } from '../w2-wake-service.mjs';
 import { isConsumerName, UNNAMED_LEGACY } from '../consumer.mjs';
@@ -46,6 +46,10 @@ export const RESUME_RESULT_KIND='t3';
 const HANDLE=/^sg_[A-Za-z0-9_-]{22,80}$/;
 // A stopped job retires what was waiting to be sent, except the notice that says a worker refused it.
 const stopped=(row,item)=>row?.status==='cancelled'&&bridgeNotice(item.id)!=='refused';
+// The owner has read or decided this result, so no session needs to wake for it. The sweep's "stale" is not an owner's decision.
+const resultSettled=(row,item)=>item.kind===RESUME_RESULT_KIND&&!!(row?.consumption?.length||row?.decision&&!(row.decision.decision==='stale'&&row.decision.via==='sweep'));
+// A held wake also ends when a newer result replaced its own. At a send the archive proof says that, with its own reason.
+const heldSettled=(row,item)=>resultSettled(row,item)||item.kind===RESUME_RESULT_KIND&&!!row?.revised_by;
 function promptWith(item,row,recover,withBytes) {
   if(!eventId(item?.request_id)||!eventId(item?.id)||item.request_id!==row.request_id) return null;
   if(item.kind==='blocker') {
@@ -125,7 +129,7 @@ function runOwnerCommand(argv,args) {
 /** The digest of the result a wake points to: outcome, summary and result text. Never the text itself. */
 export const resultDigest=row=>createHash('sha256').update(JSON.stringify([row?.report?.outcome??null,row?.report?.summary??null,row?.report?.result??null])).digest('hex');
 export function createResumeDestination({store,ackLedger,resumeBridgeHome,resumeCommands,
-  inspectResumeSession,runResume,runnerClaims=false,wakeGate,readWakeBytes=null,notify=()=>{},now=Date.now}={}) {
+  inspectResumeSession,runResume,runnerClaims=false,wakeGate,readWakeBytes=null,notify=()=>{},log=()=>{},now=Date.now}={}) {
   const commands=new Map(Object.entries(resumeCommands??{}).filter(([name,argv])=>
     /^[a-z][a-z0-9-]{0,31}$/.test(name)&&validCommand(argv)).map(([name,argv])=>[name,[...argv]]));
   const runner=runResume??(args=>runOwnerCommand(resumeArgv(commands.get(args.harness),args),args));
@@ -223,7 +227,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     if(questionRefusal) return answer('suppressed',questionRefusal);
     if(muted(row)) { store.quietDelivery(item.id,muted(row));notify(item.request_id);return answer('pending',muted(row)); }
     if(store.paused()) return answer('pending','bridge paused before send');
-    if(stopped(row,item)||store.w2OccurrenceCurrent?.(item.request_id,item.id)===false||!recoverPrompt(item,row)) return answer('suppressed','request resolved or notification unavailable');
+    if(stopped(row,item)||resultSettled(row,item)||store.w2OccurrenceCurrent?.(item.request_id,item.id)===false||!recoverPrompt(item,row)) return answer('suppressed','request resolved or notification unavailable');
     if(!started?.attempt_id||!store.deliveryAttemptIsCurrent?.(item.id,started.attempt_id))
       return answer('pending','delivery attempt changed before send');
     return null;
@@ -326,7 +330,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         let startBytes=null;
         const authorize=()=>{
           const now=store.get(item.request_id);
-          if(stopped(now,item)||store.w2OccurrenceCurrent?.(item.request_id,item.id)===false)
+          if(stopped(now,item)||resultSettled(now,item)||store.w2OccurrenceCurrent?.(item.request_id,item.id)===false)
             return {qualified:false,reason:'withdrawn'};
           if(muted(now)||store.paused()) return {qualified:false,reason:'muted'};
           const proof=proveW2WakeArchive(store,now,item,started,archive.reference);
@@ -410,22 +414,33 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
       }
     },
     reconcile,reconcilePositiveAck:reconcile,
-    async releaseHeld({limit=20}={}) {
+    async releaseHeld({limit=20,canRelease=()=>true}={}) {
       const released=[];
+      if(!canRelease()||store.paused()) return released;
       let page=store.heldDeliveries(limit,heldCursor);
       if(page.length<limit&&heldCursor) page=page.concat(store.heldDeliveries(limit-page.length).filter(row=>!page.some(p=>p.id===row.id)));
       heldCursor=page.length===limit?{created_at:page.at(-1).created_at,id:page.at(-1).id}:null;
       for(const item of page) {
+        if(!canRelease()||store.paused()) break;
         try {
           const row={...store.get(item.request_id)};
           if(!resumeRouteOf(row)||muted(row)||!ledger||ledger.has(attemptKey(item,row))) continue;
           const original={...item,kind:item.held_kind};
-          if(stopped(row,original)||!recoverPrompt(original,row)) { store.retireHeld(item.id,'request resolved');continue; }
+          if(stopped(row,original)||heldSettled(row,original)||!recoverPrompt(original,row)) { store.retireHeld(item.id,'request resolved');continue; }
           const target=await inspect(row), current=store.get(item.request_id);
+          if(!canRelease()||store.paused()) break;
           if(!sameRow(row,current)||muted(current)) continue;
-          if(stopped(current,original)||!recoverPrompt(original,current)) store.retireHeld(item.id,'request resolved');
-          else if(target.retire) store.retireHeld(item.id,target.reason,{keepWait:true});
-          else if(target.ok&&store.releaseHeld(item.id)) released.push(item.id);
+          if(stopped(current,original)||heldSettled(current,original)||!recoverPrompt(original,current)) store.retireHeld(item.id,'request resolved');
+          else if(target.retire) {
+            if(store.retireHeld(item.id,target.reason,{keepWait:true})) log({kind:"held_wake_retired",event_id:item.id,reason:target.reason});
+          }
+          else if(target.ok) {
+            const ready=store.w2EventReadyMs?.(item.request_id,item.id);
+            const currentTime=store.nowMs?.()??now();
+            if(Number.isFinite(ready)&&currentTime>=ready+W2_LIMITS.continue.windowMs) {
+              if(store.retireHeld(item.id,'inbox_only:window_expired',{keepWait:true})) log({kind:'held_wake_retired',event_id:item.id,reason:'inbox_only:window_expired'});
+            } else if(store.releaseHeld(item.id)) released.push(item.id);
+          }
         } catch {} // An unavailable read never authorizes a send or removes an inbox item.
       }
       return released;

@@ -2,9 +2,11 @@ import {validateAssignmentAttemptControls} from './assignment-attempt-controls.m
 import {isDeepStrictEqual} from 'node:util';
 import {INVALID_SUBMIT_CONTROLS,validateSubmitControls} from './submit-controls.mjs';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { admitReadableTask, instructionBytes, submissionLimits } from './submission-policy.mjs';
+import { admitReadableTask, instructionBytes, submissionLimits, renderAssignment } from './submission-policy.mjs';
 import { priorResultStart } from './hidden-text.mjs';
 import { requesterLocalContextMarker } from './requester-local-context.mjs';
+import { normalizeMeta, metaFields, canonicalMetaValue } from './objectives.mjs';
+import { parseRequiredCapabilities } from './execution.mjs';
 
 // A follow-up submitted with `after` waits here, outside assignments, so no worker can see it. When its predecessor ends the
 // bridge replays the stored submit through the ordinary /submit path (server.mjs releaseFollowups), under the policy of that day.
@@ -81,9 +83,18 @@ export function cancelHeld(store, id, reason = null) {
 }
 
 // How the predecessor ended: null while it is open, 'cancelled', or the report outcome of a finished job.
-export function priorOutcome(db, id) {
+export function priorOutcome(db, id, nowMs = Date.now()) {
   const a = db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
-  if (!a) return row(db, id)?.state === 'cancelled' ? 'cancelled' : null;
+  if (!a) {
+    if (row(db, id)?.state === 'cancelled') return 'cancelled';
+    // Before acquisition a routed predecessor has no assignment. Match the
+    // pull queue's projected expiry, including an unswept deadline.
+    const ended = db.prepare(`SELECT 1 FROM policy_work_orders
+      WHERE request_id=? AND child_request_id IS NULL AND
+        (state='cancelled' OR (state='queued' AND json_extract(routing,'$.deadline_at')<=?))`)
+      .get(id,new Date(nowMs).toISOString());
+    return ended ? 'cancelled' : null;
+  }
   if (a.status === 'cancelled') return 'cancelled';
   if (a.status !== 'finished') return null;
   return db.prepare('SELECT outcome FROM reports WHERE request_id=?').get(id)?.outcome ?? 'finished';
@@ -142,7 +153,7 @@ export function followCarry(store, assignment, follows, stored) {
   if (store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(priorId)?.status !== 'finished') return sent;
   const report = store.db.prepare('SELECT summary,result FROM reports WHERE request_id=?').get(priorId);
   if (typeof report?.result !== 'string') return sent;
-  const section = withPriorResult(assignment, priorId, report, priorOutcome(store.db, priorId)).brief.slice(brief.length);
+  const section = withPriorResult(assignment, priorId, report, priorOutcome(store.db, priorId, store.nowMs?.())).brief.slice(brief.length);
   // No room for any result text: the section would hold only the truncation marker, so the follow-up is not a carrying one.
   if (section === head + priorResultMarker(priorId)) return sent;
   const next = { ...assignment, brief: own + section + brief.slice(own.length) };
@@ -168,6 +179,46 @@ function validateAfter(body) {
   return { priorId: after.prior_id, passResult: after.pass_result === true, onFailure: after.on_failure ?? 'cancel' };
 }
 
+// Compare the same envelope held by the original submit. Terminal rows have
+// deliberately erased the body: their existing receipt-only retry remains.
+// The ordinary retry checks immutable material, route and explicit controls,
+// not waiter/producer metadata. A replay must never replace the retained body.
+function sameHeldIntent(store, stored, incoming) {
+  if (!isDeepStrictEqual(renderAssignment(stored.assignment),renderAssignment(incoming.assignment))) return false;
+  const oldWorker=stored.worker ?? (store.workers?.workers?.size===1 ? [...store.workers.workers.keys()][0] : 'dot');
+  if (incoming.worker!==undefined && incoming.worker!==oldWorker) return false;
+  const oldDelivery=stored.delivery ?? 'none', newDelivery=incoming.delivery ?? 'none';
+  // An inbox-only repetition must not rewrite the delivery already retained.
+  // An explicitly selected different live route is changed intent.
+  if (newDelivery!=='none' && newDelivery!==oldDelivery) return false;
+  if (!!stored.review!==!!incoming.review || !!stored.background!==!!incoming.background) return false;
+  if (incoming.execution!==undefined && incoming.execution!==(stored.execution??store.workers?.defaultExecution??'none')) return false;
+  const caps=parseRequiredCapabilities(incoming.required_capabilities);
+  if(caps!==null&&!isDeepStrictEqual(caps,parseRequiredCapabilities(stored.required_capabilities))) return false;
+  if (incoming.caller_waiting!==undefined && !!incoming.caller_waiting!==!!stored.caller_waiting) return false;
+  if (incoming.consumer!==undefined && incoming.consumer!==stored.consumer) return false;
+  if (incoming.action!=null && String(incoming.action).trim()!==String(stored.action??'').trim()) return false;
+  const before=normalizeMeta(stored.meta), after=normalizeMeta(incoming.meta);
+  if(metaFields.some(k=>before[k]!=null&&after[k]!=null&&canonicalMetaValue(k,before[k])!==canonicalMetaValue(k,after[k]))) return false;
+  // Explicit identity-bearing controls with no safe derived held default.
+  // No changed field is persisted or applied by the duplicate response.
+  for(const key of ['tools','tool_names','command_key','destination_revision','relationship_id','return_mode',
+    'return_route','environment_id','sensitive_scope_override']) {
+    if(incoming[key]!==undefined&&!isDeepStrictEqual(incoming[key],stored[key])) return false;
+  }
+  for(const key of ['allow_main','exclude_sensitive']) if(incoming[key]!==undefined&&!!incoming[key]!==!!stored[key]) return false;
+  return true;
+}
+export function assertHeldRetryContent(store, body, controls = null) {
+  const old = row(store.db, body.assignment.request_id);
+  if (old?.state !== 'held') return;
+  const stored = openBody(store, old);
+  if ((controls && (!!old.pass_result !== controls.passResult || old.on_failure !== controls.onFailure)) ||
+      !sameHeldIntent(store, stored, body)) {
+    throw new Error('request_id conflict: held submit content differs');
+  }
+}
+
 // Handles a submit that carries `after`. Returns the reply to send (a held, repeated or cancelled receipt), or null after rewriting
 // `body` in place into the ordinary submit of a predecessor that already ended: follows added, prior result appended.
 export function submitAfter(store, body, {admitNew=()=>{}}={}) {
@@ -187,6 +238,7 @@ export function submitAfter(store, body, {admitNew=()=>{}}={}) {
       delete stored.after;
       if(!isDeepStrictEqual(openBody(store,old),stored)) throw error;
     }
+    assertHeldRetryContent(store, body, {passResult,onFailure});
     const a = old.state === 'released' ? db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id) : null;
     return { request_id: id, status: a?.status ?? (old.state === 'held' ? 'held' : 'cancelled'), after: priorId, duplicate: true, ...(old.state === 'cancelled' ? { cancelled_reason: old.reason } : {}) };
   }
@@ -195,7 +247,7 @@ export function submitAfter(store, body, {admitNew=()=>{}}={}) {
   validateAssignmentAttemptControls(body.assignment);
   if (chainDepth(db, priorId) + 1 > MAX_CHAIN_DEPTH) throw new Error(`chain_too_deep: a chain holds at most ${MAX_CHAIN_DEPTH} jobs after the first`);
   const follows = { prior_id: priorId, prior_token: body.after.prior_token };
-  const outcome = priorOutcome(db, priorId);
+  const outcome = priorOutcome(db, priorId, store.nowMs?.());
   const spec = { on_failure: onFailure };
   if (outcome === null) {
     // The sender is here now and not when the job is released, so an unreadable task is refused before it is kept.
@@ -231,11 +283,40 @@ function prepareRelease(db, stored, priorId, passResult, outcome) {
 export const releaseBody = (store, r, outcome) => prepareRelease(store.db, openBody(store, r), r.prior_id, !!r.pass_result, outcome);
 
 // Held rows whose predecessor has ended, oldest first.
-export const dueFollowups = (db, limit = 20) => db.prepare(`SELECT h.* FROM held_followups h
+export const dueFollowups = (db, limit = 20, nowMs = Date.now()) => db.prepare(`SELECT h.* FROM held_followups h
   LEFT JOIN assignments a ON a.request_id=h.prior_id
   LEFT JOIN held_followups p ON p.request_id=h.prior_id
-  WHERE h.state='held' AND (a.status IN ('finished','cancelled') OR (a.request_id IS NULL AND p.state='cancelled'))
-  ORDER BY h.created_at,h.request_id LIMIT ?`).all(limit);
+  LEFT JOIN policy_work_orders w ON w.request_id=h.prior_id AND w.child_request_id IS NULL
+  WHERE h.state='held' AND (h.reason IS NULL OR h.reason NOT LIKE 'retry_after:%' OR substr(h.reason,13)<=?) AND (a.status IN ('finished','cancelled') OR (a.request_id IS NULL AND
+    (p.state='cancelled' OR w.state='cancelled' OR (w.state='queued' AND json_extract(w.routing,'$.deadline_at')<=?))))
+  ORDER BY h.created_at,h.request_id LIMIT ?`).all(new Date(nowMs).toISOString(),new Date(nowMs).toISOString(),limit);
+// Only typed, job-local service refusals can be skipped. A global or
+// unclassified transport failure still ends the turn.
+export function localFollowup503(reply) {
+  return reply.status === 503 &&
+    ['confined_workspace_unavailable','t3_metadata_timeout'].includes(reply.body?.diagnostic_code ?? reply.body?.code);
+}
+export function deferHeldFollowup(store,id) {
+  // The held reason is not part of the released/cancelled receipt. Reuse it
+  // for a durable delay, avoiding a schema change or a busy retry loop.
+  const retryAt = new Date(store.nowMs()+30000).toISOString();
+  store.transaction(()=>store.db.prepare("UPDATE held_followups SET reason=? WHERE request_id=? AND state='held'").run('retry_after:'+retryAt,id));
+}
+
+export function followupDeferralLog({now=Date.now,intervalMs=3600000}={}) {
+  const recent=new Map();
+  return {
+    shouldLog(id,reason) {
+      const at=now(), prior=recent.get(id);
+      if(prior?.reason===reason&&at-prior.at<intervalMs) return false;
+      recent.set(id,{reason,at});
+      return true;
+    },
+    forget(id) { recent.delete(id); },
+    sweep(isHeld) { for(const id of recent.keys()) if(!isHeld(id)) recent.delete(id); },
+  };
+}
+
 export const anyHeld = db => db.prepare("SELECT 1 FROM held_followups WHERE state='held' LIMIT 1").get() !== undefined;
 
 export function settle(store, id, state, reason = null) {

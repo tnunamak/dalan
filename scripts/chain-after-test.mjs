@@ -239,3 +239,52 @@ test('the held-follow-up table is added to an older database on open', () => {
     store.db.close();
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
+
+test('held and ordinary same-ID resends agree on harmless options and changed intent', async () => {
+  const b=bridge();
+  try {
+    await b.start();
+    b.ok(b.submit('req_retry_prior'));
+    const cases=[
+      ['unchanged',[],null,true],
+      ['consumer-waits',['--consumer-waits'],null,true],
+      ['none',['--deliver','none'],null,true],
+      ['text',[],'Different fixture text.',false],
+      ['worker',['--worker','fixture-other-worker'],null,false],
+    ];
+    for (const [name,extra,text,duplicate] of cases) {
+      const ordinary='req_retry_o_'+name, held='req_retry_h_'+name;
+      b.ok(b.submit(ordinary));
+      b.ok(b.submit(held,['--after','req_retry_prior']));
+      const retry=(id,chain)=>b.cli(['submit','--stdin','--queue-anyway',...chain,...extra],
+        text ? JSON.stringify({...JSON.parse(job(id)),brief:text}) : job(id));
+      const answers=[retry(ordinary,[]),retry(held,['--after','req_retry_prior'])];
+      for (const answer of answers) {
+        if(duplicate) assert.equal(b.ok(answer).duplicate,true,name);
+        else assert.notEqual(answer.status,0,name+' should refuse changed intent');
+      }
+    }
+    for(const [name,flag] of [['pass',['--pass-result']],['failure',['--on-failure','run']]]) {
+      const id='req_retry_h_'+name;
+      b.ok(b.submit(id,['--after','req_retry_prior']));
+      assert.notEqual(b.submit(id,['--after','req_retry_prior',...flag]).status,0,'changed chain control');
+      assert.equal(b.get(id).status,'held');
+    }
+  } finally { if(b.server)await b.stop(); b.cleanup(); }
+});
+
+test('cancelling a routed predecessor before acquire cancels its held child, even on failure run',async()=>{
+  const b=bridge();
+  try {
+    await b.start();
+    const policy=path.join(b.home,'fixture-routing.json');
+    fs.writeFileSync(policy,JSON.stringify({routing:{version:1,allowed_workers:['dot'],deadline_at:new Date(Date.now()+600000).toISOString()}}));
+    b.ok(b.cli(['submit','--stdin','--execution','none','--policy',policy],job('req_routed_cancel_prior'))); // a routed job takes no --queue-anyway
+    b.ok(b.submit('req_routed_cancel_next',['--after','req_routed_cancel_prior','--on-failure','run']));
+    b.ok(b.cli(['cancel','req_routed_cancel_prior']));
+    const read=await b.settled('req_routed_cancel_next');
+    assert.equal(read.status,'cancelled');
+    assert.equal(read.cancelled_reason,'predecessor_not_completed: req_routed_cancel_prior ended cancelled');
+    assert.ok(!(await b.pending()).includes('req_routed_cancel_next'));
+  } finally { if(b.server)await b.stop(); b.cleanup(); }
+});
