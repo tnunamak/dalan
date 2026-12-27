@@ -154,7 +154,7 @@ export function parkedAnswerForClaim(db, id, epoch) {
 const REASONS = {
   question_unanswered: 'question_unanswered: the worker asked a question that was not answered before its deadline',
   question_declined: 'question_declined: the owner declined to answer the worker\'s question',
-  input_ready_deadline: 'input_ready_deadline: the question was answered, but no new run took the job before its deadline',
+  input_ready_deadline: 'input_ready_deadline: the question was answered, but no new run read the answer before its deadline',
 };
 
 // Ends the parked job blocked, with the bridge as the reporter. state: the park's final state.
@@ -188,9 +188,13 @@ export function registerParkSettlement(store) {
   store.settlement.onJobDeadline((e, a) => {
     const park = openPark(store.db, e.request_id);
     if (!park) return null;
-    return park.state === 'parked'
-      ? { outcome: 'blocked', end: () => endParkedJobInTransaction(store, park, 'question_unanswered', 'expired') }
-      : { outcome: 'blocked', end: () => endParkedJobInTransaction(store, park, 'input_ready_deadline', 'no_successor') };
+    if (park.state === 'parked')
+      return { outcome: 'blocked', end: () => endParkedJobInTransaction(store, park, 'question_unanswered', 'expired') };
+    // A later run holds the answered job: it is not a no-successor end. Leave it to the ordinary claimed-job
+    // deadline (the held-epoch hook, else the settlement default), whose finish path keeps the holder's output.
+    if (store.db.prepare("SELECT 1 FROM claims WHERE request_id=? AND state='active' AND epoch>?").get(e.request_id, park.epoch))
+      return null;
+    return { outcome: 'blocked', end: () => endParkedJobInTransaction(store, park, 'input_ready_deadline', 'no_successor') };
   });
 }
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.137
+
+Jobs that wait for something start when it happens, and an agent always sees your newest message.
+
+- **A job that you chained behind another one no longer waits for ever.** That could happen when the first job was cancelled before an agent had taken it. One chained job that cannot start also no longer holds back the others.
+- **A chained job sent again with other content is refused.** Before, Dalan could run the old text without a word. Now it compares every part of the job. To change a waiting job, cancel it and send it under a new ID.
+- **A session that was busy when its result came is woken when it is free,** within the 15 minutes in which the wake is valid. Nothing is sent for a result that you have already read or decided.
+- **An agent's work is kept when you decline its question.** The job could be closed while the agent was still working on it.
+- **An agent always sees your newest message.** With more than 50 unread messages it got only the 50 oldest. Now it gets the newest first, and a message that you send again with the same words counts as new. The older ones are counted and come into view as it reads.
+
 ## 0.9.136
 
 What an agent writes to you reaches your chat also on a day with many alerts.

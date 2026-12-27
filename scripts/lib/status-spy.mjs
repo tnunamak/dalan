@@ -90,7 +90,7 @@ function record(db, sql, started, cpuStart, rows) {
     maintenanceCycles++; resolveIdleObservation();
   }
   if (/^SELECT \* FROM notifications WHERE held_kind IS NOT NULL\b/i.test(sql)
-      && frames.some(frame => /\breleaseHeldWakes\b.*\bserver\.mjs:/.test(frame))) {
+      && frames.some(frame => /\breleaseHeldWakes\b.*\bheld-wake-release\.mjs:/.test(frame))) {
     heldWakeCycles++; resolveIdleObservation();
   }
 }

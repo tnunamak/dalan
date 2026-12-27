@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.mjs';
 import { QUESTION_PARK_MAX_MS, clarificationsUsed, questionReminderInterval } from '../src/w2-question-park.mjs';
+import { poolRoom } from '../src/w1-pool.mjs';
 import { inboxItem } from '../src/inbox.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
 import { ownerInboxStream } from '../src/w2-owner-inbox-stream.mjs';
@@ -653,4 +654,98 @@ test('unreadable exact reminder produces one typed gap without hiding healthy re
     assert.deepEqual(page.gaps.map(g=>[g.sequence,g.reason]),[[unreadable,'state_unreadable']]);
     assert.deepEqual(notifications(),before,'reading the projection must not enqueue or attempt delivery');
   } finally { store.db.close(); }
+});
+
+// The asking run was told to release. If the question then ends the job (declined, or its time ran out) before that
+// release arrives, the release is still that run's word that it stopped: it frees the place, and only for that run.
+test('release after a declined or expired question frees the asking run place, only for that run', () => {
+  for (const [id, end] of [['dec-rel', s => s.declineContinuingQuestion('dec-rel', 'owner', 'q1')],
+                           ['exp-rel', (s, clock) => { clock.t += QUESTION_PARK_MAX_MS + HOUR; s.settlement.drain(); }]]) {
+    const { store, clock } = open();
+    submit(store, id);
+    const first = claim(store, id);
+    ask(store, id, first, 'q1');
+    const room = poolRoom(store, 'dot');
+    end(store, clock);
+    assert.equal(store.get(id).status, 'finished', id);
+    assert.equal(poolRoom(store, 'dot'), room, `${id}: ending the job alone does not free the place`);
+    const before = report(store, id);
+    // An old epoch, another claim and a foreign worker are refused and change nothing.
+    assert.match(refusal(() => store.releaseWorkerClaim(id, first.claim_id, first.epoch + 1)).message, /epoch is not current/, id);
+    refusal(() => store.releaseWorkerClaim(id, 'claim_foreign', first.epoch));
+    refusal(() => store.releaseWorkerClaim(id, first.claim_id, first.epoch, 'not mine', { subject: 'local-principal', worker: 'heron' }));
+    assert.equal(poolRoom(store, 'dot'), room, `${id}: a refused release frees nothing`);
+    assert.equal(store.stopUnprovedHold(id, first.claim_id).reason, 'question_parked', id);
+    // The holder's release frees exactly its place; the finished job and its report stay as they are.
+    assert.match(refusal(() => store.releaseWorkerClaim(id, first.claim_id, first.epoch, 'parked, now stopping')).message,
+      /^This job has ended\. Nothing more to do; its place is free\.$/, id);
+    assert.equal(poolRoom(store, 'dot'), room + 1, `${id}: the release frees the place`);
+    assert.equal(store.stopUnprovedHold(id, first.claim_id), null, id);
+    assert.deepEqual(report(store, id), before, `${id}: report unchanged`);
+    assert.equal(store.get(id).status, 'finished', id);
+    // A second release of the same run gives the same calm answer and changes nothing.
+    assert.match(refusal(() => store.releaseWorkerClaim(id, first.claim_id, first.epoch)).message,
+      /^This job has ended\. Nothing more to do; its place is free\.$/, id);
+    assert.equal(poolRoom(store, 'dot'), room + 1, id);
+    assert.deepEqual(report(store, id), before, id);
+  }
+  // The owner-abandon exception beside the cancelled branch stays: that release is not stop proof.
+  const { store } = open();
+  submit(store, 'dec-abandoned');
+  const first = claim(store, 'dec-abandoned');
+  ask(store, 'dec-abandoned', first, 'q1');
+  store.declineContinuingQuestion('dec-abandoned', 'owner', 'q1');
+  store.db.prepare("UPDATE stop_unproved_holds SET reason='owner_abandoned: fixture' WHERE request_id='dec-abandoned'").run();
+  const room = poolRoom(store, 'dot');
+  assert.match(refusal(() => store.releaseWorkerClaim('dec-abandoned', first.claim_id, first.epoch)).message,
+    /its place is taken until the stop of its run is proved/);
+  assert.equal(poolRoom(store, 'dot'), room, 'an owner-abandoned run keeps its place');
+  assert.ok(store.stopUnprovedHold('dec-abandoned', first.claim_id));
+});
+
+// A later run took the answered job and still holds it at the job deadline: the deadline must not close it as
+// input_ready_deadline ("no new run took the job"). It follows the ordinary claimed-job deadline instead.
+test('job deadline with a successor holding the answered job follows the ordinary claimed deadline', () => {
+  const { store, clock } = open();
+  submit(store, 'succ-deadline');
+  const first = claim(store, 'succ-deadline');
+  ask(store, 'succ-deadline', first, 'q1');
+  store.releaseWorkerClaim('succ-deadline', first.claim_id, first.epoch);
+  answer(store, 'succ-deadline', 'q1', 'Use option B');
+  clock.t = store.settlement.config.horizonMs - 30 * 60_000;
+  const next = claim(store, 'succ-deadline', 'run-b');
+  assert.equal(next.parked_answer.answer, 'Use option B');
+  // Before the deadline the successor must still read the answer before finishing as completed.
+  assert.equal(code(refusal(() => store.finish('succ-deadline', next.claim_id, 'completed', 'done', 'ok'))), 'QUESTION_OPEN');
+  clock.t += 31 * 60_000;
+  store.settlement.drain();
+  const job = store.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get('succ-deadline');
+  assert.deepEqual({ ...job }, { status: 'cancelled', cancelled_reason: 'settlement_deadline' },
+    'the ordinary claimed deadline, not a blocked no-successor report');
+  assert.equal(report(store, 'succ-deadline'), undefined, 'no input_ready_deadline report');
+  assert.notEqual(park(store, 'succ-deadline').state, 'no_successor');
+  // The holding run's finish is taken the ordinary way: refused as assignment_cancelled, output kept as late evidence.
+  assert.match(refusal(() => store.finish('succ-deadline', next.claim_id, 'completed', 'done', 'the successor result')).message,
+    /assignment_cancelled.*kept as audit evidence only/);
+  const late = store.db.prepare('SELECT claim_id,epoch,summary,result FROM late_evidence WHERE request_id=?').all('succ-deadline');
+  assert.deepEqual(late.map(row => ({ ...row })),
+    [{ claim_id: next.claim_id, epoch: next.epoch, summary: 'done', result: 'the successor result' }]);
+});
+
+// A successor took the answered job and gave it back without reading the answer: at the deadline the report must
+// not say no new run took it.
+test('job deadline after a successor gave the answered job back unread says no run read the answer', () => {
+  const { store, clock } = open();
+  submit(store, 'succ-returned');
+  const first = claim(store, 'succ-returned');
+  ask(store, 'succ-returned', first, 'q1');
+  store.releaseWorkerClaim('succ-returned', first.claim_id, first.epoch);
+  answer(store, 'succ-returned', 'q1', 'Accepted');
+  const next = claim(store, 'succ-returned', 'run-b');
+  store.releaseWorkerClaim('succ-returned', next.claim_id, next.epoch, 'gave it back unread');
+  clock.t += store.settlement.config.horizonMs + HOUR;
+  store.settlement.drain();
+  assert.equal(park(store, 'succ-returned').state, 'no_successor');
+  assert.match(report(store, 'succ-returned').summary, /^input_ready_deadline: the question was answered, but no new run read the answer before its deadline$/);
+  assert.equal(store.db.prepare("SELECT answer FROM job_questions WHERE request_id='succ-returned'").get().answer, 'Accepted');
 });

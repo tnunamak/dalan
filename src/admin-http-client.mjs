@@ -153,6 +153,10 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             value.code==='recovery_point_unverified'&&url.pathname==='/submit'&&res.statusCode===503
               ?{code:value.code,retry_after_seconds:value.retry_after_seconds}:{},
             admissionRefusal,
+            // Diagnostic classification only, not proof that a request did not
+            // commit. Keep the existing request-certainty rules unchanged.
+            url.pathname==='/submit'&&res.statusCode===503&&value.code==='confined_workspace_unavailable'
+              ?{diagnostic_code:value.code}:{},
             // The owner's own file that Dalan does not hand out: where and why.
             url.pathname==='/artifact'&&res.statusCode===422&&value.code==='artifact_secret_content'&&safeHeldPlace(value.held)?{code:value.code,held:safeHeldPlace(value.held)}:{},
             // A send held because its repository is not allowed yet: the two names that the command to allow it needs.

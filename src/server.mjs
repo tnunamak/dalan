@@ -64,6 +64,7 @@ import { pollGeneration, requirePollGeneration, hintGeneration, grantCredential 
 import { archiveReaderQualified, boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createHeldWakeRelease } from './held-wake-release.mjs';
 import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, wakeRouteDecision, RETURN_BINDING_NOT_RESUMABLE, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
 import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
 import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
@@ -138,7 +139,7 @@ import { assertTaskSize, briefSize, renderAssignment, validateSubmissionAsync, c
 import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest } from './work-order.mjs';
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
-import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
+import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, followupDeferralLog, localFollowup503, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
@@ -3850,6 +3851,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // A retry of a held submit by its plain ID: same owner, same answer. The release replay carries follows, so it passes through.
       store.owner(body.assignment.request_id,body.owner_token);
       validateSubmitControls(body,{route:'held'}); // A read by ID is not proof of the original submit envelope.
+      assertHeldRetryContent(store,body);
       return json(res,200,{...heldView(store.db,body.assignment.request_id),duplicate:true});
     }
     if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) {
@@ -5644,12 +5646,16 @@ function maintain() {
 // Release held follow-ups whose predecessor ended: the stored submit goes back through the owner socket's /submit, so it meets the
 // same admission as any submit, under today's policy. A 503 or a socket error is not a verdict: the row stays held and is retried.
 let releasingFollowups=false;
+const followupDeferrals=followupDeferralLog({now:()=>store.nowMs()});
 async function releaseFollowups() {
-  if(releasingFollowups||sealing()||updateWindowOpen()||!anyHeld(store.db)) return;
+  if(releasingFollowups||sealing()||updateWindowOpen()) return;
+  followupDeferrals.sweep(id=>heldView(store.db,id)?.status==='held');
+  if(!anyHeld(store.db)) return;
   releasingFollowups=true;
   try {
-    for(const held of dueFollowups(store.db)) {
-      const outcome=priorOutcome(store.db,held.prior_id);
+    for(const held of dueFollowups(store.db,20,store.nowMs())) {
+      if(sealing()||updateWindowOpen()) return;
+      const outcome=priorOutcome(store.db,held.prior_id,store.nowMs());
       if(!mayRun(held,outcome)) { settle(store,held.request_id,'cancelled',notCompleted(held.prior_id,outcome)); log({kind:'followup_cancelled',request_id:held.request_id,reason:'predecessor_not_completed'}); continue; }
       // An owner cancel between the read of the due rows and now wins.
       if(heldView(store.db,held.request_id)?.status!=='held') continue;
@@ -5658,12 +5664,18 @@ async function releaseFollowups() {
       catch(error) { settle(store,held.request_id,'cancelled',`release_refused: ${String(error?.message).slice(0,500)}`); continue; }
       let reply;
       try { reply=await acceptedRecoveryReplay.send(replay,
-        ()=>heldView(store.db,held.request_id)?.status==='held'&&mayRun(held,priorOutcome(store.db,held.prior_id)),
+        ()=>heldView(store.db,held.request_id)?.status==='held'&&mayRun(held,priorOutcome(store.db,held.prior_id,store.nowMs())),
         permit=>adminRequest(socket,'/submit',{method:'POST',payload:replay,acceptedRecoveryReplay:permit}).then(
-          body=>({status:200,body}),error=>{if(error.kind==='http')return {status:error.http_status,body:{error:error.message}};throw error;})); }
+          body=>({status:200,body}),error=>{if(error.kind==='http')return {status:error.http_status,body:{error:error.message,code:error.code,diagnostic_code:error.diagnostic_code}};throw error;})); }
       catch(error) { log({kind:'followup_release_deferred',request_id:held.request_id,reason:String(error?.message).slice(0,200)}); return; }
-      if(reply.status===200) { settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
-      else if(reply.status===503) return;
+      if(reply.status===200) { followupDeferrals.forget(held.request_id); settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
+      else if(reply.status===503) {
+        if(!localFollowup503(reply)) return;
+        deferHeldFollowup(store,held.request_id);
+        const reason=reply.body.diagnostic_code??reply.body.code;
+        if(followupDeferrals.shouldLog(held.request_id,reason)) log({kind:'followup_release_deferred',request_id:held.request_id,reason});
+        continue;
+      }
       else { settle(store,held.request_id,'cancelled',`release_refused: ${String(reply.body?.error??`HTTP ${reply.status}`).slice(0,500)}`); log({kind:'followup_cancelled',request_id:held.request_id,reason:'release_refused'}); }
     }
   } catch(error) { log({kind:'followup_release_error',reason:String(error?.message).slice(0,200)}); }
@@ -5723,14 +5735,10 @@ if(workspace) setInterval(()=>{
 setInterval(runDrain,500).unref(); runDrain();
 // The bridge's own finish and cancel paths are many; one cheap indexed check twice a second catches every ending, and a restart.
 setInterval(()=>void releaseFollowups(),500).unref();
-// A wake held because its parent was interrupted goes back to the queue once the parent runs again (see the T3 destination).
-let releasingHeld=false;
-const releaseHeldWakes=async()=>{
-  if(t3DeliveryDryRun()||sealing()||releasingHeld||!store.heldDeliveries(1).length) return; releasingHeld=true;
-  try { await trackRestartEffect(async()=>{const destination=await destinations.for('t3'); if((await destination.releaseHeld()).length) runDrain();}); }
-  catch(error) { log({kind:'held_release_error',reason:String(error?.message??error).slice(0,300)}); }
-  finally { releasingHeld=false; }
-};
+// Recheck both destinations without changing their admission or send fences.
+const releaseHeldWakes=createHeldWakeRelease({store,destinations,
+  canCheck:()=>!t3DeliveryDryRun()&&!quiescing()&&!updateWindowOpen()&&!store.paused(),
+  trackRestartEffect,runDrain,log});
 setInterval(releaseHeldWakes,Number(readEnv('DALAN_T3_HELD_RECHECK_MS'))||15000).unref();
 setInterval(()=>{ if(!sealing()) void trackRestartEffect(async()=>{ await threadMessages.tick(); try { await workOwner.learnParents(); } catch(error) { log({kind:'thread_parents_error',reason:String(error?.message??error).slice(0,200)}); } }); },Number(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_LOOK_MS'))||15000).unref();
 const reconcile=()=>{if(!sealing())void trackRestartEffect(reconcileTick).catch(e=>log({kind:'reconciliation_error',reason:e.message}));};
