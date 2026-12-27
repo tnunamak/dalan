@@ -5,6 +5,7 @@ import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
 import { quoted, REPORT_NOTICE_LINE, workerLines } from './owner-report-return.mjs';
 import { shellId } from './answer-owner-receipt.mjs';
 import { decideLine } from './inbox.mjs';
+import { implementationPatchNote } from './implementation-completion-words.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -46,6 +47,8 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   }
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
   if (report?.refusal_notice) lines.push(report.refusal_notice);
+  const patchNote=implementationPatchNote(report);
+  if(patchNote)lines.push(patchNote);
   if (report?.summary || report?.result) lines.push(REPORT_NOTICE_LINE);
   if (job.published_draft?.url) lines.push(`Draft pull request: ${job.published_draft.url}`);
   if (job.no_pull_request) lines.push(job.no_pull_request);
@@ -193,5 +196,5 @@ export function formatWaitLine(result, { id, cli, seconds }) {
   const label=state==='finished'&&settled&&Object.hasOwn(EVIDENCE_WORDS,verified.evidence)
     ? ` (owner check ${verified.state}; ${verified.evidence})` : '';
   const evidence=verificationSummary(result?.verification_evidence);
-  return `Job ${id}: ${state}${label}${evidence?` (${evidence})`:''}${tail}${result?.no_pull_request ? `\n${result.no_pull_request}` : ''}${result?.worker_unclaimed_ready_look?.message ? `\n${result.worker_unclaimed_ready_look.message}` : ''}${state!=='cancelled'&&result?.dalan_notice ? `\n${result.dalan_notice}` : ''}${moved}`;
+  return `Job ${id}: ${state}${label}${evidence?` (${evidence})`:''}${tail}${result?.no_pull_request ? `\n${result.no_pull_request}` : ''}${result?.implementation_patch_note ? `\n${result.implementation_patch_note}` : ''}${result?.worker_unclaimed_ready_look?.message ? `\n${result.worker_unclaimed_ready_look.message}` : ''}${state!=='cancelled'&&result?.dalan_notice ? `\n${result.dalan_notice}` : ''}${moved}`;
 }

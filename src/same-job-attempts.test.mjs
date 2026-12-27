@@ -1834,6 +1834,10 @@ const EVERY_ATTEMPT={
     ['finish-continuation','SELECT COALESCE(max(seq),0) seq FROM work_checkpoints WHERE request_id=?'],
     ['finish-continuation','SELECT seq,worker,epoch,summary,artifact_refs FROM work_checkpoints WHERE request_id=? ORDER BY seq']],
 
+  'the alert about a job that goes on with notes only asks if any turn of the job, by any worker, handed in work that was not there before': [
+    ['alerts','SELECT seq,epoch,worker,accepted_at,artifact_refs FROM work_checkpoints WHERE request_id=? ORDER BY seq'],
+    ['alerts','SELECT origin_epoch,sha256,size FROM artifacts WHERE request_id=? AND sealed=1']],
+
   'a recent self-reported disk measurement belongs to its authenticated worker, not to the current attempt of any job': [
     ['worker-commands','SELECT created_at,note AS body FROM progress WHERE worker=?']],
   'something of it may still run, have acted or be unproved, whichever attempt started it':[

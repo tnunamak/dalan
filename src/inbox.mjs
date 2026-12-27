@@ -296,9 +296,10 @@ export function formatInbox(inbox,own=text=>text) {
     // Two facts that stay apart: what Dalan's own checks saw, and the worker's own word that it did not finish.
     const tests=i.completion?.tests, checks=tests?` [Dalan's checks: ${tests==='none'?'none ran':tests}]`:'';
     const partial=i.completion?.partial?` [the worker's summary calls this partial: ${i.completion.partial}]`:'';
+    const patchNote=i.completion?.patch_note?` [${i.completion.patch_note}]`:'';
     const moved=i.moved_notice?` [${i.moved_notice}]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text_is&&!i.waiting_on_answer?quoted(i.text):i.text}`:i.group==='dot_pickup_stall'?
-      ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+delivered+superseded+held+verification+moved;
+      ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+patchNote+delivered+superseded+held+verification+moved;
     const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.status}  ${i.updated_at??''}`;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${state}  ${i.title}${why}  -> ${i.next.map(own).join(' | ')}`));
   }

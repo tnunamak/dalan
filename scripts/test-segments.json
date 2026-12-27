@@ -1047,6 +1047,8 @@
   "node --test src/policy-claim-retry.test.mjs",
   "node --test src/restart-holder-finish.test.mjs",
   "node --test src/finish-continuation.test.mjs",
+  "node --test src/adaptive-pickup-alert.test.mjs",
+  "node --test scripts/implementation-completion-words.test.mjs",
   "node --test src/disclosed-object-read.test.mjs",
   "node --test src/worker-runs.test.mjs",
   "node --test src/ready-look-watch.test.mjs",

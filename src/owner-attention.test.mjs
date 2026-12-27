@@ -115,13 +115,13 @@ import { join } from 'node:path';
 function notesAlertFixture(t) {
   const dir=mkdtempSync(join(tmpdir(),'dalan-notes-alert-fixture-')), file=join(dir,'db');
   let db=new DatabaseSync(file);
-  db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,cancelled_at TEXT,valid_until TEXT,payload TEXT);
+  db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,cancelled_at TEXT,valid_until TEXT,payload TEXT,target_worker TEXT);
     CREATE TABLE claims(request_id TEXT PRIMARY KEY,claim_id TEXT,state TEXT);
     CREATE TABLE job_deletions(request_id TEXT PRIMARY KEY);
     CREATE TABLE artifacts(request_id TEXT,kind TEXT,origin_epoch INTEGER,sealed INTEGER,sha256 TEXT,size INTEGER);
     CREATE TABLE alert_cursors(name TEXT PRIMARY KEY,value INTEGER NOT NULL);
     CREATE TABLE alert_episodes(condition TEXT PRIMARY KEY,active INTEGER,started_at TEXT,last_change_at TEXT,attention_sent_at TEXT);
-    INSERT INTO assignments VALUES('fixture-notes-job','queued',NULL,NULL,'{"execution_scope":"implementation"}')`);
+    INSERT INTO assignments(request_id,status,cancelled_at,valid_until,payload,target_worker) VALUES('fixture-notes-job','queued',NULL,NULL,'{"execution_scope":"implementation"}','dot')`);
   migrateFinishContinuations(db);migrateWorkRecovery(db);
   const calls=[], stamp=()=> '2026-12-01T00:10:00.000Z', id='fixture-notes-job';
   let accepted=true;

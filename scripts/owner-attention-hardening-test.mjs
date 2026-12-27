@@ -424,7 +424,7 @@ test('an unreadable group record never stops an alert: it is sent alone, once',a
 test('a group or member record with one field of another type loses no alert and sends none twice, before and after the send',async t=>{
   const fields={window:['eventId','route','kind','due','members','selected'],index:['group','sent']};
   const odd=[null,7,'x',{},{length:1},[null],[7],[{}],[{index:1}],[{index:'x'}]];
-  const good={due:v=>typeof v==='number',members:()=>false,selected:v=>Array.isArray(v)}, text=v=>typeof v==='string';
+  const text=v=>typeof v==='string', good={due:v=>typeof v==='number',members:()=>false,selected:v=>Array.isArray(v)&&v.every(text)};
   for(const after of [false,true])for(const kind of ['window','index'])for(const field of fields[kind])for(const value of [undefined,...odd]) {
     // A sent group keeps its members without their words, so that shape is right there.
     if((good[field]??text)(value)||value===undefined&&['selected','sent'].includes(field)||after&&value?.[0]?.index==='x')continue;
@@ -436,6 +436,16 @@ test('a group or member record with one field of another type loses no alert and
     for(let n=0;n<4;n++){try{await b.pass(a,[...all,'fourth']);}catch(error){assert.match(error.message,/another shape/,what);reported++;}b.now+=11*60_000;}
     assert.equal(reported,kind==='window'?1:0,what);
     for(const id of [...all,'fourth'])assert.equal(b.times(id),1,`${what}: ${id}`);
+  }
+});
+
+test('the status page leaves out only the damaged group of alerts',async t=>{
+  for(const odd of ['{','null','{"members":[null]}','"x"']) {
+    const b=groupBench(t), a=b.to(), shown=()=>a.status().grouped.map(x=>x.condition).sort();
+    await b.pass(a,['first','second','third']);b.now+=11*60_000;await b.pass(a,['first','second','third']);
+    const before=shown();assert.ok(before.length,'the sound group is listed');
+    b.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(`${b.record('window')}:damaged`,odd);
+    assert.deepEqual(shown(),before,odd);
   }
 });
 

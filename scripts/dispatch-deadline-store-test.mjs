@@ -31,6 +31,17 @@ test('a start is observable only for a job that can have a workspace: one pinned
   assert.equal(observable('reads-off',[{github_repo:'o/r',base_sha:SHA}]),0);
 }));
 
+test('a database from before the pickup history index gets it on the next open',async()=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'dalan-pickup-index-')),file=path.join(root,'bridge.db');
+  const there=store=>Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='pickup_taken_worker'").get());
+  let store=new Store(file,{now:()=>Date.parse(at)});
+  try {
+    store.db.exec('DROP INDEX pickup_taken_worker');store.db.close();
+    store=new Store(file,{now:()=>Date.parse(at)});
+    assert.ok(there(store));
+  } finally { store.db.close(); await rm(root,{recursive:true,force:true}); }
+});
+
 test('a lane held by a job whose start cannot be observed counts as busy, so the pickup clock pauses',()=>withStore(store=>{
   queue(store,'held-job-01');
   store.workspaceReads=()=>true;
@@ -99,18 +110,19 @@ test('a progress note does not meet a start deadline; a read of the job\'s works
   assert.equal(started().started_at,at);
 }));
 
-test('a checkpoint meets the start deadline of a job that its worker builds on its own machine, and of no other',()=>withStore(store=>{
+test('a checkpoint meets the start deadline of a job that its worker does on its own machine, and of no other',()=>withStore(store=>{
   store.workspaceReads=()=>true;
   const start=(id,execution)=>{
     queue(store,id,[{github_repo:'o/r',base_sha:SHA}]);
     store.db.prepare('UPDATE assignments SET execution=? WHERE request_id=?').run(execution,id);
-    const claimed=store.claim(id,'dot','fixture-subject',2,null,'dot');
+    const claimed=store.claim(id,'dot','fixture-subject',3,null,'dot');
     const claimId=claimed?.claim_id??claimed?.claim?.claim_id;
     store.inTransaction(()=>saveWorkCheckpoint(store,{work:id,claimId,subject:'fixture-subject',worker:'dot',connectionId:null},
       'CHECKPOINT v1: '+JSON.stringify({key:'k1',summary:'the build runs',artifact_ids:[]})));
     return store.db.prepare('SELECT started_at FROM start_deadlines WHERE request_id=?').get(id).started_at;
   };
   assert.equal(start('own-machine-01','worker'),at);
+  assert.equal(start('own-machine-02','none'),at);
   assert.equal(start('dalan-machine-01','host'),null);
 }));
 
@@ -169,7 +181,7 @@ test('local dispatch observation does not count a heartbeat, lapse or empty rere
   assert.equal(lapsed.pickup_pending,true);
   assert.equal(lapsed.start_pending,true);
   assert.equal(lapsed.closure_sequence,0);
-  assert.equal(store.deadlines.lapsedJobs('dot').length,2);
+  assert.equal(store.deadlines.lapsedStarts('dot').length,1,'the missed pickup has its own alert and fills no place here');
   advance(1100);
   store.sweepDispatchDeadlines();
   assert.deepEqual(observation(),lapsed);
@@ -180,7 +192,7 @@ test('local dispatch observation does not count a heartbeat, lapse or empty rere
   assert.deepEqual(closed.last_closure,{at:store.stamp(),pickup_closed:1,start_closed:1});
   assert.equal(closed.pickup_pending,false);
   assert.equal(closed.start_pending,false);
-  assert.deepEqual(store.deadlines.lapsedJobs('dot'),[]);
+  assert.deepEqual(store.deadlines.lapsedStarts('dot'),[]);
   advance(1200);
   store.sweepDispatchDeadlines();
   assert.deepEqual(observation(),closed);

@@ -75,13 +75,26 @@ export function workerCheckReadiness(assignment,execution){
     commit:input.base_sha,worker_action:'This is check advice, not a patch gate. Use authorized scoped reads to prepare and return a patch against this exact revision, even without a verified checkout. Only a check receipt bound to the pin requires verification: use verify-worker-check-pin.mjs in an already authorized checkout and return the receipt in runs[].source_pin. Report which checks ran and which you could not run, with the reason in run_limit.'}};
 }
 
-const fail=code=>Object.assign(new Error(code),{code});
+const fail=(code,detail,runIndex)=>Object.assign(new Error(
+  `${code}: ${runIndex===undefined?'source_pin':`worker run ${runIndex+1} source_pin`}: ${detail}. Expected exactly six text fields: ${pinFields.join(', ')}.`),{code});
 const pinFields=['request_id','claim_id','repository','commit','tree','selector_sha256'];
-export function parseWorkerCheckPin(value,command) {
+// Diagnostics name only fixed schema fields. Neither an unknown key nor any
+// submitted value becomes part of an error, which may be relayed to the worker.
+function pinShapeDetail(value) {
+  if(!value||typeof value!=='object'||Array.isArray(value))return 'source_pin must be an object';
+  const missing=pinFields.filter(key=>!Object.hasOwn(value,key));
+  const formats={request_id:identifier,claim_id:identifier,repository:repoName,commit:oid,tree:oid};
+  const invalid=pinFields.filter(key=>!missing.includes(key)&&(typeof value[key]!=='string'||(formats[key]&&!formats[key].test(value[key]))));
+  const extra=Object.keys(value).some(key=>!pinFields.includes(key));
+  return [missing.length?`missing field(s): ${missing.join(', ')}`:null,
+    invalid.length?`invalid field(s): ${invalid.join(', ')}`:null,extra?'extra field(s)':null]
+    .filter(Boolean).join('; ')||'unexpected field count';
+}
+export function parseWorkerCheckPin(value,command,runIndex) {
   if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).length!==pinFields.length||
     pinFields.some(key=>typeof value[key]!=='string')||!identifier.test(value.request_id)||!identifier.test(value.claim_id)||
-    !repoName.test(value.repository)||!oid.test(value.commit)||!oid.test(value.tree))throw fail('worker_pin_invalid_receipt');
-  if(value.selector_sha256!==digest(command))throw fail('worker_pin_selector_mismatch');
+    !repoName.test(value.repository)||!oid.test(value.commit)||!oid.test(value.tree))throw fail('worker_pin_invalid_receipt',pinShapeDetail(value)+'. source_pin is optional: send the same finish again without it, and the run is stored as your own statement, not bound to a commit',runIndex);
+  if(value.selector_sha256!==digest(command))throw fail('worker_pin_selector_mismatch','selector_sha256 is not the digest of this command; hand in the pin that was made for it',runIndex);
   return Object.fromEntries(pinFields.map(key=>[key,value[key]]));
 }
 export function boundWorkerPinChecks(runs,{request,requestId,claimId,worker,previous}) {
@@ -90,15 +103,15 @@ export function boundWorkerPinChecks(runs,{request,requestId,claimId,worker,prev
   // Older reports contain neither side. A retry can recover an existing
   // receipt even if its workspace or mirror has gone away.
   if(previous!==undefined){
-    if(JSON.stringify(previous)!==JSON.stringify(observed))throw fail('worker_pin_receipt_conflict');
+    if(JSON.stringify(previous)!==JSON.stringify(observed))throw fail('worker_pin_receipt_conflict','this result is already stored with other pins; send it again exactly as before');
     return previous;
   }
   if(!observed.length)return observed;
   const input=pinnedInput(request.assignment,request.execution);
-  if(!input)throw fail('worker_pin_ineligible');
+  if(!input)throw fail('worker_pin_ineligible','this job has no single exact commit that a pin can be bound to');
   for(const receipt of observed){
-    if(receipt.request_id!==requestId||receipt.claim_id!==claimId)throw fail('worker_pin_claim_mismatch');
-    if(receipt.repository!==input.github_repo||receipt.commit!==input.base_sha)throw fail('worker_pin_input_mismatch');
+    if(receipt.request_id!==requestId||receipt.claim_id!==claimId)throw fail('worker_pin_claim_mismatch','request_id or claim_id is not that of this job',receipt.run_index);
+    if(receipt.repository!==input.github_repo||receipt.commit!==input.base_sha)throw fail('worker_pin_input_mismatch','repository or commit is not that of this job',receipt.run_index);
   }
   // Intake does not consult the bridge mirror: it may be slow or evicted,
   // and host readiness must not refuse a finish. Receipts stay
