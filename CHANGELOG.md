@@ -5,6 +5,12 @@
 - **Your computer can tell you that a result is ready, also when your coding agent is closed.** Turn it on with `dalan desktop-notices on`. You then get a notice such as "Dalan: 3 results ready. Run `dalan inbox`." Results that arrive within a minute come as one notice. It names no job and sends nothing over the network. It works on Linux with `notify-send` and on macOS, and it is off until you turn it on.
 - **An update that fails goes back by itself.** When a new version started but failed its health check, Dalan said that your data was newer and left you with the faulty version, although nobody had done any work. Now the new version writes nothing until it is confirmed, so the old one comes back with your jobs as they were. Real new work still stops the way back.
 - **The warning about a held-back file now says when it is a link,** and how to get the tests on your computer back.
+- **One alert when jobs wait too long, not six.** You get one for each agent, and only when a job has waited longer than is usual for that agent; it names the late jobs. When Dalan can no longer wake the agent, the same alert says so and what to do. The time is never under your pickup limit and never over two hours; `worker_pickup_alert_ms` sets it by hand, and `dalan status --json` shows it.
+- **An agent that works without Dalan's checks is no longer reported as not started** once it has saved a note about its work.
+- **An agent that may only read is no longer asked to hand in a change.**
+- **A job that rightly ended without a change no longer reads like a fault.** Dalan now says plainly that no patch came with the result, and that nothing is missing if no change was needed.
+- **An agent whose test record is refused is told what is wrong.** It got only a code and left its tests out. Now it reads which field is wrong, and that it can send the same result without that part.
+- **`dalan status` still lists your grouped alerts when the record of one group is damaged.**
 
 ## 0.9.137
 
@@ -15,9 +21,6 @@ Jobs that wait for something start when it happens, and an agent always sees you
 - **A session that was busy when its result came is woken when it is free,** within the 15 minutes in which the wake is valid. Nothing is sent for a result that you have already read or decided.
 - **An agent's work is kept when you decline its question.** The job could be closed while the agent was still working on it.
 - **An agent always sees your newest message.** With more than 50 unread messages it got only the 50 oldest. Now it gets the newest first, and a message that you send again with the same words counts as new. The older ones are counted and come into view as it reads.
-- **One alert when jobs wait too long, not six.** You get one for each agent, and only when a job has waited longer than is usual for that agent; it names the late jobs. When Dalan can no longer wake the agent, the same alert says so and what to do. The time is never under your pickup limit and never over two hours; `worker_pickup_alert_ms` sets it by hand, and `dalan status --json` shows it.
-- **An agent that works without Dalan's checks is no longer reported as not started** once it has saved a note about its work.
-- **An agent that may only read is no longer asked to hand in a change.**
 
 ## 0.9.136
 
