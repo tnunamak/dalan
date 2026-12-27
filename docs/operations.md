@@ -295,6 +295,8 @@ When a sender sends its next job and earlier results of its own still have no de
 
 A job no worker ever took is looked at after the same limit; Dalan looks every 10 seconds. A worker shows that it is listening by calling Dalan within that time. If the chosen worker has not, and the sender named no worker, the job passes to an allowed worker that has. If none has, the sender is told once; a job that named its worker moves only to workers you allowed with it. A chosen worker that is calling Dalan, only busy, keeps the job and nobody is woken, unless `take_waiting_jobs` is on. A worker that is only woken by a callback and has had nothing to do makes no calls, so a job does not pass to it.
 
+**Desktop result notices (optional).** Run `dalan desktop-notices on` on the computer running Dalan to enable fixed-word counts of unread completed results. Results collected for one minute are notified together through the local desktop only; check `dalan status` for availability. No notice is retried after an uncertain attempt, and no notice changes the inbox or the alert budget. Turn them off with `dalan desktop-notices off`.
+
 **A completed result that is not complete.** When a `completed` report's own summary begins with "Partial", `dalan get`, the MCP result, the inbox line and the wake message quote it as the worker's word. They show it apart from what Dalan's own checks saw of the tests (passed, failed, none ran, or unconfirmed). The outcome stays as the worker filed it.
 
 An example that enables all three for one worker: `{"worker_claim_silence_ms":{"helper":540000},"max_claim_expiries_per_job":2,"fair_requeue":true}`.
