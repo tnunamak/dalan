@@ -441,5 +441,11 @@ test('an address with a password is hidden and refused at the very start of a ch
       }
     }
   }
+  // Several addresses on one line without a space between them: each one is hidden.
+  const more = [secret, `${secret}Two`, `${secret}Three`].map((word, i) => [word, `https://u${i}:${word}@h${i}.acme.io`]);
+  for (const sign of ['+', '-', '']) for (const between of [',', ';', '|', '","', '\\n', '-', '.', '+']) for (const count of [2, 3]) {
+    const shown = maskText(sign + more.slice(0, count).map(([, address]) => address).join(between));
+    for (const [, address] of more.slice(0, count)) assert.ok(!shown.includes(address.slice(address.lastIndexOf(':'), address.indexOf('@') + 1)), `${sign} ${between} ${count}: ${shown}`);
+  }
   for (const line of ['+https://api.acme.io/v1', '+postgres://user:pass@localhost/app', '+Postgres://user:pass@LOCALHOST/app', 'HTTPS://user:pass@Example.com/']) assert.ok(!secretContent.test(`@@ -1 +1 @@\n${line}\n`), line);
 });
