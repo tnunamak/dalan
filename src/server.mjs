@@ -56,6 +56,7 @@ import { createWorkerCallbackEvidence, webhookAckBinding } from './worker-callba
 import { createBridgeTelemetry } from './bridge-telemetry.mjs';
 import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
+import { createDesktopResultNotice } from './desktop-result-notice.mjs';
 import {fixtureClockOptions, fixtureOAuthHttpAllowed, readEnv, readFixtureEnv, t3DeliveryDryRun} from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
 import { acquirePrivateLock, privateLockHeld } from './service-update-lock.mjs';
@@ -530,6 +531,7 @@ const successorSetting=(worker,requestId)=>successorGate.offered(worker,requeste
 { const declared=backfillOrdinaryRetention(store); if(declared)log({kind:'ordinary_retention_backfill',declared}); }
 // Load the thread transport only when an owner thread is configured, so a bridge without one never loads it.
 const ownerT3=redeliveryLimits.ownerThreadId||redeliveryLimits.workerNotesThreadId?await import('./t3.mjs'):null;
+const desktopResultNotice=createDesktopResultNotice({db:store.db,configDir,held:()=>sealing()||quiescing()||updateWindowOpen(),transact:fn=>store.inTransaction(fn),now:()=>store.nowMs(),log});
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
 store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId,undefined,redeliveryLimits.workerNotesThreadId));
 const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,notesThreadId:redeliveryLimits.workerNotesThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
@@ -3234,6 +3236,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
         if(receipt.deferred||receipt.moved) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
+        if(!receipt.duplicate&&!receipt.late) desktopResultNotice.nudge();
         notifyAttachedWaiter(requestId);
         if(repaired.marks.summary_derived||repaired.marks.summary_truncated) log({kind:'finish_summary_repaired',request_id:requestId,...repaired.marks});
         // A losing/withdrawn/deferred finish never creates a materialization or
@@ -4783,7 +4786,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...(publicAddress()?{public_address:publicAddress()}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),worker_unclaimed_ready_looks:(store.paused()||quiescing()?[]:readyLookWatch.status([...workers.workers.keys()]).filter(row=>(storeStatus.by_worker?.[row.worker]?.queued_live??0)>0)),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,...ownerLimitStatus(storeStatus),recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...(publicAddress()?{public_address:publicAddress()}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),worker_unclaimed_ready_looks:(store.paused()||quiescing()?[]:readyLookWatch.status([...workers.workers.keys()]).filter(row=>(storeStatus.by_worker?.[row.worker]?.queued_live??0)>0)),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),desktop_result_notice:desktopResultNotice.status(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,...ownerLimitStatus(storeStatus),recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -5727,6 +5730,8 @@ const watchQueuedPrReviews=createQueuedPrReviewWatch(store,{
 setInterval(()=>void watchQueuedPrReviews().catch(error=>log({kind:'queued_pr_review_watch_failed',reason:error.message})),
   QUEUED_PR_REVIEW_INTERVAL_MS).unref();
 setInterval(maintain,500).unref(); maintain();
+// Periodic recovery also covers a crash after report commit but before nudge.
+setInterval(()=>desktopResultNotice.poll(),15_000).unref();
 if(workspace) setInterval(()=>{
   if(quiescing()||updateWindowOpen()) return;
   try { workspace.resumeInterruptedChecks(requestId=>{ cleanupFinishedWorkspace(requestId);deliverSettledResult(requestId); }); }

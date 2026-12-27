@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.138
+
+- **Your computer can tell you that a result is ready, also when your coding agent is closed.** Turn it on with `dalan desktop-notices on`. You then get a notice such as "Dalan: 3 results ready. Run `dalan inbox`." Results that arrive within a minute come as one notice. It names no job and sends nothing over the network. It works on Linux with `notify-send` and on macOS, and it is off until you turn it on.
+
 ## 0.9.137
 
 Jobs that wait for something start when it happens, and an agent always sees your newest message.

@@ -1613,6 +1613,12 @@ async function main() {
     case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
     case 'delete': { const id=refuseUnknownOptions('delete',{flags:['--json'],requestId:true,multipleIds:true}); if(!id) throw new Error('delete requires request id'); if(args.filter(positionalRequestId).length>1) throw new Error(`delete takes one request ID, so nothing was deleted. Run it once for each job, for example: dalan delete ${id}`); result=await request('/delete','POST',{id},{'x-owner-capability':receipt(id).token}); if(!json&&result?.deleted) console.error('Deleted the stored result and notices; result files may remain if cleanup is pending. The original job text remains in the database and may remain in backups or requester receipts. To remove the service data, run dalan service uninstall and inspect and remove the folder it names. The worker’s provider may keep its own copy.'); break; }
     case 'cancel': { const {id,reason}=localCancelArguments(args); result=await request('/cancel','POST',{id,reason},{'x-owner-capability':receipt(id).token}); if(result?.unanswered_question?.note) console.error(`dalan: ${result.unanswered_question.note}`); break; }
+    case 'desktop-notices': {
+      if(args.length!==1||!['on','off'].includes(args[0]))throw new Error('usage: dalan desktop-notices on | off');
+      const {setDesktopNotice}=await import('../src/desktop-result-notice.mjs');
+      setDesktopNotice(defaultPath(home,'.config/dot-bridge'),args[0]==='on');
+      result=`Desktop result notices: ${args[0]}.`; plainOutput=true; break;
+    }
     case 'status': {
       if(supportMode) {
         if(!json||args.length!==2) throw new Error('usage: dalan status --support --json');
@@ -1645,6 +1651,8 @@ async function main() {
         catch { /* Old, disabled or unavailable operator route: retain normal status. */ }
       }
       let recoveryLine='';
+      if(result.desktop_result_notice?.enabled&&!result.desktop_result_notice.available) recoveryLine+='\nDesktop result notices unavailable: '+result.desktop_result_notice.reason+'.';
+      else if(result.desktop_result_notice?.enabled&&['failed_or_unknown','outcome_unknown'].includes(result.desktop_result_notice.last_attempt)) recoveryLine+='\nDesktop result notice program failed or outcome uncertain; results remain in dalan inbox.';
       const native=nativeInboxReceipts(producerId());
       if(native.length) {
         const recovery=await readInboxPages(native,peekInboxPage,{budgetMs:500,hardCapMs:500});
