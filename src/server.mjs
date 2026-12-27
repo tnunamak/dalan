@@ -936,7 +936,9 @@ const jobEnded=response=>['finished','cancelled'].includes(response.status);
 function withAvailableChecks(response,workerSurface=false,worker='dot',...rest) {
   const reply=withJobFacts(response,workerSurface,worker,...rest);
   const own=workerSurface&&reply.assignment?store.ownPullRequest(worker,reply.assignment,reply.claim_id??reply.claim?.claim_id):null;
-  return own?{...reply,assignment:withOwnPullRequest(reply.assignment,own)}:reply;
+  if(!workerSurface||!reply.assignment)return reply;
+  const assignment=own?withOwnPullRequest(reply.assignment,own):reply.assignment;
+  return {...reply,assignment:store.workerFolderView(assignment,reply.claim_id??reply.claim?.claim_id,rest[0],worker,rest[2]??null)};
 }
 function withJobFacts(response,workerSurface,worker,subject=null,workspaceAllowed=null,connectionId=null) {
   response=withoutT3(response);
@@ -4022,7 +4024,7 @@ const adminServer=http.createServer(async(req,res)=>{
         body.subagent_id===undefined&&subagentGrant===null&&revises===null&&follows===null&&supersedes===null&&
         !Object.hasOwn(payload,'protocol')&&!workers.legacy&&ownWorkers(workers).length>1;
       // A worker that cannot run commands now gets no job that needs them while another one fits.
-      const lacksCommands=name=>needsCommands(executionFor(name).effective)?store.cannotRunCommands(name):null;
+      const lacksCommands=name=>{const disk=store.diskBuildHold(name,payload);if(disk)return disk;const state=needsCommands(executionFor(name).effective)?store.cannotRunCommands(name):null;return state?.free_gb===undefined?state:null;};
       const pickWorker=()=>{
         const names=choosableWorkers(workers,payload.execution_scope);
         const who={consumer:consumer??null,scope:payload.execution_scope};
@@ -4246,7 +4248,9 @@ const adminServer=http.createServer(async(req,res)=>{
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
       const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);};
       const warnNoCommands=()=>{
-        const state=!retry&&needsCommands(jobExecution)?store.cannotRunCommands(assignedWorker):null;
+        const disk=!retry?store.diskBuildHold(assignedWorker,payload):null;
+        const commandState=!retry&&needsCommands(jobExecution)?store.cannotRunCommands(assignedWorker):null;
+        const state=disk??(commandState?.free_gb===undefined?commandState:null);
         if(!state)return;
         let other=null; // a name to offer; a failed look offers none
         try { other=preferredWorkers(store,ownWorkers(workers).filter(w=>w!==assignedWorker&&!lacksCommands(w)),{consumer:consumer??null,scope:payload.execution_scope})

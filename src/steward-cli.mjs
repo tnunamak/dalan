@@ -80,7 +80,11 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
         const job = await getJob(id), effect = job?.report?.delegated_result?.requirements?.publication;
         proof = null;
         if (effect === 'branch' || effect === 'draft') {
-          const answer = await ask('/publication/proof', { id, effect }).catch(() => null);
+          const answer = await ask('/publication/proof', { id, effect }).catch(error => {
+            // An absent proof can be final; an unavailable bridge has said nothing about the proof.
+            if (error?.http_status >= 400 && error.http_status < 500) return null;
+            throw error;
+          });
           proof = answer?.proof?.effect === effect ? answer.proof : answer?.code ? { refusal: answer.code } : null;
         }
         return job;

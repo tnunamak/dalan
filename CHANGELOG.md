@@ -5,7 +5,9 @@
 - **Alerts of the same kind arrive together.** The first one comes at once, as before. Those of the next ten minutes come in one message that lists up to twenty of them. Before, ten jobs that stood still for the same reason were ten messages.
 - **You hear about a message that a remote agent does not read.** When it has waited for half an hour and the agent has asked for work since, you get one alert with its first words. Before, only `dalan status` showed it.
 
-## 0.9.134 (not released)
+## 0.9.134
+
+A remote agent with a full disk gets no build job, you can be told of more than six things a day, and a brief may be four times as long.
 
 - **You get up to 50 alerts a day instead of six,** and ten of those places are kept for missed deadlines and other faults. Before, a missed deadline could be held back because ordinary alerts had used up the day. Change the numbers with `dalan wake policy --max-attention-per-binding-24h N --max-attention-per-owner-24h N`. Missed deadlines take at most five of the ten, and notes from your agents none. If you go back to 0.9.133, alerts can stay silent for up to a day, because it counts the alerts of that day against its old limit of six: look at `dalan status` that day.
 - **A job is no longer refused because its text mentions an odd path.** A name such as `../README.md` in the brief now gives a warning and no access. The fields that decide what a worker may read, such as `scope_paths`, are as strict as before.
@@ -14,6 +16,9 @@
 - **Many files named in a brief give one warning** with their names. Before, each file had its own.
 - **`dalan steward status` says when a repair could not be sent, and why.** It only said "waiting", as if another pull request had its turn. After three equal refusals it asks you to look. Refused pull requests that were later merged or closed leave the list.
 - **A trusted remote agent opens its draft also when Git on its machine has no sign-in.** The job now tells it to use its own GitHub connector then. Before, it could hand back only a patch.
+- **An agent whose disk is almost full gets no build job.** Such a job only came back as blocked. The agent now says how much disk is free; below 3 GB Dalan keeps new build jobs in the queue or gives them to another agent, and `dalan status`, the job and the reply to your send say why. Reading jobs still go out. The hold ends with a better number, or after an hour without a new one.
+- **An agent clears up after a job.** Each build job now names one folder of its own, and when its finished patch is stored Dalan tells the agent to delete that folder and no other. Dalan deletes nothing itself.
+- **A restart does not lose a draft pull request or a failed check.** If Dalan stopped right after a result came in, the draft was sometimes never opened, and a check that had failed was shown as not run. Now the draft is tried again and the failed check stays failed.
 - **A job that nobody began is not held for hours when Dalan crashes again and again.** The agent that it was handed to gets the usual start time and no more; then somebody else can take it.
 
 ## 0.9.133

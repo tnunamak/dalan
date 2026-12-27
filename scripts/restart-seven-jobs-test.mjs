@@ -141,13 +141,17 @@ async function scenario(mode) {
     for(const limit=Date.now()+15000;query("SELECT 1 FROM check_jobs WHERE status='running'").length<2;) { assert.ok(Date.now()<limit,'both checks run: '+errors);await sleep(50); }
     const before=new Map(query('SELECT request_id,claim_id,epoch,lease_deadline_at FROM claims').map(row=>[row.request_id,row]));
 
-    process.env.DALAN_UPGRADE_DRAIN_TIMEOUT_MS='20000';
+    // Room for a slow machine. A stop that never ends uses it up and fails the test.
+    process.env.DALAN_UPGRADE_DRAIN_TIMEOUT_MS='60000';
     const sealed=sealServiceRestart(home);
     for(const limit=Date.now()+5000;(await admin('/quiesce')).phase!=='draining';) { assert.ok(Date.now()<limit);await sleep(50); }
     // While Dalan drains, a worker goes on with the job it holds.
     assert.notEqual((await once('apply_patch',{...patching,patch:patchOf('two.txt')})).isError,true,'a held job still takes a patch');
     assert.notEqual((await once('artifact_chunk',part(10,20,false))).isError,true,'a held job still takes an upload');
     assert.ok(told(await once('claim',{request_id:'req_none',claimant:'fixture-worker'})),'new work waits');
+    // The checks never end by themselves. The drain would stop them late in its budget (upgrade-drain-quiescent-test); after 20 s
+    // Dalan answers a hand-in without its check, so ask for the stop now, with the same call.
+    assert.equal((await admin('/quiesce',{on:true,phase:'draining',stop_checks:true})).checks_stopping,true);
     const drained=await sealed;
     assert.equal(drained.phase,'sealed');
     const cut=await handingIn;
@@ -224,6 +228,6 @@ async function scenario(mode) {
   }
 }
 fs.mkdirSync(path.join(os.homedir(),'.tmp'),{recursive:true});
-// Two at a time: each waits most of its time for the drain.
+// Two at a time.
 try { for(const modes of process.argv[2]?[[process.argv[2]]]:[['restart','update'],['rollback','called-off']]) await Promise.all(modes.map(scenario)); }
 finally { jwks.close(); }
