@@ -6,9 +6,10 @@ const OWNER_PATCH_NOTE=FACT+' If you expected a patch, send a follow-up job.';
 
 // Old stored notices must retain their exact delivery text for reconstruction.
 // Newly generated notices carry the fact; read-only views can word either vintage.
+// `dalan get` hands on a report that is already worded for the sender, so that text counts as the note too.
 export function implementationPatchNote(report,{stableNotice=false}={}) {
   const warning=report?.workspace_evidence?.implementation_completion_warning;
-  return warning?.code===PATCH_RETURN_CODE&&(!stableNotice||warning.message===WORKER_PATCH_NOTE)?OWNER_PATCH_NOTE:null;
+  return warning?.code===PATCH_RETURN_CODE&&(!stableNotice||[WORKER_PATCH_NOTE,OWNER_PATCH_NOTE].includes(warning.message))?OWNER_PATCH_NOTE:null;
 }
 
 // A presentation copy; never rewrite the stored evidence or the worker's report.

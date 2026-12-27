@@ -7,7 +7,7 @@ import { noPullRequestLine, recordedWithoutPullRequest, stewardWord } from './no
 import { formatGetSummary, formatWaitLine } from './get-summary.mjs';
 import { parseWorkerPublished, workerNoPullRequestReason, workerPushBranch } from './worker-self-push.mjs';
 import { openRecord } from './steward-record.mjs';
-import { PATCH_RETURN_CODE, WORKER_PATCH_NOTE } from './implementation-completion-words.mjs';
+import { ownerPatchNoteReport, PATCH_RETURN_CODE, WORKER_PATCH_NOTE } from './implementation-completion-words.mjs';
 
 const id = 'job_without_pull', repo = 'example-owner/example-repo', sha256 = 'a'.repeat(64);
 const evidence = { diff_bytes: 9, diff_sha256: sha256, patch_artifact: { kind: 'patch', size: 9, sha256, artifact_id: 'art_1' } };
@@ -39,6 +39,8 @@ test('a job that was to hand in a patch and changed no file says so, whatever it
   for (const outcome of ['completed', 'failed', 'blocked']) assert.equal(line(outcome, none), 'No patch: the job ended without a changed file, so nothing is attached.');
   assert.equal(line('completed', { ...none, implementation_completion_warning: { code: PATCH_RETURN_CODE, message: WORKER_PATCH_NOTE } }), null, 'the note of a completed job says it already');
   assert.equal(line('completed', { implementation_completion_warning: { code: PATCH_RETURN_CODE, message: WORKER_PATCH_NOTE } }), null, 'also when the worker never touched a file');
+  const forSender = ownerPatchNoteReport({ workspace_evidence: { implementation_completion_warning: { code: PATCH_RETURN_CODE, message: WORKER_PATCH_NOTE } } }).workspace_evidence;
+  assert.equal(line('completed', forSender), null, 'dalan get reads the note in the words for the sender');
   // A patch that the worker sent as a file of its own is a patch.
   assert.equal(line('completed', { ...none, named_finish_patch_digests: [sha256] }), 'No pull request: patch only was asked for.');
 });
