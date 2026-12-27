@@ -1,3 +1,4 @@
+import {createReadyLookWatch,formatReadyLook} from './ready-look-watch.mjs';
 import { questionReminderInterval } from './w2-question-park.mjs';
 import { unreadInRepository } from './unread-in-repository.mjs';
 import { STATED_MINUTES_TOO_LONG, statedMinutesRefusal, tooLongFor } from './stated-minutes.mjs';
@@ -1497,7 +1498,7 @@ function waitSummary(requestId, attention=null) {
   const refusal = report?.refusal_notice ? {...(report.outcome===PROVIDER_REFUSAL?{outcome:PROVIDER_REFUSAL}:{}),refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,report,...failure,status,note});
   const testSummary=report?buildTestSummary(row):null;
-  return {status,request_id:requestId,timing:row.timing,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&status==='cancelled'?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...missingPullRequest(row),...hostCheckSummary(requestId,report),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  return {status,request_id:requestId,timing:row.timing,...requesterReadyLook(row),...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&status==='cancelled'?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...missingPullRequest(row),...hostCheckSummary(requestId,report),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -1697,7 +1698,7 @@ function terminalWaitReply(res,requestId,consume) {
 }
 function waitDeadlineReply(res,requestId,blocker=null) {
   return json(res,200,{status:blocker?'blocker':'timeout',report_summary:null,blocker_text:blocker?.message??null,artifact_ids:[],
-    ...(blocker?{queue_blocker:blocker}:{}),request_id:requestId,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...verificationFields(requestId)});
+    ...(blocker?{queue_blocker:blocker}:{}),request_id:requestId,...requesterReadyLook(store.get(requestId)),...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...verificationFields(requestId)});
 }
 function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
   const count=terminalWaiters.get(requestId)??0;
@@ -1807,6 +1808,13 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
 // Stored only for this process and only for the currently verified grant.
 const lastOwnerOffer=new Map();
 const emptyLooks=createEmptyLookTracker({knownWorker:worker=>workers.workers.has(worker),now:()=>store.nowMs()});
+const readyLookWatch=createReadyLookWatch({knownWorker:worker=>workers.workers.has(worker),now:()=>store.nowMs()});
+function requesterReadyLook(row){
+  if(!row||row.status!=='queued'||row.waiting_for_question||store.paused()||quiescing())return {};
+  const observed=readyLookWatch.forJob(row.target_worker,row.request_id);
+  return observed?{worker_unclaimed_ready_look:{...observed,message:formatReadyLook(observed,{job:true})}}:{};
+}
+
 const offerKey=({worker,connection_id})=>JSON.stringify([worker,connection_id]);
 const ownerBoundOffer=principal=>Boolean(as&&ownerBoundPullWorker(principal,releaseTargets()));
 // Measure the same admission intersection we advertise, never learned/hosted
@@ -1873,6 +1881,9 @@ function compactClaimGrant(grant) {
 function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   if(!['list_pending','claim','progress','finish'].includes(name)) return reply;
   const recordListing=name==='list_pending'&&!!callId;
+  // A successful new grant, not a repeated receipt, ends the observed episode.
+  if(name==='claim'&&((reply.claim_id&&!reply.duplicate)||reply.claims?.some(claim=>claim.claim_id&&!claim.duplicate)))
+    readyLookWatch.granted(principal.worker);
   if(!batchClaimProfile) {
     if(recordListing) logPendingReply(reply,principal,callId);
     return reply;
@@ -1893,6 +1904,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const handoffs=handoff_claims??(reply.next_job?.claim_id?[{
     request_id:reply.next_job.request_id,claim_id:reply.next_job.claim_id,lease_expires_at:reply.next_job.lease_expires_at,...runCapFields(reply.next_job),
   }]:[]);
+  if(handoffs.some(claim=>claim.claim_id&&!claim.duplicate))readyLookWatch.granted(worker);
   const reserved=handoffs.length+(name==='list_pending'?(reply.handoff_replays?.length??0):0);
   const {free_lanes,ready,ready_queued,available,desired,next,evidence,gap_wait_ms,unstarted_claim_limited}=batchRoom(principal,freeSlots,reserved);
   const demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
@@ -1935,6 +1947,10 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   }
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
+    if(principal.scopes?.has('dalan.work') && workers.workers.has(worker) && !reserved) {
+      try {readyLookWatch.observe({worker,callId,accepted:response.claims_accepted===true,
+        recommended:recommended_claims,readyCount:ready_queued,readyIds:ready.map(item=>item.request_id).filter(id=>response.assignments?.some(item=>item.kind==='assignment'&&item.request_id===id&&!item.blocked))});} catch { /* never alter dispatch */ }
+    }
     recordStarvation(()=>workerStarvation.observe(principal,freeSlots===undefined?undefined:Math.max(0,freeSlots-reserved)));
     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
     if(ownerBoundOffer(principal)) {
@@ -4492,6 +4508,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       if(!got.published_draft) Object.assign(got,missingPullRequest(got));
       if(!operatorPeek) {
+        Object.assign(got,requesterReadyLook(row));
         Object.assign(got,store.ownerQuestionFields(requestId));
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
         if(recovery) got.w2_return=recovery;
@@ -4701,7 +4718,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),worker_unclaimed_ready_looks:(store.paused()||quiescing()?[]:readyLookWatch.status([...workers.workers.keys()]).filter(row=>(storeStatus.by_worker?.[row.worker]?.queued_live??0)>0)),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});

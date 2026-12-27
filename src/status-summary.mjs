@@ -1,3 +1,4 @@
+import {formatReadyLook} from './ready-look-watch.mjs';
 // The short, plain `dalan status` output. Pure: it reads the /status document and returns text. `dalan status --json`
 // prints the full document instead, so nothing here is a contract for scripts.
 
@@ -227,6 +228,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const unseenLine=ownerUnseenLine(status?.owner_attention?.unseen,{cli});
   if(unseenLine) lines.push(unseenLine+countedAt(status?.owner_attention?.unseen?.computed_at));
   lines.push(...unreadWorkerMessageLines(status, now));
+  lines.push(...(status?.worker_unclaimed_ready_looks??[]).map(row=>terminalSafeLine(formatReadyLook(row))));
   if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
   for(const [key,label] of PLUGIN_CLIENTS) if(status?.requester_plugins?.[key]) lines.push(`Requester plugin ${label}: ${pluginWords(status.requester_plugins[key],key,label)}`);
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
@@ -364,6 +366,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   for (const w of workers) if (!w.queued && !w.claimed && !w.silent && w.sinceAsk < DAY_MS && w.sinceJob >= DAY_MS) lines.push(`${w.name} asks for jobs and gets none: its last one was ${age(w.sinceJob)} ago.`);
   for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(w.noCommands.free_gb!==undefined?cannotRunWords(w.name,w.noCommands):`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
   lines.push(...unreadWorkerMessageLines(status, now));
+  lines.push(...(status?.worker_unclaimed_ready_looks??[]).map(row=>terminalSafeLine(formatReadyLook(row))));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push('', cancelled);
   // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
