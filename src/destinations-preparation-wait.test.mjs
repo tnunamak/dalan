@@ -17,7 +17,7 @@ const row={request_id:'job-1',status:'claimed',thread_id:'thread-1',environment_
   report:{outcome:'completed',summary:'done'}};
 const item={id:'evt-1',kind:'blocker',request_id:'job-1',body:JSON.stringify({note:'question?'})};
 
-test('t3 preparation refused ten times grows the pause, tells the owner once, then delivers',async()=>{
+test('t3 preparation refused ten times: short pauses first, then growing ones and one alert, then delivers',async()=>{
   const {told,alertOwner}=alertLedger();
   let refusals=10;
   const make=()=>createT3Destination({
@@ -38,8 +38,9 @@ test('t3 preparation refused ten times grows the pause, tells the owner once, th
     assert.equal(out.state,'pending');
     assert.equal(out.reason,'preparation_failed:t3_metadata_timeout');
     pauses.push(out.retryInMs);
+    assert.equal(told.size,attempts<6?0:1,'a hiccup is no alert');
   }
-  assert.deepEqual(pauses,[60000,120000,240000,480000,960000,1920000,3600000,3600000,3600000,3600000]);
+  assert.deepEqual(pauses,[...Array(6).fill(undefined),60000,120000,240000,480000]);
   assert.equal(told.size,1);
   assert.match([...told.values()][0].text,/stays in the inbox/);
   const delivered=await destination.send(item,{started:{attempts:10,attempt_id:'a-10'}});
@@ -54,13 +55,13 @@ test('t3 preparation refused for ever stays pending with an hour pause; a bad bo
     quiet:()=>null,mainThreadIds:()=>[],alertOwner,
     inspectThread:async()=>{ throw Object.assign(new Error('no answer'),{code:'t3_metadata_timeout'}); },
   });
-  for(let attempts=10;attempts<15;attempts++){
+  for(let attempts=12;attempts<17;attempts++){
     const out=await destination.send(item,{started:{attempts,attempt_id:'a-'+attempts}});
     assert.deepEqual([out.state,out.retryInMs],['pending',3600000]);
   }
   assert.equal(told.size,1);
   const bad=await destination.send({...item,body:'not json'},{started:{attempts:0,attempt_id:'a-bad'}});
-  assert.deepEqual([bad.state,bad.reason],['suppressed','inbox_only:invalid_delivery_body']);
+  assert.deepEqual([bad.state,bad.reason],['suppressed','invalid stored delivery body']);
 });
 
 test('resume preparation failure grows the pause and tells the owner once across a restart',async()=>{
@@ -83,8 +84,9 @@ test('resume preparation failure grows the pause and tells the owner once across
     assert.equal(out.state,'pending');
     assert.equal(out.reason,'preparation_failed:ledger_unavailable');
     pauses.push(out.retryInMs);
+    assert.equal(told.size,attempts<6?0:1,'a hiccup is no alert');
   }
-  assert.deepEqual(pauses,[60000,120000,240000,480000,960000,1920000,3600000,3600000,3600000,3600000]);
+  assert.deepEqual(pauses,[...Array(6).fill(undefined),60000,120000,240000,480000]);
   assert.equal(told.size,1);
   // Preparation works again: the wake moves on to its binding hold, not the
   // preparation loop.

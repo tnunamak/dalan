@@ -165,9 +165,9 @@ test('a restart in the middle of the wait keeps the pause and the refusal count'
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const file=path.join(dir,'bridge.db');
   let db=new DatabaseSync(file);
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT); CREATE TABLE reports(request_id TEXT PRIMARY KEY,outcome TEXT)');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,target_worker TEXT); CREATE TABLE reports(request_id TEXT PRIMARY KEY,outcome TEXT)');
   migrateHeldFollowups(db); migratePullQueue(db);
-  db.prepare('INSERT INTO assignments VALUES (?,?)').run('prior-job','finished');
+  db.prepare('INSERT INTO assignments(request_id,status,target_worker) VALUES (?,?,?)').run('prior-job','finished','dot');
   db.prepare('INSERT INTO reports VALUES (?,?)').run('prior-job','completed');
   db.prepare(`INSERT INTO held_followups(request_id,prior_id,owner_hash,submit_body,pass_result,on_failure,state,created_at)
     VALUES ('next-job','prior-job','fixture-owner','{}',0,'run','held','2026-12-14T00:00:00Z')`).run();

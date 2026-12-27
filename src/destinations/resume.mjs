@@ -1,3 +1,4 @@
+import { preparationFailed } from './preparation-wait.mjs';
 import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -413,15 +414,8 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         if(sendStarted&&store.w2Effects.get(effectKey)?.state==='sending') try { store.w2Effects.transition(effectKey,'sending','uncertain','resume_unconfirmed'); } catch {}
         if(sendStarted) return uncertain(true);
         if(error?.message==='assignment not found') return answer('suppressed','inbox_only:assignment_gone');
-        // As in the T3 destination: preparation may still succeed, so wait
-        // with a growing pause and tell the owner once per message/reason.
-        const code=typeof error?.code==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(error.code)?error.code:'unavailable';
-        void Promise.resolve(alertOwner('Dalan attention',
-          `delivery_preparation_failed: the message for job ${item.request_id} cannot be prepared (${code}); Dalan keeps trying with growing pauses and the result stays in the inbox. Inspect with dalan get ${item.request_id}.`,
-          `alert:delivery_preparation_failed:${item.id}:${code}`,{routine:true,groupKind:'delivery_preparation_failed'}))
-          .catch(()=>{});
-        return answer('pending',`preparation_failed:${code}`,false,
-          Math.min(3600000,60000*2**Math.min(started?.attempts??0,6)));
+        const {reason,retryInMs}=preparationFailed(error,item,started?.attempts??0,alertOwner);
+        return answer('pending',reason,false,retryInMs);
       }
     },
     reconcile,reconcilePositiveAck:reconcile,

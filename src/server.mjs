@@ -140,6 +140,7 @@ import { assertTaskSize, briefSize, renderAssignment, validateSubmissionAsync, c
 import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest } from './work-order.mjs';
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
+import { preparationPause, tellPreparationFailed } from './destinations/preparation-wait.mjs';
 import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, followup503Code, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
@@ -5509,16 +5510,14 @@ async function drain() {
           if(error?.code==='INVALID_DELIVERY_MODE') {
             if(store.quarantineDelivery(item.id,reason)) log({kind:'delivery_quarantined',event_id:item.id,request_id:item.request_id,reason});
           } else {
-            // Preparation may still succeed: growing pause, owner told once.
+            // Preparation may still succeed: short pauses first, then growing ones (preparation-wait.mjs).
             // No attempt is started on this path, so the try count rides in
             // the stored reason and survives a restart.
             const tries=Number(/ \(try (\d+)\)$/.exec(item.last_error??'')?.[1]??0)+1;
-            const delayMs=Math.min(3600000,60000*2**Math.min(tries-1,6));
+            const pause=preparationPause(tries), delayMs=pause??1000*2**tries;
             if(store.retryDelivery(item.id,`${reason} (try ${tries})`,delayMs)) {
               log({kind:'delivery_retry_scheduled',event_id:item.id,request_id:item.request_id,reason,retry_in_ms:delayMs});
-              void ownerNotices.alert('Dalan attention',
-                `delivery_preparation_failed: the message for job ${item.request_id} cannot be prepared (destination_unavailable); Dalan keeps trying with growing pauses and the result stays in the inbox. Inspect with dalan get ${item.request_id}.`,
-                `alert:delivery_preparation_failed:${item.id}:destination_unavailable`,{routine:true,groupKind:'delivery_preparation_failed'})
+              if(pause!==null) void tellPreparationFailed((...args)=>ownerNotices.alert(...args),item,'destination_unavailable')
                 .catch(error=>log({kind:'delivery_alert_error',event_id:item.id,reason:String(error?.message).slice(0,200)}));
             }
           }
@@ -5675,14 +5674,15 @@ function maintain() {
 let releasingFollowups=false;
 const followupDeferrals=followupDeferralLog({now:()=>store.nowMs()});
 // A refused start waits with a growing pause and holds up nobody behind it.
-// The owner is told once per job and reason: the alert key is durable, so a
+// From the third refusal on (after a minute and a half) the owner is told once per job and reason: the alert key is durable, so a
 // restart in the middle of the wait does not tell them again. A quiesce or
 // recovery-point refusal is the operator's own state and alerts nobody.
+const TELL_AFTER_REFUSALS=3;
 function deferFollowup(held,code) {
   const wait=deferHeldFollowup(store,held.request_id,code);
   if(followupDeferrals.shouldLog(held.request_id,code))
     log({kind:'followup_release_deferred',request_id:held.request_id,reason:code,refusals:wait.refusals,retry_at:wait.retryAt});
-  if(!endsByItself(code))
+  if(!endsByItself(code)&&wait.refusals>=TELL_AFTER_REFUSALS)
     void ownerNotices.alert('Dalan attention',
       `followup_start_refused: job ${held.request_id} waits to start after ${held.prior_id}; its start was refused (${code}) and Dalan keeps trying with growing pauses. It is not lost; inspect with dalan get ${held.request_id}.`,
       `alert:followup_start_refused:${held.request_id}:${code}`,{routine:true,groupKind:'followup_start_refused'})

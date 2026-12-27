@@ -11712,7 +11712,10 @@ export class Store {
       const workerCapacity=this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity,
         workerSubscriptions.length||this.signalPollSubject?.(worker)?stopsFor(worker):null);
       // Say what is wrong, not only that its free places are unknown.
-      if(workerCapacity.unknown_reason==='no_active_subscription'&&this.lostWakeChannel(worker)) workerCapacity.unknown_reason='connection_lost';
+      if(workerCapacity.unknown_reason==='no_active_subscription') {
+        // This is only a better word, so a fault in it must not cost the whole status.
+        try {if(this.lostWakeChannel(worker)) workerCapacity.unknown_reason='connection_lost';} catch {}
+      }
       const eligibleJobs=this.deadlineEligibleJobs(worker,blocked),eligibleIds=new Set(eligibleJobs.map(row=>row.request_id));
       const oldestEligible=eligibleJobs.reduce((oldest,row)=>!oldest||row.created_at<oldest?row.created_at:oldest,null);
       stallEligibleByWorker.set(worker,{count:eligibleJobs.length,oldest:oldestEligible});
