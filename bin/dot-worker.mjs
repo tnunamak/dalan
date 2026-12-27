@@ -2155,7 +2155,8 @@ async function main() {
             await download(candidate.artifact_id,target,headers);
             return fs.readFileSync(target);
           });
-          if(!selected) throw new Error('this result has no patch artifact (nothing to apply)');
+          if(!selected) throw new Error(got.report?'this result has no patch artifact (nothing to apply)'
+            :`not applied: ${id} has no result yet${got.status==='checking'?'; its checks still run':''}. Wait for it with ${applyCli} wait ${id}, then apply it.`);
           ({artifact:art,patch}=selected);
         }
         const patchArgs={dir,patch,sha256:art.sha256,baseSha:ev?.base_sha??got.assignment?.inputs?.[0]?.base_sha};
