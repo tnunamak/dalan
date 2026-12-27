@@ -262,7 +262,19 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
   }
   // Group only explicit owner-alert occurrences, not requester messages, existing digest pages or worker notes.
   // The state lives in existing durable bridge_state records; the transport/quiet-hours and all daily caps remain in effect().
-  const readState=key=>{const value=db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key)?.value;return value?JSON.parse(value):null;};
+  // Every read of a group or of a member's record goes through readState, so one of another shape is as unreadable as broken JSON.
+  // Only a closed group is without the words of its members.
+  const isGroup=g=>[g?.eventId,g?.route,g?.kind].every(v=>typeof v==='string')&&Number.isFinite(g.due)&&Array.isArray(g.members)
+    &&g.members.every(m=>typeof m?.index==='string'&&(g.closed===true||typeof m.line==='string'))&&(g.selected===undefined||Array.isArray(g.selected));
+  const isMember=m=>typeof m?.group==='string'&&(m.sent===undefined||typeof m.sent==='string');
+  const shapes=[['attention:group-window:',isGroup],['attention:group-index:',isMember]];
+  const readState=key=>{
+    const value=db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key)?.value;
+    if(!value)return null;
+    const record=JSON.parse(value), shape=shapes.find(([prefix])=>key.startsWith(prefix))?.[1];
+    if(shape&&!shape(record))throw new Error('an alert group record has another shape');
+    return record;
+  };
   // An unreadable record counts as absent where one alert is decided: that alert joins its group again or goes alone. A group that
   // was sent is named in both records (`selected` in its own, `sent` in each member's), so one damaged record repeats nothing.
   const readable=key=>{try{return readState(key);}catch{return null;}};
@@ -346,7 +358,6 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     }
     sweepFrom[kind]=rows.length===ALERT_GROUP_SWEEP_ROWS?rows.at(-1).key:'';
   }
-  const isGroup=g=>typeof g?.eventId==='string'&&Array.isArray(g.members)&&g.members.every(m=>typeof m?.index==='string')&&(g.selected===undefined||Array.isArray(g.selected));
   async function flushGroups(){
     const route=routeKey(), observed=seen;seen=null;
     if(!route||!observed||!available()||paused())return;
@@ -357,7 +368,7 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     let allReadable=true;
     for(const {key} of windows){
       const group=readable(key);
-      if(!isGroup(group)){allReadable=false;continue;}
+      if(!group){allReadable=false;continue;}
       for(const index of new Set([...group.members.map(m=>m.index),...(group.selected??[])])){
         const keys=refs.get(index)??new Set();keys.add(key);refs.set(index,keys);
       }
@@ -385,7 +396,7 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
   async function flushGroup(key,route,observed,now,refs,allReadable){
     let group;
     // Reported once, then gone: a member that was sent with it still knows that send, and any other goes alone.
-    try{group=readState(key);if(group!==null&&!isGroup(group))throw new Error('an alert group record has another shape');}catch(error){dropState(key);throw error;}
+    try{group=readState(key);}catch(error){dropState(key);throw error;}
     if(!group)return;
     // A group of an earlier owner thread is never sent any more, so it goes after the same time, closed or not.
     const last=latest(group.eventId);

@@ -421,6 +421,24 @@ test('an unreadable group record never stops an alert: it is sent alone, once',a
   }
 });
 
+test('a group or member record with one field of another type loses no alert and sends none twice, before and after the send',async t=>{
+  const fields={window:['eventId','route','kind','due','members','selected'],index:['group','sent']};
+  const odd=[null,7,'x',{},{length:1},[null],[7],[{}],[{index:1}],[{index:'x'}]];
+  const good={due:v=>typeof v==='number',members:()=>false,selected:v=>Array.isArray(v)}, text=v=>typeof v==='string';
+  for(const after of [false,true])for(const kind of ['window','index'])for(const field of fields[kind])for(const value of [undefined,...odd]) {
+    // A sent group keeps its members without their words, so that shape is right there.
+    if((good[field]??text)(value)||value===undefined&&['selected','sent'].includes(field)||after&&value?.[0]?.index==='x')continue;
+    const b=groupBench(t), a=b.to(), all=['first','second','third'], what=`${kind}.${field}=${JSON.stringify(value)} after=${after}`;
+    await b.pass(a,all);if(after){b.now+=11*60_000;await b.pass(a,all);assert.equal(b.times('second'),1,what);}
+    const key=b.record(kind), record=JSON.parse(b.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key).value);
+    b.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify({...record,[field]:value}),key);
+    let reported=0;
+    for(let n=0;n<4;n++){try{await b.pass(a,[...all,'fourth']);}catch(error){assert.match(error.message,/another shape/,what);reported++;}b.now+=11*60_000;}
+    assert.equal(reported,kind==='window'?1:0,what);
+    for(const id of [...all,'fourth'])assert.equal(b.times(id),1,`${what}: ${id}`);
+  }
+});
+
 test('a stored record of another shape holds back no group; it is reported once and gone',async t=>{
   for(const odd of ['{"members":"x"}','{"members":[null]}','{"selected":42}','{"members":[{"index":1}]}','[]','7']) {
     const b=groupBench(t), a=b.to();
