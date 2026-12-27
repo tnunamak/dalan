@@ -22,9 +22,13 @@ test('actual refusals group by sender, worker, limit and kind; repeat counts onc
   assert.doesNotMatch(JSON.stringify(observations.status(() => 10)), /private-sender|confidential|another-sender/);
   const status = { owner_limit_observations: observations.status(() => 10) };
   for (const render of [formatStatusScreen, formatStatusSummary]) {
-    const line = render(status, {home:'/tmp/example'}).split('\n').find(x=>x.includes('since the service started'));
-    assert.match(line, /dot.*worker_longest_stated_minutes.*10.*stated_minutes_too_long/);
+    const line = render(status, {home:'/tmp/example', now:60_012}).split('\n').find(x=>x.startsWith('Your limits'));
+    assert.equal(line, 'Your limits for dot, last 24 hours or since the service started: '+
+      'worker_longest_stated_minutes (now 10) refused 3 jobs stated as longer, last 60 s ago', 'two senders, one entry');
   }
+  const busy = { owner_limit_observations: [{...data[0], setting:'worker_max_claims', kind:'capacity_full'}] };
+  assert.doesNotMatch(formatStatusScreen(busy, {home:'/tmp/example', now}), /Your limits/, 'a busy worker is no fault');
+  assert.match(formatStatusSummary(busy, {home:'/tmp/example', now}), /worker_max_claims \(now 10\) held back 2 jobs because all places were taken/);
   now = 86400000 + 13;
   assert.deepEqual(observations.status(()=>10), []);
 });
