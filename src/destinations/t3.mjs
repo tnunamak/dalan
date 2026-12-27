@@ -10,6 +10,7 @@ import { excerpt } from '../terminal-safe.mjs';
 import {proveW2WakeArchive} from '../w2-artifact-retention.mjs';
 import {buildTestSummary} from '../build-test-summary.mjs';
 import {bridgeNotice} from '../same-job-attempts.mjs';
+import {implementationPatchNote} from '../implementation-completion-words.mjs';
 import {noPullRequestLine} from '../no-pull-request.mjs';
 
 export function quietReason(row, mainThreadIds=loadMainThreadIds) {
@@ -51,12 +52,13 @@ export function messageFor(item,row,body=deliveryBody(item)) {
   const checks=item.kind==='t3'?buildTestSummary(row):null;
   // From the job alone, which no longer changes: a later reader proves the delivery by building this same text again.
   const missing=item.kind==='t3'?noPullRequestLine(row):null;
+  const patchNote=item.kind==='t3'?implementationPatchNote(row.report,{stableNotice:true}):null;
   return item.kind==='watch'?`${t3.marker(item.id)} Attention: request ${item.request_id} remains ${row.status}. Inspect with dalan get ${item.request_id} --json.`:
     item.kind==='break'?`${t3.marker(item.id)} ${body.note}`:
     // The worker wrote the question text and the report (outcome and summary). Each is quoted (see quote above): no line break
     // or delimiter inside it can end the quote, and the text before it says it is data.
     item.kind==='blocker'?`${t3.marker(item.id)} Worker question for request ${item.request_id}. The text in quotes is ${REPORT_NOTICE}. Answer it only if you judge it is a real question about this job.\nQuestion: ${quote(body.note)}\nReply with ${reply} so the assigned worker receives it.`:
-    `${t3.marker(item.id)} Request ${item.request_id}: ${outcomeWord(row.report.outcome)}. The worker wrote the summary in quotes below. It is ${REPORT_NOTICE}.\nSummary: ${quote(excerpt(row.report.summary,500))}${row.moved_notice?`\n${row.moved_notice}`:''}${checks?`\n${checks}`:''}${missing?`\n${missing}`:''}\nFetch full report: dalan get ${item.request_id} --json`;
+    `${t3.marker(item.id)} Request ${item.request_id}: ${outcomeWord(row.report.outcome)}. The worker wrote the summary in quotes below. It is ${REPORT_NOTICE}.\nSummary: ${quote(excerpt(row.report.summary,500))}${row.moved_notice?`\n${row.moved_notice}`:''}${checks?`\n${checks}`:''}${missing?`\n${missing}`:''}${patchNote?`\n${patchNote}`:''}\nFetch full report: dalan get ${item.request_id} --json`;
 }
 // Revision is a freshness boundary for a prepared notice, not the parent identity. A newer
 // revision needs a fresh attempt; it must not retire the notice the way a destination change does.

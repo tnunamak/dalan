@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { redactOutput } from './redaction.mjs';
 import { buildTestSummary } from './build-test-summary.mjs';
+import { ownerPatchNoteReport } from './implementation-completion-words.mjs';
 import { quoted, REPORT_NOTICE, workerLines } from './terminal-safe.mjs';
 
 // The one line shown above a worker's report wherever a person or a model reads it as text.
@@ -37,6 +38,7 @@ export function ownerReportProjection(row, exactOwner = false) {
   delete out.owner_report_exact;
   if(!exactOwner)delete out.continuation_reason;
   if(out.continuation_reason)out.continuation_reason={...out.continuation_reason,report_text_is:REPORT_NOTICE};
+  if(out.report)out.report=ownerPatchNoteReport(out.report);
   if(out.report&&!exactOwner)out.report={...out.report,summary:redactOutput(out.report.summary),result:redactOutput(out.report.result)};
   if(Array.isArray(out.progress)&&!exactOwner)out.progress=out.progress.map(item=>({...item,note:redactOutput(item.note)}));
   if(exactOwner&&(out.report||out.progress?.length))out.owner_report_exact=true;

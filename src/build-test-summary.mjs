@@ -1,3 +1,4 @@
+import { implementationPatchNote } from './implementation-completion-words.mjs';
 import { parseTestSummary } from './delegated-candidate-verifier.mjs';
 import { checkRunOutcome } from './delegated-result-fields.mjs';
 import { redactOutput } from './redaction.mjs';
@@ -56,7 +57,8 @@ export function buildTestSummary(job) {
 // own checks only; null when the job is not a finished code change.
 export function completionFacts(job) {
   const done=['completed','done'].includes(job?.report?.outcome);
-  return {tests:done&&job.assignment?.execution_scope==='implementation'?testEvidence(job)?.state??'none':null,partial:partialQuote(job?.report)};
+  const patchNote=implementationPatchNote(job?.report);
+  return {tests:done&&job.assignment?.execution_scope==='implementation'?testEvidence(job)?.state??'none':null,partial:partialQuote(job?.report),...(patchNote?{patch_note:patchNote}:{})};
 }
 
 // Only bridge evidence on the exact report; never infer what ran from the
