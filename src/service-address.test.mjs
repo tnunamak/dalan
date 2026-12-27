@@ -1,6 +1,7 @@
 // The lasting address of a service, with the real Gozar package and its own test provider. The first state is saved by Gozar 0.7.2,
 // the version that Dalan had until 0.9.134.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
@@ -8,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import * as current from '@tnunamak/gozar/testing';
 import { buildQuery, approvalFor, ensureDurableRoute } from './gozar-routes.mjs';
-import { addressProblem, addressText, openAddressCommand, openServiceAddress, readAddress } from './service-address.mjs';
+import { addressProblem, addressText, openAddressCommand, openServiceAddress, readAddress, stopAddressCommand } from './service-address.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 
 const target = '127.0.0.1:18765';
@@ -149,7 +150,7 @@ test('an install without such an address has nothing to open', async t => {
 test('an opening that the provider refuses leaves an address that is still seen as closed, and the next yes opens it', async t => {
   const w = await world(t);
   w.closeOutside();
-  await assert.rejects(w.run(w.human(expected => { w.refuseWrites(true); return expected; })), /stays closed/);
+  await assert.rejects(w.run(w.human(expected => { w.refuseWrites(true); return expected; })), /did not open the public address/);
   w.refuseWrites(false);
   assert.deepEqual(w.rules(), []);
   assert.equal(addressProblem(await w.read()), 'closed');
@@ -197,11 +198,26 @@ test('a paused address whose opening got no answer says how to open it again', a
   await assert.rejects(w.run());
   hear();
   assert.equal(addressProblem(await w.read()), 'unfinished');
-  await assert.rejects(w.run(), /cannot finish it from here.*gozar stop/);
+  await assert.rejects(w.run(), error => error.message.includes(`cannot finish it from here`) && error.message.includes(stopAddressCommand({ home: w.query.home, handle: w.saved.handle })));
   const { handle } = await w.read();
   await w.gozar.closeRoute({ home: w.query.home, handle, mode: 'remove' });
   assert.equal((await w.run()).published, true);
   assert.equal(w.asked.length, 1);
+});
+
+test('the command that removes an address runs as it is printed, in a terminal that knows no gozar', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "it's-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.chmodSync(home, 0o700);
+  const { stdout } = spawnSync('/bin/sh', ['-c', stopAddressCommand({ home, handle: { id: 'dalan-main' } })], { encoding: 'utf8', env: { HOME: home, PATH: '/usr/bin:/bin' } });
+  assert.match(stdout, /Durable route dalan-main was not removed\. No record exists\./);
+});
+
+test('an address that needs a new approval says so instead of asking for patience', () => {
+  const view = { handle: { kind: 'durable' }, state: 'unverified' };
+  assert.equal(addressProblem(view), null);
+  assert.equal(addressProblem({ ...view, consentChange: { reason: 'review-requested' } }), 'terms');
+  assert.match(addressText({ state: 'terms', origin: 'https://a.invalid', stop: 'STOP' }, '/h'), /needs a new approval.*this command: STOP .*open-address/);
 });
 
 test('the address of another install is not taken over, also with the same reference', async t => {
@@ -227,7 +243,7 @@ test('a removal that did not come to its end says how to finish it', async t => 
   await w.gozar.closeRoute({ home: w.query.home, handle: w.saved.handle, mode: 'remove' }).catch(() => {});
   w.refuseWrites(false);
   assert.equal(addressProblem(await w.read()), 'removing');
-  await assert.rejects(w.run(), /Nothing was changed\..*Run gozar stop again/);
+  await assert.rejects(w.run(), /Nothing was changed\..*Run this command again until .* stop --route dalan-main/);
   assert.deepEqual(w.asked, []);
 });
 

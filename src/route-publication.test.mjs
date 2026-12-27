@@ -97,7 +97,7 @@ test('says closed only when the address itself is gone, and takes over a new han
     if (handle.generation === 5) throw Object.assign(new Error('away'), { code: 'provider_unavailable' });
     return { handle, ...views[handle.generation] };
   }, async listRoutes() { return { routes: [{ origin, handle: { kind: 'durable', id: 'd', generation: newest } }] }; } } };
-  const seen = async generation => { write(generation); const read = watch(); await looked(); return read(); };
+  const seen = async generation => { write(generation); const read = watch(); await looked(); const found = read(); return found && { state: found.state, origin: found.origin }; };
   assert.equal(await seen(5), null);
   assert.equal(await seen(3), null);
   assert.deepEqual(await seen(6), { state: 'closed', origin }, 'the saved handle is older than the one Gozar has');
@@ -108,6 +108,8 @@ test('says closed only when the address itself is gone, and takes over a new han
   assert.equal(read().state, 'closed');
   write(5); await nextLook();
   assert.equal(read().state, 'closed');
+  write(3); await nextLook();
+  assert.equal(read(), null, 'opened again, and not proved yet');
   write(2); await nextLook();
   assert.equal(read().state, 'open');
   state.active = false;

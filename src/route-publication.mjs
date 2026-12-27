@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { writeAtomic } from './as-files.mjs';
 import { isPublished, resolveGozar } from './gozar-routes.mjs';
-import { addressProblem, isRemovedAddress, readAddress } from './service-address.mjs';
+import { addressProblem, isRemovedAddress, readAddress, stopAddressCommand } from './service-address.mjs';
 
 // A short time without a proof is normal, for example around a restart or when the proof ran out. One that lasts is told.
 export const UNCONFIRMED_AFTER_MS = 5 * 60_000;
@@ -42,9 +42,11 @@ export function watchServicePublication({ home, configDir, origin, secret, canWr
       const problem = view ? addressProblem(view, ref.target) : 'closed';
       if (problem || isPublished(view)) unconfirmedSince = null;
       else if (view.state === 'unverified') unconfirmedSince ??= clock();
-      if (problem) seen = { state: problem, origin };
+      if (problem) seen = { state: problem, origin, stop: stopAddressCommand(ref) };
       else if (isPublished(view)) seen = { state: 'open', origin };
       else if (unconfirmedSince !== null && clock() - unconfirmedSince >= UNCONFIRMED_AFTER_MS) seen = { state: 'unconfirmed', origin };
+      // Opened again but not proved yet: what was wrong before does not hold any more.
+      else if (view.state === 'unverified' && seen?.stop) seen = null;
       if (problem || !isPublished(view) || view.published !== origin) { withdraw(); return; }
       const validity = view.verification.validUntil;
       const remaining = validity?.known ? Date.parse(validity.value) - Date.now() : 1000;

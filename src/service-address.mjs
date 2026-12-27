@@ -1,6 +1,7 @@
 // The lasting public address of an installed service, when it is closed. Dalan never opens one by itself: the service only watches
 // it, `dalan status` and an alert say that it is closed, and a person opens it again with `dalan service open-address`.
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -14,16 +15,20 @@ import { acquireUpdateLock } from './service-update-lock.mjs';
 
 // The home is always named, so that the line works in every terminal and for a second install.
 export const openAddressCommand = (home, cli = 'dalan') => `${cli} service open-address --home ${shellQuote(home)}`;
+// Gozar comes with Dalan and is not a command of its own in every terminal, and its home can be another one than the usual: all of it is named.
+const gozarProgram = path.join(path.dirname(createRequire(import.meta.url).resolve('@tnunamak/gozar/package.json')), 'bin', 'gozar.mjs');
+export const stopAddressCommand = ({ home, handle }) => `GOZAR_HOME=${shellQuote(home)} ${shellQuote(process.execPath)} ${shellQuote(gozarProgram)} stop --route ${handle.id}`;
 // What is wrong with an address, seen from outside this computer, and what helps. open-address mends only the ones in OPENS.
-export function addressText({ state, origin }, home) {
+export function addressText({ state, origin, stop }, home) {
   const running = 'Dalan itself keeps running with all its jobs.', open = openAddressCommand(home);
-  if (state === 'renamed') return `The public address ${origin} does not work now, because its provider knows this computer by another name, for example after signing in with another account. ${running} Give the computer its old name or account back. If this message stays after that, remove the address with gozar stop; dalan status then names the command that opens it again at the same place. A new name means a new address, and that needs a new setup of this install.`;
+  if (state === 'renamed') return `The public address ${origin} does not work now, because its provider knows this computer by another name, for example after signing in with another account. ${running} Give the computer its old name or account back. If this message stays after that, remove the address with this command: ${stop} After that, dalan status names the command that opens it again at the same place. A new name means a new address, and that needs a new setup of this install.`;
   if (state === 'taken') return `The public address ${origin} has an entry at its provider that Dalan did not make or that somebody changed, so Dalan cannot say whether agents outside this computer reach it. ${running} Look at the entry with the provider's own program and remove it there. Then a person can open the address again, in their own terminal: ${open}`;
-  if (state === 'elsewhere') return `The public address ${origin} now leads to another program on this computer, for example a second install of Dalan, so agents outside this computer cannot reach this one. ${running} Only when the other program does not need the address any more: remove it with gozar stop. Then a person can open it for this install, in their own terminal: ${open}`;
+  if (state === 'elsewhere') return `The public address ${origin} now leads to another program on this computer, for example a second install of Dalan, so agents outside this computer cannot reach this one. ${running} Only when the other program does not need the address any more: remove it with this command: ${stop} Then a person can open it for this install, in their own terminal: ${open}`;
   if (state === 'unfinished') return `The public address ${origin} was being opened and that was cut off, so agents outside this computer may not reach Dalan. ${running} A person can finish it, in their own terminal: ${open}`;
-  if (state === 'blocked') return `The public address ${origin} was being opened and that was cut off, and Gozar cannot finish it from here. ${running} Remove the address with gozar stop. Then a person can open it again at the same place, in their own terminal: ${open}`;
+  if (state === 'blocked') return `The public address ${origin} was being opened and that was cut off, and Gozar cannot finish it from here. ${running} Remove the address with this command: ${stop} Then a person can open it again at the same place, in their own terminal: ${open}`;
+  if (state === 'terms') return `The public address ${origin} needs a new approval, because something about it changed since the last one, for example the terms of its provider. Agents outside this computer cannot reach Dalan until then. ${running} Remove the address with this command: ${stop} Then a person can open it again at the same place, in their own terminal: ${open}`;
   if (state === 'unconfirmed') return `The public address ${origin} has not answered a check for several minutes, so agents outside this computer may not reach Dalan. ${running} Dalan goes on checking. If this computer is online and the message stays, a person can open the address again, in their own terminal: ${open}`;
-  if (state === 'removing') return `The public address ${origin} is being removed with gozar stop and that is not finished, so agents outside this computer may not reach Dalan. ${running} Run gozar stop again until it says that the address is removed. Then a person can open it again, in their own terminal: ${open}`;
+  if (state === 'removing') return `The public address ${origin} is being removed and that is not finished, so agents outside this computer may not reach Dalan. ${running} Run this command again until it says that the address is stopped: ${stop} Then a person can open it again, in their own terminal: ${open}`;
   return `The public address ${origin} is closed, so agents outside this computer cannot reach Dalan. ${running} Somebody may have closed the address with another program, or its provider dropped it. Only a person can open it again, in their own terminal: ${open}`;
 }
 
@@ -37,6 +42,7 @@ export function addressProblem(view, target) {
   if (view?.handle?.kind !== 'durable') return null;
   const leadsTo = view.hostConfiguration?.target;
   if (target && leadsTo?.known && leadsTo.value !== target) return 'elsewhere';
+  if (view.state === 'unverified' && view.consentChange) return 'terms';
   return PROBLEMS[view.state] ?? null;
 }
 // The user's own `gozar stop` removes the whole record.
@@ -95,8 +101,8 @@ export async function openServiceAddress({ home }, { env = process.env, gozar, h
   catch (error) { if (!isRemovedAddress(error, saved.handle)) throw refused(error, `Dalan cannot tell whether the public address${saved.origin ? ` ${saved.origin}` : ''} is open. Nothing was changed.`); }
   const origin = view?.origin ?? saved.origin, target = view?.hostConfiguration?.target?.value ?? saved.target;
   if (!origin || !target) throw new Error('Gozar no longer knows this address, and Dalan did not save what it needs to ask for it again. Run the setup of this install again.');
-  const problem = view ? addressProblem(view, saved.target) : 'closed';
-  if (problem && !OPENS.includes(problem)) throw new Error(`Nothing was changed. ${addressText({ state: problem, origin }, home)}`);
+  const problem = view ? addressProblem(view, saved.target) : 'closed', stop = stopAddressCommand(saved);
+  if (problem && !OPENS.includes(problem)) throw new Error(`Nothing was changed. ${addressText({ state: problem, origin, stop }, home)}`);
   // Gozar also says `unverified` when an opening was cut off during its last check. Only ensureRoute tells that apart: it then asks for a
   // new approval. An address that is merely not confirmed is checked once more there, without a question.
   const unconfirmed = !problem && view.state === 'unverified';
@@ -107,7 +113,7 @@ export async function openServiceAddress({ home }, { env = process.env, gozar, h
     return { origin, opened: false, published: isPublished(view) };
   }
   const query = buildQuery({ home: saved.home, target, usage: { kind: 'durable', routeId: saved.handle.id }, origin, address: 'stable' });
-  let asked = false;
+  const before = JSON.stringify(view?.handle);
   try {
     // Gozar first notes that the address was ended. Where its record says that nobody ended it, the approval still counts and this opens it.
     try { view = await gozar.ensureRoute(query); }
@@ -117,7 +123,6 @@ export async function openServiceAddress({ home }, { env = process.env, gozar, h
       const approval = approvalFor(candidate);
       // The token inside is good for one use, so the typed answer counts for this address, this provider and this one approval.
       const digest = createHash('sha256').update(JSON.stringify(['open-address', origin, target, candidate.providerId, approval])).digest('hex');
-      asked = true;
       await requireHuman({ digest, what: `open ${origin} again`, human,
         preview: [`Public address: ${origin}`, 'If you go on, this computer can be reached from the internet at this address again.', ...describeCandidate(candidate), ...describeDisclosure(candidate), `Digest: ${digest}`].join('\n') });
       view = await gozar.ensureRoute({ ...query, approval, reconsent: true });
@@ -125,13 +130,15 @@ export async function openServiceAddress({ home }, { env = process.env, gozar, h
   } catch (error) {
     // The provider can have made the entry although its answer never came.
     const now = await readAddress(gozar, saved).then(found => addressProblem(found, saved.target), failed => isRemovedAddress(failed, saved.handle) ? 'closed' : null);
-    if (now !== 'unfinished') throw refused(error, now === 'closed' ? 'The public address stays closed.' : `Dalan cannot tell whether the public address ${origin} is open now. dalan status shows it when Dalan can look again.`);
-    throw Object.assign(new Error(addressText({ state: error.code === 'cleanup_debt' ? 'blocked' : 'unfinished', origin }, home), { cause: error }), { code: error.code });
+    if (now === 'closed' || !now) throw refused(error, now ? 'Dalan did not open the public address.' : `Dalan cannot tell whether the public address ${origin} is open now. dalan status shows it when Dalan can look again.`);
+    if (String(error.code).startsWith('human_') && now !== 'unfinished') throw error;
+    throw Object.assign(new Error(addressText({ state: now === 'unfinished' && error.code === 'cleanup_debt' ? 'blocked' : now, origin, stop }, home), { cause: error }), { code: error.code });
   }
   if (view.origin !== origin) throw new RouteError('address_changed', 'Gozar returned a different address. Dalan did not take it over.');
   keep(view);
   const published = isPublished(view);
-  if (unconfirmed && !asked) {
+  // Another handle means that it was opened anew, also when somebody paused it only now and no question was due.
+  if (unconfirmed && JSON.stringify(view.handle) === before) {
     out(published ? `The public address ${origin} is open. Gozar has just confirmed it.`
       : `Dalan cannot tell right now whether the public address ${origin} is open (${view.state}). Try again in a moment.`);
     return { origin, opened: false, published };
