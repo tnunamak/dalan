@@ -1036,6 +1036,7 @@
   "node --test src/paused-claim-retry.test.mjs",
   "node --test src/policy-claim-retry.test.mjs",
   "node --test src/restart-holder-finish.test.mjs",
+  "node --test src/finish-continuation.test.mjs",
   "node --test src/service-launchd-unload.test.mjs",
   "node --test src/wait-on-withdrawn.test.mjs",
   "node --test src/worker-run-report-label.test.mjs",

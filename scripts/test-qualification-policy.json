@@ -1055,6 +1055,7 @@
     "node --test src/paused-claim-retry.test.mjs",
     "node --test src/policy-claim-retry.test.mjs",
     "node --test src/restart-holder-finish.test.mjs",
+    "node --test src/finish-continuation.test.mjs",
     "node --test src/service-launchd-unload.test.mjs",
     "node scripts/pause-end-test.mjs"
   ]

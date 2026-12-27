@@ -24,6 +24,7 @@ import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {completionFacts} from './build-test-summary.mjs';
 import {blockedReportReason,blockedSummary,checkBlockedReportReason,checkFinishResult,invalidFinishOutcome,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
+import {migrateFinishContinuations,keepFinishContinuation,continuationRow,continuationCheckpointNewer,continueFinish,dropFinishContinuations,continuationView,TIME_CONTINUATION_REPLY} from './finish-continuation.mjs';
 import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,patchLeftOutNote,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,workFolder,workFolderCleanup,NOTE_TURN_BACK,PROTOCOL_NOTE_GUIDANCE,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema,starvationSampleMs} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
@@ -166,7 +167,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-export const SUPPORTED_SCHEMA_VERSION = 92;
+export const SUPPORTED_SCHEMA_VERSION = 93;
 const ADMISSION_RESERVATION_MS = 15_000;
 // W1-20 v3-silent: a held-job notice the owner channel did not take is retried after ten minutes (src/alerts.mjs).
 const HELD_NOTICE_RETRY_MS = 600_000;
@@ -2147,6 +2148,10 @@ export class Store {
       if(version<92) {
         migrateStatusAssignmentCounts(this.db);
         this.db.exec('PRAGMA user_version=92;');
+      }
+      if(version<93) {
+        migrateFinishContinuations(this.db);
+        this.db.exec('PRAGMA user_version=93;');
       }
     });
   }
@@ -4962,6 +4967,14 @@ export class Store {
   // completed lifecycle event, the result notification and the delegated result.
   systemTerminalReportInTransaction(id,old,outcome,summary,result,reason='lease_expired_repeatedly') {
     if(!this.db.isTransaction) throw new Error('a bridge report requires a transaction');
+    if(['question_unanswered','question_declined','input_ready_deadline'].includes(reason)) {
+      const saved=continuationRow(this.db,id,old.claim_id), claim=this.db.prepare('SELECT * FROM claims WHERE request_id=? AND claim_id=? AND epoch=?').get(id,old.claim_id,old.epoch);
+      if(saved?.state==='pending'&&claim&&!this.stopUnprovedHold(id,claim.claim_id)&&this.mayAct(claim.worker,id)) {
+        const filed=this.fileSavedFinish(id,claim,saved);
+        if(filed){this.afterCommit(()=>this.onSystemTerminal?.(id,filed.receipt_id,reason));return filed.receipt_id;}
+      }
+    }
+    dropFinishContinuations(this.db,id);
     const worker=old.worker??this.db.prepare('SELECT worker FROM claims WHERE request_id=?').get(id)?.worker??'unknown';
     const a=this.db.prepare("SELECT json_extract(payload,'$.execution_scope') execution_scope FROM assignments WHERE request_id=?").get(id);
     const receipt=`report_${randomUUID()}`, at=this.stamp(), notificationId=`evt_${randomUUID()}`;
@@ -5941,8 +5954,9 @@ export class Store {
     const runs=sameJobAttempts.runsView(this,id), moved=sameJobAttempts.movedNotice(this.db,id);
     const pendingPark=['queued','claimed'].includes(a.status)?openPark(this.db,id):null;
     const diskHold=a.status==='queued'?this.diskBuildHold(a.target_worker,JSON.parse(a.payload)):null;
-    const standing=[sameJobAttempts.standingNotice(this.db,id,a),sameJobAttempts.keptNotice(this.db,id,a),diskHold?lowDiskWords(a.target_worker,diskHold):null].filter(Boolean).join(' ');
-    return {...(moved?{moved_notice:moved}:{}),...(standing?{dalan_notice:standing}:{}),...this.destinationFields(id),...(pendingPark?.state==='parked'?{waiting_for_question:{question_id:pendingPark.question_id,expires_at:iso(pendingPark.expires_ms)}}:{}),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,...history,...(attemptsView?{attempts:attemptsView}:{}),...(runs.length>1||runs[0]?.partial||moved?{runs}:{}),lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),...(report?{outcome_stages:outcomeStages(this.db,{id,report,consumer:a.consumer,delivery:resultDelivery,deliveryTerminalReason:terminalNotice?.terminal_reason,digest:this.exactResultDigest(id),readDigest:this.reportDigest(id)})}:{}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),publication_source:this.publicationSource(id,a),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    const continuation=['queued','claimed'].includes(a.status)&&!authorityRevoked?continuationView(this.db,id):null;
+    const standing=[sameJobAttempts.standingNotice(this.db,id,a),sameJobAttempts.keptNotice(this.db,id,a),diskHold?lowDiskWords(a.target_worker,diskHold):null,continuation?.state==='continued'?'The job goes on in a later turn.':continuation?'A blocked-build reason was saved; Dalan asked once more.':null].filter(Boolean).join(' ');
+    return {...(continuation?{continuation_reason:continuation}:{}),...(moved?{moved_notice:moved}:{}),...(standing?{dalan_notice:standing}:{}),...this.destinationFields(id),...(pendingPark?.state==='parked'?{waiting_for_question:{question_id:pendingPark.question_id,expires_at:iso(pendingPark.expires_ms)}}:{}),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,...history,...(attemptsView?{attempts:attemptsView}:{}),...(runs.length>1||runs[0]?.partial||moved?{runs}:{}),lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),...(report?{outcome_stages:outcomeStages(this.db,{id,report,consumer:a.consumer,delivery:resultDelivery,deliveryTerminalReason:terminalNotice?.terminal_reason,digest:this.exactResultDigest(id),readDigest:this.reportDigest(id)})}:{}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),publication_source:this.publicationSource(id,a),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -7716,7 +7730,8 @@ export class Store {
     // A poll's scan is bounded by its indexed query, so the held population is loaded only for an
     // internal (generation undefined) listing, never to answer a returning worker's poll.
     const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
-    return this.returningPoll.scan(generation===undefined?this.idleClaims(worker):null,{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
+    return this.returningPoll.scan(generation===undefined?this.idleClaims(worker):null,{worker,generation}).offered.filter(c=>!(continuationRow(this.db,c.request_id,c.claim_id)?.state==='pending'&&!openPark(this.db,c.request_id))&&
+      this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
       !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
         blocked(c.request_id)||this.inputAuthority.isBlocked(c.request_id)?{blocked:true}:{}),
@@ -7946,6 +7961,8 @@ export class Store {
     })));
     // The scan cursor committed above; the caller sees scan-in-progress, not "no work".
     if(claim?.w1_scan_in_progress) throw scanInProgressError(id,claim.w1_scan_in_progress);
+    if(claim?.kept_finish_pending) throw Object.assign(new Error('assignment state changed; refresh the queue'),{code:'claim_unavailable'});
+    if(claim?.kept_finish) throw Object.assign(new Error('assignment finished: the saved blocked report was filed'),{code:'assignment_finished'});
     if(claim?.fenced_claim_drop_limit) throw this.fencedClaimDropError(id,claim.fenced_claim_drop_limit);
     if(claim?.lease_expired_repeatedly) throw new Error(JSON.stringify({error:'lease_expired_repeatedly',message:`Assignment ${id} ended: its claim lease expired ${claim.lease_expired_repeatedly.count} times without a finish, so the bridge closed it as failed and kept what the worker left behind. Nothing more is needed for ${id}; your other assignments are unaffected.`,request_id:id}));
     const parkedAnswer=claim?.claim_id&&Number.isSafeInteger(claim.epoch)?parkedAnswerForClaim(this.db,id,claim.epoch):null;
@@ -8100,6 +8117,11 @@ export class Store {
     if(readinessOptedIn) this.assertExecutorReady({id,worker,subject,connectionId,runCap,leaseMs,runTimeoutMs},{pinnedCheckout});
     if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
     if(takeover&&this.leaseExpired(old)) this.assertStopProvedForTakeover(old);
+    if(takeover&&this.leaseExpired(old)&&continuationRow(this.db,id,old.claim_id)?.state==='pending'&&!park) {
+      const finished=this.abandonInTransaction(id,{actor:'system',reason:'lease_expired'});
+      if(finished?.receipt_id)return {kept_finish:finished.receipt_id};
+      return {kept_finish_pending:true};
+    }
     // W4 returning poll: a resume continues the held run's tuple, so only the credential it was granted under may resume it.
     // Any other credential is not a resume; it meets the ordinary takeover rules below.
     const w1Route={batch:batchMode==='queued',handoff:handoffStartMs!==null,memo:batchMode==='queued'?this.w1BatchMemos.get(acquisitionId)??null:null};
@@ -8134,6 +8156,10 @@ export class Store {
       laneFix(claimLimit,this.admissionReservation(worker)?this.limits.laneCapacity??6:Infinity,capacity));
     this.assertUnstartedClaimRoom(subject,worker,id);
     this.assertClaimGap(id,subject,worker,active);
+    if(park?.state==='input_ready'&&old) {
+      const parkedReason=continuationRow(this.db,id,old.claim_id);
+      if(parkedReason?.state==='pending')continueFinish(this.db,parkedReason);
+    }
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
     if(preflight) this.clearPrClaimMismatch(id,preflight);
     // v3 W1.1: a fresh grant of queued work passes the one transactional chooser, after every
@@ -8239,6 +8265,8 @@ export class Store {
   resume(id,subject='local-principal',connectionId=null) {
     const outcome=this.resumeOutcome(id,subject,connectionId);
     if(outcome?.w1_scan_in_progress) throw scanInProgressError(id,outcome.w1_scan_in_progress);
+    if(outcome?.kept_finish_pending) throw Object.assign(new Error('assignment state changed; refresh the queue'),{code:'claim_unavailable'});
+    if(outcome?.kept_finish) throw Object.assign(new Error('assignment finished: the saved blocked report was filed'),{code:'assignment_finished'});
     if(outcome?.fenced_claim_drop_limit) throw this.fencedClaimDropError(id,outcome.fenced_claim_drop_limit);
     return outcome;
   }
@@ -8252,6 +8280,11 @@ export class Store {
     if(this.stopUnprovedHold(id,old.claim_id)?.reason===PARK_HOLD_REASON) throw runFencedRefusal(id,old.claim_id,parkFor(this.db,id,this.db.prepare('SELECT question_id FROM question_parks WHERE request_id=? AND claim_id=? ORDER BY rowid DESC LIMIT 1').get(id,old.claim_id)?.question_id)??{question_id:null});
     const expiredWithoutProof=this.leaseExpired(old);
     if(expiredWithoutProof) this.assertStopProvedForTakeover(old);
+    if(expiredWithoutProof&&continuationRow(this.db,id,old.claim_id)?.state==='pending'&&!openPark(this.db,id)) {
+      const finished=this.abandonInTransaction(id,{actor:'system',reason:'lease_expired'});
+      if(finished?.receipt_id)return {kept_finish:finished.receipt_id};
+      return {kept_finish_pending:true};
+    }
     // M-239: an expired resume grants a new epoch, so it passes the same gates as a claim
     // takeover (pool K, W4 drain, allocator hold and trusted clock) before the chooser.
     // A live-lease resume continues held work and is not a new admission.
@@ -8299,7 +8332,7 @@ export class Store {
   // run`, after a cut). Its deadline then protects nothing, so it ends with the claim, as at a voluntary release. A job that has
   // passed to another run is refused.
   // holderReturned: the holder itself calls. The time that a restart gives it to come back is over then, as it is back.
-  abandonInTransaction(id,{actor='operator',reason='abandoned',fence=null,requeued=null,stopped=null,holderReturned=false}={}) {
+  abandonInTransaction(id,{actor='operator',reason='abandoned',fence=null,requeued=null,stopped=null,holderReturned=false,releaseRefused=false}={}) {
     if(!this.db.isTransaction) throw new Error('claim abandonment requires a transaction');
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     const old=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
@@ -8372,6 +8405,23 @@ export class Store {
     // (an owner abandon before the sweep, say) records the fence basis, not just the system expiry path above.
     else if(this.leaseExpired(old)&&this.expiredEpochReleasable(old)) this.recordFencedRecovery(old,`${actor}: ${reason}`,actor);
     else if(hold) this.resolveStopUnprovedInTransaction(id,old.claim_id,'worker_released',`${actor}: ${reason}`);
+    const savedFinish=continuationRow(this.db,id,old.claim_id);
+    const parkAfterAnswer=openPark(this.db,id)?.state==='parked';
+    // A known safety refusal must keep its existing terminal path even if
+    // it follows an earlier ordinary time-continuation answer.
+    const continueSaved=!!savedFinish&&savedFinish.state==='pending'&&!releaseRefused&&actor.startsWith('worker:')&&reason==='worker_released'&&
+      continuationCheckpointNewer(this.db,savedFinish);
+    if(savedFinish?.state==='pending'&&!releaseRefused&&!parkAfterAnswer&&!continueSaved&&!this.endedExecutionUnknown(id)&&
+      reason!=='worker_declined'&&this.mayAct(old.worker,id)) {
+      const filed=this.fileSavedFinish(id,old,savedFinish);
+      if(filed) {
+        this.afterCommit(()=>this.onSystemTerminal?.(id,filed.receipt_id,'kept_blocked_finish'));
+        return {request_id:id,status:'finished',receipt_id:filed.receipt_id,abandoned:{claim_id:old.claim_id,
+          epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
+      }
+    }
+    if(continueSaved)continueFinish(this.db,savedFinish);
+    if(releaseRefused&&savedFinish?.state==='pending')dropFinishContinuations(this.db,id);
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(at,reason,id);
     // A silence expiry ends the grant now, so every later check sees the same expired lease (as a voluntary release does).
     if(silent) this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
@@ -8408,7 +8458,7 @@ export class Store {
     }
     this.lifecycle(id,'queued',actor,'requeued',null);
     // Amendment 13: in this same transaction the job may pass to another allowed worker, or end.
-    const after=expired&&!ownerHeld&&!capped?sameJobAttempts.afterExpiry(this,old):requeued?.(old);
+    const after=continueSaved?null:expired&&!ownerHeld&&!capped?sameJobAttempts.afterExpiry(this,old):requeued?.(old);
     if(after?.ended) {
       this.updatePickupClock(old.worker);
       this.laneFreed();
@@ -8638,7 +8688,7 @@ export class Store {
       const holdUntil=handback==='handback_with_progress'&&generationKey!==null&&!w1Live()&&!this.pullQueue.row(id)?
         iso(this.nowMs()+(this.limits.workerHandbackHoldMs?.[worker]??600_000)):null;
       const workObservation=disposition===null?null:this.releaseWorkObservation(claim);
-      const released=this.abandonInTransaction(id,{actor,reason:'worker_released',
+      const released=this.abandonInTransaction(id,{actor,reason:'worker_released',releaseRefused:disposition?.detail==='refused',
         requeued:(old,state)=>sameJobAttempts.afterRelease(this,old,{disposition,said:continuity,...state})});
       this.db.prepare(`INSERT INTO voluntary_release_receipts
         (request_id,claim_id,epoch,subject,worker,connection_key,release_kind,released_at,generation_key,hold_until,checkpoint_note,end_context_json,work_observation_json)
@@ -9681,7 +9731,7 @@ export class Store {
     // Once per claim, a patch finished as blocked for a caveat is turned back to be filed as completed.
     if(!refused&&sealedPatchBlockedFinish(a.execution_scope,outcome,blockedReportReason(summary),evidence)&&
       !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_patch_${claim.claim_id}`)) throw new SealedPatchTurnBack();
-    const how=moveWith&&sameJobAttempts.finishEnds(this.db,id,{outcome,reason:blockedReportReason(summary),failureType,patched:hasSealedWorkspacePatch(evidence)});
+    const how=moveWith&&!continuationRow(this.db,id,claimId)&&sameJobAttempts.finishEnds(this.db,id,{outcome,reason:blockedReportReason(summary),failureType,patched:hasSealedWorkspacePatch(evidence)});
     if(how&&sameJobAttempts.mayMove(this,claim,how)) throw new FinishMovesJob(how,summary,result,moveWith);
     const completionWarning=implementationCompletionWarning(a.execution_scope,outcome,evidence);
     if(completionWarning)evidence={...evidence,implementation_completion_warning:completionWarning};
@@ -9704,9 +9754,46 @@ export class Store {
     // Authorize and timestamp the report at the insert, after evidence capture.
     const recordedAt=this.nowMs();
     if(this.facadeWithdrawalDue(id,recordedAt)) throw new FacadeFinishCutoff(recordedAt);
+    // Preserve the existing typed provider refusal/decision/scope checks above, and the
+    // prior safety-language fence. The answer is not permission to try a denied action.
+    const safetyWords=/\b(?:safety|policy|prompt.injection|execution.risk|authori[sz]ation|permission denied|not permitted|not authorized|refus(?:e|ed|al))\b/i;
+    const ordinaryReason=blockedReportReason(summary);
+    if(!refused&&!this.isProtocolJob(id)&&a.execution_scope==='implementation'&&outcome==='blocked'&&
+      ordinaryReason==='other'&&!hasSealedWorkspacePatch(evidence)&&!sealedCandidate&&!materialization&&
+      !hasLocalAttachment(this.db,id)&&!workerPublished.length&&!safetyWords.test(`${summary}\n${result}`)&&
+      keepFinishContinuation(this.db,{id,claim,at:iso(recordedAt),report:{outcome,summary,result,receipt,encodedEvidence,
+        label,submittedOutcome,replayArtifactIds,completionWarning}})) {
+      const ackResults=noteAcks.length?noteAcksInTransaction(this.db,{requestId:id,claimId,epoch:claim.epoch,status:a.status,live:canAck&&this.liveForNoteAck(id,claimId),at:iso(recordedAt)},noteAcks):null;
+      if(ackResults) {
+        const kept=continuationRow(this.db,id,claimId);
+        this.db.prepare('UPDATE finish_continuations SET report_json=? WHERE request_id=? AND claim_id=?')
+          .run(JSON.stringify({...JSON.parse(kept.report_json),ackResults}),id,claimId);
+      }
+      return {request_id:id,status:'claimed',terminal:false,deferred:true,reason:'unfinished_implementation',guidance:TIME_CONTINUATION_REPLY};
+    }
+    return this.fileOrdinaryFinish({id,claimId,claim,a,outcome,summary,result,receipt,encodedEvidence,worker,label,recordedAt,
+      noteAcks,canAck,workerPublished,subject,evidence,sealedCandidate,materialization,submittedOutcome,replayArtifactIds,completionWarning,unclear});
+  }
+
+  fileSavedFinish(id,claim,saved) {
+    if(!this.db.isTransaction)throw new Error('saved finish requires a transaction');
+    const a=this.db.prepare("SELECT status,cancelled_reason,payload,json_extract(payload,'$.execution_scope') execution_scope FROM assignments WHERE request_id=?").get(id);
+    if(!a||!['claimed','queued'].includes(a.status)||this.facadeWithdrawalDue(id,this.nowMs())||jobDeletion(this.db,id)||
+      !this.mayAct(claim.worker,id)||saved.claim_id!==claim.claim_id||saved.epoch!==claim.epoch||
+      this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id))return null;
+    const body=JSON.parse(saved.report_json);
+    const evidence=body.encodedEvidence?JSON.parse(body.encodedEvidence):null;
+    if(body.outcome!=='blocked'||hasSealedWorkspacePatch(evidence))throw new Error('invalid saved blocked finish');
+    return this.fileOrdinaryFinish({...body,id,claimId:claim.claim_id,claim,a,worker:claim.worker,subject:claim.subject,evidence,
+      recordedAt:this.nowMs(),workerPublished:[],sealedCandidate:null,materialization:null,unclear:false});
+  }
+  fileOrdinaryFinish({id,claimId,claim,a,outcome,summary,result,receipt,encodedEvidence,worker,label,recordedAt,
+    ackResults=null,noteAcks=[],canAck=false,workerPublished,subject,evidence,sealedCandidate,materialization,submittedOutcome,replayArtifactIds,completionWarning,unclear}) {
+    if(!this.db.isTransaction)throw new Error('ordinary finish requires a transaction');
     this.db.prepare('INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,workspace_evidence,worker,failure_type) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,claimId,outcome,summary,result,receipt,iso(recordedAt),0,encodedEvidence,worker,label);
+    dropFinishContinuations(this.db,id);
     sameJobAttempts.settleTerminal(this,id);
-    const ackResults=noteAcks.length?noteAcksInTransaction(this.db,{requestId:id,claimId,epoch:claim.epoch,status:a.status,live:canAck&&this.liveForNoteAck(id,claimId),at:iso(recordedAt)},noteAcks):null;
+    if(noteAcks.length)ackResults=noteAcksInTransaction(this.db,{requestId:id,claimId,epoch:claim.epoch,status:a.status,live:canAck&&this.liveForNoteAck(id,claimId),at:iso(recordedAt)},noteAcks);
     if(ackResults)this.db.prepare('INSERT INTO note_finish_ack_results(receipt_id,ack_results) VALUES(?,?)').run(receipt,JSON.stringify(ackResults));
     this.insertWorkerPublished(id,claimId,workerPublished);
     // completed means the worker filed its terminal report; acceptance is only ever the owner's accept event.
@@ -9830,6 +9917,7 @@ export class Store {
       const released=this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id).changes>0;
       const at=this.stamp();
       this.retireOpenQuestionsInTransaction(id,at);
+      dropFinishContinuations(this.db,id);
       // v3 Amendment 6 item 3: a cancel is a stop request, which never frees a lane by itself. It fences the run's epoch, so the
       // lane is freed on that basis when the job has no outside effect (recorded with its residual); otherwise the run is
       // held, and the open hold keeps charging the lane (chargesWithoutStopProof) until stop proof or retirement.
@@ -9985,6 +10073,7 @@ export class Store {
     if(a.status!=='queued') return {request_id:id,status:a.status,cancelled:false};
     if(this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id).changes>0) this.laneFreed();
     this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=? WHERE request_id=? AND status='queued'").run(this.stamp(),id);
+    dropFinishContinuations(this.db,id);
     this.retireOpenQuestionsInTransaction(id,this.stamp());
     this.lifecycle(id,'withdraw_work','owner',null,undefined,{scope:`job:${id}`,outcome:'done'});
     this.lifecycle(id,'cancelled','owner');
@@ -10087,6 +10176,7 @@ export class Store {
         }
       }
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='expired' WHERE request_id=? AND status='queued'").run(at,row.request_id);
+      dropFinishContinuations(this.db,row.request_id);
       this.lifecycle(row.request_id,'cancelled','system','expired',null);
       this.db.prepare("UPDATE notifications SET state='suppressed',last_error='assignment expired' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(row.request_id);
       this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(at,row.request_id);
@@ -10107,6 +10197,7 @@ export class Store {
     const ids=this.db.prepare(`SELECT request_id FROM assignments WHERE status='queued' AND target_worker='dot' AND skipped_at IS NOT NULL AND skipped_at<=? AND passed_over>=? AND NOT ${OPEN_PARK_SQL('assignments')} ORDER BY skipped_at LIMIT ?`).all(due,SKIP_AFTER_PASSED,limit).map(r=>r.request_id);
     for(const id of ids) {
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='skipped_by_worker' WHERE request_id=? AND status='queued'").run(at,id);
+      dropFinishContinuations(this.db,id);
       this.lifecycle(id,'cancelled','system','skipped_by_worker',null);
       this.db.prepare("UPDATE notifications SET state='suppressed',last_error='skipped by worker' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(id);
       this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(at,id);
