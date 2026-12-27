@@ -333,22 +333,18 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     return decision??alone();
   }
   const closeGroup=(key,group)=>transact(()=>{group.closed=true;group.members=group.members.map(({line,...receipt})=>receipt);saveState(key,group);});
-  // The cursor and removals share the transaction. Keeping it outside the
-  // group-key namespace makes it survive controller restarts without looking
-  // like an alert or becoming part of any group's retention.
+  // Where the next clean-up pass goes on. In memory only: it decides nothing, and a stored copy would count as a fact that a backup lacks.
+  // After a restart the pass begins at the front again.
+  const sweepFrom={index:'',current:''};
   function sweepGroupRecords(kind,visit) {
-    const cursorKey='attention:sweep-cursor:'+kind;
-    const pattern='attention:group-'+kind+':*';
-    const saved=readable(cursorKey), after=typeof saved==='string'?saved:'';
     const rows=db.prepare('SELECT key,value FROM bridge_state WHERE key GLOB ? AND key>? ORDER BY key LIMIT ?')
-      .all(pattern,after,ALERT_GROUP_SWEEP_ROWS);
+      .all('attention:group-'+kind+':*',sweepFrom[kind],ALERT_GROUP_SWEEP_ROWS);
     for(const {key,value} of rows) {
       let record;
       try {record=JSON.parse(value);} catch {continue;}
       visit(key,record);
     }
-    if(rows.length===ALERT_GROUP_SWEEP_ROWS)saveState(cursorKey,rows.at(-1).key);
-    else dropState(cursorKey);
+    sweepFrom[kind]=rows.length===ALERT_GROUP_SWEEP_ROWS?rows.at(-1).key:'';
   }
   async function flushGroups(){
     const route=routeKey(), observed=seen;seen=null;
