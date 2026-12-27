@@ -382,4 +382,7 @@ test('the thread for messages: its own, else the one for alerts, and null for th
   assert.deepEqual(load({owner_thread_id:'thread_a',worker_notes_thread_id:'thread_b'}),['thread_a','thread_b']);
   assert.deepEqual(load({owner_thread_id:'thread_a',worker_notes_thread_id:null}),['thread_a',null]);
   assert.throws(()=>load({worker_notes_thread_id:'a b'}),/invalid worker_notes_thread_id/);
+  const setting={value:9,set_by:'Sam',why:'a busy week'};
+  load({agent_messages_per_day:setting});assert.deepEqual(loadRedeliveryLimits(file).agentMessagesDaily,setting);
+  assert.throws(()=>load({agent_messages_per_day:9}),/invalid agent_messages_per_day/);
 });
