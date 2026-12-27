@@ -126,6 +126,30 @@ test('park remains authoritative; declined question files the saved reason',t=>{
   assert.equal(f.get().report.result,'First exact reason.');
   assert.equal(f.count(),1);
 });
+test('the first reason also survives a saved step and then a declined question',t=>{
+  const f=fixture(t);
+  assert.equal(f.finish().deferred,true);
+  f.checkpoint('after');
+  f.store.askQuestion(f.id,f.claim.claim_id,'fixture-q','Which fixture option?','fixture-subject','dot');
+  f.release();
+  assert.equal(f.get().status,'queued');
+  f.store.declineContinuingQuestion(f.id,'fixture-owner','fixture-q');
+  assert.equal(f.get().report.result,'First exact reason.');
+  assert.equal(f.count(),1);
+});
+test('a saved step, then an answered question: the job goes on and can give one more first reason',t=>{
+  const f=fixture(t);
+  assert.equal(f.finish().deferred,true);
+  f.checkpoint('after');
+  f.store.askQuestion(f.id,f.claim.claim_id,'fixture-q','Which fixture option?','fixture-subject','dot');
+  f.release();
+  f.store.answerQuestion(f.id,'fixture-q','Use the fixture.',{key:'fixture-key'});
+  f.reclaim();
+  f.store.consumeAnswer(f.id,f.claim.claim_id,'fixture-q','fixture-subject','dot');
+  assert.equal(f.get().continuation_reason.state,'continued');
+  assert.equal(f.finish().deferred,true);
+  assert.equal(f.count(),0);
+});
 test('a parked answer takes precedence over the first continuation',t=>{
   const f=fixture(t);
   assert.equal(f.finish().deferred,true);
@@ -166,7 +190,7 @@ test('decline during a still held parked question keeps the first exact reason',
   assert.ok(hold);
   f.store.declineContinuingQuestion(f.id,'fixture-owner','fixture-q');
   assert.equal(f.get().status,'finished');
-  assert.match(f.get().report.result,/First exact reason\./);
+  assert.match(f.get().report.result,/First saved worker reason \(quoted worker output\): .*"First exact reason\."/);
   assert.equal(f.count(),1);
   assert.ok(f.store.stopUnprovedHold(f.id,f.claim.claim_id));
 });
