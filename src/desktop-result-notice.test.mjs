@@ -18,10 +18,10 @@ function fixture(t) {
     CREATE TABLE job_revisions(request_id TEXT,prior_id TEXT);
     CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT);
     CREATE TABLE attention_daily(count INTEGER);
-    INSERT INTO attention_daily VALUES (17);`);
+    INSERT INTO attention_daily(count) VALUES (17);`);
   const advance=secs=>now+=secs*SECOND;
-  const finish=id=>{db.prepare("INSERT INTO assignments VALUES (?,'finished','owner-digest')").run(id);db.prepare('INSERT INTO reports VALUES (?,?,?)').run(id,'receipt-'+id,new Date(now).toISOString());};
-  const consume=id=>db.prepare("INSERT INTO consumption_receipts VALUES (?,'owner-digest')").run(id);
+  const finish=id=>{db.prepare("INSERT INTO assignments(request_id,status,consumer) VALUES (?,'finished','owner-digest')").run(id);db.prepare('INSERT INTO reports(request_id,receipt_id,created_at) VALUES (?,?,?)').run(id,'receipt-'+id,new Date(now).toISOString());};
+  const consume=id=>db.prepare("INSERT INTO consumption_receipts(request_id,consumer) VALUES (?,'owner-digest')").run(id);
   const controller=({platform='linux',discover,run,schedule,held}={})=>createDesktopResultNotice({db,configDir:folder,held,now:()=>now,transact:fn=>{db.exec('BEGIN');try {const result=fn();db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}},
     discover:discover??(()=>desktopCommand({platform,env:{DISPLAY:':1'},uid:123,consoleUid:()=>123,executable:()=>true})),
     run:run??((command,args,opts,done)=>{calls.push({command,args,opts});done(null);}),schedule});
