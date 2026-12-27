@@ -79,7 +79,8 @@ export function saveWorkCheckpoint(store,context,note) {
   const {work,claimId,subject,worker,connectionId}=context;
   const claim=store.assertClaim(work,claimId,subject,worker);
   store.assertMutationConnection(work,claim,connectionId);
-  if(db.prepare('SELECT status FROM assignments WHERE request_id=?').get(work)?.status!=='claimed')
+  const job=db.prepare('SELECT status,execution FROM assignments WHERE request_id=?').get(work);
+  if(job?.status!=='claimed')
     fail('work_checkpoint_not_active');
   const value=parse(note);
   const intent=digest(JSON.stringify([value.summary,value.artifact_ids]));
@@ -104,6 +105,11 @@ export function saveWorkCheckpoint(store,context,note) {
   // content into the unfenced legacy get projection or its notifications.
   // The insert, not the fixed public text, is evidence of a new checkpoint.
   store.progressInTransaction(work,claimId,'A continuation checkpoint was accepted.',subject,false,worker,null,{acceptedCheckpoint:true});
+  // A worker that builds on its own machine may not touch Dalan's workspace for a long time: its checkpoint shows that it has begun.
+  if(job.execution==='worker') {
+    store.deadlines.started(claimId,accepted_at,'worker_checkpoint');
+    store.updatePickupClock(worker,accepted_at);
+  }
   return {recorded:true,checkpoint:{sequence:Number(saved.lastInsertRowid),accepted_at,epoch:claim.epoch},duplicate:false};
 }
 

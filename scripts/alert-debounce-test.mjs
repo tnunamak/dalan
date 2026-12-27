@@ -88,6 +88,16 @@ await test('a message whose arrival is unknown is one line in the log, never an 
   assert.deepEqual(sent.filter(message=>/uncertain_delivery/.test(message)),[]);
 }));
 
+await test('an alert that found no place is dropped once its cause has ended, and only the one that is true now goes out',()=>fixture(async h=>{
+  const tried=[],full=()=>checkAlerts(h.store,()=>{},{alert:(_title,message)=>{tried.push(message.split(':')[0]);return false;}});
+  h.skip(1);await full();h.advance(30*MIN);await full();h.advance(HOUR);await full();
+  assert.deepEqual(tried,['skipped_by_worker','skipped_by_worker'],'it is tried again while there is no place');
+  // That cause ends and another one begins before there is a place again.
+  h.skip(0);h.stale({count:1,max_idle_ms:HOUR});await full();
+  h.advance(30*MIN);await h.tick();await h.tick();
+  assert.deepEqual(h.accepted.map(n=>n.body.split(':')[0]),['stale_claims']);
+}));
+
 await test('a queued job that no worker can take, because an earlier message may have arrived, is named, and each such job for itself',()=>fixture(async h=>{
   const count=title=>h.count(title,'delivery_blocks_job'), notice=(id,kind,state)=>h.store.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at,state) VALUES(?,?,?,?,?)').run(`${id}-${kind}`,kind,id,new Date(h.now).toISOString(),state);
   const taken=id=>h.store.db.prepare("INSERT INTO claims(request_id,claim_id,claimant,claimed_at,state) VALUES(?,?,'fixture',?,'abandoned')").run(id,`claim-${id}`,new Date(h.now).toISOString());
