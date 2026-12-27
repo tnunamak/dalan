@@ -65,3 +65,19 @@ test('reserve one visible message when jobs fill all fifty slots; keep job-only 
   assert.equal(page.total,60);
   assert.equal(page.total-page.ids.length,59);
 });
+
+test('a message told again with the same words comes back to the first place',t=>{
+  const {store,add,poll}=fixture(t);
+  const text='please read the new pin first';
+  const first=store.tell(text,worker).message_id;
+  store.db.prepare('UPDATE messages SET created_at=? WHERE message_id=?').run(stamp(0),first);
+  for(let n=1;n<=60;n++)add(n);
+  assert.equal(poll().ids.includes(first),false,'sixty newer messages cover the old one');
+  const again=store.tell(text,worker);
+  assert.equal(again.message_id,first);
+  assert.equal(again.coalesced,true);
+  const page=poll();
+  assert.equal(page.ids[0],first);
+  assert.equal(page.total,61);
+  assert.deepEqual(store.ownerTellReceipt(again).unread,{count:61,oldest_at:stamp(0)});
+});

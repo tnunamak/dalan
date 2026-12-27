@@ -6698,7 +6698,7 @@ export class Store {
   // Retained closed rows therefore cost no per-row mayAct/messageClosed/binding queries, and the
   // page bound applies after exclusion, so closed rows cannot crowd unread messages off the page.
   // canSee is worker===target_worker for a configured worker, so both checks fold into the query.
-  // The worker sees the newest page; the owner tell receipt explicitly asks for the oldest.
+  // The worker sees the newest page, where a message told again counts as new; the owner tell receipt asks for the oldest.
   unreadInbox(worker='dot',limit=50,{oldest=false}={}) {
     if(!canSee(this.workers,worker,worker)) return {messages:[],total:0};
     const rows=this.db.prepare(`SELECT m.message_id,m.preview,m.created_at,m.told_count,m.last_told_at,m.in_reply_to,w.request_id AS bound_request_id,
@@ -6707,7 +6707,7 @@ export class Store {
       LEFT JOIN work_messages w ON w.message_id=m.message_id
       LEFT JOIN assignments a ON a.request_id=w.request_id
       WHERE m.status='pending' AND m.target_worker=? AND (a.request_id IS NULL OR a.status IN ('queued','claimed'))
-      ORDER BY m.created_at ${oldest?'ASC':'DESC'},m.message_id ${oldest?'ASC':'DESC'} LIMIT ?`).all(worker,limit);
+      ORDER BY ${oldest?'m.created_at,m.message_id':'COALESCE(m.last_told_at,m.created_at) DESC,m.message_id DESC'} LIMIT ?`).all(worker,limit);
     return {total:rows[0]?.total??0,messages:rows.map(({bound_request_id,bound_target_worker,total,told_count,last_told_at,in_reply_to,...r})=>{const m={...r,...Store.repeatFields(told_count,last_told_at),...(in_reply_to?{in_reply_to}:{})};return bound_request_id&&bound_target_worker===worker?{...m,bound_request_id,stale:false}:m;})};
   }
   // Owner socket only: messages older than thirty minutes that a worker has not read, although it has asked for jobs or
