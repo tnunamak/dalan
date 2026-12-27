@@ -100,7 +100,7 @@ function rejectedT3Delivery(settlement,attempt,max,preAccept) {
   return {state:'uncertain',reason:'T3 send unconfirmed'};
 }
 
-export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT3,inspectThread=t3.inspectThread,reconcileMarker=t3.reconcileMarker,ackLedger=null,mainThreadIds=loadMainThreadIds,quiet=row=>quietReason(row,mainThreadIds),notify=()=>{},log=()=>{},crashAt=()=>false,exit=code=>process.exit(code),env=process.env,authRetryMax=t3.authRetryMax}={}) {
+export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT3,inspectThread=t3.inspectThread,reconcileMarker=t3.reconcileMarker,ackLedger=null,mainThreadIds=loadMainThreadIds,quiet=row=>quietReason(row,mainThreadIds),notify=()=>{},log=()=>{},alertOwner=()=>{},crashAt=()=>false,exit=code=>process.exit(code),env=process.env,authRetryMax=t3.authRetryMax}={}) {
   const quietItem=(item,reason)=>{ store.quietDelivery(item.id,reason); notify(item.request_id); };
   // A held parent keeps the wake in Dalan's durable wait queue, where dalan inbox and dalan wait still show it. releaseHeld
   // (below) puts it back for delivery when the parent runs again; until then nothing sends it.
@@ -308,9 +308,22 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
           if(crashAt('after_t3_send',item.request_id)&&state==='delivered') exit(72);
         }
       } catch(error) {
-        if(error instanceof InvalidDeliveryBody) { state='suppressed'; reason=error.message; }
+        if(error instanceof InvalidDeliveryBody) { state='suppressed'; reason='inbox_only:invalid_delivery_body'; }
         else if(sendStarted) { state='uncertain'; reason='T3 send unconfirmed'; }
-        else { state='pending'; reason='T3 delivery preparation failed'; }
+        else if(error?.message==='assignment not found') { state='suppressed'; reason='inbox_only:assignment_gone'; }
+        else {
+          // Preparation may still succeed (the other program never answers):
+          // keep waiting with a growing pause instead of every minute for
+          // ever, and tell the owner once per message and reason. The alert
+          // key is durable, so a restart does not tell them again.
+          const code=typeof error?.code==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(error.code)?error.code:'unavailable';
+          state='pending'; reason=`preparation_failed:${code}`;
+          retryInMs=Math.min(3600000,60000*2**Math.min(started?.attempts??0,6));
+          void Promise.resolve(alertOwner('Dalan attention',
+            `delivery_preparation_failed: the message for job ${item.request_id} cannot be prepared (${code}); Dalan keeps trying with growing pauses and the result stays in the inbox. Inspect with dalan get ${item.request_id}.`,
+            `alert:delivery_preparation_failed:${item.id}:${code}`,{routine:true,groupKind:'delivery_preparation_failed'}))
+            .catch(()=>{});
+        }
         log({kind:'delivery_error',event_id:item.id,reason});
       }
       return {state,reason,sendStarted,...(state==='pending'&&Number.isSafeInteger(retryInMs)&&retryInMs>0?{retryInMs}:{})};
