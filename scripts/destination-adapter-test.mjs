@@ -268,6 +268,9 @@ await row('a typed inspect timeout retries once; a persistent timeout never supp
   const persistent=createT3Destination({w2Wake:openT3Gate,store:{},callT3:async()=>{calls++;throw timeout;}});
   await assert.rejects(persistent.validate({threadId:thread}),{code:'t3_metadata_timeout'});
   assert.equal(calls,2);
+  // T3 that is not running passes too: /submit answers 503, and a chained job waits instead of being cancelled.
+  const down=createT3Destination({w2Wake:openT3Gate,store:{},callT3:async()=>{throw Object.assign(new Error('no T3 here'),{t3ErrorCode:'T3_PRE_DISPATCH'});}});
+  await assert.rejects(down.validate({threadId:thread}),{code:'t3_metadata_timeout',destinationMetadataTimeout:true});
   const failed=createT3Destination({w2Wake:openT3Gate,store:{},callT3:async()=>{throw new Error('fixture inspect refusal');}});
   await assert.rejects(failed.validate({threadId:thread}),/fixture inspect refusal/);
 });

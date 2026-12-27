@@ -136,7 +136,7 @@ export const ALLOWED = [
   ...['reports', 'uncorrected', 'known'].map(name => ({ table: 'job_revisions', cache: null, sql: exact(OPEN_SQL[name]), reason: 'an open result leaves out a corrected one: the revisions of one job by the index job_revisions_prior' })),
   ...UNSEEN,
   ...UNSEEN_SCOPES,
-  ...KNOWN_READS,
+  ...KNOWN_READS.map(read=>read.sql?{...read,sql:exact(read.sql)}:read),
 ];
 
 // Every table an alias may name in the statement: an alias reused in a subquery names more than one.

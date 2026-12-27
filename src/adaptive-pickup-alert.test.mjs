@@ -154,6 +154,9 @@ test('one wait gets one alert, whichever of the two alerts comes first',async t=
   assert.equal(pickupAlertNamed(f.store(),'dot','waiting'),false,'it was taken and came back: a new wait');
   const g=fixture(t);g.add('told',31);g.add('not-told',31);
   const row=g.db.prepare('INSERT INTO worker_liveness(request_id,opened_ms,sampled_ms,alert_state,closed_ms) VALUES(?,?,?,?,?)');
+  g.add('taken-between',31);
+  g.db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,closed_at,closed_reason) VALUES('taken-between','dot','earlier','known',?,1,?,'claimed')").run(new Date(time-90*MIN).toISOString(),new Date(time-32*MIN).toISOString());
+  row.run('taken-between',time-80*MIN,time,'accepted',time);
   row.run('told',time-40*MIN,time,'accepted',time);row.run('not-told',time-30*MIN,time,'unconfirmed',null);
-  await g.run();assert.equal(g.sends.length,1);assert.match(g.sends[0].message,/not-told/);assert.doesNotMatch(g.sends[0].message,/: told|, told/);
+  await g.run();assert.equal(g.sends.length,1);assert.match(g.sends[0].message,/not-told/);assert.match(g.sends[0].message,/taken-between/);assert.doesNotMatch(g.sends[0].message,/: told|, told/);
 });

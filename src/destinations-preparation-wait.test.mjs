@@ -100,13 +100,15 @@ test('resume preparation failure grows the pause and tells the owner once across
 
 test('an alert about a message or a follow-up is over when that no longer waits',()=>{
   const db=new DatabaseSync(':memory:');
-  db.exec('CREATE TABLE notifications(id TEXT PRIMARY KEY,state TEXT); CREATE TABLE held_followups(request_id TEXT PRIMARY KEY,state TEXT); CREATE TABLE sent(event TEXT)');
-  for(const [id,state] of [['evt_a1','delivered'],['evt_b2','pending'],['req:with:colons_x','failed']]) db.prepare('INSERT INTO notifications VALUES(?,?)').run(id,state);
+  db.exec('CREATE TABLE notifications(id TEXT PRIMARY KEY,state TEXT,kind TEXT); CREATE TABLE held_followups(request_id TEXT PRIMARY KEY,state TEXT); CREATE TABLE sent(event TEXT)');
+  for(const [id,state] of [['evt_a1','delivered'],['evt_b2','pending'],['req:with:colons_x','failed']]) db.prepare("INSERT INTO notifications VALUES(?,?,'blocker')").run(id,state);
+  db.exec("INSERT INTO notifications VALUES('evt_muted','pending','wait')");
   for(const [id,state] of [['job-1','released'],['job_2','held']]) db.prepare('INSERT INTO held_followups VALUES(?,?)').run(id,state);
   const over=event=>{ db.exec('DELETE FROM sent'); db.prepare('INSERT INTO sent VALUES(?)').run(event); return db.prepare(`SELECT ${waitIsOverSql('sent.event')} yes FROM sent`).get().yes; };
   assert.equal(over('alert:delivery_preparation_failed:evt_a1:t3_metadata_timeout'),1);
   assert.equal(over('alert:delivery_preparation_failed:evt_b2:t3_metadata_timeout'),0);
   assert.equal(over('alert:delivery_preparation_failed:req:with:colons_x:unavailable'),0);
+  assert.equal(over('alert:delivery_preparation_failed:evt_muted:unavailable'),1,'it lies in the inbox of a muted chat');
   assert.equal(over('alert:followup_start_refused:job-1:service_unavailable'),1);
   assert.equal(over('alert:followup_start_refused:job_2:service_unavailable'),0);
   assert.equal(over('alert:something_else:evt_a1:x'),0,'every other alert stays');

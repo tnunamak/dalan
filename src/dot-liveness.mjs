@@ -94,9 +94,13 @@ export function leaveDotLivenessAlert(db,{id,request_id}) {
   db.prepare(`UPDATE worker_liveness SET alert_state='not_attempted'
     WHERE id=? AND request_id=? AND closed_ms IS NULL AND alert_state='reserved'`).run(id,request_id);
 }
-/** Did an alert of this kind reach the owner about a wait of this job that was still open at `sinceMs`? That wait may have begun earlier. */
+/** Did an alert of this kind reach the owner about the wait of this job that was open at `sinceMs`? The alert's episode may have begun
+ *  earlier than the wait's own record. When the job was taken in between, the episode was about an earlier wait. */
 export const dotLivenessTold=(db,requestId,sinceMs)=>
-  !!db.prepare("SELECT 1 FROM worker_liveness WHERE request_id=? AND (closed_ms IS NULL OR closed_ms>=?) AND alert_state='accepted' LIMIT 1").get(requestId,sinceMs);
+  !!db.prepare(`SELECT 1 FROM worker_liveness told WHERE request_id=? AND (closed_ms IS NULL OR closed_ms>=?) AND alert_state='accepted'
+    AND NOT EXISTS(SELECT 1 FROM pickup_deadlines taken WHERE taken.request_id=told.request_id AND taken.closed_reason IN ('claimed','claimed_elsewhere')
+      AND taken.closed_at>=strftime('%Y-%m-%dT%H:%M:%fZ',told.opened_ms/1000.0,'unixepoch') AND taken.closed_at<=?) LIMIT 1`)
+    .get(requestId,sinceMs,new Date(sinceMs).toISOString());
 
 export function beginDotLivenessAlert(db,{id,request_id}) {
   // Once permitted to call the sink, never retry an ambiguous outcome or process loss.

@@ -22,8 +22,9 @@ export function preparationFailed(error,item,alertOwner) {
 }
 // Both alerts about a wait end with the reason, which holds no colon. What stands before it is the message or the job.
 const NAMED=(event,kind)=>`rtrim(substr(rtrim(${event},'abcdefghijklmnopqrstuvwxyz0123456789_'),${`alert:${kind}:`.length+1}),':')`;
-/** SQL: is this an alert about a message or a follow-up that no longer waits? Then it is over, also when it never went out. */
+/** SQL: is this an alert about a message or a follow-up that no longer waits? Then it is over, also when it never went out. A message of
+ *  the kind `wait` was prepared and lies in the inbox, because its chat is muted or gone. */
 export const waitIsOverSql=event=>`(${event} GLOB 'alert:delivery_preparation_failed:*' AND NOT EXISTS(SELECT 1 FROM notifications waiting
-    WHERE waiting.id=${NAMED(event,'delivery_preparation_failed')} AND waiting.state IN ('pending','sending','failed'))
+    WHERE waiting.id=${NAMED(event,'delivery_preparation_failed')} AND waiting.kind<>'wait' AND waiting.state IN ('pending','sending','failed'))
   OR ${event} GLOB 'alert:followup_start_refused:*' AND NOT EXISTS(SELECT 1 FROM held_followups waiting
     WHERE waiting.request_id=${NAMED(event,'followup_start_refused')} AND waiting.state='held'))`;
