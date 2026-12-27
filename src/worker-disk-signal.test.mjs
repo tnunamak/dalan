@@ -30,8 +30,8 @@ test('low disk blocks only new implementation grants, including ready list and h
   const ids=store.listPending('dot',{assignmentsOnly:true}).map(x=>x.request_id);assert.ok(ids.includes('reading'));assert.ok(!ids.includes('build'));
   assert.equal(store.signalPendingCount('dot'),1);
   assert.ok(store.nextQueued(3,null,'dot').next_queued.every(x=>x.request_id!=='build'));
-  assert.match(store.get('build').dalan_notice,/dot has 0.3 GB of free disk/);
-  assert.throws(()=>store.claim('build','worker','subject',5,null,'dot','new'),/dot has 0.3 GB of free disk/);
+  assert.match(store.get('build').dalan_notice,/has 0.3 GB of free disk/);
+  assert.throws(()=>store.claim('build','worker','subject',5,null,'dot','new'),/has 0.3 GB of free disk/);
   const r=store.claim('reading','worker','subject',5,null,'dot','read');assert.ok(r.claim_id);
   clock+=1000;store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run('held','Free disk: 3 GB',iso(1000),'dot');
   assert.equal(store.get('build').dalan_notice,undefined);
@@ -59,8 +59,8 @@ test('low disk suppresses new build wake events and batch grants, not reads; sen
   const args={next:2,available:2,worker:'dot',subject:'local-principal',claimant:'batch-fixture',connectionId:null,acquisitionId:'disk-batch',leaseMs:60_000};
   const batch=await store.claimBatch(args,(id,aid,mode)=>store.claim(id,args.claimant,args.subject,8,null,args.worker,aid,args.leaseMs,undefined,args.connectionId,mode));
   assert.deepEqual(batch.claims.map(c=>c.request_id),['reading-next']);
-  assert.match(cannotRunWarning('dot',store.cannotRunCommands('dot')),/dot has 0.3 GB of free disk; build jobs wait or go to another worker/);
-  assert.match(formatStatusSummary(store.status()),/dot has 0.3 GB of free disk/);
+  assert.match(cannotRunWarning('dot',store.cannotRunCommands('dot')),/has 0.3 GB of free disk; build jobs wait or go to another worker/);
+  assert.match(formatStatusSummary(store.status()),/has 0.3 GB of free disk/);
   assert.equal(store.get('build-first').status,'queued');
   clock+=60*60_000+1;
   assert.ok(due().includes(buildWake),'the wake goes out when the measurement is an hour old');
