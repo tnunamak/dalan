@@ -673,6 +673,33 @@ def slow(run):
     finally:bridge.close()
 
 
+def notice(run):
+    """A stand-in for the desktop's notify-send writes down what a person would see."""
+    name="a-notice-when-a-result-is-ready/"
+    tools=run.home/"bin";tools.mkdir();shown=run.home/"shown.txt";shown.touch()
+    program=tools/"notify-send";program.write_text(f"#!/bin/sh\nprintf '%s|%s|%s\\n' \"$#\" \"$1\" \"$2\" >> '{shown}'\n");program.chmod(0o755)
+    # A trial hands its bridge no desktop session (the installed service has one), so this one variable goes in with Node's own option.
+    desktop=tools/"desktop.mjs";desktop.write_text("process.env.DISPLAY??=':verify';\n")
+    run.env.update(PATH=f"{tools}:{run.env['PATH']}",NODE_OPTIONS=f"--import={desktop.as_uri()}")
+    seen=lambda:shown.read_text().splitlines()
+    run.start_trial();run.worker();run.dalan("worker","allow","local",DEMO)
+    def finished(*ids):
+        rows=json.loads(run.dalan("jobs","--json","--status","finished","--since","all"))["jobs"]
+        return set(ids)<={j.get("request_id") for j in rows}
+    def done(*ids):run.wait(lambda:finished(*ids),"the jobs' end",150)
+    before,_=send(run);done(before)
+    run.dalan("desktop-notices","on")
+    read,_=send(run);run.finish(read);run.dalan("get",read,"--consumer","owner-digest")  # without a name, a program only peeks
+    two=[send(run)[0] for _ in range(2)];done(*two)
+    run.wait(seen,"a notice",120);time.sleep(35)  # two more looks of the bridge, which must stay silent
+    claim(name+"one-notice-for-both",seen()==["2|Dalan|Dalan: 2 results ready. Run `dalan inbox`."],"one notice that counts the two unread results, without the older one and the one already read",seen())
+    inbox=run.dalan("inbox","--json")
+    claim(name+"results-stay-unread",all(id in inbox for id in two),"both results still in the inbox","one is missing")
+    run.dalan("desktop-notices","off")
+    last,_=send(run);done(last);time.sleep(95)
+    claim(name+"off-is-silent",len(seen())==1,"no further notice",seen())
+
+
 def offline():
     assert matching_code("Code ABC123. Answer y","code        ABC123\n")=="ABC123"
     assert matching_code("Code ABC123. Answer y","code        XYZ999\n") is None
@@ -698,7 +725,8 @@ def offline():
 JOURNEYS={"install-and-first-job":install,"connect-a-worker":connect,"send-a-job-and-get-the-result":result,
           "update-keeps-jobs":update,"screens-tell-what-matters":screens,"change-your-mind":change_mind,"work-in-several-rounds":rounds,
           "from-patch-to-pull-request":pull_requests,
-          "when-it-goes-wrong":goes_wrong,"an-agent-asks":agent,"on-a-slow-computer":slow}
+          "when-it-goes-wrong":goes_wrong,"an-agent-asks":agent,"on-a-slow-computer":slow,
+          "a-notice-when-a-result-is-ready":notice}
 
 
 def main():
