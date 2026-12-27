@@ -54,9 +54,9 @@ const MAX_REQUEST_ID = 128;
 
 const sameRepo = (a,b) => typeof a==='string' && typeof b==='string' && a.toLowerCase()===b.toLowerCase();
 // Dalan answered and said no. A lost connection, a restart (503), a timeout or a full hour (429) says nothing about the job.
-// Only a typed, definite capacity decline gets the longer budget. Existing
-// retry pauses remain (one hour); after 24 consecutive capacity declines the owner is told.
-const FIX_CAPACITY_CODES = new Set(['worker_queue_full','capacity_full','successor_settlement_capacity_full']);
+// Too many open jobs end by themselves, so that refusal is tried again for a day (once an hour) before the owner is told. Places held for
+// repair after a fault do not: they need the owner, like any other refusal.
+const waitsForRoom = error => error.code==='settlement_capacity_full' && error.subreason!=='repair_held_capacity' && error.request_certainty==='declined';
 const FIX_CAPACITY_MAX = 24;
 const definiteAnswer = error => Number.isInteger(error?.http_status) && error.http_status>=400 && error.http_status<500 && ![408,429].includes(error.http_status);
 const normalizedInputs = inputs => Array.isArray(inputs) ? inputs.map(v=>({...v,github_repo:typeof v.github_repo==='string'?v.github_repo.toLowerCase():v.github_repo})) : inputs;
@@ -1059,12 +1059,10 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       // A transport break, timeout, or upstream error is not a refusal.
       if (definiteAnswer(error)) {
         const previous=parse(row.detail);
-        const code=error.refusal_code??error.code;
-        const capacity=error.request_certainty==='declined'&&FIX_CAPACITY_CODES.has(code);
-        const equal=previous.reason==='fix_not_sent'&&(capacity
-          ? previous.capacity_code===code : !previous.capacity_code&&previous.message===message);
+        const capacity=waitsForRoom(error); // Its message counts the open jobs, so it differs from one hour to the next.
+        const equal=previous.reason==='fix_not_sent'&&(capacity ? previous.capacity===true : !previous.capacity&&previous.message===message);
         const refusals=equal?(previous.refusals??0)+1:1;
-        const detail={message,refusals,...(capacity?{capacity_code:code}:{})};
+        const detail={message,refusals,...(capacity?{capacity}:{})};
         if (refusals>=(capacity?FIX_CAPACITY_MAX:3)) {
           record.settle(key,'terminal',JSON.stringify({reason:'fix_not_sent',...detail}));
           state('needs_owner'); act(obj,'needs_owner',key,message,'needs_owner');

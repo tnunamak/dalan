@@ -4,7 +4,7 @@
 
 - **The advice after a held-back patch now works.** When Dalan holds back a worker's patch because it seems to hold a password, it says to ask for a correction. That correction was refused, and you had to send the whole job again. Now the worker gets it, once for each job. A patch that you can apply is still protected from being replaced.
 - **A draft pull request that Dalan did not test shows fewer commands in full.** The others are counted, as before.
-- **A repair that Dalan could not send because the queue was full is tried again for up to a day.** After three hours it gave up and asked you to look. Any other refusal still ends after three tries.
+- **A repair that Dalan could not send because too many jobs were open is tried again for up to a day.** After three tries it gave up and asked you to look. Any other refusal still ends after three tries.
 - **An agent that asks for several jobs at once is told when a full disk holds a build job back,** and what to do. If the disk filled up in that moment, the answer gave no reason.
 - **Checking a backup no longer writes a copy of the big tables to the disk first.** On a database of 486 MB that was about 630 MB each time.
 

@@ -14,7 +14,7 @@ import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
 import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal } from '../src/steward-git.mjs';
 import { failureBrief, failureExcerpt, isStandIn, normalizeCheck } from '../src/steward-github.mjs';
 import { stripAbsolutePaths } from '../src/redaction.mjs';
-import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
+import { createStewardOps, stewardCommand, submitFailure } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
 import { ownerReceiptFile } from '../src/paths.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
@@ -577,56 +577,50 @@ test('a failing pull request gets one fix job per head, and a retry resends the 
   assert.equal(w.record.get(fixKey(head)).state, 'done');
 });
 
-test('a typed temporarily full queue waits beyond three equal refuses, then sends the same job', async () => {
+// What `dalan submit --json` prints when the bridge has too many open jobs, as the steward reads it.
+let openJobs = 90;
+const tooManyOpenJobs = (said = {}) => submitFailure(1, JSON.stringify({ error: `settlement_capacity_full: This bridge already holds ${++openJobs} of 100 open obligations.`,
+  kind: 'http', http_status: 400, code: 'settlement_capacity_full', request_certainty: 'declined', ...said }));
+async function refusedSends(id, refusal) {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
-  const head = await publishAndWatch(w, 'job-wait-queue', { checks: [check('unit')] });
-  const normal = w.ops.submit;
-  let refused = 0;
-  const payloads = [];
-  w.ops.submit = async args => {
-    payloads.push(args.payload);
-    if (refused++ < 4) throw Object.assign(new Error('queue busy'), {
-      http_status:400, refusal_code:'worker_queue_full', request_certainty:'declined',
-    });
-    return normal(args);
-  };
-  for (let i=0;i<4;i++) {
+  const head = await publishAndWatch(w, id, { checks: [check('unit')] });
+  const normal = w.ops.submit, payloads = [];
+  w.ops.submit = async args => { payloads.push(args.payload); const error = refusal(payloads.length); if (error) throw error; return normal(args); };
+  return { w, payloads, state: () => w.record.get(fixKey(head)).state };
+}
+
+test('a repair refused for too many open jobs waits an hour between tries, then sends the same job', async () => {
+  const { w, payloads, state } = await refusedSends('job-wait-room', n => n < 5 && tooManyOpenJobs());
+  for (let i = 1; i < 5; i++) {
     await w.pass();
-    assert.equal(w.record.get(fixKey(head)).state,'retry');
+    assert.equal(state(), 'retry');
     await w.pass();
-    assert.equal(payloads.length,i+1,'preserve one-hour pause');
+    assert.equal(payloads.length, i, 'one try an hour');
     w.advance(3600_000);
   }
-  const result = await w.pass();
-  assert.equal(result.counts.fix_submitted,1);
-  assert.equal(payloads.length,5);
-  assert.equal(new Set(payloads).size,1);
+  assert.equal((await w.pass()).counts.fix_submitted, 1);
+  assert.equal(payloads.length, 5);
+  assert.equal(new Set(payloads).size, 1);
 });
 
-test('a persistently full queue has a finite 24-refusal budget', async () => {
-  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
-  const head = await publishAndWatch(w, 'job-queue-bound', { checks: [check('unit')] });
-  let attempts=0;
-  w.ops.submit = async () => { attempts++;throw Object.assign(new Error('capacity busy'), {
-    http_status:409, refusal_code:'worker_queue_full', request_certainty:'declined',
-  }); };
-  for(let i=0;i<24;i++){
+test('after a day of too many open jobs the owner is asked', async () => {
+  const { w, payloads, state } = await refusedSends('job-room-bound', () => tooManyOpenJobs());
+  for (let i = 0; i < 24; i++) {
     await w.pass();
-    assert.equal(w.record.get(fixKey(head)).state,i===23?'terminal':'retry');
+    assert.equal(state(), i === 23 ? 'terminal' : 'retry');
     w.advance(3600_000);
   }
   await w.pass();
-  assert.equal(attempts,24);
+  assert.equal(payloads.length, 24);
 });
 
-test('queue-like words with a different refusal code do not extend the normal limit', async () => {
-  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
-  const head = await publishAndWatch(w, 'job-queue-words', { checks: [check('unit')] });
-  w.ops.submit = async () => { throw Object.assign(new Error('queue busy'), {
-    http_status:400, refusal_code:'scope_denied', request_certainty:'declined',
-  }); };
-  for(let i=0;i<3;i++){await w.pass();w.advance(3600_000);}
-  assert.equal(w.record.get(fixKey(head)).state,'terminal');
+test('any other refusal, and room held for repair, still ends after three tries', async () => {
+  for (const [id, said] of [['job-other-code', { error: 'too many open jobs', code: 'scope_denied' }],
+    ['job-room-held', { error: 'held for repair', subreason: 'repair_held_capacity' }], ['job-room-unsure', { error: 'full', request_certainty: 'unconfirmed' }]]) {
+    const { w, state } = await refusedSends(id, () => tooManyOpenJobs(said));
+    for (let i = 0; i < 3; i++) { await w.pass(); w.advance(3600_000); }
+    assert.equal(state(), 'terminal', id);
+  }
 });
 
 test('a fix job is never sent without failure evidence', async () => {
