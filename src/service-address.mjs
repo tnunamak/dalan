@@ -140,12 +140,18 @@ export async function openServiceAddress({ home }, { env = process.env, gozar, h
   } catch (error) {
     // The provider can have made the entry although its answer never came.
     const now = await readAddress(gozar, saved).then(found => addressProblem(found, saved.target), failed => isRemovedAddress(failed, saved.handle) ? 'closed' : null);
+    const fail = message => { throw Object.assign(new Error(message, { cause: error }), { code: error.code }); };
+    // The provider changed what it does since the approval, and Gozar takes no new approval for the old record: only removing it helps.
+    if (error.code === 'consent_mismatch') fail(addressText({ state: 'terms', origin, stop }, home));
     if (now === 'closed' || !now) throw refused(error, now ? 'Dalan did not open the public address.' : `Dalan cannot tell whether the public address ${origin} is open now. dalan status shows it when Dalan can look again.`);
-    if (String(error.code).startsWith('human_') && !OPENS.includes(now)) throw error;
-    throw Object.assign(new Error(addressText({ state: OPENS.includes(now) && error.code === 'cleanup_debt' ? 'blocked' : now, origin, stop }, home), { cause: error }), { code: error.code });
+    if (!OPENS.includes(now)) { if (String(error.code).startsWith('human_')) throw error; fail(addressText({ state: now, origin, stop }, home)); }
+    if (error.code === 'cleanup_debt') fail(addressText({ state: 'blocked', origin, stop }, home));
+    fail(`${refused(error, 'Dalan did not open the public address.').message} ${addressText({ state: now, origin }, home)}`);
   }
   if (view.origin !== origin) throw new RouteError('address_changed', 'Gozar returned a different address. Dalan did not take it over.');
   keep(view);
+  // A pause that was cut off hides that the terms changed until it is undone.
+  if (addressProblem(view, saved.target) === 'terms') throw new Error(addressText({ state: 'terms', origin, stop }, home));
   const published = isPublished(view);
   // Another handle means that it was opened anew, also when somebody paused it only now and no question was due.
   if (unconfirmed && JSON.stringify(view.handle) === before) {

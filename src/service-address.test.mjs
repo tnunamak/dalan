@@ -21,11 +21,11 @@ async function world(t, { old = true } = {}) {
   const gozarHome = path.join(root, 'g'), home = path.join(root, 'dalan');
   // Each Gozar has its provider in a folder of its own: Node loads a provider file once per path.
   let store = null;
-  const open = async (name, testing) => {
+  const open = async (name, testing, traffic = {}) => {
     const registry = await testing.fakeRegistry({ id: 'edge', kinds: ['durable'], reach: 'internet', dir: path.join(root, name) });
     const folder = path.join(root, name, 'providers', 'edge'), definition = path.join(folder, 'definition.json'), saved = JSON.parse(fs.readFileSync(definition, 'utf8'));
     // As Gozar's own providers: an approval holds what the provider does, not the text of its files, so it outlives an update.
-    fs.writeFileSync(definition, JSON.stringify({ ...saved, adapter: { ...saved.adapter, operationalRevision: 1 } }));
+    fs.writeFileSync(definition, JSON.stringify({ ...saved, adapter: { ...saved.adapter, operationalRevision: 1, capabilities: { ...saved.adapter.capabilities, traffic: { ...saved.adapter.capabilities.traffic, ...traffic } } } }));
     if (store) fs.copyFileSync(store, path.join(folder, 'store.json'));
     store = path.join(folder, 'store.json');
     return testing.createRouteApi({ manifest: registry.manifest, root: registry.root, registryLineage: { id: 'dalan-test', replaces: [] }, readContext: testing.fakeReadContext({ home: gozarHome }) });
@@ -34,7 +34,7 @@ async function world(t, { old = true } = {}) {
   const first = await open('before', old ? await import('gozar-0.7.2/testing') : current);
   const approved = (await first.catalogRoutes(query)).candidates[0];
   const saved = await first.ensureRoute({ ...query, approval: approvalFor(approved) });
-  const gozar = await open('now', current);
+  let gozar = await open('now', current);
   const config = path.join(home, '.config', 'dot-bridge'), receipt = path.join(config, 'service-install.json');
   fs.mkdirSync(config, { recursive: true, mode: 0o700 });
   fs.writeFileSync(receipt, JSON.stringify({ schema_version: 1, home, origin: saved.origin, target, gozar_home: gozarHome, route_handle: saved.handle }), { mode: 0o600 });
@@ -42,6 +42,7 @@ async function world(t, { old = true } = {}) {
   // What another program does at the provider, without Gozar.
   const atProvider = change => { const s = JSON.parse(fs.readFileSync(store, 'utf8')); change(s); s.version++; fs.writeFileSync(store, JSON.stringify(s)); };
   const closeOutside = () => atProvider(s => { s.entries = {}; });
+  const newTerms = async () => { gozar = await open('terms', current, { providerCanReadPayload: true, readers: ['Fake edge'] }); };
   // Every write at the provider fails while this folder stands in its way.
   const refuseWrites = on => on ? fs.mkdirSync(`${store}.tmp`) : fs.rmdirSync(`${store}.tmp`);
   // From the next write on the provider does what it is told, but nobody hears from it any more, until the returned function is called.
@@ -59,7 +60,7 @@ async function world(t, { old = true } = {}) {
   const run = (person = human(), env = {}) => openServiceAddress({ home }, { env, gozar, human: person, out: line => said.push(line) });
   const handle = () => JSON.parse(fs.readFileSync(receipt, 'utf8')).route_handle, status = () => gozar.routeStatus({ home: gozarHome, handle: handle() });
   const read = () => readAddress(gozar, { home: gozarHome, handle: handle(), origin: saved.origin });
-  return { gozar, query, saved, home, receipt, rules, atProvider, refuseWrites, loseAnswer, read, closeOutside, asked, said, human, run, status };
+  return { gozar, api: () => gozar, query, saved, home, receipt, rules, atProvider, newTerms, refuseWrites, loseAnswer, read, closeOutside, asked, said, human, run, status };
 }
 
 test('an address approved with Gozar 0.7.2 opens with the new Gozar without a question', async t => {
@@ -237,6 +238,22 @@ test('a pause that the provider did not finish is told, and the command opens th
   assert.equal(addressProblem(await w.status()), null);
 });
 
+test('a paused address whose provider changed its terms says how to remove it, and opens again after that', async t => {
+  for (const finished of [true, false]) {
+    const w = await world(t), stop = stopAddressCommand({ home: w.query.home, handle: w.saved.handle });
+    if (!finished) w.refuseWrites(true);
+    const pause = w.gozar.suspendRoute({ home: w.query.home, handle: w.saved.handle });
+    if (finished) await pause; else await assert.rejects(pause);
+    if (!finished) w.refuseWrites(false);
+    await w.newTerms();
+    await assert.rejects(w.run(), error => /needs a new approval/.test(error.message) && error.message.endsWith(stop));
+    const api = w.api();
+    await api.closeRoute({ home: w.query.home, handle: (await w.read()).handle, mode: 'remove' });
+    assert.equal((await w.run()).published, true);
+    assert.equal(w.asked.filter(text => /can be reached from the internet/.test(text)).length, 1);
+  }
+});
+
 test('an opening that is cut off, and whose repair the provider refuses, is finished by the same command with one more yes', async t => {
   const w = await world(t);
   w.closeOutside();
@@ -246,7 +263,7 @@ test('an opening that is cut off, and whose repair the provider refuses, is fini
   await assert.rejects(w.run());
   cut.mock.restore(); syncBuiltinESMExports();
   w.refuseWrites(true);
-  await assert.rejects(w.run());
+  await assert.rejects(w.run(), error => /^Dalan did not open the public address\. \S.*was being closed and that was cut off/.test(error.message) && error.message.endsWith(openAddressCommand(w.home)));
   w.refuseWrites(false);
   assert.equal(addressProblem(await w.read()), 'pausing');
   assert.equal(w.rules().length, 1);
