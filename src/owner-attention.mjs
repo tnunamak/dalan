@@ -263,7 +263,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
   const readable=key=>{try{return readState(key);}catch{return null;}};
   const saveState=(key,value)=>db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,JSON.stringify(value));
   const dropState=key=>db.prepare('DELETE FROM bridge_state WHERE key=?').run(key);
-  const latest=eventId=>db.prepare(`SELECT effect_key,state FROM w2_effects WHERE owner_ref=? AND request_id=''
+  const latest=eventId=>db.prepare(`SELECT effect_key,state,updated_ms FROM w2_effects WHERE owner_ref=? AND request_id=''
     AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1`).get(owner,eventId);
   // effect() starts a reservation in the same step or never, so a row found `reserved` later proves that no send began.
   const unknown=new Set(['sending','uncertain']);
@@ -333,21 +333,61 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     if(!route||!observed||!available()||paused())return;
     const now=Date.parse(stamp());
     // One group that cannot be read or sent must not hold back the others. Its error is reported when they are through.
-    const failed=[];
-    for(const {key} of db.prepare("SELECT key FROM bridge_state WHERE key GLOB 'attention:group-window:*' ORDER BY key").all()){
-      try{await flushGroup(key,route,observed,now);}catch(error){failed.push(error);}
+    const failed=[],refs=new Map();
+    const windows=db.prepare("SELECT key FROM bridge_state WHERE key GLOB 'attention:group-window:*' ORDER BY key").all();
+    let allReadable=true;
+    for(const {key} of windows){
+      const group=readable(key);
+      if(!group){allReadable=false;continue;}
+      for(const index of new Set([...(group.members??[]).map(m=>m.index),...(group.selected??[])])){
+        const keys=refs.get(index)??new Set();keys.add(key);refs.set(index,keys);
+      }
     }
+    for(const {key} of windows){
+      try{await flushGroup(key,route,observed,now,refs,allReadable);}catch(error){failed.push(error);}
+    }
+    // Sweep once after the group pass, in a transaction. A surviving member's
+    // sent event and the ledger's last transition are sufficient proof for
+    // an orphan only when the send is confirmed and its quiet time elapsed.
+    transact(()=>{
+      const exists=db.prepare('SELECT 1 FROM bridge_state WHERE key=?');
+      for(const {key} of db.prepare("SELECT key FROM bridge_state WHERE key GLOB 'attention:group-index:*'").all()){
+        const member=readable(key);
+        if(member&&typeof member.group==='string'&&!exists.get(member.group)&&typeof member.sent==='string'){
+          const row=latest(member.sent);
+          if(accepted.has(row?.state)&&now-row.updated_ms>ALERT_GROUP_KEEP_MS)dropState(key);
+        }
+      }
+      for(const {key} of db.prepare("SELECT key FROM bridge_state WHERE key GLOB 'attention:group-current:*'").all()){
+        const group=readable(key);
+        if(typeof group==='string'&&!exists.get(group))dropState(key);
+      }
+    });
     if(failed.length)throw failed[0];
   }
-  async function flushGroup(key,route,observed,now){
+  async function flushGroup(key,route,observed,now,refs,allReadable){
     let group;
     // Reported once, then gone: a member that was sent with it still knows that send, and any other goes alone.
     try{group=readState(key);}catch(error){dropState(key);throw error;}
     if(!group)return;
     // A group of an earlier owner thread is never sent any more, so it goes after the same time, closed or not.
-    if((group.closed||group.route!==route)&&now-group.due>ALERT_GROUP_KEEP_MS&&!unknown.has(latest(group.eventId)?.state)) {
+    const last=latest(group.eventId);
+    const keepFrom=Math.max(group.due,accepted.has(last?.state)?last.updated_ms:group.due);
+    if((group.closed||group.route!==route)&&now-keepFrom>ALERT_GROUP_KEEP_MS&&!unknown.has(last?.state)) {
       const pointer=`attention:group-current:attention:group-window:${group.route}:${digest(group.kind)}:`;
-      transact(()=>{for(const m of group.members)if(readable(m.index)?.group===key)dropState(m.index);if(readable(pointer)===key)dropState(pointer);dropState(key);});return;
+      transact(()=>{
+        for(const m of group.members){
+          const member=readable(m.index);
+          if(member?.group===key)dropState(m.index);
+          // A malformed index can be removed in the same transaction only
+          // when this readable, expiring group was its sole known reference.
+          // A concurrent reassignment must have replaced the malformed value.
+          else if(!member&&allReadable&&refs.get(m.index)?.size===1&&refs.get(m.index).has(key))dropState(m.index);
+          refs.get(m.index)?.delete(key);
+        }
+        if(readable(pointer)===key)dropState(pointer);
+        dropState(key);
+      });return;
     }
     if(group.route!==route||group.closed||group.due>now)return;
     const prior=latest(group.eventId);

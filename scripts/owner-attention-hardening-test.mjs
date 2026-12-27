@@ -461,3 +461,34 @@ test('a lone unread message alerts exactly once over repeated passes with unchan
   }
   assert.equal(calls,1);
 });
+
+test('a damaged sent group and a damaged member retain quiet time, then clean up only confirmed sends',async t=>{
+  for(const lost of [false,true]) for(const kind of ['window','index']){
+    const b=groupBench(t), ids=['first','second','third'];let a=b.to();
+    await b.pass(a,ids);b.now+=11*60_000;b.lost=lost;await b.pass(a,ids);b.lost=false;
+    assert.equal(b.sent.length,2);b.spoil(kind);a=b.to();
+    a.beginGroupPass();for(const id of ids)await b.raise(a,id);
+    if(kind==='window')await assert.rejects(a.flushGroups(),SyntaxError);else await a.flushGroups();
+    b.now+=29*24*60*60_000;await b.pass(b.to(),ids);assert.equal(b.sent.length,2);
+    b.now+=2*24*60*60_000;await b.pass(b.to(),[]);
+    const records=b.db.prepare("SELECT count(*) n FROM bridge_state WHERE key GLOB 'attention:group-index:*'").get().n;
+    assert.equal(records,lost?2:0,`${kind}, uncertain=${lost}`);
+    a=b.to();await b.pass(a,ids);b.now+=11*60_000;await b.pass(a,ids);
+    assert.equal(b.times('second'),lost?1:2);
+    assert.equal(b.times('third'),lost?1:2);
+  }
+});
+
+test('the quiet period begins no earlier than a delayed confirmed send',async t=>{
+  const b=groupBench(t),ids=['first','second'];
+  await b.pass(b.to(),ids);
+  b.now+=5*24*60*60_000;await b.pass(b.to(),ids);
+  assert.equal(b.times('second'),1);
+  b.spoil('window');
+  const a=b.to();a.beginGroupPass();await b.raise(a,'second');
+  await assert.rejects(a.flushGroups(),SyntaxError);
+  b.now+=26*24*60*60_000;await b.pass(b.to(),[]);
+  await b.pass(b.to(),ids);assert.equal(b.times('second'),1,'window age must not expire the younger receipt');
+  b.now+=5*24*60*60_000;await b.pass(b.to(),[]);
+  await b.pass(b.to(),ids);assert.equal(b.times('second'),2);
+});
