@@ -131,6 +131,7 @@ await test('a closed public address tells the owner once, with the command that 
   assert.match(h.accepted.at(-1).body,/https:\/\/a\.example\.test is closed.*keeps running.*dalan service open-address --home/);
   h.reopen();at(null);await h.tick();assert.deepEqual([count('attention'),count('recovered')],[1,0]);
   at('open');await h.tick();assert.equal(count('recovered'),1);
+  h.advance(HOUR);at('renamed');await h.tick();h.advance(2*MIN);await h.tick();assert.equal(count('attention'),2);assert.match(h.accepted.at(-1).body,/another name/);
 }));
 
 await test('a backup check that cannot prove a backup tells the owner once, across restarts, and says when it is over',()=>fixture(async h=>{

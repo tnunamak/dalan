@@ -5,7 +5,7 @@ import { cannotRunWords } from './worker-commands.mjs';
 import path from 'node:path';
 import { docsUrl } from './docs-url.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
-import { closedAddressText } from './service-address.mjs';
+import { addressText } from './service-address.mjs';
 import { trustLines } from './service-trust.mjs';
 import { callerRouteLines } from './caller-route-status.mjs';
 import { emptyLookReason } from './worker-empty-look.mjs';
@@ -188,7 +188,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const paused = status?.paused === true;
   const lines = [`Bridge: ${paused ? `running, paused${pauseEnds(status)}` : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
-  if(status?.public_address?.state==='closed') lines.push(terminalSafeLine(closedAddressText(status.public_address.origin,home)));
+  if(status?.public_address&&status.public_address.state!=='open') lines.push(terminalSafeLine(addressText(status.public_address,home)));
   const point=status?.recovery_point;
   if(point?.enforced===false&&['checking','held'].includes(point.state))
     lines.push(terminalSafeLine(`Backup check: not yet verified (report only; new work is not held): ${point.reason??'No backup has been verified yet.'}`));

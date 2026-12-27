@@ -1,7 +1,7 @@
 import { localAlertEvent } from './diagnostic-events.mjs';
 import { beginDotLivenessAlert, skipDotLivenessAlert, settleDotLiveness } from './dot-liveness.mjs';
 import { defaultPath } from './paths.mjs';
-import { closedAddressText } from './service-address.mjs';
+import { addressText } from './service-address.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { readEnv } from './env.mjs';
 import fs from 'node:fs';
@@ -472,8 +472,8 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddre
       message:()=>`backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};
   }
   // Unknown (just started, or the provider cannot be asked) neither opens nor ends an episode.
-  if(publicAddress) conditions.public_address_closed={active:publicAddress.state==='closed',delayMs:ADDRESS_ATTENTION_DELAY_MS,
-    message:()=>`public_address_closed: ${closedAddressText(publicAddress.origin,home)}`};
+  if(publicAddress) conditions.public_address_closed={active:publicAddress.state!=='open',delayMs:ADDRESS_ATTENTION_DELAY_MS,
+    message:()=>`public_address_closed: ${addressText(publicAddress,home)}`};
   Object.assign(conditions,workerPushMissingConditions(store,status),workerSilentConditions(store,status),workerCannotWorkConditions(store,status),deliveryBlocksJobConditions(store));
   for(const [name,{active,message,delayMs=ALERT_ATTENTION_DELAY_MS,hold=false,unsaid=false,routine=false}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);

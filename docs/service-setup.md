@@ -161,7 +161,7 @@ A schedule or hook in the worker's vendor tool is outside Dalan's supported path
 
 ## When the public address is closed
 
-Somebody can close the public address of the service with another program: with the command of its provider, for example, or with `gozar stop`. A change at the provider, such as signing in with another account, can close it too. Dalan keeps running and keeps its jobs, and updates work as before. Only agents outside this computer cannot reach it. `dalan status` says that the address is closed, and you get one alert.
+Somebody can close the public address of the service with another program: with the command of its provider, for example, or with `gozar stop`. Dalan keeps running and keeps its jobs, and updates work as before. Only agents outside this computer cannot reach it. `dalan status` says that the address is closed, and you get one alert.
 
 Dalan does not open the address again by itself. To open it, run this command in your own terminal:
 
@@ -171,7 +171,12 @@ dalan service open-address
 
 It shows the address and its terms, and asks you to type the first characters of a code that it shows. That approval counts for this address, this provider and this one time. Without a terminal, and in an agent's session, the command refuses and prints the line for you to run. This keeps an agent from opening the address by accident. It is not a wall: a program that runs under your account can still act as you.
 
-Where Gozar's own record says that nobody closed the address, your earlier approval still counts, and the command opens it without a question.
+Where Gozar's own record says that nobody closed the address, or that it was only paused with `gozar suspend`, your earlier approval still counts, and the command opens it without a question.
+
+Two other cases look alike, and `dalan status` and the alert tell them apart:
+
+- **The provider knows this computer by another name**, for example after you signed in with another account. Give the computer its old name or account back. The command cannot help before that.
+- **Another entry stands at the address.** Dalan cannot say whether the address is open then. Remove the entry with the provider's own program, and run the command.
 
 ## Service updates
 

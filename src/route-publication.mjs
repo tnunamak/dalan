@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { writeAtomic } from './as-files.mjs';
 import { isPublished, resolveGozar } from './gozar-routes.mjs';
-import { isClosedAddress, isRemovedAddress } from './service-address.mjs';
+import { addressProblem, isRemovedAddress, readAddress } from './service-address.mjs';
 
 // A service may outlive the installer. Recheck the retained handle and withdraw
 // the private handoff whenever the SDK no longer publishes the configured origin.
-// Returns a reader of what was last seen: {state:'closed',origin} only when the address itself is gone; the service goes on without it.
+// Returns a reader of what was last seen: {state,origin}, where the state is 'open' or a problem from service-address.mjs. The service goes on without the address.
 export function watchServicePublication({ home, configDir, origin, secret, canWrite }) {
   const urlFile = path.join(home, 'resource-url');
   const serviceFile = path.join(configDir, 'service-install.json');
@@ -32,11 +32,12 @@ export function watchServicePublication({ home, configDir, origin, secret, canWr
         runtimeKey = key;
       }
       let view;
-      try { view = await runtime.routeStatus({ home: ref.home, handle: ref.handle }); }
+      try { view = await readAddress(runtime, { ...ref, origin }); }
       catch (error) { if (!isRemovedAddress(error, ref.handle)) throw error; }
       if (!canWrite() || JSON.stringify(read()) !== JSON.stringify(ref)) return;
       // An address that Gozar cannot look at just now is neither open nor closed: what was seen last stays.
-      if (!view || isClosedAddress(view)) seen = { state: 'closed', origin };
+      const problem = view ? addressProblem(view) : 'closed';
+      if (problem) seen = { state: problem, origin };
       else if (isPublished(view)) seen = { state: 'open', origin };
       if (!isPublished(view) || view.published !== origin) { withdraw(); return; }
       const validity = view.verification.validUntil;

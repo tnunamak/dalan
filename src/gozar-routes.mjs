@@ -444,13 +444,13 @@ function noCandidateError(catalog) {
 
 // ---- durable routes and external services ----------------------------------------------------------------------------------------------
 // A durable route is never closed by an app exit. The first allocation asks once (the pin keeps the consent); a later call reuses it.
-export async function ensureDurableRoute({ gozar, query, consent, reconsent = false, pick = pickCandidate, setup, remember, recovery, external = false, askAgain = false }) {
+export async function ensureDurableRoute({ gozar, query, consent, reconsent = false, pick = pickCandidate, setup, remember, recovery, external = false, askAgain = null }) {
   const options = reconsent ? { reconsent: true } : {};
   if (!recovery && !external) {
     try { return await gozar.ensureRoute({ ...query, ...options }); }
     catch (error) {
-      // `askAgain`: the caller has the person at hand, so an address that was closed is asked for once more instead of refused.
-      if (askAgain && error?.code === 'stopped_by_user') options.reconsent = true;
+      // `askAgain`: the caller has the person at hand. It says that the address was closed, and the usual question follows.
+      if (askAgain && error?.code === 'stopped_by_user') { askAgain(); options.reconsent = true; }
       else if (!['consent_required', 'setup_required'].includes(error?.code)) throw error;
     }
   }

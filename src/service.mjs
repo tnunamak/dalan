@@ -30,7 +30,7 @@ import { acquirePrivateLock, acquireUpdateLock } from './service-update-lock.mjs
 import { autoUpdateUnits, previousAutoUpdateFiles, setAutoUpdate } from './service-auto-update.mjs';
 import { installTrust, trustLines, SAME_UID_PLAN_LINE } from './service-trust.mjs';
 import { setSteward } from './service-steward.mjs';
-import { closedAddressText, isClosedAddress, isRemovedAddress, openServiceAddress } from './service-address.mjs';
+import { addressProblem, addressText, isRemovedAddress, openServiceAddress, readAddress } from './service-address.mjs';
 import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
 import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME, findLostKeys } from './lost-keys.mjs';
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
@@ -931,9 +931,10 @@ async function installServiceLocked(o, seams) {
   try {
     if (!o.useGozar) routeReply = { origin: o.origin, published: o.origin };
     else {
-      try { routeReply = existingHandle ? await gozar.routeStatus({ home: routeHome, handle: existingHandle }) : await allocateRoute(o.origin); }
-      catch (error) { if (previous?.route_handle && isRemovedAddress(error, existingHandle)) fail(closedAddressText(o.origin, o.home)); throw error; }
-      if (previous?.route_handle && isClosedAddress(routeReply)) fail(closedAddressText(o.origin, o.home));
+      try { routeReply = existingHandle ? await readAddress(gozar, { home: routeHome, handle: existingHandle, origin: o.origin }) : await allocateRoute(o.origin); }
+      catch (error) { if (previous?.route_handle && isRemovedAddress(error, existingHandle)) fail(addressText({ state: 'closed', origin: o.origin }, o.home)); throw error; }
+      const problem = previous?.route_handle && addressProblem(routeReply);
+      if (problem) fail(addressText({ state: problem, origin: o.origin }, o.home));
     }
     if (o.useGozar && external) requireExternalRoute(routeReply, o.origin, o.target.value);
     if (routeReply.origin !== o.origin) throw routeFailure(routeReply, 'Gozar returned a different address from the saved service origin.');
