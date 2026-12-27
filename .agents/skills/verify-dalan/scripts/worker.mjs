@@ -3,13 +3,15 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 const brief = process.argv.at(-1) ?? '';
 if (brief.includes('VERIFY_FAIL')) { console.error('fixture failure'); process.exit(7); }
-const matches = [...new Set(brief.match(/VERIFY_WORD_[A-F0-9]{16}/g) ?? [])];
+// Dalan adds the result of the round before below this line. The report names the word found there, so that a lost result shows.
+const [own, earlier = ''] = brief.split('--- prior-result.md');
+const matches = [...new Set(own.match(/VERIFY_WORD_[A-F0-9]{16}/g) ?? [])], before = earlier.match(/Fixture report (VERIFY_WORD_[A-F0-9]{16})/)?.[1];
 if (matches.length > 1) throw new Error('ambiguous fixture word');
 if (!matches.length) {
   console.log('bridge first report');
 } else {
-  const before=readFileSync('README.md','utf8');
-  if (!before.startsWith('# Hello from the Dalan demo repository')) throw new Error('not the synthetic trial repo');
+  const old=readFileSync('README.md','utf8');
+  if (!old.startsWith('# Hello from the Dalan demo repository')) throw new Error('not the synthetic trial repo');
   writeFileSync('README.md',matches[0]+'\n');
-  console.log('Fixture report '+matches[0]);
+  console.log('Fixture report '+matches[0]+(before ? ' after '+before : ''));
 }

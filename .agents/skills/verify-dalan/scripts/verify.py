@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prove Dalan's main user journeys through the real command, on throwaway data."""
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import re
 import signal
 import shutil
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -19,6 +21,7 @@ from stand_in import Agent, Bridge, terminal
 
 ROOT=Path(__file__).resolve().parents[4]
 WORKER=Path(__file__).with_name("worker.mjs")
+FIRST_REPORT="bridge first report"    # what worker.mjs says about a job without a word
 DEMO="dalan-demo/hello"    # the trial brings it along, so Dalan never asks GitHub for it
 OTHER="dalan-demo/second"  # Dalan must ask GitHub for this one, and in this run nobody is signed in there
 
@@ -77,14 +80,19 @@ def exact_file(directory,word,env=None):
 
 
 def stop(p):
-    if p.poll() is None:
-        os.killpg(p.pid,signal.SIGINT)
-        try: p.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid,signal.SIGTERM)
-            try:p.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=10)
+    """End one process of this run and what it started. Its group is its own, also after the first process has ended."""
+    def running():
+        # Linux gives a number to nobody else while a group still uses it. So a process that has it now is a stranger.
+        if p.poll() is not None and Path(f"/proc/{p.pid}").exists():return False
+        try:os.killpg(p.pid,0);return True
+        except ProcessLookupError:return False
+    for sign,seconds in ((signal.SIGINT,15),(signal.SIGTERM,10),(signal.SIGKILL,10)):
+        if not running():return
+        try:os.killpg(p.pid,sign)
+        except ProcessLookupError:return
+        end=time.monotonic()+seconds
+        while running() and time.monotonic()<end:time.sleep(.05)
+    if running():raise Blocked("a process of this run did not end")
 
 
 class Run:
@@ -128,7 +136,7 @@ class Run:
         self.count+=1
         p=subprocess.run(args,cwd=cwd or self.root,env=self.env,text=True,capture_output=True,timeout=timeout)
         # Logs of local synthetic trial can contain generated connection credentials; do not retain them.
-        safe=lambda s:re.sub(r'(?i)(?:Bearer\s+|(?:code|token|secret)[=: ]+)[A-Za-z0-9._-]{6,}',"[fixture-redacted]",s)
+        safe=lambda s:re.sub(r'(?i)(?:Bearer\s+|(?:code|token|secret|key)"?[=: ]+"?)[A-Za-z0-9._-]{6,}',"[fixture-redacted]",s)
         # Pairing/status replies can carry resource URLs; preserve only the exit for connect commands.
         out = "[connection details withheld]" if len(args)>1 and args[1]=="connect" else safe(p.stdout)+"\n"+safe(p.stderr)
         (self.evidence/f"{self.count:02d}.txt").write_text(f"argv={args[1:]}\nexit={p.returncode}\n"+out)
@@ -234,8 +242,9 @@ class Run:
         connections=json.loads(self.dalan("connect","list","--json"))["connections"]
         claim("connection-listed",sum(c.get("worker")=="local" and c.get("revoked_at") is None for c in connections)==1,"exactly one active local worker connection","active local connection count "+str(sum(c.get("worker")=="local" and c.get("revoked_at") is None for c in connections)))
         row=json.loads(self.dalan("get",self.first_id,"--json"))
-        claim("connected",row.get("status")=="finished" and row.get("report",{}).get("outcome")=="completed",
-              "the owned worker completes the initially queued job",row.get("status"))
+        report=row.get("report",{})
+        claim("connected",(row.get("request_id"),row.get("status"),report.get("outcome"),str(report.get("result","")).strip())==(self.first_id,"finished","completed",FIRST_REPORT),
+              "the first job finished, with exactly the worker's report",(row.get("status"),report.get("outcome"),str(report.get("result",""))[:120]))
 
     def stop_all(self):
         for p in reversed(self.procs+self.agents):stop(p)
@@ -294,10 +303,10 @@ def stop_worker(run):
     stop(run.runner);run.procs.remove(run.runner)
 
 
-def returned(run,name,id,word):
-    """The person reads the report, applies the patch to their own clone and finds the job once in the list."""
+def returned(run,name,id,word,after=None):
+    """The person reads the report (which names the word of the round before, if there was one), applies the patch to their own clone and finds the job once in the list."""
     row=run.job(id)
-    claim(name+"-report",exact_report(row,id,word),"the finished report with this job's word",f"{row.get('status')}, {str((row.get('report') or {}).get('result'))[:160]!r}")
+    claim(name+"-report",exact_report(row,id,word+(f" after {after}" if after else "")),f"the finished report with this job's word{' and the word of the round before' if after else ''}",f"{row.get('status')}, {str((row.get('report') or {}).get('result'))[:160]!r}")
     clone=run.root/(id+"-applied-"+uuid.uuid4().hex[:6])
     run.call("git","clone",str(run.hub/DEMO),str(clone))
     run.dalan("apply",id,"--dir",str(clone))
@@ -420,6 +429,50 @@ def change_mind(run):
     claim(name+"cancelled-stays-cancelled",run.job(dropped)["status"]=="cancelled" and not run.job(dropped).get("report"),"no work on the cancelled job",run.job(dropped)["status"])
 
 
+def rounds(run):
+    """Work that goes on for days: one job after another on the same matter, a pause, a backup and a restart."""
+    name="work-in-several-rounds/"
+    run.start_trial();run.worker();run.dalan("worker","allow","local",DEMO)
+    done=[];titles=("first","further-wish","correction")
+    def all_returned(when=""):
+        for title,(id,word),(_,before) in zip(titles,done,[(None,None),*done]):returned(run,name+when+title,id,word,before)
+    for title in titles:
+        id,word=send(run,submit=False)
+        run.dalan(*sending(run,id),*(["--follows",done[-1][0]] if done else []),"--json")
+        run.finish(id);done.append((id,word))
+    all_returned()
+    reason="the fixture owner counts apples"
+    run.dalan("pause","--reason",reason,"--for","5m")
+    waiting,waiting_word=send(run);dropped,_=send(run)
+    held,held_word=send(run,submit=False);run.dalan(*sending(run,held),"--after",waiting,"--pass-result","--json")
+    status=json.loads(run.dalan("status","--json"));time.sleep(8)  # a worker that is free takes a job within a few seconds
+    claims([says(name+"pause-is-told",run.dalan("status"),"paused",reason,"Do now"," resume"),
+            (name+"pause-has-an-end",bool(status.get("paused_until")),"a planned end",status.get("paused_until")),
+            (name+"pause-holds-new-jobs",run.job(waiting)["status"]=="queued","queued",run.job(waiting)["status"]),
+            (name+"job-after-it-is-held",run.job(held)["status"]=="held","held",run.job(held)["status"])])
+    withdraw=("cancel-if-queued",dropped,"--command-key","withdraw-"+dropped,"--json")
+    first,second=json.loads(run.dalan(*withdraw)),json.loads(run.dalan(*withdraw))
+    claims([(name+"withdrawn-before-anybody-began",first.get("disposition")=="withdrawn_while_queued","withdrawn_while_queued",first.get("disposition")),
+            (name+"the-same-answer-again",second.get("disposition")==first.get("disposition"),first.get("disposition"),second.get("disposition"))])
+    copy=json.loads(run.dalan("backup","--out",str(run.root/"copy.bak"),"--json"))
+    claim(name+"backup-is-there",(run.root/"copy.bak").stat().st_size>0 and str(run.root/"copy.bak") in json.dumps(copy),"the copy at the place that the answer names",copy)
+    run.dalan("restore",str(run.root/"copy.bak"),"--archive",str(run.root/"to-read.db"))
+    with contextlib.closing(sqlite3.connect(f"file:{run.root/'to-read.db'}?immutable=1",uri=True)) as db:
+        kept={row[0] for row in db.execute("SELECT request_id FROM assignments")}
+    claim(name+"backup-can-be-read-without-dalan",{id for id,_ in done}|{waiting}<=kept,"every job of this run in the copy",sorted(kept))
+    # A trial that is paused doesn't start again: its own self-check needs a job. So the pause ends first.
+    stop(run.runner);run.procs.remove(run.runner);run.dalan("resume")
+    claims([(name+"resumed",json.loads(run.dalan("status","--json")).get("paused") is False,"no pause","still paused")])
+    run.stop_all();run.start_trial()
+    all_returned("after-a-restart/")
+    claims([(name+"withdrawal-outlives-a-restart",run.job(dropped)["status"]=="cancelled","cancelled",run.job(dropped)["status"]),
+            (name+"waiting-job-outlives-a-restart",run.job(waiting)["status"]=="queued","queued",run.job(waiting)["status"])])
+    run.worker();run.dalan("worker","allow","local",DEMO)
+    for id in (waiting,held):run.finish(id)
+    returned(run,name+"waiting-job-in-the-end",waiting,waiting_word)
+    returned(run,name+"job-after-it-in-the-end",held,held_word,waiting_word)
+
+
 def goes_wrong(run):
     """A person's mistakes and an unlucky moment. Each answer says that nothing was sent and what to do, and the same job can be sent afterwards."""
     name="when-it-goes-wrong/"
@@ -502,7 +555,9 @@ def agent(run):
 def slow(run):
     """A busy computer: the start takes long, and later the bridge answers late."""
     name="on-a-slow-computer/"
-    run.start_trial(pause=35)
+    try:run.start_trial(pause=35)
+    except Blocked as gone:
+        claim(name+"start-succeeds",False,"a start that waits for a computer that is busy for 35 s",f"{gone}; its last words: {run.raw('trial').strip()[-200:]}")
     claims([says(name+"start-says-that-it-takes-long",run.raw("trial"),"still starting")])
     claim(name+"start-succeeds","Self-check passed" in run.raw("trial"),"a passed self-check after the slow start","none")
     run.worker();run.dalan("worker","allow","local",DEMO)
@@ -547,7 +602,7 @@ def offline():
 
 
 JOURNEYS={"install-and-first-job":install,"connect-a-worker":connect,"send-a-job-and-get-the-result":result,
-          "update-keeps-jobs":update,"screens-tell-what-matters":screens,"change-your-mind":change_mind,
+          "update-keeps-jobs":update,"screens-tell-what-matters":screens,"change-your-mind":change_mind,"work-in-several-rounds":rounds,
           "when-it-goes-wrong":goes_wrong,"an-agent-asks":agent,"on-a-slow-computer":slow}
 
 
