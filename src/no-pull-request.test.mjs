@@ -38,6 +38,7 @@ test('a job that was to hand in a patch and changed no file says so, whatever it
   };
   for (const outcome of ['completed', 'failed', 'blocked']) assert.equal(line(outcome, none), 'No patch: the job ended without a changed file, so nothing is attached.');
   assert.equal(line('completed', { ...none, implementation_completion_warning: { code: PATCH_RETURN_CODE, message: WORKER_PATCH_NOTE } }), null, 'the note of a completed job says it already');
+  assert.equal(line('completed', { implementation_completion_warning: { code: PATCH_RETURN_CODE, message: WORKER_PATCH_NOTE } }), null, 'also when the worker never touched a file');
   // A patch that the worker sent as a file of its own is a patch.
   assert.equal(line('completed', { ...none, named_finish_patch_digests: [sha256] }), 'No pull request: patch only was asked for.');
 });
