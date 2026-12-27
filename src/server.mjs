@@ -56,6 +56,7 @@ import { createWorkerCallbackEvidence, webhookAckBinding } from './worker-callba
 import { createBridgeTelemetry } from './bridge-telemetry.mjs';
 import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
+import { createDesktopResultNotice } from './desktop-result-notice.mjs';
 import {fixtureClockOptions, fixtureOAuthHttpAllowed, readEnv, readFixtureEnv, t3DeliveryDryRun} from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
 import { acquirePrivateLock, privateLockHeld } from './service-update-lock.mjs';
@@ -515,9 +516,11 @@ const creditAbsence=()=>{
   try { const credit=store.creditAbsence(); if(credit.claims) log({kind:'absence_credited',...credit}); }
   catch(error) { log({kind:'absence_credit_error',reason:String(error?.message).slice(0,200)}); }
 };
-creditAbsence();
-let windowCreditDue=updateWindowOpen();
-const creditClosedWindow=()=>{ if(windowCreditDue&&!updateWindowOpen()) { windowCreditDue=false; creditAbsence(); } };
+// Until an update is confirmed this version writes nothing of its own: a new version that fails its health check is undone only while
+// the database still equals the copy saved before it. No call is served and no deadline is judged in that time, so both can wait.
+let updateUnconfirmed=updateWindowOpen();
+if(!updateUnconfirmed) creditAbsence();
+const settleClosedWindow=()=>{ if(updateUnconfirmed&&!updateWindowOpen()) { updateUnconfirmed=false; creditAbsence(); workerRelease.record(); } };
 // Test seams, not product configuration: where the route records are read from (default: the shipped records), and the
 // caller route of every job. The bridge records a job's caller route at admission (see below), so a successor is
 // offered only when a route wave qualifies that pairing.
@@ -531,6 +534,7 @@ const successorSetting=(worker,requestId)=>successorGate.offered(worker,requeste
 { const declared=backfillOrdinaryRetention(store); if(declared)log({kind:'ordinary_retention_backfill',declared}); }
 // Load the thread transport only when an owner thread is configured, so a bridge without one never loads it.
 const ownerT3=redeliveryLimits.ownerThreadId||redeliveryLimits.workerNotesThreadId?await import('./t3.mjs'):null;
+const desktopResultNotice=createDesktopResultNotice({db:store.db,configDir,held:()=>sealing()||quiescing()||updateWindowOpen(),transact:fn=>store.inTransaction(fn),now:()=>store.nowMs(),log});
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
 store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId,undefined,redeliveryLimits.workerNotesThreadId));
 const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,notesThreadId:redeliveryLimits.workerNotesThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
@@ -671,7 +675,7 @@ const endTrialSignIn=done=>{ if(!as.store.activeConnection(trialWorker)) return;
 logShutdownSignals(log,{signals:trialWorker?['SIGTERM','SIGINT','SIGHUP']:undefined,beforeExit:()=>{
   stopRecoveryChecks({ownStop:true});
   // Sealed, or not confirmed yet: Dalan had stopped taking calls earlier, and that moment is already on record.
-  if(!sealing()&&!windowCreditDue) try { markSeen(store.db,store.nowMs()); } catch {}
+  if(!sealing()&&!updateUnconfirmed) try { markSeen(store.db,store.nowMs()); } catch {}
   if(trialWorker&&as) try { endTrialSignIn('Trial sign-in ended.'); } catch(error) { console.log(`Trial sign-in not ended: ${String(error?.message).slice(0,200)}`); }
 }});
 if(trialWorker) endWithParent();
@@ -3236,6 +3240,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
         if(receipt.deferred||receipt.moved) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
+        if(!receipt.duplicate&&!receipt.late) desktopResultNotice.nudge();
         notifyAttachedWaiter(requestId);
         if(repaired.marks.summary_derived||repaired.marks.summary_truncated) log({kind:'finish_summary_repaired',request_id:requestId,...repaired.marks});
         // A losing/withdrawn/deferred finish never creates a materialization or
@@ -3338,7 +3343,7 @@ function publicErrorText(error,what) {
   return `Error executing ${what} (error id ${errorId}; details are in the request log)`;
 }
 const workerRelease=createWorkerInstructionRelease(store.db,{version:packageVersion,
-  activation:readEnv('DALAN_RELEASE_ACTIVATION_ID'),tools:availableWorkerTools});
+  activation:readEnv('DALAN_RELEASE_ACTIVATION_ID'),tools:availableWorkerTools,recordNow:!updateUnconfirmed});
 const workerListen=createWorkerListenBoundary({identity:serverInfo,workerRelease});
 function releaseTargets(){
   if(as)return builtinReleaseTargets(as.store,{issuer:as.issuer,subject:builtinAccount,resource:as.resource,workers:[...workers.workers.keys()]});
@@ -3502,7 +3507,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
     // A worker's call gets its answer below, after the checks of the route.
     const hold=updateWindowOpen()?'service_updating':sealing()?'bridge_quiescing':null;
-    if(!hold) creditClosedWindow();
+    if(!hold) settleClosedWindow();
     if(hold&&(req.url!==publicPath||req.method!=='POST')) return refuseInHold(res,hold);
     if(loopback && !loopbackRequestAllowed(req, `http://127.0.0.1:${port}`)) { log({kind:'mcp_inbound',status:403,route:'loopback',ua:uaToken(req)}); res.writeHead(403); res.end(); return; }
     // Both authentication modes serve only the configured public Host, including discovery and verifier routes.
@@ -3705,6 +3710,7 @@ const adminServer=http.createServer(async(req,res)=>{
     // The authenticated read-only snapshot is exempt like /service-check: doctor must see an update or restart in progress.
     const doctorSnapshot=url.pathname==='/doctor/snapshot'&&req.method==='GET';
     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')&&!doctorSnapshot) return refuseDuringUpdate(res);
+    settleClosedWindow(); // before anything looks at a deadline
     const quiesceControl=url.pathname==='/quiesce'&&['GET','POST'].includes(req.method);
     const serviceCheck=url.pathname==='/service-check'&&req.method==='GET';
     const metricsRead=url.pathname==='/metrics'&&req.method==='GET';
@@ -4785,7 +4791,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...(publicAddress()?{public_address:publicAddress()}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),worker_unclaimed_ready_looks:(store.paused()||quiescing()?[]:readyLookWatch.status([...workers.workers.keys()]).filter(row=>(storeStatus.by_worker?.[row.worker]?.queued_live??0)>0)),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,...ownerLimitStatus(storeStatus),recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...(publicAddress()?{public_address:publicAddress()}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),worker_unclaimed_ready_looks:(store.paused()||quiescing()?[]:readyLookWatch.status([...workers.workers.keys()]).filter(row=>(storeStatus.by_worker?.[row.worker]?.queued_live??0)>0)),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),desktop_result_notice:desktopResultNotice.status(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,...ownerLimitStatus(storeStatus),recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -5729,6 +5735,8 @@ const watchQueuedPrReviews=createQueuedPrReviewWatch(store,{
 setInterval(()=>void watchQueuedPrReviews().catch(error=>log({kind:'queued_pr_review_watch_failed',reason:error.message})),
   QUEUED_PR_REVIEW_INTERVAL_MS).unref();
 setInterval(maintain,500).unref(); maintain();
+// Periodic recovery also covers a crash after report commit but before nudge.
+setInterval(()=>desktopResultNotice.poll(),15_000).unref();
 if(workspace) setInterval(()=>{
   if(quiescing()||updateWindowOpen()) return;
   try { workspace.resumeInterruptedChecks(requestId=>{ cleanupFinishedWorkspace(requestId);deliverSettledResult(requestId); }); }
@@ -5783,7 +5791,7 @@ const serveApprovals=()=>as.app.serve({log,
     loadEntry:(file,name)=>loadWorkers(file,{builtin:true,auditGrants:true}).workers.get(name),
     activeConnection:name=>as.store.activeConnection(name),
     startRelationship:startWorkerRelationshipAfterApproval,registerTools:name=>registerWorkerTools([name]),takeBackTools:takeBackGivenTools}});
-const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else { creditClosedWindow(); startBackground(); if(appLine) void publicListening.then(serveApprovals); } };
+const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else { settleClosedWindow(); startBackground(); if(appLine) void publicListening.then(serveApprovals); } };
 startWhenWindowCloses();
 void recoveryPoint.attempt();
 

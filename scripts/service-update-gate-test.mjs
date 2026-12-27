@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { initAsFiles } from '../src/as-files.mjs';
 import { refuseDuringUpdate, updateWindowOpen } from '../src/service-update-gate.mjs';
@@ -229,6 +230,13 @@ try {
     const r = await admin('GET', '/service-check', undefined, remaining, signal);
     return r.status === 200 ? JSON.parse(r.text) : null;
   }, { child, budgetMs: 120000, stderr: () => stderr });
+  // A new version that writes its own rows before it is confirmed could not be undone: the database would differ from the saved copy.
+  const versionRows = () => {
+    const db = new DatabaseSync(path.join(home, '.local', 'share', 'dot-bridge', 'bridge.db'), { readOnly: true });
+    try { return ['releases', 'tool_shapes', 'input_shapes'].map(name => db.prepare(`SELECT COUNT(*) n FROM worker_instruction_${name}`).get().n); }
+    finally { db.close(); }
+  };
+  assert.deepEqual(versionRows(), [0, 0, 0], 'an unconfirmed version wrote rows of its own');
   // Inside the window: the self-check read stays available; every mutating entry is refused with a retryable status.
   assert.equal((await admin('GET', '/service-check')).status, 200);
   for (const [method, route] of [['POST', '/submit'], ['POST', '/pause'], ['POST', '/resume'], ['POST', '/reconcile']]) {
@@ -261,6 +269,7 @@ try {
   // After the commit point the same entries serve again without a restart.
   writeJournal('committed');
   assert.notEqual((await admin('POST', '/submit', {})).status, 503);
+  assert.ok(versionRows().every(n => n > 0), 'the confirmed version is on record before the first call is answered');
   assert.notEqual((await pub(check.port, 'POST', '/token')).status, 503);
   assert.equal((await worker(call)).status, 401, 'after the window the sign-in counts again');
 } finally {

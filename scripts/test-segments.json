@@ -1094,5 +1094,6 @@
   "node --test scripts/held-wake-release-test.mjs",
   "node --test src/held-followups-routed.test.mjs",
   "node --test src/held-intent.test.mjs",
-  "node --test src/inbox-newest-page.test.mjs"
+  "node --test src/inbox-newest-page.test.mjs",
+  "node --test src/desktop-result-notice.test.mjs"
 ]
