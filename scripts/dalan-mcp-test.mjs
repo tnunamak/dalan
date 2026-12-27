@@ -620,11 +620,13 @@ try {
     [{ id: 'req_unknown_validation', question_id: '../q1', text: 'ok' }, /question_id/],
     [{ id: 'req_unknown_validation', text: 'ok' }, /question_id/],
     [{ id: 'req_unknown_validation', question_id: 'q1', text: 42 }, /text/],
-    [{ id: 'req_unknown_validation', question_id: 'q1', text: '-option' }, /dash/],
+    [{ id: 'req_unknown_validation', question_id: 'q1', text: 'a\u0000b' }, /NUL/],
   ]) {
     const invalid = await call('dalan_answer', args);
     assert.equal(invalid.isError, true); assert.match(invalid.content[0].text, message);
   }
+  // A text may begin with a dash: it gets as far as the job, which is not there.
+  assert.match((await call('dalan_answer', { id: 'req_unknown_validation', question_id: 'q1', text: '-option' })).content[0].text, /no job/);
   assert.equal((await call('dalan_questions', {})).isError, true);
   assert.equal((await call('dalan_questions', { id: 'bad/id' })).isError, true);
   assert.equal((await call('dalan_questions', { id: 'req_unknown_validation', extra: true })).isError, true);
@@ -894,13 +896,19 @@ try {
   assert.equal((await pendingMessage(unlinkedId))?.bound_request_id, undefined);
   assert.ok(await pendingMessage(unlinkedId));
   for (const [name, args] of [
-    ['dalan_note', { request_id: requestId, text: '-fixture note' }],
-    ['dalan_tell', { text: '--work', worker: WORKER }],
     ['dalan_tell', { text: 'fixture message', worker: 'no-such-worker' }],
     ['dalan_tell', { text: 'fixture message', request_id: 'req_missing_tell_fixture' }],
     ['dalan_untell', { message_id: messageId, worker: '' }],
     ['dalan_untell', { message_id: messageId, worker: 'no-such-worker' }],
   ]) assert.equal((await call(name, args)).isError, true, name);
+  // Text that looks like an option is text.
+  const dashNote = await call('dalan_note', { request_id: requestId, text: '-fixture note' });
+  assert.notEqual(dashNote.isError, true, JSON.stringify(dashNote));
+  assert.equal((await workerCall('get', { request_id: requestId })).owner_notes.find(item => item.id === textOf(dashNote).id)?.text, '-fixture note');
+  const dashTell = await call('dalan_tell', { text: '--work', worker: WORKER });
+  assert.notEqual(dashTell.isError, true, JSON.stringify(dashTell));
+  assert.equal((await pendingMessage(textOf(dashTell).message_id))?.title, '--work');
+  await call('dalan_untell', { message_id: textOf(dashTell).message_id, worker: WORKER });
   assert.ok(await pendingMessage(messageId), 'a refused withdrawal must not change the pending message');
   const untold = await call('dalan_untell', { message_id: messageId, worker: WORKER });
   assert.notEqual(untold.isError, true, JSON.stringify(untold));
@@ -909,7 +917,7 @@ try {
   assert.equal(await pendingMessage(messageId), undefined);
   assert.equal((await workerCall('get', { request_id: messageId })).message.status, 'withdrawn');
   assert.equal(textOf(await call('dalan_untell', { message_id: unlinkedId })).status, 'withdrawn');
-  assert.equal((await workerCall('get', { request_id: requestId })).owner_notes.length, 1);
+  assert.equal((await workerCall('get', { request_id: requestId })).owner_notes.length, 2);
 
   // openSession is a real generic worker client; questions-v1 exposes identified questions.
   const questionId = 'roundtrip.question';

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
+import {saveWorkCheckpoint} from '../src/work-recovery.mjs';
 
 const SHA='a'.repeat(40),OTHER='b'.repeat(40),at='2026-12-01T00:00:00.000Z';
 async function withStore(run) {
@@ -96,6 +97,21 @@ test('a progress note does not meet a start deadline; a read of the job\'s works
   assert.equal(started().started_at,null);
   store.recordToolActivity('start-fault-01','fixture-subject','dot','read_file',{workspace:true,startedWork:true,claimId});
   assert.equal(started().started_at,at);
+}));
+
+test('a checkpoint meets the start deadline of a job that its worker builds on its own machine, and of no other',()=>withStore(store=>{
+  store.workspaceReads=()=>true;
+  const start=(id,execution)=>{
+    queue(store,id,[{github_repo:'o/r',base_sha:SHA}]);
+    store.db.prepare('UPDATE assignments SET execution=? WHERE request_id=?').run(execution,id);
+    const claimed=store.claim(id,'dot','fixture-subject',2,null,'dot');
+    const claimId=claimed?.claim_id??claimed?.claim?.claim_id;
+    store.inTransaction(()=>saveWorkCheckpoint(store,{work:id,claimId,subject:'fixture-subject',worker:'dot',connectionId:null},
+      'CHECKPOINT v1: '+JSON.stringify({key:'k1',summary:'the build runs',artifact_ids:[]})));
+    return store.db.prepare('SELECT started_at FROM start_deadlines WHERE request_id=?').get(id).started_at;
+  };
+  assert.equal(start('own-machine-01','worker'),at);
+  assert.equal(start('dalan-machine-01','host'),null);
 }));
 
 test('a claim made before start deadlines existed holds its lane',()=>withStore(store=>{

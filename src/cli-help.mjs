@@ -32,7 +32,7 @@ export const COMMANDS = [
       'With --route NAME, asks Gozar for the route with that name. Afterwards `dalan try --public` uses the saved route.', `With --client NAME (${requesterClientIds().join(', ')}), prints the MCP entry that registers \`dalan mcp\` with that agent on this computer, without reading or changing any settings or route.`,
       'Add --write to merge only the dalan entry into the client\'s own settings file, keeping every other server and setting. A file that is not plain JSON is refused and left as it is; Codex CLI uses TOML, so its entry is print-only. Running it again changes nothing.',
       '  --path FILE         with --write, merge into this file instead of the client\'s default one', '  --command DALAN     absolute path to the dalan program, when the client cannot find it on its PATH', '  --home DIR          absolute path of the running bridge home, for a trial or a bridge you started by hand', `Limits and features of each client: ${docsUrl('docs/clients/README.md')}`, '', 'Example: dalan setup', 'Example: dalan setup --client cursor --write'] },
-  { name: 'service', group: 'operator', summary: 'Install, update, inspect or uninstall a long-running bridge service', usage: 'dalan service install|uninstall|migrate-workers|update|recover|go-back|auto-update|workspace|steward|status [options]',
+  { name: 'service', group: 'operator', summary: 'Install, update, inspect or uninstall a long-running bridge service', usage: 'dalan service install|uninstall|migrate-workers|update|recover|go-back|auto-update|workspace|steward|status|open-address [options]',
     detail: ['Install the bridge as a background service that starts on its own, and publish it through a Gozar route.', '',
       'Install: dalan service install --worker NAME [--accept-same-uid] [--local | --route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update] [--write-units-only]',
       'With --local, the bridge serves an agent on this computer only: no route, no public address, no account. A hosted agent (ChatGPT, Claude, Muse) cannot reach it.',
@@ -47,6 +47,7 @@ export const COMMANDS = [
       'Repository tools: dalan service workspace on|off [--home DIR] changes the setting later and keeps your home, workers, grants and jobs. Refresh each hosted connector afterwards.',
       'Automatic updates: dalan service auto-update on|off [--home DIR]. Status: dalan service status [--home DIR] [--json] shows the last result.',
       'Steward schedule: dalan service steward on|off [--home DIR] runs one steward pass every five minutes: it publishes finished patches and, for its own recorded pull requests, sends fix jobs and records merged ones as used, as the policy says (a systemd user timer; Linux only for now). The bridge alerts if passes stop or fail.',
+      'Public address closed: dalan service open-address [--home DIR]. When somebody closed the public address with another program, Dalan keeps running without it, and dalan status says so. This command shows the address and its terms and opens it after a person has typed the characters shown. It needs a terminal, and an agent cannot answer it for you.',
       'On macOS the service and its update timer are launchd agents that run while you are logged in. On Linux they are systemd user units.',
       'Use --worker once per worker for an empty home. To preserve existing repository allowlists, run `dalan service migrate-workers` first and omit --worker.',
       'The bridge listens on 127.0.0.1. For a Gozar target on another address, systemd forwards that target to the fixed loopback port.',
@@ -116,7 +117,7 @@ export const COMMANDS = [
   { name: 'correct', summary: 'Submit a corrected version of a job', usage: 'dalan correct REQUEST_ID (--file PATH | --stdin | --brief TEXT) [options]',
     detail: ['Runs dalan submit --revises REQUEST_ID with the remaining submit arguments. It does not cancel the earlier job.'] },
   { name: 'status', group: 'everyday', summary: 'Show the bridge, queue and worker state', usage: 'dalan status [--all | --explain | --request ID] [--json]',
-    detail: ['Prints one screen: whether Dalan is working, what is waiting and what you must do.', '', 'Options:', '  --all         every line: routes, declarations, backup, plugins and trust', '  --explain     describe the bridge state and recent metrics', '  --request ID  show one job’s state and timing without consuming its result', '  --json        print JSON', '', 'Example: dalan status --request REQUEST_ID --json'] },
+    detail: ['Prints one screen: whether Dalan is working, what is waiting and what you must do.', '', 'Options:', '  --all         every line: routes, declarations, backup, plugins and trust', '  --explain     describe the bridge state and recent metrics', '  --request ID  show one job’s state and timing without consuming its result', '  --json        print JSON', '  --support --json  print a short record for a support question; use the two together, alone', '', 'Example: dalan status --request REQUEST_ID --json'] },
   { name: 'get', group: 'everyday', summary: 'Show one job (or message) by ID', usage: 'dalan get ID [--peek | --w2-inbox | --w2-report | --w2-admission] [--json]',
     detail: ['Prints the job\'s state, progress, report and artifacts. A named reader or terminal marks a finished result as read; an unnamed piped read only peeks. Use --consumer to name the reader.', 'On a terminal it prints a short view; piped, or with --json, it prints the full JSON record.', '', 'Use --w2-inbox to check the original request’s durable return status without marking it read, acknowledging it, or downloading a report. It uses the original owner receipt.', '', 'Use --w2-report to read the exact archived report while its W2 promise still holds. It never marks the request read or falls back to legacy delivery.', '', 'If the original receipt saved W2 consent, both commands require the bridge to confirm that exact lifetime.', '', 'After an uncertain W2 submission, use --w2-admission to check the original saved receipt without resubmitting or reading a result.', '', 'Example: dalan get REQUEST_ID --w2-admission'] },
   { name: 'wait', group: 'everyday', summary: 'Wait for a job to finish', usage: 'dalan wait ID [--timeout S] | wait --drained --producer-thread ID [--max-claimed N] [--max-queued N] [--timeout S]',
@@ -200,12 +201,12 @@ export const COMMANDS = [
       'Example: dalan cancel-if-queued WORK_ID --command-key withdraw-WORK_ID --json'] },
   { name: 'accept', summary: 'same as: dalan decide REQUEST_ID accepted', usage: 'dalan accept ID [--note TEXT]' },
   { name: 'reject', summary: 'same as: dalan decide REQUEST_ID not_useful', usage: 'dalan reject ID [--note TEXT]' },
-  { name: 'note', summary: 'Add a note to a job', usage: 'dalan note ID TEXT [--json]' },
+  { name: 'note', summary: 'Add a note to a job', usage: 'dalan note ID (TEXT | --stdin) [--json]' },
   { name: 'questions', summary: 'List a job\'s open worker questions', usage: 'dalan questions ID [--json]' },
-  { name: 'answer', summary: 'Answer a worker question', usage: 'dalan answer ID QUESTION_ID TEXT [--json]' },
+  { name: 'answer', summary: 'Answer a worker question', usage: 'dalan answer ID QUESTION_ID (TEXT | --stdin) [--json]' },
   { name: 'decline', summary: 'Decline a worker question so it is no longer asked', usage: 'dalan decline ID QUESTION_ID [--json]',
     detail: ['Ends an open clarification without an answer. A running worker sees the decline and can report what it has; a job parked on the question ends blocked as question_declined.', 'Example: dalan decline REQUEST_ID QUESTION_ID'] },
-  { name: 'tell', summary: 'Send a worker-inbox message, optionally linked to open work', usage: 'dalan tell [--worker NAME] [--work ID] TEXT [--json]' },
+  { name: 'tell', summary: 'Send a worker-inbox message, linked to open work or as the answer to a message from an agent', usage: 'dalan tell [--worker NAME] [--work ID | --reply MESSAGE_ID] (TEXT | --stdin) [--json]' },
   { name: 'untell', summary: 'Withdraw a message', usage: 'dalan untell MESSAGE_ID [--worker NAME] [--json]' },
   { name: 'audit', summary: 'Show the audit trail', usage: 'dalan audit [--since RFC3339]' },
   { name: 'claims', summary: 'List active worker claims', usage: 'dalan claims [--json]' },
@@ -231,7 +232,7 @@ export const COMMANDS = [
   { name: 'integrate', summary: 'Record that a result was used on a commit of yours', usage: 'dalan integrate ID --revision SHA --receipt REF [--report-receipt ID --result-digest SHA256] [--reason TEXT]',
     detail: ['Records that the result was used: the commit on your branch that holds it, and where that use can be seen.', '--revision is the 40-hex commit SHA. --receipt is a PR URL or repo@ref. Both are required. Supply both --report-receipt and --result-digest to bind the use to the exact result.', 'Run it again with the same revision and it returns the first record; a different revision is refused as integrated_revision_conflict.', 'The result shows as used in `dalan get ID --json` (use_states) and counts in `dalan status`. Strict outcome_stages distinguishes the exact result evidence from legacy use_states. A fetch or a verified result does not prove use; a pushed branch does not prove landing.'] },
   { name: 'metrics', summary: 'Show bridge metrics', usage: 'dalan metrics [--since RFC3339] [--json]' },
-  { name: 'rejections', summary: 'Summarize rejected jobs', usage: 'dalan rejections [--since RFC3339] [--json]' },
+  { name: 'rejections', summary: 'Summarize rejected jobs', usage: 'dalan rejections [--since RFC3339] [--log PATH] [--json]' },
   { name: 'backfill-objectives', internal: true, summary: 'Backfill objective records', usage: 'dalan backfill-objectives [--dry-run] [--json]' },
   { name: 'break', summary: 'Record or clear a capacity break', usage: 'dalan break (--reason TEXT [--since RFC3339] | --clear) [--worker NAME] [--json]',
     detail: ['Defaults to the profile\'s only worker. With multiple workers, pass --worker NAME.'] },
@@ -305,9 +306,9 @@ export function suggest(name) {
 }
 
 const FREE_TEXT = new Map([
-  ['note', {flags:['--json'], values:[]}],
+  ['note', {flags:['--json','--stdin'], values:[]}],
   ['answer', {flags:['--json','--stdin'], values:[]}],
-  ['tell', {flags:['--json'], values:['--worker','--work']}],
+  ['tell', {flags:['--json','--stdin'], values:['--worker','--work','--reply']}],
 ]);
 
 function wantsHelp(command, rest, freeTextCommandHelp) {

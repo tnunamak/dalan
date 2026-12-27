@@ -45,7 +45,7 @@ An identified answer is saved for the matching claim and queues a wake for an el
 
 ## Rules and what you see
 
-- Answers starting with a dash are refused; rephrase so the answer does not start with one.
+- An answer that starts with a dash goes in on standard input: `dalan answer REQUEST_ID QUESTION_ID --stdin`.
 - The answer is journaled before sending. Resending the exact same answer to the same question is safe; different second text is refused. Reconcile with `dalan questions` or `dalan get` before retrying after an error.
 - A question is not permission to change the job's scope, spend money, grant access or move results elsewhere.
 - For a legacy progress note or extra context, use `dalan note` or the ordinary MCP tool `dalan_note` with `request_id` and `text`. Notes are not identified answers and accept at most 4096 UTF-8 bytes.

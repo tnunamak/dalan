@@ -893,15 +893,17 @@ try {
   });
 
   await check('process-wide advertised T3 names do not grant call authority; denial remains audited', async () => {
-    for (const name of t3Names) {
-      const args = name.startsWith('notify_') ? { text: 'hi' } : name === 't3_thread_read' ? { threadId: 'thread_a' } : {};
+    const guarded = t3Names.filter(name => name !== 'notify_owner');
+    for (const name of guarded) {
+      const args = name === 't3_thread_read' ? { threadId: 'thread_a' } : {};
       const refused = await server.tool(T.lark, name, args);
       assert.equal(refused.ok, false, `lark ran ${name}`); assert.match(refused.error, /^(?:worker_capability_denied|unknown tool)$/);
     }
     assert.equal((await server.tool(T.dot, 't3_thread_list', { status: 'all' })).ok, true);
-    assert.equal((await server.tool(T.dot, 'notify_owner', { text: 'hi' })).ok, true);
+    // A message to one's own owner needs no T3 right.
+    for (const bearer of [T.dot, T.lark]) assert.equal((await server.tool(bearer, 'notify_owner', { text: 'hi' })).ok, true);
     const denied = dbRead(server, "SELECT tool FROM t3_audit WHERE worker='lark' AND result_status='denied: worker_capability_denied'");
-    assert.equal(denied.length, t3Names.length, `one bounded denial per call: ${denied.length}`);
+    assert.equal(denied.length, guarded.length, `one bounded denial per call: ${denied.length}`);
   });
 
   // The webhook receiver is one URL for every worker: the subscription ID (not the URL) must tell them apart.

@@ -129,7 +129,7 @@ If Gozar cannot confirm removal, teardown exits non-zero before stopping the bri
 - fixture-a's client authentication method works with the built-in AS. The fake client uses `none`; verify the real client's authentication method against this server.
 - fixture-a follows the browser pairing interaction and returns through the exact redirect URI with the authorization code and state intact.
 - fixture-a supports the bridge's Streamable HTTP/MCP behavior and a protocol version the bridge advertises. The dry run covers JSON requests; it does not test fixture-a's SSE handling.
-- The real connector receives the process-wide catalog selected by `DALAN_CATALOG_PROFILE` and `DALAN_ENABLE_T3_TOOLS`. With T3 tools globally disabled, `t3_thread_*` names are absent and `notify_owner` is advertised; verify that fixture-a cannot call it without the `t3` capability.
+- The real connector receives the process-wide catalog selected by `DALAN_CATALOG_PROFILE` and `DALAN_ENABLE_T3_TOOLS`. With T3 tools globally disabled, `t3_thread_*` names are absent and `notify_owner` is advertised; verify that fixture-a can call it without the `t3` capability and gets a message ID.
 - Confirm how the worker schedules pulls and whether a completed assignment can be fetched within its polling window.
 - The public route reaches only the loopback bridge listener. Confirm the selected route and close it during teardown.
 

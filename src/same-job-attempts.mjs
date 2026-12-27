@@ -747,6 +747,7 @@ const endKind=disposition=>disposition?.detail==='refused'?'refused'
 const savedProgress=disposition=>disposition?.detail==='checkpoint_partial';
 const handbacks=(db,id,after)=>db.prepare(`SELECT count(*) n FROM voluntary_release_receipts r WHERE request_id=? AND epoch>?
   AND COALESCE(json_extract(r.end_context_json,'$.detail'),'')<>'checkpoint_partial'
+  AND NOT EXISTS(SELECT 1 FROM finish_continuations f WHERE f.request_id=r.request_id AND f.claim_id=r.claim_id AND f.continued_with_checkpoint=1)
   AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=r.request_id AND p.claim_id=r.claim_id)`).get(id,after).n;
 
 const sentence=text=>excerpt(String(redactOutput(String(text??''))).replace(/\s+/g,' ').trim(),200);
@@ -768,13 +769,13 @@ function endJob(store,old,outcome,summary,reason,how) {
 
 // Runs after a worker's own release requeued the job. disposition: the release's end_context. said: its note. parked: the
 // job waits for an answer to this worker's question.
-export function afterRelease(store,old,{disposition,said,parked=false}) {
+export function afterRelease(store,old,{disposition,said,parked=false,continuedWithCheckpoint=false}) {
   const db=store.db, id=old.request_id;
   if(!ordinary(store,assignmentRow(db,id))) return null;
   const how=endKind(disposition), words=sentence(said);
   // A safety refusal ends the job: nobody gets it again, also with hand-over off or a question open.
   if(how==='refused') return endJob(store,old,'refused_by_provider',words,'refused_by_provider',how);
-  if(parked||savedProgress(disposition)) return null;
+  if(parked||savedProgress(disposition)||continuedWithCheckpoint) return null;
   // The runner's command ended at once with an error. A program cannot tell a used-up allowance from another error, so the
   // job stays with its worker and the sender, who decides what else to do with it, is told at once, also with carrying off.
   if(disposition?.detail==='no_worker_started') commandFailed(store,old,String(said??''));

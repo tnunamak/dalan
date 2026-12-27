@@ -56,7 +56,7 @@ const sameRepo = (a,b) => typeof a==='string' && typeof b==='string' && a.toLowe
 // Dalan answered and said no. A lost connection, a restart (503), a timeout or a full hour (429) says nothing about the job.
 // Too many open jobs end by themselves, so that refusal is tried again for a day (once an hour) before the owner is told. Places held for
 // repair after a fault do not: they need the owner, like any other refusal.
-const waitsForRoom = error => error.code==='settlement_capacity_full' && error.subreason!=='repair_held_capacity' && error.request_certainty==='declined';
+const waitsForRoom = error => error.code==='settlement_capacity_full' && error.subreason!=='repair_held_capacity' && ['declined','unconfirmed'].includes(error.request_certainty);
 const FIX_CAPACITY_MAX = 24;
 const definiteAnswer = error => Number.isInteger(error?.http_status) && error.http_status>=400 && error.http_status<500 && ![408,429].includes(error.http_status);
 const normalizedInputs = inputs => Array.isArray(inputs) ? inputs.map(v=>({...v,github_repo:typeof v.github_repo==='string'?v.github_repo.toLowerCase():v.github_repo})) : inputs;
@@ -976,11 +976,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       act(obj,'needs_owner',key,'repair_authority_changed: verify the original worker, execution and repository write scope','needs_owner');
       return;
     }
-    // What Dalan holds under this ID: 'same' (the job that was sent), 'absent' (it never arrived), 'different', or 'unknown' (no answer).
+    // What Dalan holds under this ID: 'same' (the job that was sent), 'absent' (it never arrived), 'different', 'refused' (the look-up
+    // itself was refused, which proves nothing about the job), or 'unknown' (no answer).
     async function repairReadback() {
       const old=parse(row.payload);
       let existing;
-      try { existing=await ops.getJob(requestId); } catch (error) { return error?.local_code==='unknown_request'||definiteAnswer(error)?'absent':'unknown'; }
+      try { existing=await ops.getJob(requestId); } catch (error) { return [error?.local_code,error?.code].includes('unknown_request')?'absent':definiteAnswer(error)?'refused':'unknown'; }
       if (!existing) return 'absent';
       const known=existing.assignment;
       return existing.request_id===requestId && ['queued','claimed','finished'].includes(existing.status) &&
@@ -1056,15 +1057,20 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     try { await ops.submit({ payload: row.payload, worker: original.target_worker, execution: original.execution }); }
     catch (error) {
       const message=first(error.message);
-      // A transport break, timeout, or upstream error is not a refusal.
-      if (definiteAnswer(error)) {
-        const previous=parse(row.detail);
+      // A clear refusal counts. One that says it is not sure counts once Dalan has no such job; a lost answer never does.
+      // The ordinary and the full-queue counts are kept apart and survive an unsure answer in between.
+      const previous=parse(row.detail);
+      const legacyCapacity=previous.reason==='fix_not_sent'&&
+        typeof previous.refusal==='string'&&previous.refusal.startsWith('settlement_capacity_full:')&&
+        previous.refusal!=='settlement_capacity_full:repair_held_capacity';
+      let refusals=previous.ordinary_refusals??(legacyCapacity?0:previous.refusals??0);
+      let capacityRefusals=previous.capacity_refusals??(legacyCapacity?previous.refusals??0:0);
+      const countRefusal=()=>{
         const capacity=waitsForRoom(error);
-        // The same refusal again: by its code when it has one, because its text can hold a number that changes from hour to hour.
+        const count=capacity?++capacityRefusals:++refusals;
         const refusal=error.code?`${error.code}:${error.subreason??''}`:message;
-        const refusals=previous.reason==='fix_not_sent'&&(previous.refusal??previous.message)===refusal?(previous.refusals??0)+1:1;
-        const detail={message,refusal,refusals};
-        if (refusals>=(capacity?FIX_CAPACITY_MAX:3)) {
+        const detail={message,refusal,refusals:count,ordinary_refusals:refusals,capacity_refusals:capacityRefusals};
+        if (count>=(capacity?FIX_CAPACITY_MAX:3)) {
           record.settle(key,'terminal',JSON.stringify({reason:'fix_not_sent',...detail}));
           state('needs_owner'); act(obj,'needs_owner',key,message,'needs_owner');
         } else {
@@ -1072,8 +1078,9 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
           act(obj,'fix_not_sent',key,message);
         }
         throw error;
-      }
-      settleRetry(key,'repair_readback_unverified',{message});
+      };
+      if (definiteAnswer(error) && error.request_certainty!=='unconfirmed') countRefusal();
+      settleRetry(key,'repair_readback_unverified',{message,ordinary_refusals:refusals,capacity_refusals:capacityRefusals});
       const found=await repairReadback();
       if (found==='same') {
         if (!(await reprove(repo,pull))) return;
@@ -1081,6 +1088,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         state('fix_running'); act(obj,'repair_readback',key,'recovered exact existing repair; nothing sent');
         return;
       }
+      if (found==='absent' && definiteAnswer(error)) countRefusal();
       state(found==='different'?'needs_owner':'fix_waiting');
       throw error;
     }

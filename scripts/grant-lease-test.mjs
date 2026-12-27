@@ -116,6 +116,7 @@ try {
     assert.equal(capped.recordSuccessfulClaimWork('muse-default',held.claim_id,'local-principal','muse'),true);
     assert.equal(row('muse-default').lease_ms,cap);
     assert.equal(Date.parse(row('muse-default').lease_deadline_at),now+cap,'successful work renews only the capped lease');
+    assert.equal(row('muse-default').lease_renewed_at,new Date(now).toISOString(),'successful work records actual renewal');
     now+=cap-1;
     assert.equal(capped.sweepStaleLeases().includes('muse-default'),false);
     now+=1;
@@ -133,7 +134,11 @@ try {
     assert.equal(row('muse-protocol').lease_ms,cap);
     assert.equal(Date.parse(row('muse-protocol').lease_deadline_at),now+cap);
     assert.equal(renewed.leaseUntil,now+cap,'explicit renewal receipt matches capped deadline');
+    const renewalAt=new Date(now).toISOString();
+    assert.equal(row('muse-protocol').lease_renewed_at,renewalAt,'explicit native renewal records its committed time');
+    now+=1000;
     assert.deepEqual(capped.renewClaim('muse-protocol',native.claim_id,hour,ctx,'local-principal','muse'),renewed);
+    assert.equal(row('muse-protocol').lease_renewed_at,renewalAt,'exact command receipt replay does not renew again');
     assert.throws(()=>capped.renewClaim('muse-protocol',native.claim_id,hour-1,ctx,'local-principal','muse'),/command_conflict/,'cap must not collapse distinct command identities');
   } finally { capped.db.close(); }
   console.log('grant-lease-test ok: defaults, validation, retries, deadline takeover, persistence, schema-52 migration and regrant guard');

@@ -1,14 +1,27 @@
 # Changelog
 
-## 0.9.135 (not released)
+## 0.9.135
 
+Your agents can write to you at any time and no message is lost, alerts of the same kind arrive together, and a job that only ran out of time goes on.
+
+- **An agent can write to you at any time, and no message is lost.** It needs no job and no special right for it. Dalan saves the message first and then brings it to your thread; what cannot be brought now goes out later. `dalan inbox` lists the newest 20 messages that you have not read and says how many older ones there are, and `dalan tell --reply ID "TEXT"` answers it. Before, an agent without a job could not reach you, and a message over the day's number was gone. To get these messages in a thread of their own, set `worker_notes_thread_id` in `limits.json`.
+- **An alert that was held back by the daily limit is still true when it arrives.** Dalan could tell you a day late that jobs were waiting for an agent, although they had ended long before. It now looks again before it sends: it says nothing when no job waits any more, and otherwise names only those that still do. An agent that builds on its own machine is no longer reported as not started after it has saved its first progress.
+- **A repair no longer comes back empty only because your computer cannot run its tests.** The agent is now told what to do then: run the tests on its own computer if it has one, hand in the change anyway, and say what was not tested.
 - **Alerts of the same kind arrive together.** The first one comes at once, as before. Those of the next ten minutes come in one message that lists up to twenty of them. Before, ten jobs that stood still for the same reason were ten messages.
 - **You hear about a message that a remote agent does not read.** When it has waited for half an hour and the agent has asked for work since, you get one alert with its first words. Before, only `dalan status` showed it.
 - **The advice after a held-back patch now works.** When Dalan holds back a worker's patch because it seems to hold a password, it says to ask for a correction. That correction was refused, and you had to send the whole job again. Now the worker gets it, once for each job. A patch that you can apply is still protected from being replaced.
 - **A draft pull request that Dalan did not test shows fewer commands in full.** The others are counted, as before.
-- **A repair that Dalan could not send because too many jobs were open is tried again for up to a day.** After three tries it gave up and asked you to look. Any other refusal still ends after three tries.
+- **A repair that Dalan could not send because too many jobs were open is tried again for up to a day.** After three tries it gave up and asked you to look. Any other refusal still ends after three tries. An unclear refusal now counts too, once Dalan knows that the job never arrived; before, Dalan tried every hour without end and told nobody.
 - **An agent that asks for several jobs at once is told when a full disk holds a build job back,** and what to do. If the disk filled up in that moment, the answer gave no reason.
 - **Checking a backup no longer writes a copy of the big tables to the disk first.** On a database of 486 MB that was about 630 MB each time.
+- **A build that only ran out of time goes on, and an agent's reason for stopping is not lost.** An agent often ended such a job as blocked, and you had to send it again. Now Dalan keeps the reason and asks once more: the agent names what is missing, or it saves its state and goes on in its next turn. If it does not answer, its first reason is the result.
+- **An agent that really works keeps its job through several restarts of Dalan.** The time that Dalan was away was given back only up to one limit for the whole job, so a long job could be taken away in the middle of its work. Now each real step of work starts that limit again. An agent that is silent still loses the job after the same time.
+- **You see when a remote agent asks for jobs and takes none.** When it calls at least five times over half an hour and takes none, although jobs were ready for it, `dalan status` says so, and so do `dalan get` and `dalan wait` for a job that waits there. One odd job can make an agent leave all the others.
+- **What you write to a remote agent stays out of the list of processes.** `dalan note`, `answer` and `tell` take the text from standard input with `--stdin`, and an agent that writes through its Dalan tools always does it that way. The text may now begin with a dash.
+- **You see when one of your own limits stops work.** `dalan status` names the limit, its value now, and how many jobs it refused or took back in the last 24 hours. Before, only the sender saw the refusal, so a forgotten limit could keep an agent idle for hours. The count starts again when the service restarts.
+- **Your own worker no longer gives up on a busy computer.** `dalan worker run` could stop with "Could not prove that the command has stopped" although the command was over, because other programs on the computer had just ended.
+- **The folder of a finished job goes away completely,** also when Dalan stopped in the middle of deleting it. Before, a part of it could stay on the disk for good.
+- **A public address that somebody closed opens again only after a person says yes.** Closing it with another program, for example Tailscale's own command, used to last only until the next setup. Dalan keeps running without the address, `dalan status` and one alert say that it is closed, and `dalan service open-address` opens it: the command shows the address and its terms, and you type the characters it shows. (Gozar 0.7.6.)
 
 ## 0.9.134
 

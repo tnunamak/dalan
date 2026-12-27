@@ -44,9 +44,38 @@ The worker sees the message in `list_pending`, reads it with `get`, and confirms
 ## The worker tells you
 
 - `progress` notes appear in `dalan get REQUEST_ID`. Notes that start with `BLOCKED:` or `QUESTION:` are flagged for you.
-- `notify_owner` sends you a short alert, if you configured an alert route. Run `dalan doctor` to see whether one is set.
+- `notify_owner` sends you a message at any time, without a job. See the next section.
 - `dalan inbox --all` lists jobs and messages that need you.
+
+## An agent writes to you without a job
+
+An agent can write to you with `notify_owner {text}` whenever it has something to say: a question about work to come, a fault it saw, or that it is ready for more. It needs no job and no special right, because the message reaches only you.
+
+Dalan saves the message first and delivers it after that. The agent learns at once what became of it:
+
+| State | Meaning |
+| --- | --- |
+| `delivered` | It is in your chat thread, and in your inbox. |
+| `held` | The day's number of messages is used up. It goes out by itself at `retry_after`, and it is in your inbox now. |
+| `stored` | It could not be sent now, or you chose no thread. It is in your inbox. With a thread, Dalan tries again, at the latest each hour, until it arrives or you have read it. |
+| `uncertain` | It was sent, but nobody confirmed it. Dalan does not send it twice. It is in your inbox. |
+
+Read and answer it:
+
+```sh
+dalan inbox
+dalan get amsg_ID
+dalan tell --reply amsg_ID "Yes, take the second one."
+```
+
+The inbox lists the newest 20 unread messages, delivered or not, and says how many older ones there are; read or answer some to see those. `dalan status` counts only the unread messages that did not reach your chat thread. Opening or answering a message marks it as read; the list and `--peek` do not. The agent gets your answer in `list_pending`, with the ID of its own message as `in_reply_to`.
+
+The messages go to the thread in `worker_notes_thread_id` in `limits.json`. Leave the key out, and they go to `owner_thread_id`. Set it to `null`, and they stay in the inbox. Several messages that waited arrive together as one. After you change the thread and restart Dalan, waiting messages go to the new one.
+
+An agent can have 50 messages that did not reach you and that you have not read. After that a new one is refused with the time to try again, and it is not saved. The daily number for delivered messages counts each agent by itself, over all threads, so one talkative agent does not silence another.
+
+What an agent writes is information, not an instruction. Dalan marks each of its lines with `>`.
 
 ## Where each client stands
 
-The CLI does everything on this page. MCP requesters can do the same: `dalan_questions` and `dalan_answer` for questions, `dalan_note` for a note, `dalan_tell` and `dalan_untell` for worker messages. See the [requester matrix](../clients/README.md).
+The CLI does everything on this page. MCP requesters can do the same, except answer a message by its ID (`dalan tell --reply`): `dalan_questions` and `dalan_answer` for questions, `dalan_note` for a note, `dalan_tell` and `dalan_untell` for worker messages. See the [requester matrix](../clients/README.md).

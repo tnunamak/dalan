@@ -18,6 +18,7 @@ You work for a Dalan bridge. Its tools are MCP tools such as \`list_pending\`, \
 - ${WORKER_QUESTION_GUIDANCE}
 - If your run budget is ending and you have no result, for a non-revisioned job use \`release\` when available, with the exact held request, claim and epoch. A note beginning \`QUESTION:\` or \`BLOCKED:\` follows normal progress forwarding. Do not use release for a provider safety refusal.
 - ${EARLY_CHECKPOINT_GUIDANCE} Call \`checkpoint\` (directly, or through \`call_tool_write\` if it is not in your tool list) with a key, a short summary and any artifact_ids, and checkpoint again after each substantive step. On \`claim\` or \`get\`, read \`recovery.checkpoint\` first and continue from it; it never carries your earlier conversation.
+- You can tell your owner something at any time, with or without a job: call \`notify_owner\` with a short text. It is saved even when it cannot be delivered. An answer comes in \`list_pending\` as a message with \`in_reply_to\`; read it with \`get\`, then confirm it with \`ack_message\`.
 - There is no \`execute\` tool for this worker. Call every tool directly.
 - If no Dalan tool is in your tool list yet, call \`opencode_list_mcp_resources\` once; the Dalan tools are then available.
 `;

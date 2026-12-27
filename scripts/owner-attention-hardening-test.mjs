@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {attentionStatus,bindOwnerAttention} from '../src/owner-attention.mjs';
+import { migrateAgentMessages } from '../src/agent-messages.mjs';
 import {loadRedeliveryLimits} from '../src/store.mjs';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -159,14 +160,14 @@ test('local attention emits only a closed class; the explicitly addressed owner 
   const fixture=notice(t),entries=[],messages=[];
   const sentinel='synthetic private prose for this fixture';
   bindOwnerAttention(fixture.db,fixture.effects,'fixture-approved');
+  fixture.db.exec('CREATE TABLE messages(message_id TEXT)');migrateAgentMessages(fixture.db);
   const configured=ownerAttention({...fixture,threadId:'fixture-approved',log:entry=>entries.push(entry),
-    ledger:{send:async(_scope,_text,_key,deliver)=>deliver()},
     send:async({message})=>{messages.push(message);return {state:'accepted'};}});
   assert.equal(await configured.alert('synthetic title','uncertain_delivery: '+sentinel,'fixture-notice'),true);
   assert.deepEqual(entries,[{kind:'alert',alert_class:'uncertain_delivery'}]);
   assert.equal(messages[0],'synthetic title\nuncertain_delivery: '+sentinel);
-  assert.equal(await configured.notify('dot',sentinel,'fixture-owner-note'),true);
-  assert.deepEqual(messages,['synthetic title\nuncertain_delivery: '+sentinel,'Dalan message\n'+sentinel]);
+  assert.equal((await configured.notify('dot',sentinel,'fixture-owner-note')).state,'delivered');
+  assert.equal(messages.length,2);assert.match(messages[1],new RegExp(`^Message from your agent "dot" .*\\n\\n> ${sentinel}\\n`));
   assert.deepEqual(entries,[{kind:'alert',alert_class:'uncertain_delivery'}]);
 });
 

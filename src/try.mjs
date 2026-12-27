@@ -480,6 +480,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
       return (hosted.runHosted ?? hostedMode.runHosted)({ options, env, out, input, signal, errorContext, clock, deps: hosted, helpers: tryInternals });
     }
   }
+  if (options.mode === 'local') errorContext.tryFlags = ' --local';
   const realHome = fs.realpathSync(os.homedir());
   const home = prepareHome(options.home ?? env.DALAN_HOME ?? path.join(realHome, '.local/share/dalan-trial'), realHome);
   errorContext.home = home;

@@ -1616,6 +1616,16 @@ export class Workspace {
       } catch(error) { console.error(JSON.stringify({kind:'set_aside_error',request_id:row.request_id,reason:error.message})); }
     }
   }
+  // Only a folder that removeTerminalWorkspace renamed has such a name; what it held was saved, or given up, before the rename.
+  async sweepUnfinishedRemovals(failed) {
+    let names=[];
+    try { names=await fs.promises.readdir(worktrees,{withFileTypes:true}); } catch(error) { if(error.code!=='ENOENT') failed({scope:'worktrees'},error); }
+    for(const {name} of names.filter(entry=>entry.isDirectory()&&/\.evicting-[0-9a-f]{8}$/.test(entry.name))) {
+      const dir=path.join(worktrees,name);
+      await removeCache(dir);
+      if(fs.existsSync(dir)) failed({scope:'worktrees',path:dir},new Error('the folder of a finished job could not be removed'));
+    }
+  }
   // A folder that was kept because no patch could carry it goes after the same time as a patch.
   async sweepSetAside(failed) {
     const base=path.join(root,'set-aside');
@@ -2033,8 +2043,12 @@ export class Workspace {
       // When this throws, the tree stays, and the hourly sweep tries again.
       if(!treeAbsent&&pathExistsOrThrow(row.path)&&this.endedByDalan(requestId)) this.setAsideChanges(requestId,row,row.path);
       const movedAside=!treeAbsent&&!pathExistsOrThrow(row.path);
-      if(!treeAbsent&&pathExistsOrThrow(row.path)) await gitAsync(['-C',mirror,'worktree','remove','--force',row.path]);
+      // Renamed first: a stop during the slow delete then leaves a folder that the hourly sweep finishes by its name, and never a
+      // half-removed one in the job's place, which has no way back to its mirror and looks as if the worker had deleted files.
+      const tomb=!treeAbsent&&pathExistsOrThrow(row.path)?`${row.path}.evicting-${randomUUID().slice(0,8)}`:null;
+      if(tomb) { fs.renameSync(row.path,tomb); await gitAsync(['-C',mirror,'worktree','remove','--force',row.path]); } // now only Git's own record of it
       this.forgetCheckout(requestId);
+      if(tomb) await removeCache(tomb);
       return movedAside?'moved_aside':'removed';
     } finally { if(!cacheOnly) this.cleanupInFlight.delete(requestId); }
   }
@@ -2158,6 +2172,8 @@ export class Workspace {
       WHERE a.status IN ('finished','cancelled')`;
     const current=db.prepare(`${terminal} AND w.request_id=?`);
     const terminalTime=row=>Date.parse(row.status==='cancelled'?row.cancelled_at:row.finished_at)||0;
+    // First what is already given up: its room must not cost another finished job its folder.
+    await this.sweepUnfinishedRemovals(failed);
     // Below the free-space floor, retention no longer protects terminal workspaces: drop idle shared caches, then evict oldest first until above it.
     const minFree=workspaceDiskFloor();
     let pressure=await this.freeBytes()<minFree;
@@ -2284,7 +2300,7 @@ export class Workspace {
       // (workspaces, local dependencies) fails them all: say so here instead of offering checks that cannot run.
       const unsupported=baseRefusal||!readiness.ready?null:this.dependenciesUnsupported(assignment,dir,worker);
       const readinessRefusal=!readiness.ready?(readiness.reason||'host execution unavailable'):null;
-      const noHost=baseRefusal||readinessRefusal||(unsupported?`dependencies_unsupported: ${unsupported}; run_check cannot run in this repository`:null);
+      const noHost=baseRefusal||readinessRefusal||(unsupported?`dependencies_unsupported: ${unsupported}; the owner's computer cannot run run_check in this repository: run the tests on your own computer if you have one, hand in the patch anyway, and say what was not tested`:null);
       const refusalCode=refusal=>refusal.match(/^([a-z][a-z0-9_]*)(?::|$)/)?.[1]??'host_execution_unavailable';
       const noHostCode=baseRefusal?refusalCode(baseRefusal):readinessRefusal?'host_execution_unavailable':unsupported?'dependencies_unsupported':null;
       const ownerIds=namedRequested?declared.filter(id=>!isNamedCheck(id)):declared;
