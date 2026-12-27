@@ -20,7 +20,7 @@ for (const [name, envName] of [['one', 'ONE'], ['two', 'TWO']]) {
   process.env[`DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_S${envName}`] = dir;
 }
 const { Store } = await import('../src/store.mjs'), { Workspace } = await import('../src/workspace.mjs'), { mirrorPath } = await import('../src/projects.mjs');
-const { parseWorkers } = await import('../src/workers.mjs');
+const { parseWorkers } = await import('../src/workers.mjs'), { damagedFolderLines } = await import('../src/status-summary.mjs');
 const store = new Store(path.join(home, 'bridge.db'), { workers: parseWorkers({ workers: { dot: { capabilities: [] } }, default_execution: 'host' }, { builtin: true }) });
 const ws = new Workspace(store, true, { freeBytes: async () => 500 * GIB });
 test.after(() => { store.db.close(); fs.rmSync(home, { recursive: true, force: true }); });
@@ -59,15 +59,25 @@ test('what Dalan itself ended stays without its .git, and stops nothing else', a
   store.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(id); fs.rmSync(folderOf(id), { recursive: true });
 });
 
-test('a folder whose .git cannot be read keeps every copy, and the log says so', async () => {
+test('a folder whose .git cannot be read keeps its own copy only, and the status names it', async () => {
   await idleCopy();
   const id = job('one'), pointer = path.join(folderOf(id), '.git'), before = fs.readFileSync(pointer);
-  fs.writeFileSync(pointer, 'odd\n');
+  fs.writeFileSync(pointer, 'odd\n'); ago(path.join(mirrorOf('one'), 'dot-last-used'), 8);
   const { log } = await sweep();
-  assert.ok(fs.existsSync(mirrorOf('two')) && row(id));
-  assert.deepEqual(log.map(entry => [entry.kind, entry.request_id, entry.scope]), [['artifact_cleanup_error', id, 'mirrors']]);
+  assert.ok(fs.existsSync(mirrorOf('one')) && row(id)); assert.equal(fs.existsSync(mirrorOf('two')), false, 'one odd folder stops no other clean-up');
+  assert.deepEqual([ws.damagedJobFolders, log], [[id], []]);
+  assert.equal(damagedFolderLines({ damaged_job_folders: [id] })[0], `The folder of 1 finished job is damaged and still on disk: ${id}. The results are stored; everything else is cleaned as usual.`);
   fs.writeFileSync(pointer, before); await sweep();
-  assert.equal(row(id), undefined); assert.equal(fs.existsSync(mirrorOf('two')), false);
+  assert.equal(row(id), undefined); assert.deepEqual(ws.damagedJobFolders, []);
+});
+
+test('the first clean-up after a start removes unused copies only', async () => {
+  await idleCopy();
+  const id = job('one'); fs.rmSync(path.join(folderOf(id), '.git'));
+  const started = new Workspace(store, true, { freeBytes: async () => 500 * GIB }), first = await started.sweepExpired(() => {});
+  assert.deepEqual([first.mirrors_removed, first.mirrors_packed, first.workspaces_removed], [1, 0, 0]);
+  assert.ok(row(id)); assert.deepEqual(started.damagedJobFolders, [id]);
+  assert.equal((await started.sweepExpired(() => {})).workspaces_removed, 1);
 });
 
 test('a copy without a last-use mark counts from its last change', async () => {

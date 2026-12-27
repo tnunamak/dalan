@@ -1961,9 +1961,19 @@ export class Workspace {
     return removed;
   }
   // A bare mirror goes when no active assignment or live workspace uses it and it was unused for 7 days, or the disk is low
-  // (oldest first, until space is back). A mirror without a marker was last used when it last changed.
+  // (oldest first, until space is back). A mirror without a marker was last used when it last changed. A mirror that cannot be removed
+  // or read stays, is named in the log, and stops no other.
   async sweepMirrors(pressure,minFree,failed=()=>{}) {
-    const db=this.store.db;let unreadable=null;
+    const db=this.store.db;
+    // Git keeps in the mirror itself which checkouts depend on it, so a job folder whose own .git is damaged still protects its mirror.
+    const hasCheckout=dir=>{
+      const list=path.join(dir,'worktrees');let names;
+      try{names=fs.readdirSync(list);}catch(error){return error.code!=='ENOENT';}
+      return names.some(name=>{
+        try{fs.lstatSync(path.dirname(path.resolve(list,name,fs.readFileSync(path.join(list,name,'gitdir'),'utf8').trim())));return true;}
+        catch(error){return error.code!=='ENOENT';}
+      });
+    };
     const mirrorsInUse=()=>{
       const paths=new Set();
       const jobs=db.prepare(`SELECT payload,target_worker FROM assignments WHERE status IN ('queued','claimed')
@@ -1973,9 +1983,7 @@ export class Workspace {
       }
       for(const row of db.prepare('SELECT request_id,path FROM workspaces').all()) {
         const common=savedWorkspaceMirror(row.path,row.request_id);
-        if(common) { paths.add(common);continue; }
-        // An unreadable .git pointer could depend on any mirror. One that is not there depends on none.
-        if(!hasNoGitPointer(row.path)) { unreadable=row.request_id;return null; }
+        if(common) paths.add(common);
       }
       // Git shows what changed in a kept folder only with its mirror.
       const kept=path.join(root,'set-aside');
@@ -1985,8 +1993,6 @@ export class Workspace {
       }
       return paths;
     };
-    const inUse=mirrorsInUse();
-    if(!inUse) { failed({request_id:unreadable,scope:'mirrors'},new Error('the folder of this job cannot be read, so no repository copy was removed'));return 0; }
     const found=[];
     const visit=async dir=>{
       if(path.basename(dir).includes('.evicting-')) { await removeCache(dir);return; }
@@ -2008,16 +2014,20 @@ export class Workspace {
     let removed=0;
     for(const {dir,used} of found.sort((x,y)=>x.used-y.used)) {
       await yieldLoop();
-      if(inUse.has(dir)) continue;
       const stale=Date.now()-used>=MIRROR_IDLE_MS;
       if(!stale) { if(!pressure) continue; if(!(pressure=await this.freeBytes()<minFree)) break; }
       // Admission can publish a new queue row during traversal or the free-space probe.
       // The fresh check and rename have no await between them.
-      const current=mirrorsInUse();
-      if(!current||current.has(dir)||fs.existsSync(dir+'.fetch-lock')) continue;
-      try{await evictDir(dir);removed++;}catch(error){console.error(`mirror cleanup failed for ${dir}: ${error.message}`);}
+      if(mirrorsInUse().has(dir)||hasCheckout(dir)||fs.existsSync(dir+'.fetch-lock')) continue;
+      try{await evictDir(dir);removed++;}catch(error){failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be removed: ${error.message}`));}
     }
     return removed;
+  }
+  // Finished jobs whose folder has no usable .git any more. They stop nothing; `dalan status` names them until they are gone.
+  damagedFolders() {
+    return this.store.db.prepare(`SELECT w.request_id,w.path FROM workspaces w JOIN assignments a USING(request_id)
+      WHERE a.status IN ('finished','cancelled') ORDER BY w.created_at`).all()
+      .filter(row=>{try{fs.lstatSync(row.path);}catch{return false;}return !savedWorkspaceMirror(row.path,row.request_id);}).map(row=>row.request_id);
   }
   // Fetches never pack (src/mirror-fetch.mjs turns Git's own clean-up off, which would also drop checkouts and objects that jobs still
   // use), so a mirror grew by a pack or by loose files with each fetch. This writes one new pack and then removes what it holds; objects
@@ -2094,7 +2104,7 @@ export class Workspace {
     if(!cacheOnly&&this.cleanupInFlight.has(requestId)) return null;
     if(!cacheOnly&&this.materializationInFlight?.has(requestId)) return null;
     if(!cacheOnly&&(this.verificationInFlight?.has(requestId)||this.store.db.prepare(`SELECT 1 FROM delegated_result_obligations WHERE kind='verification' AND (state='open' OR state='unresolved' AND updated_at>?)
-      AND report_id=(SELECT receipt_id FROM reports WHERE request_id=?)`).get(new Date(Date.now()-UNANSWERED_CHECK_MS).toISOString(),requestId))) return null;
+      AND report_id=(SELECT receipt_id FROM reports WHERE request_id=?)`).get(this.copiesSwept?new Date(Date.now()-UNANSWERED_CHECK_MS).toISOString():'',requestId))) return null;
     if(!cacheOnly) this.cleanupInFlight.add(requestId);
     try {
       const row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
@@ -2111,7 +2121,7 @@ export class Workspace {
       }
       const mirror=treeAbsent?null:savedWorkspaceMirror(row.path,requestId);
       // A checkout that lost its .git has no way back to a mirror. What Dalan itself ended stays: nobody can tell any more what changed in it.
-      const lostGit=!treeAbsent&&!mirror&&hasNoGitPointer(row.path)&&!this.endedByDalan(requestId);
+      const lostGit=!treeAbsent&&!mirror&&this.copiesSwept===true&&hasNoGitPointer(row.path)&&!this.endedByDalan(requestId);
       if(!treeAbsent&&!mirror&&!lostGit) return null;
       const cache=path.join(caches,requestId);
       if(fs.existsSync(cache)) { await removeCache(cache); if(!fs.existsSync(cache)&&cacheOnly) return 'cache'; }
@@ -2278,8 +2288,13 @@ export class Workspace {
     summary.workspaces_removed+=await this.sweepSetAside(failed);
     summary.caches_removed+=await this.sweepOrphanCaches();
     if(!pressure) summary.shared_caches_removed+=await this.sweepSharedCaches(false);
-    summary.mirrors_removed=await this.sweepMirrors(pressure,minFree,failed);
-    summary.mirrors_packed=pressure?0:await this.packMirrors(minFree,failed);
+    let copyFault=false;
+    summary.mirrors_removed=await this.sweepMirrors(pressure,minFree,(entry,error)=>{copyFault=true;failed(entry,error);});
+    // One kind of removal at a time: the first sweep after a start removes unused repository copies only. When that went well, the next
+    // ones also pack copies and remove the folders that no earlier version could give up.
+    summary.mirrors_packed=pressure||!this.copiesSwept?0:await this.packMirrors(minFree,failed);
+    this.copiesSwept=!copyFault;
+    this.damagedJobFolders=this.damagedFolders();
     summary.prepared_tombstones_removed=this.sweepPreparedTombstones(failed);
     return summary;
   }
