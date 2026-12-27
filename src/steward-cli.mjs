@@ -24,12 +24,15 @@ const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.met
 const usage = 'usage: dalan steward tick [--dry-run] [--json] | check [--json] | status [--json] | adopt OWNER/REPO#N [--json]';
 const adoptTarget = /^([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100})#([1-9]\d{0,8})$/;
 // Why `dalan submit --json` failed: the refusal of the bridge with its HTTP status when there was one, so that the steward can tell a
-// refused job from one whose answer was lost.
+// refused job from one whose answer was lost, and a bridge with too many open jobs from a job it does not want.
 export function submitFailure(code, stderr) {
   const lines = String(stderr).trim().split('\n').filter(Boolean);
   try {
     const said = JSON.parse(lines.at(-1));
-    if (typeof said?.error === 'string') return Object.assign(new Error(said.error), Number.isInteger(said.http_status) ? { http_status: said.http_status } : {});
+    if (typeof said?.error === 'string') {
+      const kept = ['code', 'subreason', 'request_certainty'].filter(name => typeof said[name] === 'string').map(name => [name, said[name]]);
+      return Object.assign(new Error(said.error), Number.isInteger(said.http_status) ? { http_status: said.http_status } : {}, Object.fromEntries(kept));
+    }
   } catch {}
   return new Error(`submit failed (exit ${code}): ${lines.slice(-2).join(' ')}`);
 }

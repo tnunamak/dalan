@@ -3494,7 +3494,7 @@ export class Store {
       // Waiting callers count only waiting peers of the same priority; backlog cannot refuse them.
       // Other callers keep the same-priority cap.
       const queued=this.admissionQueueCounts(targetWorker??'dot',priority,callerWaiting,supersededId).queued_same_priority;
-      if(queued>=maxQueued) throw new Error(`worker queue is full (${queued} queued, in-flight cap ${maxQueued})`);
+      if(queued>=maxQueued) throw Object.assign(new Error(`worker queue is full (${queued} queued, in-flight cap ${maxQueued})`),{code:"worker_queue_full"});
     }
     this.requireRepositoryReady(payload,targetWorker??'dot');
     // Retry matching has already happened. Preview uses the same pure gate.
@@ -7028,7 +7028,11 @@ export class Store {
             } catch(error) {
               recordConnectionRevocation(error);
               unprepared=error?.code==='DOT_BRIDGE_INFRASTRUCTURE';
-              if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended','route_width_changed','worker_disk_full','workspace_unavailable','no_compatible_run_window','pinned_checkout_prepared_dependencies_unavailable'].includes(error?.code))
+              if(error?.code==='worker_low_disk') {
+                // A disk observation may arrive after the batch plan. Keep the very same bounded
+                // explanation from the single-claim refusal, not an uninformative claim_refused.
+                refused.set(slot,{reason:error.code,message:error.message});
+              } else if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended','route_width_changed','worker_disk_full','workspace_unavailable','no_compatible_run_window','pinned_checkout_prepared_dependencies_unavailable'].includes(error?.code))
                 refused.set(slot,error.code);
               if(error?.code==='capacity_full'||error?.message==='capacity_full'||error?.code==='capacity_unavailable') refused.set(slot,'capacity_unavailable');
               if(error?.message===pausedClaimMessage) refused.set(slot,'admission_paused');
@@ -7101,8 +7105,10 @@ export class Store {
     return this.transaction(()=>{
       const plan=this.batchPlan(key);
       if(!plan.settlement||plan.settlement.sealed) return plan;
-      plan.settlement.slots=plan.settlement.slots.map(slot=>slot.status!=='pending'?slot:{
-        ...slot,status:'not_granted',reason:refused?.get(slot.slot)??'interrupted'
+      plan.settlement.slots=plan.settlement.slots.map(slot=>{
+        if(slot.status!=='pending')return slot;
+        const refusal=refused?.get(slot.slot)??'interrupted';
+        return {...slot,status:'not_granted',...(typeof refusal==='string'?{reason:refusal}:refusal)};
       });
       plan.settlement.sealed=true;
       this.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan),key);
