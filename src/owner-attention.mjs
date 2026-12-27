@@ -130,6 +130,7 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
   try {
     stuckRow=db?.prepare(`SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
       WHERE e.action_kind='attention' AND e.state IN ('reserved','sending','uncertain','rejected_before_accept')
+        AND NOT (e.state='rejected_before_accept' AND e.event_id GLOB 'notify:*:batch-*') /* the message itself says that it still waits */
       ORDER BY e.updated_ms DESC,e.effect_key LIMIT 1`).get();
   } catch { stuckRow=undefined; }
   const stuck=stuckRow&&itemOf(stuckRow);
@@ -396,8 +397,13 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     return accepted.has(row?.state)?'delivered':!row||['reserved','retired','rejected_before_accept','suppressed','held'].includes(row.state)?'stored':'uncertain';
   };
   function settleNotes(event,state) {
-    const now=nowMs(), roomAt=state==='held'?effects.noteRoomAt(owner,workerNotesRoute(notesThreadId),attentionEventId(event),now)??now+NOTE_HELD_RETRY_MS:null;
-    transact(()=>messages.settle(event,state,now,roomAt));
+    const now=nowMs(), roomAt=state==='held'?effects.noteRoomAt(owner,attentionEventId(event),now)??now+NOTE_HELD_RETRY_MS:null;
+    transact(()=>{
+      // A send that was prepared and never began gives its place of the day back.
+      const sent=latest(attentionEventId(event));
+      if(state==='stored'&&sent?.state==='reserved') retire(sent);
+      messages.settle(event,state,now,roomAt);
+    });
   }
   async function deliverNotes(worker) {
     // Nothing is tried without a way out, so nothing is counted and the messages go out as soon as there is one.
@@ -405,7 +411,7 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     let event,rows;
     transact(()=>{
       rows=messages.waiting(worker);
-      event=noteEvent(worker,rows.length===1?rows[0].dedupe:'batch-'+digest(JSON.stringify(rows.map(row=>row.message_id))));
+      event=noteEvent(worker,notesThreadId,rows);
       messages.begin(rows,event);
     });
     if(!rows.length) return;
@@ -431,11 +437,13 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     else if(row.state==='sending') await inFlight.get(row.delivery_event);
     return agentReceipt(messages.get(row.message_id));
   }
-  /** Each minute: what waited goes out, once there is a route and room. */
+  let started=false;
+  /** Each minute: what waited goes out, once there is a route and room and its time has come. */
   async function flushNotes() {
     // A send that an earlier process began: the ledger says whether it can have arrived.
     for(const event of messages.begun()) if(!inFlight.has(event)) settleNotes(event,ledgerState(event));
     if(!notesThreadId||!available()||paused()) return;
+    if(!started) { transact(()=>messages.tryAllNow()); started=true; }
     for(const worker of messages.dueWorkers(nowMs())) await deliverNotes(worker);
   }
   return {status,alert,alertResult,notify,flushNotes,beginGroupPass,flushGroups};

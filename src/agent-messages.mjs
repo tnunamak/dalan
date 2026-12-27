@@ -1,13 +1,14 @@
 // What an agent writes to its owner with notify_owner. The message is saved first and delivered second, so a route that is
 // missing, down or full never loses it. src/owner-attention.mjs does the delivery; this file keeps the rows and their words.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 /** One agent may have this many unread messages that did not arrive; the next one is refused until the owner has read some. */
 export const UNDELIVERED_MAX=50;
 /** Messages that waited go out together, at most this many in one. */
 export const BATCH_MAX=20;
 const REFUSED_RETRY_MS=60*60_000;
-const RETRY_FIRST_MS=10*60_000, RETRY_LONGEST_MS=6*60*60_000;
+/** The wait after each send that did not arrive; the last one repeats until the message arrives or the owner reads it. */
+export const RETRY_WAITS_MS=[1,5,15,60].map(minutes=>minutes*60_000);
 
 /** `sending` is a send that this or an earlier process began; it is never shown as it is. `in_reply_to` links the owner's answer. */
 export function migrateAgentMessages(db) {
@@ -25,7 +26,9 @@ export function migrateAgentMessages(db) {
 }
 
 export const isAgentMessageId=id=>typeof id==='string'&&/^amsg_[0-9a-f-]{36}$/.test(id);
-export const noteEvent=(worker,key)=>`notify:${worker}:${key}`;
+/** One try to deliver these messages to this thread. After a send that certainly did not arrive `tries` is higher, so the next
+ *  try is an event of its own; a message that is held keeps its event. The agent's name in it counts the daily number. */
+export const noteEvent=(worker,threadId,rows)=>`notify:${worker}:batch-${createHash('sha256').update(JSON.stringify([threadId,rows.map(row=>[row.message_id,row.tries])])).digest('hex')}`;
 
 const preview=text=>{const chars=Array.from(text);return chars.length>300?chars.slice(0,299).join('')+'…':text;};
 const shownState=state=>state==='sending'?'uncertain':state;
@@ -61,6 +64,7 @@ export function agentMessages(db) {
     /** Inside a transaction. The same key, or the same words within the window that the caller put in `dedupe`, is one message. */
     store(worker,text,dedupe,at) {
       const same=db.prepare('SELECT * FROM agent_messages WHERE worker=? AND dedupe=?').get(worker,dedupe);
+      if(same&&same.text!==text) throw new Error(`idempotency_key_reused: you used this key for ${same.message_id}, which has another text. This message was not saved. Use a new key for it.`);
       if(same) return {row:same,added:false};
       const {n}=db.prepare("SELECT count(*) n FROM agent_messages WHERE worker=? AND read_at IS NULL AND state<>'delivered'").get(worker);
       if(n>=UNDELIVERED_MAX) throw new Error(`rate_limited: your owner has ${n} unread messages from you that could not be delivered. This one was not saved. Try again after ${new Date(Date.parse(at)+REFUSED_RETRY_MS).toISOString()}.`);
@@ -73,17 +77,19 @@ export function agentMessages(db) {
       ORDER BY created_at,rowid LIMIT ${BATCH_MAX}`).all(worker),
     dueWorkers:now=>db.prepare(`SELECT DISTINCT worker FROM agent_messages WHERE read_at IS NULL AND state<>'delivered' AND state IN ('stored','held') AND next_try_ms<=?
       ORDER BY worker`).all(now).map(row=>row.worker),
+    /** Dalan started, perhaps with another thread or other limits: whatever waits may go at once. */
+    tryAllNow() { db.prepare("UPDATE agent_messages SET next_try_ms=0 WHERE read_at IS NULL AND state IN ('stored','held') AND next_try_ms>0").run(); },
     begun:()=>db.prepare("SELECT DISTINCT delivery_event event FROM agent_messages WHERE state='sending'").all().map(row=>row.event),
     begin(rows,event) {
       const mark=db.prepare("UPDATE agent_messages SET state='sending',delivery_event=? WHERE message_id=?");
       for(const row of rows) mark.run(event,row.message_id);
     },
-    /** `roomAt`: when the daily number has room again. A send that was refused is tried again after 10 minutes, then ever later. */
+    /** `roomAt`: when the daily number has room again. A send that did not arrive is tried again later (RETRY_WAITS_MS). */
     settle(event,state,now,roomAt=null) {
       const rows=db.prepare("SELECT message_id,tries FROM agent_messages WHERE delivery_event=? AND state='sending'").all(event);
       const set=db.prepare('UPDATE agent_messages SET state=?,tries=?,next_try_ms=? WHERE message_id=?');
       for(const {message_id,tries} of rows) {
-        const wait=Math.min(RETRY_FIRST_MS*2**Math.min(tries,10),RETRY_LONGEST_MS);
+        const wait=RETRY_WAITS_MS[Math.min(tries,RETRY_WAITS_MS.length-1)];
         set.run(state,state==='stored'?tries+1:tries,state==='held'?roomAt:state==='stored'?now+wait:0,message_id);
       }
     },

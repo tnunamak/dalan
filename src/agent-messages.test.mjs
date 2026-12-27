@@ -22,7 +22,7 @@ function bench(t,{alerts='thread_alerts',notes=alerts}={}) {
       effects:at.store.w2Effects,transact:fn=>at.store.inTransaction(fn),available:()=>at.up,paused:()=>at.paused,
       send:async({threadId,message})=>{at.sent.push({threadId,message});return at.answer();}});
   };
-  at.restart=()=>{at.store.db.close();open();};
+  at.restart=(thread=notes)=>{notes=thread;try{at.store.db.close();}catch{} open();};
   at.unread=()=>agentMessages(at.store.db).unread(100);
   open();
   t.after(()=>{try{at.store.db.close();}catch{} fs.rmSync(root,{recursive:true,force:true});});
@@ -47,7 +47,7 @@ test('with no thread, a thread that is down, or a pause, the message is saved an
     const b=bench(t);b[block]=block==='paused';
     const first=await b.owner.notify('fern','hello','key-1');
     assert.equal(first.state,'stored');
-    assert.equal((await b.owner.notify('fern','hello again','key-1')).message_id,first.message_id,'the same key is the same message');
+    assert.equal((await b.owner.notify('fern','hello','key-1')).message_id,first.message_id,'the same key and words are the same message');
     await b.owner.flushNotes();assert.equal(b.sent.length,0);
     b[block]=block!=='paused';
     await b.owner.flushNotes();await b.owner.flushNotes();
@@ -74,13 +74,79 @@ test('a send whose arrival nobody knows is never sent again and stays readable',
   assert.equal(b.sent.length,1);assert.equal(b.unread().messages[0].text,'maybe');
 });
 
-test('a send that was refused is tried again later, not each minute',async t=>{
-  const b=bench(t);b.answer=()=>({state:'refused'});
+test('the same key with other words is refused with the reason, and nothing of it is saved',async t=>{
+  const b=bench(t);
+  const first=await b.owner.notify('fern','hello','key-1');
+  await assert.rejects(b.owner.notify('fern','something else','key-1'),new RegExp(`^Error: idempotency_key_reused: .*${first.message_id}.*not saved`));
+  assert.equal(b.unread().total,1);assert.equal(b.sent.length,1);
+  assert.equal((await b.owner.notify('moss','something else','key-1')).state,'delivered','the keys of another agent are its own');
+});
+
+const refuse=b=>{b.answer=()=>({state:'not_accepted'});}, accept=b=>{b.answer=()=>({accepted:true});};
+const minutes=async(b,n)=>{for(let i=0;i<n;i++){b.pass(MINUTE);await b.owner.flushNotes();}};
+
+test('a message for a closed thread is tried ever more rarely, for days, and arrives once when the thread is open again',async t=>{
+  const b=bench(t);refuse(b);
   assert.equal((await b.owner.notify('fern','later')).state,'stored');
-  for(let i=0;i<9;i++){b.pass(MINUTE);await b.owner.flushNotes();}
-  assert.equal(b.sent.length,1);
-  b.pass(2*MINUTE);b.answer=()=>({accepted:true});await b.owner.flushNotes();
-  assert.equal(b.sent.length,2);assert.equal(b.unread().messages[0].state,'delivered');
+  const at=[];
+  for(let minute=1;minute<=3*24*60;minute++){const before=b.sent.length;await minutes(b,1);if(b.sent.length>before)at.push(minute);}
+  assert.deepEqual(at.slice(0,5),[1,6,21,81,141],'after 1, 5 and 15 minutes, then each hour');
+  assert.ok(at.at(-1)>3*24*60-60,'still tried on the third day');
+  assert.equal(b.unread().messages[0].state,'stored');
+  accept(b);const before=b.sent.length;await minutes(b,180);
+  assert.equal(b.sent.length,before+1);assert.equal(b.unread().messages[0].state,'delivered');
+});
+
+test('a try that did not arrive takes no place of the daily number',async t=>{
+  const b=bench(t);refuse(b);
+  await b.owner.notify('fern','note 0');await minutes(b,12*60);
+  assert.ok(b.sent.length>6);
+  accept(b);await minutes(b,60);
+  for(let i=1;i<6;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
+  assert.equal((await b.owner.notify('fern','note 6')).state,'held');
+});
+
+test('a waiting message goes to a newly chosen thread at the start, once',async t=>{
+  const b=bench(t);refuse(b);
+  await b.owner.notify('fern','where to?');await minutes(b,90);
+  accept(b);const before=b.sent.length;
+  b.restart('thread_new');await b.owner.flushNotes();
+  assert.deepEqual(b.sent.slice(before).map(s=>s.threadId),['thread_new']);
+  await minutes(b,120);b.restart('thread_newer');await b.owner.flushNotes();
+  assert.equal(b.sent.length,before+1);assert.equal(b.unread().messages[0].state,'delivered');
+});
+
+test('a held message goes to a newly chosen thread once there is room; the new thread brings no new places',async t=>{
+  const b=bench(t);
+  for(let i=0;i<6;i++) await b.owner.notify('fern',`note ${i}`);
+  assert.equal((await b.owner.notify('fern','seventh')).state,'held');
+  b.restart('thread_new');await minutes(b,60);
+  assert.equal(b.sent.length,6);assert.equal(b.unread().messages[0].state,'held');
+  b.pass(23*HOUR);await minutes(b,10);
+  assert.deepEqual(b.sent.slice(6).map(s=>s.threadId),['thread_new']);
+  assert.equal(b.unread().messages[0].state,'delivered');
+});
+
+test('Dalan stops after it prepared a send and before it began: the message is sent once and the place is free again',async t=>{
+  const b=bench(t);
+  // The process ends here: nothing after this line reaches the database.
+  b.store.w2Effects.startSending=()=>{b.store.db.close();throw new Error('the process ended');};
+  await assert.rejects(b.owner.notify('fern','cut off early'));
+  b.restart();
+  const reserved=()=>b.store.db.prepare("SELECT count(*) n FROM w2_effects WHERE state='reserved'").get().n;
+  assert.equal(reserved(),1);
+  await b.owner.flushNotes();await minutes(b,120);
+  assert.equal(b.sent.length,1);assert.equal(b.unread().messages[0].state,'delivered');assert.equal(reserved(),0);
+  for(let i=0;i<5;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
+});
+
+test('a send whose arrival nobody knows is not repeated in a new thread, after a start or with later messages',async t=>{
+  const b=bench(t);b.answer=()=>{throw new Error('connection lost');};
+  assert.equal((await b.owner.notify('fern','maybe')).state,'uncertain');
+  accept(b);b.restart('thread_new');
+  await b.owner.notify('fern','another');await minutes(b,120);
+  assert.equal(b.sent.filter(s=>s.message.includes('maybe')).length,1);
+  assert.equal(b.unread().messages.find(m=>m.text==='maybe').state,'uncertain');
 });
 
 test('over the daily number a message is held and goes out with the others in one; other agents and alerts keep their places',async t=>{

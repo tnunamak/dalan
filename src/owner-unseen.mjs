@@ -69,7 +69,7 @@ export const UNSEEN_SQL=Object.freeze({
   // cancelled; one about offered jobs, when that worker has claimed a job since. Every other alert stays; none leaves by age.
   unresolved_alerts:`WITH alert AS MATERIALIZED (SELECT e.reserved_ms,e.event_id,CASE WHEN instr(e.event_id,':growth:')>0 THEN substr(e.event_id,1,instr(e.event_id,':growth:')-1) ELSE e.event_id END key
       FROM w2_effects e WHERE e.owner_ref='owner' AND e.action_kind='attention' AND e.state IN ('held','rejected_before_accept','uncertain') AND ${PARKED_EFFECT_IS_LATEST}
-        AND NOT (e.event_id GLOB 'notify:*' AND (e.event_id GLOB '*:batch-*' OR EXISTS(SELECT 1 FROM agent_messages m WHERE m.worker=substr(e.event_id,8,length(e.event_id)-72) AND m.dedupe=substr(e.event_id,-64)))) /* counted as agent_messages */),
+        AND e.event_id NOT GLOB 'notify:*:batch-*' /* counted as agent_messages */),
     episode AS (SELECT reserved_ms,event_id,substr(key,-24) started,CASE WHEN julianday(substr(key,-24)) IS NULL THEN NULL
       WHEN key GLOB 'alert:attention:*' THEN substr(key,17,length(key)-41) WHEN key GLOB 'alert:dispatch_deadline:*' THEN substr(key,7,length(key)-31) END condition FROM alert)
     SELECT count(*) n,min(reserved_ms) oldest FROM episode p WHERE NOT EXISTS(SELECT 1 FROM alert_episodes a WHERE a.condition=p.condition AND (a.active=0 OR a.started_at>p.started))

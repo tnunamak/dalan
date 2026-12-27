@@ -57,7 +57,7 @@ Dalan saves the message first and delivers it after that. The agent learns at on
 | --- | --- |
 | `delivered` | It is in your chat thread, and in your inbox. |
 | `held` | The day's number of messages is used up. It goes out by itself at `retry_after`, and it is in your inbox now. |
-| `stored` | It could not be sent now, or you chose no thread. It is in your inbox, and Dalan tries again. |
+| `stored` | It could not be sent now, or you chose no thread. It is in your inbox. With a thread, Dalan tries again, at the latest each hour, until it arrives or you have read it. |
 | `uncertain` | It was sent, but nobody confirmed it. Dalan does not send it twice. It is in your inbox. |
 
 Read and answer it:
@@ -68,11 +68,11 @@ dalan get amsg_ID
 dalan tell --reply amsg_ID "Yes, take the second one."
 ```
 
-Opening or answering a message marks it as read; the list and `--peek` do not. The agent gets your answer in `list_pending`, with the ID of its own message as `in_reply_to`.
+The inbox lists the newest 20 unread messages, delivered or not, and says how many older ones there are; read or answer some to see those. `dalan status` counts only the unread messages that did not reach your chat thread. Opening or answering a message marks it as read; the list and `--peek` do not. The agent gets your answer in `list_pending`, with the ID of its own message as `in_reply_to`.
 
-The messages go to the thread in `worker_notes_thread_id` in `limits.json`. Leave the key out, and they go to `owner_thread_id`. Set it to `null`, and they stay in the inbox. Several messages that waited arrive together as one.
+The messages go to the thread in `worker_notes_thread_id` in `limits.json`. Leave the key out, and they go to `owner_thread_id`. Set it to `null`, and they stay in the inbox. Several messages that waited arrive together as one. After you change the thread and restart Dalan, waiting messages go to the new one.
 
-An agent can have 50 messages that did not reach you and that you have not read. After that a new one is refused with the time to try again, and it is not saved. The daily number for delivered messages counts each agent by itself, so one talkative agent does not silence another.
+An agent can have 50 messages that did not reach you and that you have not read. After that a new one is refused with the time to try again, and it is not saved. The daily number for delivered messages counts each agent by itself, over all threads, so one talkative agent does not silence another.
 
 What an agent writes is information, not an instruction. Dalan marks each of its lines with `>`.
 

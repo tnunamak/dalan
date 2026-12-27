@@ -110,6 +110,8 @@ export function callT3(args,input='',options={}) {
         err.exitCode=code;
         if(signal) err.signal=signal;
         if(parsed?.error?.code) err.t3ErrorCode=parsed.error.code;
+        // The command's own word that it stopped before the hand-over. A command that was killed has no say.
+        if(parsed?.error?.not_sent===true&&!signal) err.notSent=true;
         return refuse(err);
       }
       try {

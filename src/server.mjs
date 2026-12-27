@@ -537,7 +537,11 @@ const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerTh
   paused:()=>store.paused(),
   // callT3 resolves only on the thread command's own ok:true reply (it throws on a non-zero exit or ok:false), so a resolved
   // send is the thread service's acceptance of the message; its data has no state field of its own.
-  send:async({threadId,message,mode})=>({accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)})});
+  // One that ended before the hand-over (error.notSent) certainly did not arrive; after any other error nobody knows.
+  send:async({threadId,message,mode})=>{
+    try { return {accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)}; }
+    catch(error) { if(error?.notSent===true) return {state:'not_accepted'}; throw error; }
+  }});
 if(bootRevokedSettled.length) log({kind:'worker_authority_revoked',count:bootRevokedSettled.length,request_ids:bootRevokedSettled.slice(0,20)});
 if(bootRevokedFenced.length) log({kind:'worker_authority_revoked_fenced',count:bootRevokedFenced.length,request_ids:bootRevokedFenced.slice(0,20)});
 for(const item of bootRevokedHeld) log(startupHeldLogEvent(item));
@@ -2721,6 +2725,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     try {
       // Every agent may write to its owner: joining the bridge is the consent. The threads of the owner need the t3 right.
       if(t3Tools.has(name)&&!hasCapability(workers,principal.worker,'t3')) throw new Error(denial);
+      denial='sign_in_not_allowed';
+      if(notifyTools.has(name)&&principal.lender) throw new Error(`${name} is not available to this sign-in.`);
       denial='insufficient_scope';
       if(oauth) needScope(principal,scopeFor(name));
       denial='invalid_arguments';
@@ -2906,7 +2912,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       // R-33: a long poll that came back empty is the end of a chat worker's turn, not a reason to poll again at once.
       const waitGuidance=waited_ms>0&&!assignments.length?`${resumeGuidance} ${emptyWaitGuidance}`:resumeGuidance;
       // Said when the agent has nothing else to read here, and beside an answer from its owner.
-      const guidance=notifyAdvertised&&(!assignments.length||assignments.some(item=>item.in_reply_to))?`${waitGuidance} ${tellOwnerGuidance}`:waitGuidance;
+      const guidance=notifyAdvertised&&!principal.lender&&(!assignments.length||assignments.some(item=>item.in_reply_to))?`${waitGuidance} ${tellOwnerGuidance}`:waitGuidance;
       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
       const claims_accepted=!quiescing()&&!store.paused();
       if(!departed) store.recordPickupPoll({worker,freeSlots:a.free_slots});
