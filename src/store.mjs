@@ -8448,7 +8448,8 @@ export class Store {
     const parkAfterAnswer=openPark(this.db,id)?.state==='parked';
     // A known safety refusal must keep its existing terminal path even if
     // it follows an earlier ordinary time-continuation answer.
-    const continueSaved=!!savedFinish&&savedFinish.state==='pending'&&!releaseRefused&&actor.startsWith('worker:')&&reason==='worker_released'&&
+    // While the job waits for an answer the reason stays open: the question can still end the job.
+    const continueSaved=!!savedFinish&&savedFinish.state==='pending'&&!releaseRefused&&!parkAfterAnswer&&actor.startsWith('worker:')&&reason==='worker_released'&&
       continuationCheckpointNewer(this.db,savedFinish);
     if(savedFinish?.state==='pending'&&!releaseRefused&&!parkAfterAnswer&&!continueSaved&&!this.endedExecutionUnknown(id)&&
       reason!=='worker_declined'&&this.mayAct(old.worker,id)) {
