@@ -47,7 +47,7 @@ test('timer releases real held resume row only when its terminal session becomes
     inspectResumeSession:async()=>{checks++;return {state,harness:'fixture',sessionId:session,bridgeHome:home,sessionClass:'terminal',createdAt:now-1}},
     runResume:async args=>{events.push(args);return {state:'delivered'};},log:x=>logs.push(x)};
   const resume=createResumeDestination(deps);
-  const t3=createT3Destination({store:view,inspectThread:async()=>({state:'unknown'}),quiet:()=>null,mainThreadIds:()=>[],log:x=>logs.push(x)});
+  const t3=createT3Destination({store:view,inspectThread:async()=>({state:'held',reason:'latest run interrupted'}),quiet:()=>null,mainThreadIds:()=>[],log:x=>logs.push(x)});
   const tick=createHeldWakeRelease({store:view,destinations:{for:async r=>r==='resume'?resume:t3},canCheck:()=>true,trackRestartEffect:fn=>fn(),runDrain:()=>drained++,log:x=>logs.push(x)});
   const held=()=>store.heldDeliveries().map(r=>r.request_id).sort();
   try {

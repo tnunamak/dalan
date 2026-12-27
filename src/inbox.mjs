@@ -39,7 +39,11 @@ export function inboxItem(state) {
     ...(typeof v.superseded_by==='string'?{superseded_by:v.superseded_by}:{}),
     ...(v.completion?{completion:v.completion}:{}),
   }:{};
-  if(!held) return item?{...item,...evidence}:item;
+  if(!held) {
+    // Given up on: no later send is promised, and the reason rides with the unread result.
+    const retired=v.wake_retired?{wake_retired:{reason:v.wake_retired.reason}}:{};
+    return item?{...item,...evidence,...retired}:item;
+  }
   const wake_held={kind:held.kind,reason:held.reason,detail:held.detail,since:held.since};
   if(item) return {...item,...evidence,wake_held};
   return {group:'held_wake',request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),status:state.status,...evidence,wake_held,updated_at:held.since,next:[`dalan get ${state.request_id}`]};
@@ -268,7 +272,8 @@ export function formatInbox(inbox,own=text=>text) {
   const lines=partial?[partial]:[];
   lines.push(...gaps);
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
-    const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:'';
+    const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:
+      i.wake_retired?` [wake not sent: ${i.wake_retired.reason}; the result is unread here]`:'';
     const superseded=i.superseded_by?` [superseded by ${i.superseded_by}; kept as evidence, not sent to the parent]`:'';
     const pickup=i.requester_pickup;
     const pickupFacts=pickup?[pickup.host_start.state==='observed'?'host start observed':'host start unknown',

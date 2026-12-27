@@ -10398,6 +10398,12 @@ export class Store {
     return this.db.prepare("UPDATE notifications SET held_kind=NULL,state=CASE WHEN ? AND kind='wait' THEN 'pending' ELSE 'suppressed' END,last_error=? WHERE id=? AND held_kind IS NOT NULL AND state IN ('pending','quiet')")
       .run(keepWait?1:0,reason,id).changes===1;
   }
+  // The reason a still-held wake is waiting now, without unholding it. The t3 sweep keeps here since when the T3 of
+  // the chat is away, so a restart does not start the day again.
+  noteHeld(id,reason) {
+    return this.db.prepare("UPDATE notifications SET last_error=? WHERE id=? AND held_kind IS NOT NULL AND state IN ('pending','quiet')")
+      .run(reason,id).changes===1;
+  }
   quarantineDelivery(id,reason) {
     return this.db.prepare("UPDATE notifications SET state='suppressed',last_error=?,uncertain_reason=NULL WHERE id=? AND state IN ('pending','failed')").run(String(reason).slice(0,500),id).changes===1;
   }
@@ -10704,6 +10710,7 @@ export class Store {
       // A job with a newer revision keeps its result for reading; the bridge does not send it to the parent (v3 T6).
       superseded_by:this.newerRevision(id)?.request_id??null,
       held_wake:this.heldWake(id),
+      wake_retired:this.retiredWake(id),
       ...(failedCommand?{command_failed:failedCommand}:{}),
       ...liveness,
       ...(requesterPickup?{requester_pickup:requesterPickup}:{}),
@@ -10724,6 +10731,16 @@ export class Store {
     if(!row) return null;
     const event=this.db.prepare("SELECT at,reason FROM lifecycle_events WHERE request_id=? AND type='wake_held' AND scope=? ORDER BY id DESC LIMIT 1").get(id,`wake:${row.id}`);
     return {kind:row.held_kind,reason:event?.reason??'parent_stopped',detail:row.last_error||null,since:event?.at??null,notification_id:row.id};
+  }
+  // A wake that was held and then given up on: retireHeld kept its wait row, with the reason in
+  // last_error, so the result stays unread and a waiter can still take it. The wake_held event is
+  // what tells such a row from an ordinary wait row. Reads only.
+  retiredWake(id) {
+    const row=this.db.prepare(`SELECT n.id,n.last_error FROM notifications n WHERE n.request_id=? AND n.kind='wait'
+      AND n.held_kind IS NULL AND n.state='pending' AND n.last_error IS NOT NULL AND n.last_error<>''
+      AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=n.request_id AND e.type='wake_held' AND e.scope='wake:'||n.id)
+      ORDER BY n.created_at DESC,n.id DESC LIMIT 1`).get(id);
+    return row?{reason:row.last_error,notification_id:row.id}:null;
   }
   // Owner action for `dalan inbox --mark-read`: the same read marker as get, without fetching the result. True when it was unread.
   markInboxRead(id,via) { return this.transaction(() => {
