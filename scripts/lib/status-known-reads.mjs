@@ -2,6 +2,8 @@
 // whole statement (optional: true marks a read that only some requests make, so its absence is not stale). They are known costs, not approvals: the live row count is in each reason so a reader can see what
 // the read costs today. A read that is fixed loses its entry here (a stale entry fails the test).
 export const KNOWN_READS = [
+  { table: 'pickup_deadlines', cache: 'pickup_alert', sql: "SELECT * FROM pickup_deadlines WHERE id>(SELECT max(id) FROM pickup_deadlines)-10000 AND worker=? AND closed_reason='claimed' AND capacity_state='known' AND closed_at>=?",
+    reason: "each worker's usual pickup time (src/adaptive-pickup-alert.mjs, under the pickup_alert status cache): a range on the primary key that holds at most the newest 10,000 pickups, however long the history grows" },
   { table: 'pickup_deadlines', cache: null, sql: "SELECT DISTINCT e.stage FROM pickup_notice_episodes e JOIN pickup_deadlines p ON p.id=e.pickup_id AND p.closed_at IS NULL WHERE e.audience='owner' AND e.family='pickup' AND e.closed_at IS NULL AND e.alerted_at IS NULL AND p.worker=?",
     reason: "open pickup deadlines of one worker joined to its open unpaged notices (pickup_digest readback, index pickup_current_worker); new 2026-12-15; a known cost kept visible here until it is bounded" },
   { table: 'job_deletions', cache: 'use_states', sql: "SELECT count(*) n FROM job_deletions j WHERE j.deleted_at>=? AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=j.request_id AND e.type='consumed' AND e.reason='deleted')",

@@ -21,6 +21,7 @@ import { W1Exchanges, W1_EXCHANGE_MS, migrateW1Exchanges, pendingStartBound } fr
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
 import { readRequesterPickup } from './requester-pickup.mjs';
 import { migratePickupEvidence } from './pickup-evidence.mjs';
+import { pickupAlertTime } from './adaptive-pickup-alert.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {completionFacts} from './build-test-summary.mjs';
 import {blockedReportReason,blockedSummary,checkBlockedReportReason,checkFinishResult,invalidFinishOutcome,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
@@ -536,7 +537,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
     throw new Error('invalid worker_claim_silence_ms');
   const workerPickupAlertMs=value.worker_pickup_alert_ms??{};
   if(value.worker_pickup_alert_ms===null||typeof workerPickupAlertMs!=='object'||Array.isArray(workerPickupAlertMs)||
-    Object.entries(workerPickupAlertMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isSafeInteger(ms)||ms<1200000||ms>7200000))
+    Object.entries(workerPickupAlertMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isSafeInteger(ms)||ms<60000||ms>86400000))
     throw new Error('invalid worker_pickup_alert_ms');
   const workerRunCapMs=value.worker_run_cap_ms??{};
   if(value.worker_run_cap_ms===null||typeof workerRunCapMs!=='object'||Array.isArray(workerRunCapMs)||
@@ -11625,6 +11626,8 @@ export class Store {
     const stallEligibleByWorker=new Map();
     // An open episode of the alert for a worker that asked for jobs regularly and stopped (alerts.mjs).
     const stoppedAsking=this.db.prepare('SELECT 1 FROM alert_episodes WHERE condition=? AND active=1');
+    // One read of the pickup history for all workers, kept for the status window. The alert itself reads it afresh.
+    const pickupAlerts=this.cachedStatusRead('pickup_alert',at=>Object.fromEntries([...workerNames].map(worker=>[worker,pickupAlertTime(this.db,worker,limits,at)]))).value;
     const by_worker=Object.fromEntries([...workerNames].sort().map(worker=>{
       const workerSubscriptions=allActive.filter(row=>row.worker===worker);
       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
@@ -11665,7 +11668,7 @@ export class Store {
         lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker),
         signalPoll:!!this.signalPollSubject?.(worker)});
       const noCommands=this.cannotRunCommands(worker);
-      return [worker,{scope:'worker',...deadlines,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},wake_mode:this.workerMode(worker),...(stoppedAsking.get('worker_silent:'+worker)?{stopped_asking:true}:{}),...(noCommands?{cannot_run_commands:noCommands}:{}),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
+      return [worker,{scope:'worker',...deadlines,pickup_alert:pickupAlerts[worker]??null,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},wake_mode:this.workerMode(worker),...(stoppedAsking.get('worker_silent:'+worker)?{stopped_asking:true}:{}),...(noCommands?{cannot_run_commands:noCommands}:{}),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
     }));
     // rel91: name a worker that leaves claimable work unclaimed past the threshold with lanes free.
     const stallMs=this.workerStallMs(limits);

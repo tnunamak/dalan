@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {migrateDispatchDeadlines} from './dispatch-deadlines.mjs';
-import {pickupUsual,sendAdaptivePickupAlerts} from './adaptive-pickup-alert.mjs';
+import {pickupAlertTime,sendAdaptivePickupAlerts} from './adaptive-pickup-alert.mjs';
 const MIN=60000, time=Date.UTC(2026,11,1);
 function fixture(t) {
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
@@ -13,22 +13,30 @@ function fixture(t) {
   const makeStore=()=>({db,nowMs:()=>now,stamp:()=>new Date(now).toISOString(),inTransaction:transact,paused:()=>paused,holdingBreak:()=>false,capacityHoldUntil:()=>null,deadlineCapacity:()=>({state:'known',free_lanes:free}),allDeadlineLanesStarted:()=>false,
     deadlineEligibility:()=>()=>new Set(db.prepare("SELECT request_id FROM assignments WHERE status='queued'").all().map(r=>r.request_id)),pickupDeadlineClosure:()=>null});
   const insert=db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,closed_at,closed_reason,paused_ms,ineligible_ms) VALUES(?,'dot','fixture','known',?,1200000,?,?,?,?)");
-  const history=(ms,excluded=0)=>{for(let i=0;i<5;i++)insert.run('past'+i,new Date(time-ms-excluded).toISOString(),new Date(time).toISOString(),'claimed',excluded,0);};
+  const history=(ms,excluded=0)=>{for(let i=0;i<20;i++)insert.run('past'+i,new Date(time-ms-excluded).toISOString(),new Date(time).toISOString(),'claimed',excluded,0);};
   const add=(id,minutes,excluded=0)=>{db.prepare("INSERT INTO assignments VALUES(?,'dot','queued',NULL)").run(id);insert.run(id,new Date(now-minutes*MIN).toISOString(),null,null,excluded*MIN,0);};
   const taken=id=>{db.prepare("UPDATE assignments SET status='claimed' WHERE request_id=?").run(id);db.prepare("UPDATE pickup_deadlines SET closed_reason='claimed',closed_at=? WHERE request_id=? AND closed_at IS NULL").run(new Date(now).toISOString(),id);};
   const run=(limits={},send=async(_title,message,key)=>{sends.push({message,key});return {ok:true};})=>sendAdaptivePickupAlerts(makeStore(),limits,send);
   return {db,history,add,taken,run,sends,advance:m=>now+=m*MIN,setFree:n=>free=n,pause:v=>paused=v};
 }
-test('slow worker p90 31m selects 31m, not 25m; full wait is subtracted',async t=>{
+test('slow worker 31m selects 31m, not 25m; full wait is subtracted',async t=>{
   const f=fixture(t);f.history(31*MIN,45*MIN);f.add('slow',25);await f.run();assert.equal(f.sends.length,0);f.advance(7);await f.run();
   assert.equal(f.sends.length,1);assert.match(f.sends[0].message,/slow \(32 min\).*31 min/);
 });
-test('quick p90 floor, default, explicit owner override and cap',async t=>{
+test('quick worker floor, default, explicit owner override and cap',async t=>{
   const f=fixture(t);f.history(16*MIN);f.add('fast',19);await f.run();assert.equal(f.sends.length,0);f.advance(2);await f.run();assert.equal(f.sends.length,1);
-  assert.equal(pickupUsual([],undefined).ms,20*MIN);
-  const long={opened_at:new Date(time-999*MIN).toISOString(),closed_at:new Date(time).toISOString(),paused_ms:0,ineligible_ms:0};
-  assert.equal(pickupUsual(Array(5).fill(long),undefined).ms,120*MIN);
   f.taken('fast');f.add('override',25);await f.run({workerPickupAlertMs:{dot:31*MIN}});assert.equal(f.sends.length,1);f.advance(7);await f.run({workerPickupAlertMs:{dot:31*MIN}});assert.equal(f.sends.length,2);
+});
+test('the alert time: 95 of 100 pickups of 14 days, at least 20 of them, between the pickup deadline and two hours',t=>{
+  const f=fixture(t),limits={dispatchBoundMs:20*MIN},at=(l=limits,now=time)=>pickupAlertTime(f.db,'dot',l,now);
+  const row=f.db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,closed_at,closed_reason) VALUES('p','dot','w','known',?,1200000,?,'claimed')");
+  const past=(minutes,n,day=0)=>{for(let i=0;i<n;i++)row.run(new Date(time-day*1440*MIN-minutes*MIN).toISOString(),new Date(time-day*1440*MIN).toISOString());};
+  assert.deepEqual(at(),{after_ms:20*MIN,basis:'dispatch_bound_ms',pickups:0});
+  past(40,19);assert.equal(at().basis,'dispatch_bound_ms');past(40,1);assert.deepEqual(at(),{after_ms:40*MIN,basis:'pickups',pickups:20});
+  past(300,1);assert.equal(at().after_ms,40*MIN,'one very long wait of 21 does not set the time');
+  past(300,40);assert.equal(at().after_ms,120*MIN);assert.equal(at({dispatchBoundMs:180*MIN}).after_ms,180*MIN);
+  assert.equal(at(limits,time+15*1440*MIN).pickups,0,'older than 14 days');
+  assert.equal(at({...limits,workerPickupAlertMs:{dot:5*MIN}}).after_ms,5*MIN,'the owner decides');
 });
 test('full or paused worker quiet, ten late jobs grouped, elapsed full time excluded',async t=>{
   const f=fixture(t);for(let i=0;i<10;i++)f.add('late-'+i,60,30);
@@ -78,7 +86,7 @@ test('a named job that was taken and came back starts a new wait',async t=>{
   await f.run();assert.equal(f.sends.length,1);f.advance(21);await f.run();assert.equal(f.sends.length,2);
 });
 test('a damaged record is silent about the jobs that wait now, not for ever',async t=>{
-  const f=fixture(t);f.add('waiting',31);f.db.prepare("INSERT INTO bridge_state(key,value) VALUES('pickup_alert_v1:dot','{broken')").run();
+  const f=fixture(t);f.add('waiting',31);f.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(['pickup_alert_v1','dot'].join(':'),'{broken');
   await f.run();assert.equal(f.sends.length,0);f.taken('waiting');f.add('fresh',31);await f.run();
   assert.equal(f.sends.length,1);assert.match(f.sends[0].message,/fresh/);
 });
