@@ -265,6 +265,8 @@ test('the owner sets the daily number with who and why, and the status shows the
   assert.equal((await b.owner.notify('fern','second')).state,'held');
   assert.deepEqual(view().agent_messages,{at_once_24h:1,set_by:'Sam',why:'a quiet week',held:1});
   assert.equal(heldAgentMessagesLine(view()),'1 message from an agent waits for the next hourly delivery. More than 1 a day from one agent arrive together (set by Sam: a quiet week). Read now: dalan inbox');
+  agentMessages(b.store.db).open(b.unread().messages.find(m=>m.text==='second').message_id,b.store.stamp());
+  assert.equal(heldAgentMessagesLine(view()),null,'a message that was read waits no more');
   assert.deepEqual(agentMessagesPerDay(undefined),{value:6,set_by:null,why:null});
   assert.deepEqual(agentMessagesPerDay(setting),setting);
   for(const bad of [6,null,{value:6},{...setting,value:0},{...setting,value:41},{...setting,why:' '},{...setting,until:'x'}])

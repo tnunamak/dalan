@@ -176,7 +176,7 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
     }))}:null;
   // Messages of agents that wait for their hour, with the number that holds them and who set it.
   let heldMessages=0;
-  try { heldMessages=db.prepare("SELECT count(*) n FROM agent_messages WHERE state='held'").get().n; } catch { heldMessages=0; }
+  try { heldMessages=db.prepare(`SELECT count(*) n FROM (SELECT 1 FROM agent_messages WHERE worker>'' AND read_at IS NULL AND state<>'delivered' AND state='held' LIMIT 1000)`).get().n; } catch { heldMessages=0; }
   const agentMessagesView=raw?.agent_messages_24h?{at_once_24h:raw.agent_messages_24h.value,set_by:raw.agent_messages_24h.set_by,why:raw.agent_messages_24h.why,held:heldMessages}:null;
   const channel=threadId?'t3':'none';
   return {channel,state:!threadId||!available?'unresolved':statusItem?.state??'ready',
