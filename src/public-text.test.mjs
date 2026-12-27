@@ -31,19 +31,23 @@ test('the title of a draft that nobody named comes from the changed files alone'
   assert.ok(changedFilesTitle([`${'d/'.repeat(30)}a`, 'x'.repeat(4000)]).length <= 120);
 });
 
-test('what the worker says it ran: plain commands as its own word, the rest only counted', () => {
-  const lines = (commands, options = {}) => workerRunLines(commands.map((command, n) => ({ command, exit_code: n ? 1 : 0 })), { id: 'job-abc-1', local, ...options }).join('\n');
+test('what the worker says it ran: known commands as its own word, the rest only counted', () => {
+  const atBase = ['src/a.test.mjs', 'src/a.mjs', 'a.sh', 'tests', 'tsconfig.json', 'heron.mjs'];
+  const lines = (commands, options = {}) => workerRunLines(commands.map((command, n) => ({ command, exit_code: n ? 1 : 0 })), { id: 'job-abc-1', local, atBase: name => atBase.includes(name), ...options }).join('\n');
   const plain = lines(['npm test', 'node --test src/a.test.mjs && npm run lint']);
   assert.match(plain, /says it ran[\s\S]*worker's own word\. Dalan did not run or check it\.[\s\S]*- `npm test`: exit 0\n- `node --test src\/a\.test\.mjs && npm run lint`: exit 1$/);
   for (const hidden of ['cat /home/x/notes', 'ls ~/code/app', 'curl 192.168.1.4', 'ssh heron', 'grep "the secret plan" a', "echo 'words'", 'a `b`', 'one\ntwo', 'npm test job-abc-1', 'mail jane@example.com', 'x'.repeat(201), '<b>x</b>', 'say #12',
+    'npm run fixture', 'npm run start', 'npm test fixture', 'npm fixture', 'make fixture', 'git log fixture', 'git show fixture', 'npx fixture', 'uv run fixture', 'python3 -m', 'npm run', 'cargo test fixture', 'go test ./fixture/...', 'pytest tests/fixture',
+    'node src/fixture.mjs', 'node --test src/fixture.test.mjs', 'npm test && node src/fixture.mjs', 'node ../src/a.mjs', 'node src/../src/a.mjs', 'node heron.mjs', 'pytest --fixture tests', 'pytest -k tests fixture', 'npm test -- --fixture', 'npm test -- run fixture', 'fixture src/a.mjs', 'src/a.mjs', '@fixture', 'node --test src/*.test.mjs',
     'SETTING=fixture npm test', 'env SETTING=fixture npm test', 'npm test --setting=fixture', 'npm test --setting fixture', 'npm test -s fixture', 'npm test -- fixture', 'npm test -- src/a.mjs fixture', 'npm run start fixture', 'git log name:fixture', 'npm test -pfixture',
     'npm test --server fixture.rs', 'node a.mjs *.fixture.sh', 'pytest -q fixture', 'node -n fixture.sh', 'git fetch -q fixture.rs', 'npm test --server fixture.py', 'npm test --server fixture.sh', 'npm test --setting fixture/', 'node -m pytest', 'python3 -m fixture', 'uv run pytest -k fixture', 'node run.mjs Fixture12', 'node a.mjs https://example.test/x',
     'curl example.test/x', 'npx example.test/x', 'npx example.test', 'node a.mjs example.corp', 'node a.mjs example.corp/b.mjs', 'git fetch /srv/x', 'git clone git@example.test:x', 'node lib/a1b2c3d4e5f6a7b8c9d0e1f2.mjs', 'npm test; fixture', 'npm test | fixture', 'npm test &&  fixture', 'npm\ttest']) {
     const text = lines(['npm test', hidden]); assert.match(text, /- 1 more, not shown here$/, hidden); assert.ok(!text.includes(hidden), hidden);
   }
-  const common = ['npm ci', 'npm run lint:fix', 'npm test -- src/a.test.mjs', 'python3 -m', 'python3 -m pytest', 'python3 -m pytest tests/', 'uv run pytest -q', 'ruff check .', 'npx eslint .', 'node --test test/*.test.mjs', 'npx tsc -p tsconfig.json', 'pytest tests/', 'cargo test --release', 'pytest -q tests/', 'pytest -v tests/', 'node --test tests/', 'node --test a.test.mjs', 'node --test *.test.mjs', 'bash -n a.sh', 'go test -race ./...', 'go test ./...', 'npx tsc --noEmit', 'git diff --check'];
+  const common = ['npm ci', 'npm run lint:fix', 'npm run test -- src/a.test.mjs', 'npm test -- src/a.test.mjs', 'pnpm test', 'python3 -m pytest', 'python3 -m pytest tests/', 'uv run pytest -q', 'ruff check .', 'npx eslint .', 'npx tsc -p tsconfig.json', 'npx tsc --noEmit', 'pytest -q tests', 'cargo test --release', 'node --test tests/', 'node ./src/a.mjs', 'bash -n a.sh', 'go test -race ./...', 'git diff --check'];
   for (const command of common) assert.ok(lines([command]).includes('`' + command + '`'), command);
-  assert.match(lines(['npm run keylike'], { clean: text => text.replace('keylike', '[redacted]') }), /- 1 more, not shown here$/);
+  assert.match(lines(['npm test'], { clean: text => text.replace('test', '[redacted]') }), /- 1 more, not shown here$/);
+  assert.match(lines(['npm test', 'node src/a.mjs'], { atBase: undefined }), /`npm test`: exit 0\n- 1 more, not shown here$/, 'nobody could ask the repository');
   assert.match(workerRunLines([]).join(' '), /named no command.*did not test/); assert.match(workerRunLines(undefined).join(' '), /named no command/);
 });
 

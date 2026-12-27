@@ -405,12 +405,12 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       // Only these facts, each one a value Dalan holds itself: ids, digests, commits and the verification state.
       const bridgeVerified=['passed','failed'].includes(got.report?.delegated_result?.verification?.state);
       const shownFiles=result.files.filter(file=>/^[\w@+./-]{1,200}$/.test(file)).slice(0,20);
-      const evidence=headSha=>byOwnerSetting?[
+      const evidence=(headSha,atBase)=>byOwnerSetting?[
         '## Facts',
         'Changed files ('+result.files.length+'): '+[...shownFiles.map(file=>'`'+file+'`'),...(shownFiles.length<result.files.length?[(result.files.length-shownFiles.length)+' more']:[])].join(', '),
         'Base: `'+base_sha+'`',
         ...(headSha?['Head: `'+headSha+'`']:[]),
-        ...(untested?workerRunLines(got.worker_runs,{id,clean:redactSinkText}):[]),
+        ...(untested?workerRunLines(got.worker_runs,{id,clean:redactSinkText,atBase}):[]),
       ]:[
         '## Facts',
         'Job: `'+id+'`',
@@ -422,7 +422,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       ];
       // A base that moved changes nothing about the head: it is still the verified commit. materializePatch adds the receipt line that
       // says the base advanced since verification.
-      const buildDescription=(movedLines,headSha)=>[introduction,...(bridgeVerified?[]:[unverified]),...evidence(headSha),
+      const buildDescription=(movedLines,headSha,atBase)=>[introduction,...(bridgeVerified?[]:[unverified]),...evidence(headSha,atBase),
         ...(movedLines??[]),publicationVerificationLine(got.report?.delegated_result?.verification)].join('\n\n');
       // W3-37: base_advance was frozen with the job at admission. It is read from the job and nowhere else, on every entry point;
       // a job with none (admitted before it was frozen) takes the conservative value.
@@ -934,6 +934,16 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     try { gitCmd(prepRepo,['fetch','--no-tags','--no-write-fetch-head',remote,baseSha],'fetch pinned base commit',undefined,true); }
     catch(error) { if(error.publicationCode) throw error; }
   }
+  // Does the job's base commit have this file or folder? A question that git cannot answer, or one too many, counts as no.
+  const asked=new Map();
+  const baseHas=name=>{
+    if(!asked.has(name)) {
+      if(asked.size>=100) return false;
+      const listed=name?budget.git(prepRepo,['--literal-pathspecs','ls-tree','-z','--full-tree','--name-only',baseSha,'--',name],undefined,privateEnv):null;
+      asked.set(name,!!listed&&!listed.error&&listed.status===0&&listed.stdout===name+'\0');
+    }
+    return asked.get(name);
+  };
   // Does the target branch, or the head of an open pull request, already hold this change? It does when merging the change into it leaves
   // its tree as it is, whatever commit brought it there. Only the 100 newest open pull requests are looked at.
   const changeAlreadyThere=head=>{
@@ -1122,7 +1132,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     }
     checkTarget('push');
     // The head is known now: the body names it, and the binding below (also the one a held draft intent is compared with) names the body.
-    description=buildDescription(moved?[movedBaseLine(moved)]:null,preparedHead);
+    description=buildDescription(moved?[movedBaseLine(moved)]:null,preparedHead,baseHas);
     scanPublicationText(Buffer.from(description),budget);
     // The binding of this publication (W3-10, W3-29, W3-38): what the intent was read against, once, under the publisher login. The ledger
     // keeps it with the intent, and a later reserve of the same publication (the draft, or a run after a crash) must still match it.

@@ -3,7 +3,7 @@
 ## 0.9.135 (not released)
 
 - **The advice after a held-back patch now works.** When Dalan holds back a worker's patch because it seems to hold a password, it says to ask for a correction. That correction was refused, and you had to send the whole job again. Now the worker gets it, once for each job. A patch that you can apply is still protected from being replaced.
-- **A draft pull request lists more of the usual test commands.** `python3 -m pytest`, `ruff check .` and `node --test test/*.test.mjs` were only counted.
+- **A draft pull request that Dalan did not test shows fewer commands in full.** The others are counted, as before.
 
 ## 0.9.134 (not released)
 

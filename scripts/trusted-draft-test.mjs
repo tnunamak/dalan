@@ -35,7 +35,7 @@ try {
   const untrusted = [];
   for (const names of [[], ['muse']]) for (const execution of ['none', 'worker']) { trust(...names); const job = await submit({}, execution); assert.equal(job.automatic_draft, undefined, `${names} ${execution}`); untrusted.push(job); }
   trust('dot');
-  // Every text of this job is private, except the plain command that the worker says it ran.
+  // Every text of this job is private, except the two known commands that the worker says it ran: `a.txt` is in the repository at the base commit.
   const own = await submit({ title: 'MARKTITLE', brief: 'MARKBRIEF: write after.', expected_output: 'MARKEXPECTED', request_id: 'MARKJOBID-trusted-1' });
   assert.equal(own.automatic_draft?.target_branch, 'main', JSON.stringify(own)); assert.match(own.automatic_draft.note, /unless the owner's check fails.*commands the worker says it ran.*patch_only/);
   const none = await submit({}, 'none'); assert.ok(none.automatic_draft);
@@ -44,7 +44,7 @@ try {
   const workflow = await adds('.github/workflows/new.yml'), action = await adds('tools/act/action.yml'), home = await adds('new/a'), declined = await adds('new/b');
   for (const job of [...untrusted, refused]) await deliver(job.request_id, 'after');
   await deliver(own.request_id, 'after', { summary: 'MARKSUMMARY', result: 'MARKREPORT', note: 'MARKNOTE', runs: [
-    { command: 'npm test', exit_code: 0, output_tail: 'MARKOUTPUT' }, { command: 'grep "MARKQUOTE" a.txt', exit_code: 1, output_tail: '' }, { command: 'echo MARKJOBID-trusted-1', exit_code: 0, output_tail: '' }] });
+    { command: 'npm test', exit_code: 0, output_tail: 'MARKOUTPUT' }, { command: 'node --check ./a.txt', exit_code: 1, output_tail: '' }, { command: 'node --check MARKFILE.mjs', exit_code: 1, output_tail: '' }, { command: 'grep "MARKQUOTE" a.txt', exit_code: 1, output_tail: '' }, { command: 'echo MARKJOBID-trusted-1', exit_code: 0, output_tail: '' }] });
   await deliver(none.request_id, 'other');
   await add(workflow.request_id, '.github/workflows/new.yml', 'on: push'); await add(action.request_id, 'tools/act/action.yml', 'name: x');
   await add(home.request_id, 'new/a', `see ${os.homedir()}/notes`); await add(declined.request_id, 'new/b');
@@ -63,7 +63,7 @@ try {
   for (const draft of drafts()) assert.ok(draft.includes('--draft'));
   const mine = drafts().find(draft => /npm test/.test(JSON.stringify(draft))), shown = JSON.stringify(mine);
   assert.ok(mine, JSON.stringify(drafts())); assert.equal(title(mine), 'Change a.txt');
-  assert.match(body(mine), /Dalan did not test it\./); assert.match(body(mine), /worker's own word\. Dalan did not run or check it\.\n\n- `npm test`: exit 0\n- 2 more, not shown here/); assert.match(body(mine), /Dalan verification: not_run/);
+  assert.match(body(mine), /Dalan did not test it\./); assert.match(body(mine), /worker's own word\. Dalan did not run or check it\.\n\n- `npm test`: exit 0\n- `node --check \.\/a\.txt`: exit 1\n- 3 more, not shown here/); assert.match(body(mine), /Dalan verification: not_run/);
   assert.doesNotMatch(shown, /passed the owner's check|owner host checks/); assert.doesNotMatch(shown, /MARK|WORKER PROSE/);
   assert.match(body(drafts().find(draft => draft !== mine)), /named no command that it ran/);
   for (const branch of branches()) assert.doesNotMatch(git(bare, 'log', '-1', '--format=%B', branch), /MARK|npm test|passed/);
