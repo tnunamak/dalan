@@ -141,7 +141,7 @@ import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest 
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
 import { preparationPause, preparationTry, tellPreparationFailed } from './destinations/preparation-wait.mjs';
-import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, followup503Code, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
+import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, startWaitsFor, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
@@ -5354,7 +5354,8 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code===RECOVERY_POINT_REQUIRED)return json(res,503,recoveryPoint.problem());
     if(e.destinationMetadataTimeout===true) {
       if(rejected) log({kind:'submit_rejected',...rejected,status:503,reason:'t3_metadata_timeout',reason_codes:['t3_metadata_timeout'],attempt_latency_ms:Date.now()-requestStartedAt});
-      return json(res,503,{code:e.code,error:e.message,request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
+      return json(res,503,{code:e.code,error:mutationMayHaveCommitted?e.message:`${e.message} Nothing was queued; send the same job again when T3 runs.`,
+        requester_advice:[adviceFor('t3_metadata_timeout')],request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
     }
     if(e.code===ASSIGNMENT_VERSION_REFUSAL&&e.refusal)return json(res,400,{...e.refusal,request_certainty:'declined'});
     if(e.code==='patch_artifact_mismatch')return json(res,409,{code:e.code,error:e.message,request_certainty:'declined'});
@@ -5706,7 +5707,7 @@ async function releaseFollowups() {
       try { reply=await acceptedRecoveryReplay.send(replay,
         ()=>heldView(store.db,held.request_id)?.status==='held'&&mayRun(held,priorOutcome(store.db,held.prior_id,store.nowMs())),
         permit=>adminRequest(socket,'/submit',{method:'POST',payload:replay,acceptedRecoveryReplay:permit}).then(
-          body=>({status:200,body}),error=>{if(error.kind==='http')return {status:error.http_status,body:{error:error.message,code:error.code,diagnostic_code:error.diagnostic_code}};throw error;})); }
+          body=>({status:200,body}),error=>{if(error.kind==='http')return {status:error.http_status,body:{error:error.message,code:error.code,diagnostic_code:error.diagnostic_code,verdict:error.verdict}};throw error;})); }
       catch(error) {
         // Only the answer may be lost. A job that is in the queue has started, and must not read as held until the next try.
         if(store.hasAssignment(held.request_id)||store.pullQueue.row(held.request_id)) { followupDeferrals.forget(held.request_id); settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
@@ -5714,7 +5715,7 @@ async function releaseFollowups() {
         continue;
       }
       if(reply.status===200) { followupDeferrals.forget(held.request_id); settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
-      else if(reply.status===503) { deferFollowup(held,followup503Code(reply)); continue; }
+      else if(startWaitsFor(reply)) deferFollowup(held,startWaitsFor(reply));
       else { settle(store,held.request_id,'cancelled',`release_refused: ${String(reply.body?.error??`HTTP ${reply.status}`).slice(0,500)}`); log({kind:'followup_cancelled',request_id:held.request_id,reason:'release_refused'}); }
     }
   } catch(error) { log({kind:'followup_release_error',reason:String(error?.message).slice(0,200)}); }

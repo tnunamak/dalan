@@ -231,8 +231,8 @@ export function waitArgs({ thread, timeout, detail, max_chars } = {}) {
 export async function inspectMetadata(threadId, invoke=callT3, options) {
   try { return await invoke(['threads','inspect','--thread',threadId],'',options); }
   catch(error) {
-    // Too slow or not running: both pass, so the caller tries again: a job that waits for its start must not be cancelled for this.
-    if(error?.code==='DALAN_T3_TIMEOUT'||['ETIMEDOUT','T3_PRE_DISPATCH'].includes(error?.t3ErrorCode))
+    // Too slow, killed, not running, or its sign-in is being renewed: all of it passes, so the caller tries again: a job that waits for its start must not be cancelled for this.
+    if(error?.code==='DALAN_T3_TIMEOUT'||error?.signal||['ETIMEDOUT','T3_PRE_DISPATCH','T3_PRE_DISPATCH_AUTH'].includes(error?.t3ErrorCode))
       throw Object.assign(new Error('T3 did not answer; the destination was not verified.',{cause:error}),{code:'t3_metadata_timeout',destinationMetadataTimeout:true});
     throw new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error});
   }

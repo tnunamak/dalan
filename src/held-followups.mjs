@@ -1,3 +1,5 @@
+import { reasonsFromError, strongest } from './work-order.mjs';
+import { SUCCESSOR_CAPACITY_FULL } from './w4-successor-capacity.mjs';
 import {validateAssignmentAttemptControls} from './assignment-attempt-controls.mjs';
 import {isDeepStrictEqual} from 'node:util';
 import {INVALID_SUBMIT_CONTROLS,validateSubmitControls} from './submit-controls.mjs';
@@ -339,6 +341,16 @@ export const dueFollowups = (db, limit = 20, nowMs = Date.now()) => db.prepare(`
 const waitCode=value=>typeof value==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(value)?value:'service_unavailable';
 // The one word a refused start waits under, whatever shape the 503 body took.
 export const followup503Code = reply => waitCode(reply.body?.diagnostic_code ?? reply.body?.code ?? reply.body?.error);
+/** Why a refused start must wait, in one word, or null when no waiting can help and the job ends. The judge is the one that a sender
+ *  gets too: `defer` means that Dalan or T3 is full, busy or away. A job that ends here loses its text, so a fault of Dalan waits too. */
+export function startWaitsFor(reply) {
+  if(reply.status>=500||reply.status===429) return followup503Code(reply);
+  const body=reply.body??{};
+  if(body.code===SUCCESSOR_CAPACITY_FULL) return body.code;
+  const reasons=reasonsFromError(Object.assign(new Error(String(body.error??'')),{code:body.code}));
+  if(body.verdict!=='defer'&&strongest(reasons)!=='defer') return null;
+  return waitCode(reasons.find(reason=>reason.verdict==='defer')?.code??body.code);
+}
 // Every refused start defers only its own job, with a growing pause (30s
 // doubling to five minutes), so jobs behind it are tried in the same turn and a
 // refusal that never ends is not retried every half second. The refusal

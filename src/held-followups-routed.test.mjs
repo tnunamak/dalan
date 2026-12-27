@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { migrateHeldFollowups, priorOutcome, dueFollowups, mayRun, submitAfter, assertHeldRetryContent, deferHeldFollowup, followup503Code, followupDeferralLog, heldView } from './held-followups.mjs';
+import { migrateHeldFollowups, priorOutcome, dueFollowups, mayRun, submitAfter, assertHeldRetryContent, deferHeldFollowup, followup503Code,startWaitsFor, followupDeferralLog, heldView } from './held-followups.mjs';
 import { migratePullQueue } from './pull-queue.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -184,4 +184,18 @@ test('a restart in the middle of the wait keeps the pause and the refusal count'
   assert.deepEqual(dueFollowups(db,1,now+59999),[]);
   const store2={db,transaction:fn=>fn(),nowMs:()=>now+60000};
   assert.equal(deferHeldFollowup(store2,'next-job','service_unavailable').refusals,3);
+});
+
+test('a start is given up only for a refusal that no waiting can end',()=>{
+  const waits=(status,body)=>startWaitsFor({status,body});
+  assert.equal(waits(503,{code:'t3_metadata_timeout'}),'t3_metadata_timeout');
+  assert.equal(waits(500,{error:'something broke'}),'service_unavailable');
+  assert.equal(waits(429,{code:'rate_limited'}),'rate_limited');
+  assert.equal(waits(409,{code:'successor_settlement_capacity_full',error:'no room'}),'successor_settlement_capacity_full');
+  assert.equal(waits(400,{error:'worker queue is full (3 queued, in-flight cap 3)',code:'worker_queue_full'}),'queue_full');
+  assert.equal(waits(400,{error:'background_capacity_full'}),'background_capacity_full');
+  assert.equal(waits(409,{code:'admission_deferred',verdict:'defer',error:'deferred: paused'}),'admission_deferred');
+  assert.equal(waits(400,{error:'chat not found'}),null);
+  assert.equal(waits(400,{error:'valid_until has expired'}),null);
+  assert.equal(waits(400,undefined),null);
 });
