@@ -74,8 +74,9 @@ try {
   const elsewhere = (file, extra) => { git(work, 'checkout', '-q', '--detach', base); fs.mkdirSync(path.join(work, 'new'), { recursive: true }); for (const name of [file, extra]) fs.writeFileSync(path.join(work, name), 'new\n');
     git(work, 'add', 'new'); git(work, 'commit', '-qm', 'someone else'); return git(work, 'rev-parse', 'HEAD'); };
   const pr = elsewhere('new/pr', 'new/more'); git(work, 'push', '-q', bare, `${pr}:refs/pull/7/head`); fs.writeFileSync(others, JSON.stringify([{ number: 7, headRefOid: pr }]));
-  const inPull = await adds('new/pr'), fresh = await adds('new/fresh'); await add(inPull.request_id, 'new/pr'); await add(fresh.request_id, 'new/fresh');
+  const inPull = await adds('new/pr'), fresh = await adds('new/fresh'); await add(inPull.request_id, 'new/pr'); await add(fresh.request_id, 'new/fresh', 'new', { runs: [{ command: 'node --check new/fresh', exit_code: 0, output_tail: '' }] });
   const second = ticked(); assert.match(said(second, inPull.request_id), /stays a patch: already_in_pull_request/, JSON.stringify(second)); assert.match(said(second, fresh.request_id), /published/); count(3, 'in an open pull request');
+  assert.match(body(drafts().find(draft => title(draft) === 'Change new/fresh')), /run or check it\.\n\n- 1 more, not shown here/, 'a file that only the patch adds is not in the repository yet');
   fs.writeFileSync(others, 'not an answer');
   const unread = await adds('new/unread'); await add(unread.request_id, 'new/unread');
   assert.match(said(ticked(), unread.request_id), /^waiting: open_pulls_unread/); count(3, 'GitHub does not say what is open');

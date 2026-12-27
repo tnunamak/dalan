@@ -35,7 +35,7 @@ export function repositoryReadJob(assignment) {
 }
 
 // Jobs of one cloud computer can share a small /tmp. What earlier jobs left there takes the room that the next one needs for its tests.
-export const JOB_FOLDER_GUIDANCE="Only if you use a computer of your own for this job: make one new folder for it on the file system with the most free room (see df; /tmp is often small and shared), and point TMPDIR and the package caches there. Before you finish or hand back, also after a failure, remove what you made there and no longer need. Keep any patch, log or other work not handed in yet, and never touch another job's files. If a test could not run for lack of room, report the path, its size and the free space.";
+export const JOB_FOLDER_GUIDANCE="Only if you use a computer of your own: make one folder, using work_folder when given, on the file system with most free room (see df; /tmp is often small). Point TMPDIR and package caches there. After the result is stored, remove only your folder if all its work was handed in. On checkpoint or release keep what the next run needs. Never touch another job's files. If a test could not run for lack of room, report the path, size and free space.";
 // A job without a repository, or one that is read page by page inside Dalan, needs no folder.
 const mayNeedFolder=assignment=>assignment?.execution_scope==='implementation'||repositoryReadJob(assignment);
 
@@ -50,6 +50,7 @@ export function workerPushGuidance({branch,target},assignment) {
 export function implementationGuidance(base,assignment,{workspaceReads=false,workerPush,execution=null,review=false,claimed=true}={}) {
   if(mayNeedFolder(assignment)) base+=' '+JOB_FOLDER_GUIDANCE;
   if(assignment?.execution_scope==='implementation') {
+    if(!review)base+=' If you use your own computer, put one measured line in your first progress note and at the end of your report: Free disk: N GB (or MB).';
     if(!review) base+=' '+changeRights(assignment,execution);
     const push=validPrBase(workerPush?.branch)&&validPrBase(workerPush.target)&&!(`refs/heads/${workerPush.branch}/`).startsWith(RESERVED_PUBLISHER_NAMESPACE);
     // What to do with GitHub comes first, where it is read. Before a claim nobody can say yet who opens the pull request.
@@ -81,6 +82,11 @@ const PATCH_CAVEAT_REASONS=new Set(['needs_decision','tests_not_runnable','other
 export const SEALED_PATCH_TURN_BACK='Finish not stored: this job has a sealed patch (the bridge saved your workspace diff), so its result is completed. Call finish again with outcome completed and the same claim_id. In the result, list each check that did not run and each choice the owner must make; they stay with the patch. If the patch must not be used at all, finish blocked again with your reason; that finish is stored.';
 export const PROTOCOL_NOTE_GUIDANCE='Finish not stored: the owner sent the notes above, and you had not read them. Consider them, call get so that the owner sees that you read them, and finish again. This reply used up neither your command_key nor your expected_revision. Your next finish is stored.';
 export const NOTE_TURN_BACK='A finish was turned back once because the owner notes before this one had not been read. The reply carried their text.';
+export const workFolder=(id,scope)=>scope==='implementation'&&typeof id==='string'&&/^[-\w]{8,128}$/.test(id)?`dalan-${id}`:null;
+export function workFolderCleanup(id,scope) {
+  const folder=workFolder(id,scope);
+  return folder?{cleanup_guidance:`Your result is stored. Delete the folder ${folder} that you made for this job, and only that one. Keep it if it holds work that you did not hand in.`}:{};
+}
 export const DECISION_QUESTION_TURN_BACK='Finish not stored: a choice your requester must make is a question, not a blocked ending. Save a checkpoint of your work first, then ask it with ask_question (purpose clarification; if ask_question is not in your tool list, use list_tools and call_tool_write). Asking parks this job; release the claim and pick other work. If ask_question is refused or unavailable, finish blocked again: that finish is stored.';
 export function sealedPatchBlockedFinish(executionScope,outcome,reason,evidence) {
   return executionScope==='implementation'&&outcome==='blocked'&&PATCH_CAVEAT_REASONS.has(reason)&&hasSealedWorkspacePatch(evidence);

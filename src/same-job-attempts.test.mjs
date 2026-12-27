@@ -1801,6 +1801,8 @@ test('a token or a left-out file in what an ended attempt changed keeps its fold
 // A read of one claim's or one row's own data needs neither, and nor does a read of reports alone: a job has one report, and it
 // is accepted only from the attempt that has the job or written by the bridge when the job ends.
 const EVERY_ATTEMPT={
+  'a recent self-reported disk measurement belongs to its authenticated worker, not to the current attempt of any job': [
+    ['worker-commands','SELECT created_at,note AS body FROM progress WHERE worker=?']],
   'something of it may still run, have acted or be unproved, whichever attempt started it':[
     ['catalog-switch-inventory','SELECT id,request_id AS job,check_id'],['host-lent-stop-observer','SELECT 1 FROM check_jobs'],
     ['read-api','SELECT COUNT(*) AS total'],['same-job-attempts','SELECT 1 FROM check_jobs k'],['store','SELECT id,status,stop_verified,stop_evidence FROM check_jobs'],

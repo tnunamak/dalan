@@ -934,13 +934,13 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     try { gitCmd(prepRepo,['fetch','--no-tags','--no-write-fetch-head',remote,baseSha],'fetch pinned base commit',undefined,true); }
     catch(error) { if(error.publicationCode) throw error; }
   }
-  // Does the job's base commit have this file or folder? A question that git cannot answer, or one too many, counts as no.
+  // Does the job's base commit have this file or folder? One question too many counts as no. A git that fails stops
+  // the publication: the commit is known to be here, and a "no" by accident would give the next run another text than this one stored.
   const asked=new Map();
   const baseHas=name=>{
     if(!asked.has(name)) {
       if(asked.size>=100) return false;
-      const listed=name?budget.git(prepRepo,['--literal-pathspecs','ls-tree','-z','--full-tree','--name-only',baseSha,'--',name],undefined,privateEnv):null;
-      asked.set(name,!!listed&&!listed.error&&listed.status===0&&listed.stdout===name+'\0');
+      asked.set(name,name!==''&&gitCmd(prepRepo,['--literal-pathspecs','ls-tree','-z','--full-tree','--name-only',baseSha,'--',name],'look for a file at the base commit')===name+'\0');
     }
     return asked.get(name);
   };
