@@ -459,8 +459,10 @@ def rounds(run):
     claim(name+"backup-is-there",(run.root/"copy.bak").stat().st_size>0 and str(run.root/"copy.bak") in json.dumps(copy),"the copy at the place that the answer names",copy)
     run.dalan("restore",str(run.root/"copy.bak"),"--archive",str(run.root/"to-read.db"))
     with contextlib.closing(sqlite3.connect(f"file:{run.root/'to-read.db'}?immutable=1",uri=True)) as db:
-        kept={row[0] for row in db.execute("SELECT request_id FROM assignments")}
-    claim(name+"backup-can-be-read-without-dalan",{id for id,_ in done}|{waiting}<=kept,"every job of this run in the copy",sorted(kept))
+        kept={row[0] for row in db.execute("SELECT request_id FROM assignments")};whole="\n".join(db.iterdump())
+    lost=[word for _,word in done if "Fixture report "+word not in whole]
+    claims([(name+"backup-can-be-read-without-dalan",{id for id,_ in done}|{waiting}<=kept,"every job of this run in the copy",sorted(kept)),
+            (name+"backup-holds-the-reports",not lost,"the report of every finished job in the copy",lost)])
     # A trial that is paused doesn't start again: its own self-check needs a job. So the pause ends first.
     stop(run.runner);run.procs.remove(run.runner);run.dalan("resume")
     claims([(name+"resumed",json.loads(run.dalan("status","--json")).get("paused") is False,"no pause","still paused")])
@@ -539,7 +541,9 @@ def pull_requests(run):
     claim(name+"repair-is-sent",bool(sent),"one repair job",(done_about(seen,OTHER+"#1"),seen.get("errors")))
     fix=sent.group(1);claims([says(name+"repair-runs",listed(1),"fix running")])
     run.finish(fix);seen=tick();again=tick()
+    tried=run.root/"repair-tried";run.call("git","clone","--branch",pull["head"],str(there),str(tried));run.dalan("apply",fix,"--dir",str(tried))
     claims([(name+"repair-is-ready",fix in json.dumps(seen["actions"]) and "Fixture report "+better==(run.job(fix).get("report") or {}).get("result","").strip(),"the finished repair is named",seen["actions"]),
+            (name+"repair-does-what-the-check-asks",exact_file(tried,better,run.env),"only README.md changed on the draft's branch, with the word from the log",run.call("git","-C",str(tried),"status","--short")),
             (name+"repair-is-not-pushed",github.git(there,"rev-parse",branch)==before,"the branch as it was","another commit"),
             (name+"no-second-repair","submitted" not in done_about(again,OTHER+"#1"),"no other repair job",done_about(again,OTHER+"#1"))])
 
@@ -613,7 +617,7 @@ def agent(run):
     needed={"dalan_"+n for n in ("submit","wait","result","inbox","status","jobs","cancel","questions","answer")}
     claim(name+"tools",needed<=tools,"the everyday tools",sorted(needed-tools))
     refused,said=a.tool("dalan_status")
-    claims([(name+"status",not refused and '"healthy":true' in said.replace(" ","") or "Healthy" in said,"a healthy bridge",said[:300])])
+    claims([(name+"status",not refused and ('"healthy":true' in said.replace(" ","") or re.search(r"(?m)^Healthy\b",said) is not None),"a healthy bridge",said[:300])])
     word="VERIFY_WORD_"+uuid.uuid4().hex[:16].upper();id="verify-"+uuid.uuid4().hex[:20]
     sha=run.second_repository()
     job={"request_id":id,"repo":DEMO,"base":sha,"execution":"none","brief":f"Replace README.md with exactly {word} and newline. Report the word.","worker":"local","execution_scope":"implementation"}
@@ -653,14 +657,17 @@ def slow(run):
     def prompt():
         """What Claude Code runs before each message of the person; the person waits for it."""
         hook=Path(run.cli).parent.parent/"@tnunamak/dalan/integrations/harnesses/claude/user-prompt-present.mjs"
-        began=time.monotonic()
+        bridge.asked.clear();began=time.monotonic()
         p=subprocess.run(["node",str(hook)],input=json.dumps({"session_id":str(uuid.uuid4())}),env=env,cwd=run.root,text=True,capture_output=True,timeout=60)
-        return p.returncode,time.monotonic()-began
+        took=time.monotonic()-began;end=time.monotonic()+15
+        while not bridge.asked and time.monotonic()<end:time.sleep(.1)
+        return p.returncode,took,bool(bridge.asked)
     try:
-        code,took=prompt();bridge.delay=20
-        late_code,late=prompt();bridge.delay=3
+        code,took,asked=prompt();bridge.delay=20
+        late_code,late,late_asked=prompt();bridge.delay=3
         code2,said=terminal([run.cli,"status"],env,run.root)
         claims([(name+"message-goes-on",code==0 and late_code==0,"exit 0",(code,late_code)),
+                (name+"message-asks-the-bridge",asked and late_asked,"a question to the bridge both times",(asked,late_asked)),
                 (name+"message-does-not-wait",late<took+2.5,f"at most a second or two more than the {took:.1f} s with a quick bridge",f"{late:.1f} s"),
                 (name+"status-waits-for-a-late-answer",code2==0 and "Dalan is working" in said,"the ordinary screen",said[-300:])])
     finally:bridge.close()
@@ -701,6 +708,7 @@ def main():
     if args.journey=="offline":offline();return 0
     if args.evidence_dir is None:p.error("--evidence-dir required")
     args.evidence_dir.mkdir(parents=True,exist_ok=True)
+    signal.signal(signal.SIGTERM,lambda *_:sys.exit(143))  # so that a run that is ended also ends its own processes
     failed=blocked=False
     for name in JOURNEYS if args.journey=="all" else [args.journey]:
         evidence=Path(tempfile.mkdtemp(prefix=name+"-",dir=args.evidence_dir))
