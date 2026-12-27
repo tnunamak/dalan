@@ -14,7 +14,7 @@ async function fixture(run) {
   const originalFile=process.env.DOT_BRIDGE_ALERTS_FILE,originalFetch=globalThis.fetch;
   const alertsFile=path.join(root,'alerts.env'),dbFile=path.join(root,'bridge.db');
   process.env.DOT_BRIDGE_ALERTS_FILE=alertsFile;
-  let now=origin,store,skipped=0,pause=0,mode='ok',recoveryPoint=null;
+  let now=origin,store,skipped=0,pause=0,mode='ok',recoveryPoint=null,publicAddress=null;
   let stale={count:0,max_idle_ms:0},denied={count:0,request_ids:[]};
   const attempts=[],accepted=[],logged=[],closedBodies=[];
   const response=status=>new Response(new ReadableStream({
@@ -47,11 +47,11 @@ async function fixture(run) {
     get store(){return store;},get now(){return now;},set now(value){now=value;},
     advance:ms=>{now+=ms;},skip:value=>{skipped=value;},pause:value=>{pause=value;},
     stale:value=>{stale=value;},denied:value=>{denied=value;},
-    publisher:value=>{mode=value;},recoveryPoint:value=>{recoveryPoint=value;},configure,attempts,accepted,logged,closedBodies,
+    publisher:value=>{mode=value;},recoveryPoint:value=>{recoveryPoint=value;},publicAddress:value=>{publicAddress=value;},configure,attempts,accepted,logged,closedBodies,
     removeConfig:()=>rm(alertsFile,{force:true}),
     // Drive the alert loop with the test publisher. Owner-thread routing and its receipts are tested separately.
     tick:()=>checkAlerts(store,notice=>logged.push(notice),{alert:(title,message,idempotencyKey)=>
-      publishAlert(title,message,notice=>logged.push(notice),{idempotencyKey,skipLog:idempotencyKey.startsWith('alert:uncertain:')})},{recoveryPoint}),
+      publishAlert(title,message,notice=>logged.push(notice),{idempotencyKey,skipLog:idempotencyKey.startsWith('alert:uncertain:')})},{recoveryPoint,publicAddress,home:'/dalan'}),
     reopen:()=>{store.db.close();open();},
     queue:id=>store.submit({schema_version:1,request_id:id,brief:'fixture queued work',inputs:[],expected_output:'report',execution_scope:'read-only'},{mode:'none'},null,'owner'),
     count:(title,prefix)=>accepted.filter(n=>n.title===`Dalan ${title}`&&n.body.startsWith(prefix)).length,
@@ -132,6 +132,16 @@ await test('ntfy basic auth uses the configured owner publisher',()=>fixture(asy
   assert.equal(await publishAlert('Notice','fixture',()=>{},{requirePublisher:true}),true);
   assert.equal(h.accepted.length,1);
   assert.equal(h.accepted[0].authorization,'Basic '+Buffer.from(['fixture-user','fixture-password'].join(':')).toString('base64'));
+}));
+
+await test('a closed public address tells the owner once, with the command that opens it, and says when it is open again',()=>fixture(async h=>{
+  await h.configure(true);const count=title=>h.count(title,'public_address_closed'), at=state=>h.publicAddress(state&&{state,origin:'https://a.example.test'});
+  at('closed');await h.tick();h.advance(MIN);await h.tick();assert.equal(count('attention'),0);
+  h.advance(MIN);await h.tick();h.advance(HOUR);await h.tick();assert.equal(count('attention'),1);
+  assert.match(h.accepted.at(-1).body,/https:\/\/a\.example\.test is closed.*keeps running.*dalan service open-address --home/);
+  h.reopen();at(null);await h.tick();assert.deepEqual([count('attention'),count('recovered')],[1,0]);
+  at('open');await h.tick();assert.equal(count('recovered'),1);
+  h.advance(HOUR);at('renamed');await h.tick();h.advance(2*MIN);await h.tick();assert.equal(count('attention'),2);assert.match(h.accepted.at(-1).body,/another name/);
 }));
 
 await test('a backup check that cannot prove a backup tells the owner once, across restarts, and says when it is over',()=>fixture(async h=>{

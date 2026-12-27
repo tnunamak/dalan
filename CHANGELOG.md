@@ -18,6 +18,7 @@
 - **You see when one of your own limits stops work.** `dalan status` names the limit, its value now, and how many jobs it refused or took back in the last 24 hours. Before, only the sender saw the refusal, so a forgotten limit could keep an agent idle for hours. The count starts again when the service restarts.
 - **Your own worker no longer gives up on a busy computer.** `dalan worker run` could stop with "Could not prove that the command has stopped" although the command was over, because other programs on the computer had just ended.
 - **The folder of a finished job goes away completely,** also when Dalan stopped in the middle of deleting it. Before, a part of it could stay on the disk for good.
+- **A public address that somebody closed opens again only after a person says yes.** Closing it with another program, for example Tailscale's own command, used to last only until the next setup. Dalan keeps running without the address, `dalan status` and one alert say that it is closed, and `dalan service open-address` opens it: the command shows the address and its terms, and you type the characters it shows. (Gozar 0.7.6.)
 
 ## 0.9.134
 
