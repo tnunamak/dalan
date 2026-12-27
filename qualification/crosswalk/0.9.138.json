@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "independent readings of the parts; the reading of the joined version is still to come",
-    "head_sha": "b5873a1162efd57ceb6cc4128e8b438ba84c58bf",
+    "review_id": "independent reading of the joined version at 73bfe1712 and of the difference to 5bc4c1de8, 2026-12-27",
+    "head_sha": "5bc4c1de8efbca3c40f29d67b1c670ffdd60333c",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.138",
     "release_id": "v0.9.138",
-    "commit": "b5873a1162efd57ceb6cc4128e8b438ba84c58bf"
+    "commit": "5bc4c1de8efbca3c40f29d67b1c670ffdd60333c"
   },
   "rollback_proof": {
     "status": "not_observed",
