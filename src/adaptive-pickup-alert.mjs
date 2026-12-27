@@ -79,11 +79,11 @@ function lostChannel(store,worker) {
     return ' Dalan could wake this worker before and cannot now: its wake-up channel no longer works. It sees a job only when it asks by itself. Open the app where it runs and refresh its connection to Dalan there.';
   } catch {return '';}
 }
-/** Has the open alert of this worker gone out, or may have, with this job in it? */
+/** Has the open alert of this worker gone out, or may have, with this job in it, and is this still the same wait? */
 export function pickupAlertNamed(store,worker,requestId) {
   try {
     const v=JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key(worker))?.value??'null');
-    return sound(v,store.nowMs())&&v.settled&&v.jobs.includes(requestId);
+    return sound(v,store.nowMs())&&v.settled&&v.jobs.includes(requestId)&&stillWaiting(store.db,worker,{...v,jobs:[requestId]});
   } catch {return false;}
 }
 /**

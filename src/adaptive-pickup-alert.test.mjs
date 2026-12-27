@@ -150,8 +150,10 @@ test('one wait gets one alert, whichever of the two alerts comes first',async t=
   assert.equal(pickupAlertNamed(f.store(),'dot','waiting'),false);
   await f.run();assert.equal(f.sends.length,1);
   assert.equal(pickupAlertNamed(f.store(),'dot','waiting'),true);assert.equal(pickupAlertNamed(f.store(),'dot','another'),false);
+  f.db.prepare("UPDATE pickup_deadlines SET closed_at=?,closed_reason='claimed' WHERE request_id='waiting'").run(new Date(time+MIN).toISOString());
+  assert.equal(pickupAlertNamed(f.store(),'dot','waiting'),false,'it was taken and came back: a new wait');
   const g=fixture(t);g.add('told',31);g.add('not-told',31);
   const row=g.db.prepare('INSERT INTO worker_liveness(request_id,opened_ms,sampled_ms,alert_state,closed_ms) VALUES(?,?,?,?,?)');
-  row.run('told',time-30*MIN,time,'accepted',time);row.run('not-told',time-30*MIN,time,'unconfirmed',null);
+  row.run('told',time-40*MIN,time,'accepted',time);row.run('not-told',time-30*MIN,time,'unconfirmed',null);
   await g.run();assert.equal(g.sends.length,1);assert.match(g.sends[0].message,/not-told/);assert.doesNotMatch(g.sends[0].message,/: told|, told/);
 });

@@ -123,7 +123,7 @@ test('a general 503 deferral leaves later due jobs available, and is durable unt
     {code:'service_unavailable',refusals:1,retry_at:new Date(now+30000).toISOString()});
 });
 
-test('ten refusals grow the pause, the eleventh try can start, and a refusal for ever caps at an hour',t=>{
+test('ten refusals grow the pause, the eleventh try can start, and a refusal for ever is tried every five minutes',t=>{
   const {db,addOrder}=fixture(t);
   addOrder('a-first',now-1000);
   let clock=now;
@@ -136,10 +136,10 @@ test('ten refusals grow the pause, the eleventh try can start, and a refusal for
     clock+=wait.delayMs;
     assert.deepEqual(dueFollowups(db,1,clock).map(r=>r.prior_id),['a-first']);
   }
-  assert.deepEqual(delays,[30000,60000,120000,240000,480000,960000,1920000,3600000,3600000,3600000]);
+  assert.deepEqual(delays,[30000,60000,120000,240000,300000,300000,300000,300000,300000,300000]);
   assert.equal(heldView(db,'after-a-first').start_refused.refusals,10);
-  // Refused for ever: still held, never thrown away, pause stays an hour.
-  for(let i=0;i<5;i++){ clock+=3600000; assert.equal(deferHeldFollowup(store,'after-a-first','service_unavailable').delayMs,3600000); }
+  // Refused for ever: still held, never thrown away, pause stays five minutes.
+  for(let i=0;i<5;i++){ clock+=300000; assert.equal(deferHeldFollowup(store,'after-a-first','service_unavailable').delayMs,300000); }
   assert.equal(heldView(db,'after-a-first').status,'held');
   assert.equal(heldView(db,'after-a-first').start_refused.refusals,15);
 });

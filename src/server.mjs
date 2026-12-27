@@ -140,7 +140,7 @@ import { assertTaskSize, briefSize, renderAssignment, validateSubmissionAsync, c
 import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest } from './work-order.mjs';
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
-import { preparationPause, tellPreparationFailed } from './destinations/preparation-wait.mjs';
+import { preparationPause, preparationTry, tellPreparationFailed } from './destinations/preparation-wait.mjs';
 import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, followup503Code, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
@@ -5513,11 +5513,10 @@ async function drain() {
             // Preparation may still succeed: short pauses first, then growing ones (preparation-wait.mjs).
             // No attempt is started on this path, so the try count rides in
             // the stored reason and survives a restart.
-            const tries=Number(/ \(try (\d+)\)$/.exec(item.last_error??'')?.[1]??0)+1;
-            const pause=preparationPause(tries), delayMs=pause??1000*2**tries;
+            const tries=preparationTry(item), delayMs=preparationPause(tries)??1000*2**tries;
             if(store.retryDelivery(item.id,`${reason} (try ${tries})`,delayMs)) {
               log({kind:'delivery_retry_scheduled',event_id:item.id,request_id:item.request_id,reason,retry_in_ms:delayMs});
-              if(pause!==null) void tellPreparationFailed((...args)=>ownerNotices.alert(...args),item,'destination_unavailable')
+              void tellPreparationFailed((...args)=>ownerNotices.alert(...args),item,'destination_unavailable',tries)
                 .catch(error=>log({kind:'delivery_alert_error',event_id:item.id,reason:String(error?.message).slice(0,200)}));
             }
           }

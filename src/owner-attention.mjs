@@ -1,6 +1,7 @@
 import { localAlertEvent } from './diagnostic-events.mjs';
 // An alert is not delivered until the one approved transport returns a receipt.
 import { createHash } from 'node:crypto';
+import { waitIsOverSql } from './destinations/preparation-wait.mjs';
 import { unseenView, statusUnseenCounts } from './owner-unseen.mjs';
 import { agentMessages, agentReceipt, deliveryText, noteEvent } from './agent-messages.mjs';
 
@@ -138,11 +139,13 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
   let stuckRow;
   // A group of agent messages that did not arrive is no refused alert: each message itself says that it still waits.
   const waitingNote=row=>row.state==='rejected_before_accept'&&/^notify:.*:batch-/s.test(row.event_id);
-  try {
+  // Without the tables of messages and follow-ups nothing can prove that a wait is over, and the alert stays.
+  for(const over of [`AND NOT ${waitIsOverSql('e.event_id')}`,'']) try {
     stuckRow=db?.prepare(`SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
       WHERE e.action_kind='attention' AND e.state IN ('reserved','sending','uncertain','rejected_before_accept')
-        AND NOT (e.state='rejected_before_accept' AND e.event_id GLOB 'notify:*:batch-*')
+        AND NOT (e.state='rejected_before_accept' AND e.event_id GLOB 'notify:*:batch-*') ${over}
       ORDER BY e.updated_ms DESC,e.effect_key LIMIT 1`).get();
+    break;
   } catch { stuckRow=undefined; }
   const stuck=stuckRow&&itemOf(stuckRow);
   // Suppression is visible in items and counters; it never reads as a failed or delivered send.

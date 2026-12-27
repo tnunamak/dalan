@@ -57,4 +57,6 @@ test('full detail keeps every unread message and its existing sanitized words', 
   assert.equal(lines[0],'A worked on, but has not read your message of 0 min ago: message 0');
   assert.equal(lines[6],terminalSafeLine('B worked on, but has not read your message of 6 min ago: last\u001b[31m line'));
   assert.ok(!lines[6].includes('\u001b'));
+  assert.deepEqual(fullUnreadWorkerLines([{worker:'A',created_at:'not a time',preview:'hello'}],now,{age,terminalSafeLine}),
+    ['A worked on, but has not read your message of unknown time: hello']);
 });

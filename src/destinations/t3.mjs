@@ -313,7 +313,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
         else if(sendStarted) { state='uncertain'; reason='T3 send unconfirmed'; }
         else if(error?.message==='assignment not found') { state='suppressed'; reason='inbox_only:assignment_gone'; }
         else {
-          state='pending'; ({reason,retryInMs}=preparationFailed(error,item,started?.attempts??0,alertOwner));
+          state='pending'; ({reason,retryInMs}=preparationFailed(error,item,alertOwner));
         }
         log({kind:'delivery_error',event_id:item.id,reason});
       }

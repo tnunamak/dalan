@@ -340,19 +340,19 @@ const waitCode=value=>typeof value==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(val
 // The one word a refused start waits under, whatever shape the 503 body took.
 export const followup503Code = reply => waitCode(reply.body?.diagnostic_code ?? reply.body?.code ?? reply.body?.error);
 // Every refused start defers only its own job, with a growing pause (30s
-// doubling to an hour), so jobs behind it are tried in the same turn and a
+// doubling to five minutes), so jobs behind it are tried in the same turn and a
 // refusal that never ends is not retried every half second. The refusal
 // count is durable in the reason, so a restart keeps the pause and the
 // owner's one alert (keyed by job and code) is not sent again.
 // A refusal of Dalan as a whole ends by itself (a restart, an update, a backup that is not checked yet). Its pause is short and does
-// not grow: the job must not sit idle for an hour after Dalan takes jobs again.
+// not grow. No pause is long: the job must not sit idle after Dalan takes jobs again.
 const PASSING=new Set(['bridge_quiescing','service_updating','recovery_point_unverified']), PASSING_MS=15000;
 export const endsByItself=code=>PASSING.has(code);
 export function deferHeldFollowup(store,id,code='service_unavailable') {
   const held=row(store.db,id);
   const passing=endsByItself(code), before=followupWait(held)?.refusals??0;
   const refusals=passing?before:before+1;
-  const delayMs=passing?PASSING_MS:Math.min(3600000,30000*2**Math.min(refusals-1,7));
+  const delayMs=passing?PASSING_MS:Math.min(300000,30000*2**Math.min(refusals-1,4));
   const retryAt=new Date(store.nowMs()+delayMs).toISOString();
   store.transaction(()=>store.db.prepare("UPDATE held_followups SET reason=? WHERE request_id=? AND state='held'")
     .run(`retry_after:${retryAt}:${refusals}:${waitCode(code)}`,id));

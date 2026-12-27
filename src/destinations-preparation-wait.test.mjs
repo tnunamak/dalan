@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createT3Destination } from './destinations/t3.mjs';
 import { createResumeDestination } from './destinations/resume.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { waitIsOverSql } from './destinations/preparation-wait.mjs';
 
 // The owner's alert ledger in miniature: a durable key is told once, even
 // when a restarted process asks again with the same key.
@@ -32,15 +34,16 @@ test('t3 preparation refused ten times: short pauses first, then growing ones an
   });
   let destination=make();
   const pauses=[];
+  let last_error=null;
   for(let attempts=0;attempts<10;attempts++){
     if(attempts===5) destination=make(); // restart in the middle of the wait
-    const out=await destination.send(item,{started:{attempts,attempt_id:'a-'+attempts}});
+    const out=await destination.send({...item,last_error},{started:{attempts:attempts+40,attempt_id:'a-'+attempts}});
     assert.equal(out.state,'pending');
-    assert.equal(out.reason,'preparation_failed:t3_metadata_timeout');
+    assert.equal(out.reason,`preparation_failed:t3_metadata_timeout (try ${attempts+1})`); last_error=out.reason;
     pauses.push(out.retryInMs);
-    assert.equal(told.size,attempts<6?0:1,'a hiccup is no alert');
+    assert.equal(told.size,attempts<7?0:1,'a hiccup is no alert');
   }
-  assert.deepEqual(pauses,[...Array(6).fill(undefined),60000,120000,240000,480000]);
+  assert.deepEqual(pauses,[...Array(5).fill(undefined),60000,120000,240000,300000,300000]);
   assert.equal(told.size,1);
   assert.match([...told.values()][0].text,/stays in the inbox/);
   const delivered=await destination.send(item,{started:{attempts:10,attempt_id:'a-10'}});
@@ -48,7 +51,7 @@ test('t3 preparation refused ten times: short pauses first, then growing ones an
   assert.equal(told.size,1);
 });
 
-test('t3 preparation refused for ever stays pending with an hour pause; a bad body ends inbox-only',async()=>{
+test('t3 preparation refused for ever stays pending and is tried every five minutes; a bad body ends inbox-only',async()=>{
   const {told,alertOwner}=alertLedger();
   const destination=createT3Destination({
     store:{get:()=>({...row}),paused:()=>false},
@@ -56,8 +59,8 @@ test('t3 preparation refused for ever stays pending with an hour pause; a bad bo
     inspectThread:async()=>{ throw Object.assign(new Error('no answer'),{code:'t3_metadata_timeout'}); },
   });
   for(let attempts=12;attempts<17;attempts++){
-    const out=await destination.send(item,{started:{attempts,attempt_id:'a-'+attempts}});
-    assert.deepEqual([out.state,out.retryInMs],['pending',3600000]);
+    const out=await destination.send({...item,last_error:`preparation_failed:t3_metadata_timeout (try ${attempts})`},{started:{attempts,attempt_id:'a-'+attempts}});
+    assert.deepEqual([out.state,out.retryInMs],['pending',300000]);
   }
   assert.equal(told.size,1);
   const bad=await destination.send({...item,body:'not json'},{started:{attempts:0,attempt_id:'a-bad'}});
@@ -78,18 +81,33 @@ test('resume preparation failure grows the pause and tells the owner once across
   });
   let destination=make();
   const pauses=[];
+  let last_error=null;
   for(let attempts=0;attempts<10;attempts++){
     if(attempts===5) destination=make(); // restart
-    const out=await destination.send({...item,kind:'t3'},{started:{attempts,attempt_id:'a-'+attempts}});
+    const out=await destination.send({...item,kind:'t3',last_error},{started:{attempts:attempts+40,attempt_id:'a-'+attempts}});
     assert.equal(out.state,'pending');
-    assert.equal(out.reason,'preparation_failed:ledger_unavailable');
+    assert.equal(out.reason,`preparation_failed:ledger_unavailable (try ${attempts+1})`); last_error=out.reason;
     pauses.push(out.retryInMs);
-    assert.equal(told.size,attempts<6?0:1,'a hiccup is no alert');
+    assert.equal(told.size,attempts<7?0:1,'a hiccup is no alert');
   }
-  assert.deepEqual(pauses,[...Array(6).fill(undefined),60000,120000,240000,480000]);
+  assert.deepEqual(pauses,[...Array(5).fill(undefined),60000,120000,240000,300000,300000]);
   assert.equal(told.size,1);
   // Preparation works again: the wake moves on to its binding hold, not the
   // preparation loop.
   const next=await destination.send({...item,kind:'t3'},{started:{attempts:10,attempt_id:'a-10'}});
-  assert.notEqual(next.reason,'preparation_failed:ledger_unavailable');
+  assert.doesNotMatch(next.reason,/^preparation_failed/);
+});
+
+test('an alert about a message or a follow-up is over when that no longer waits',()=>{
+  const db=new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE notifications(id TEXT PRIMARY KEY,state TEXT); CREATE TABLE held_followups(request_id TEXT PRIMARY KEY,state TEXT); CREATE TABLE sent(event TEXT)');
+  for(const [id,state] of [['evt_a1','delivered'],['evt_b2','pending'],['req:with:colons_x','failed']]) db.prepare('INSERT INTO notifications VALUES(?,?)').run(id,state);
+  for(const [id,state] of [['job-1','released'],['job_2','held']]) db.prepare('INSERT INTO held_followups VALUES(?,?)').run(id,state);
+  const over=event=>{ db.exec('DELETE FROM sent'); db.prepare('INSERT INTO sent VALUES(?)').run(event); return db.prepare(`SELECT ${waitIsOverSql('sent.event')} yes FROM sent`).get().yes; };
+  assert.equal(over('alert:delivery_preparation_failed:evt_a1:t3_metadata_timeout'),1);
+  assert.equal(over('alert:delivery_preparation_failed:evt_b2:t3_metadata_timeout'),0);
+  assert.equal(over('alert:delivery_preparation_failed:req:with:colons_x:unavailable'),0);
+  assert.equal(over('alert:followup_start_refused:job-1:service_unavailable'),1);
+  assert.equal(over('alert:followup_start_refused:job_2:service_unavailable'),0);
+  assert.equal(over('alert:something_else:evt_a1:x'),0,'every other alert stays');
 });

@@ -414,7 +414,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         if(sendStarted&&store.w2Effects.get(effectKey)?.state==='sending') try { store.w2Effects.transition(effectKey,'sending','uncertain','resume_unconfirmed'); } catch {}
         if(sendStarted) return uncertain(true);
         if(error?.message==='assignment not found') return answer('suppressed','inbox_only:assignment_gone');
-        const {reason,retryInMs}=preparationFailed(error,item,started?.attempts??0,alertOwner);
+        const {reason,retryInMs}=preparationFailed(error,item,alertOwner);
         return answer('pending',reason,false,retryInMs);
       }
     },

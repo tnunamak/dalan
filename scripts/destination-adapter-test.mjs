@@ -551,8 +551,8 @@ await row('other send error → uncertain with a safe reason',async()=>{
 await row('inspect throws → pending, delivery_error log, never sends',async()=>{
   for(const inspect of [[new Error('t3 down')],[{state:'active'},new Error('t3 down')]]) {
     const {result,seen}=await run({inspect});
-    assert.deepEqual(result,{state:'pending',reason:'preparation_failed:unavailable',sendStarted:false});
-    assert.deepEqual(seen.logs,[{kind:'delivery_error',event_id:'evt_t3',reason:'preparation_failed:unavailable'}]); expectNoSend(seen);
+    assert.deepEqual(result,{state:'pending',reason:'preparation_failed:unavailable (try 1)',sendStarted:false});
+    assert.deepEqual(seen.logs,[{kind:'delivery_error',event_id:'evt_t3',reason:'preparation_failed:unavailable (try 1)'}]); expectNoSend(seen);
   }
 });
 

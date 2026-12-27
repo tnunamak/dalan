@@ -36,6 +36,8 @@ export function screenUnreadWorkerLines(unread, now, {age, terminalSafeLine}) {
 
 // The full detail view preserves every message and the old per-message words.
 export function fullUnreadWorkerLines(unread, now, {age, terminalSafeLine}) {
-  return unread.map(m => terminalSafeLine(
-    `${m.worker} worked on, but has not read your message of ${age(now-Date.parse(m.created_at))} ago: ${m.preview??''}`));
+  return unread.map(m => {
+    const at = Date.parse(m.created_at);
+    return terminalSafeLine(`${m.worker} worked on, but has not read your message of ${Number.isFinite(at) ? `${age(now-at)} ago` : 'unknown time'}: ${m.preview??''}`);
+  });
 }

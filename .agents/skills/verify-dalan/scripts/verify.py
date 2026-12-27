@@ -51,7 +51,10 @@ def npm_network_code(output):
 def healthy_status(text):
     try:status=json.loads(text)
     except json.JSONDecodeError:return re.search(r"(?m)^Healthy\b",text) is not None
-    return isinstance(status,dict) and status.get("healthy") is True
+    if not isinstance(status,dict):return False
+    # The tool for agents puts its judgement under "verdict", the command puts it on top.
+    told=status.get("verdict") if isinstance(status.get("verdict"),dict) else status
+    return told.get("healthy") is True
 
 
 def claim(name, condition, expected, saw):
@@ -409,7 +412,7 @@ def screens(run):
         before={args:screen(args) for args in (("status",),("status","--all"),inbox)}
         before[get]=screen(get)  # reading the result comes last: it changes what the others say
         finished=sum(j["status"]=="finished" for j in json.loads(run.dalan("jobs","--json","--since","all"))["jobs"])
-        rows=[says(name+"ordinary-status",before["status",],"Dalan is working","local",f"{finished} finished","1 finished result","inbox --all"),
+        rows=[says(name+"ordinary-status",before["status",],"Dalan is working","local",f"{finished} finished","1 result or question that no agent took",id,"inbox --all"),
               says(name+"ordinary-inbox",before[inbox],id,"1 item",f"get {id}"),
               says(name+"ordinary-result",before[get],id,"Fixture report "+word,"Outcome: completed","untrusted",f"apply {id}")]
         def situation(title,args,facts,change):
@@ -754,6 +757,8 @@ def offline_npm_and_health():
     assert healthy_status('{\n  "healthy":\n true\n}')
     assert not healthy_status('{"healthy": false, "nested":{"healthy":true}}')
     assert not healthy_status('{"healthy":"true"}')
+    assert healthy_status('{"verdict":{"healthy":true}}')
+    assert not healthy_status('{"verdict":{"healthy":false},"healthy":true}')
     assert not healthy_status('{"healthy":1}')
     assert not healthy_status('[{"healthy":true}]')
     assert healthy_status("Healthy bridge")
