@@ -462,3 +462,67 @@ test('a lone unread message alerts exactly once over repeated passes with unchan
   }
   assert.equal(calls,1);
 });
+
+test('a damaged sent group and a damaged member retain quiet time, then clean up only confirmed sends',async t=>{
+  for(const lost of [false,true]) for(const kind of ['window','index']){
+    const b=groupBench(t), ids=['first','second','third'];let a=b.to();
+    await b.pass(a,ids);b.now+=11*60_000;b.lost=lost;await b.pass(a,ids);b.lost=false;
+    assert.equal(b.sent.length,2);b.spoil(kind);a=b.to();
+    a.beginGroupPass();for(const id of ids)await b.raise(a,id);
+    if(kind==='window')await assert.rejects(a.flushGroups(),SyntaxError);else await a.flushGroups();
+    b.now+=29*24*60*60_000;await b.pass(b.to(),ids);assert.equal(b.sent.length,2);
+    b.now+=2*24*60*60_000;await b.pass(b.to(),[]);
+    const records=b.db.prepare("SELECT count(*) n FROM bridge_state WHERE key GLOB 'attention:group-index:*'").get().n;
+    assert.equal(records,lost?2:0,`${kind}, uncertain=${lost}`);
+    a=b.to();await b.pass(a,ids);b.now+=11*60_000;await b.pass(a,ids);
+    assert.equal(b.times('second'),lost?1:2);
+    assert.equal(b.times('third'),lost?1:2);
+  }
+});
+
+test('the quiet period begins no earlier than a delayed confirmed send',async t=>{
+  const b=groupBench(t),ids=['first','second'];
+  await b.pass(b.to(),ids);
+  b.now+=5*24*60*60_000;await b.pass(b.to(),ids);
+  assert.equal(b.times('second'),1);
+  b.spoil('window');
+  const a=b.to();a.beginGroupPass();await b.raise(a,'second');
+  await assert.rejects(a.flushGroups(),SyntaxError);
+  b.now+=26*24*60*60_000;await b.pass(b.to(),[]);
+  await b.pass(b.to(),ids);assert.equal(b.times('second'),1,'window age must not expire the younger receipt');
+  b.now+=5*24*60*60_000;await b.pass(b.to(),[]);
+  await b.pass(b.to(),ids);assert.equal(b.times('second'),2);
+});
+
+test('an intact group keeps thirty days from the delayed confirmed send, not from its due time',async t=>{
+  const b=groupBench(t),ids=['first','second'];
+  await b.pass(b.to(),ids);
+  b.now+=5*24*60*60_000;await b.pass(b.to(),ids);
+  assert.equal(b.times('second'),1);
+  b.now+=26*24*60*60_000;await b.pass(b.to(),[]);
+  assert.equal(b.db.prepare("SELECT count(*) n FROM bridge_state WHERE key GLOB 'attention:group-window:*'").get().n,1,'intact group stays for the younger confirmed send');
+  await b.pass(b.to(),ids);assert.equal(b.times('second'),1);
+  b.now+=5*24*60*60_000;await b.pass(b.to(),[]);
+  await b.pass(b.to(),ids);assert.equal(b.times('second'),2);
+});
+
+test('orphan member cleanup visits at most 128 records a pass, reaches those behind records that stay, and stores no position',async t=>{
+  const b=groupBench(t),ids=['one','two'];
+  await b.pass(b.to(),ids);b.now+=11*60_000;await b.pass(b.to(),ids);
+  const read=b.db.prepare("SELECT value FROM bridge_state WHERE key GLOB 'attention:group-index:*'").get().value;
+  b.db.prepare("DELETE FROM bridge_state WHERE key=? OR key GLOB 'attention:group-current:*'").run(JSON.parse(read).group);
+  const insert=b.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)');
+  // Never sent, so never old enough to go: they fill the first pass and part of the second.
+  for(let n=0;n<200;n++)insert.run('attention:group-index:!stays-'+String(n).padStart(4,'0'),JSON.stringify({group:'gone',route:'r'}));
+  for(let n=0;n<300;n++)insert.run('attention:group-index:orphan-'+String(n).padStart(4,'0'),read);
+  const count=what=>b.db.prepare('SELECT count(*) n FROM bridge_state WHERE key GLOB ?').get('attention:group-index:'+what).n;
+  const all=()=>JSON.stringify(b.db.prepare('SELECT key,value FROM bridge_state ORDER BY key').all());
+  b.now+=31*24*60*60_000;
+  const live=b.to(),before=all();
+  await b.pass(live,[]);
+  assert.equal(all(),before,'a pass that removes nothing changes nothing that a backup would have to hold');
+  for(let n=0,last=count('*');n<4;n++){await b.pass(live,[]);const now=count('*');assert.ok(last-now<=128,'one pass visits at most 128 members');last=now;}
+  assert.equal(count('orphan-*'),0,'the next pass goes on where the last one stopped');
+  assert.equal(count('*'),200);
+  assert.equal(b.sent.length,2,'cleaning has no send side effect');
+});
