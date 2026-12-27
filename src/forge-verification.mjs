@@ -219,7 +219,7 @@ const FIXES = {
   credential_isolation_unavailable: ['The owner host did not run the check: a directory the check would see holds your GitHub login or your home directory (for example a toolchain on DALAN_TOOL_PATH). Move it out, then resubmit.', publish],
   no_check_for_changed_paths: ['No owner check covers the changed files; add one for {repo} (dalan checks enable {repo} --check CHECK --argv JSON).', publish],
   check_not_allowlisted: ['The check is not allowed on the owner host; allow it with dalan checks enable {repo}.', publish],
-  inputs_withheld: ['The worker\'s checkout lacked files withheld as sensitive, so its check could not test the change; the owner\'s check or the repository\'s CI checks the sealed result.', publish],
+  inputs_withheld: ['The worker\'s checkout lacked files withheld as sensitive or because they are links, so its check could not test the change; the owner\'s check or the repository\'s CI checks the sealed result.', publish],
   host_stop_unverified: ['The owner host could not confirm that the invoked check stopped. Do not retry on that host until its stop is verified; see dalan get {id} --json for the recorded attempt.'],
   host_busy: ['The owner host was busy, so the owner check did not run for this result. Resubmit, or publish for forge CI.', publish],
   companion_declaration_missing: ['The owner check for {repo} names a companion declaration that is not in the job\'s base commit, so no setup or command ran. Commit the declaration at the approved path, or update the check\'s companion entry in checks.json, then resubmit.', publish],

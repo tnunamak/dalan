@@ -2,6 +2,7 @@
 import {RESERVED_PUBLISHER_NAMESPACE,WORKFLOWS_READABLE} from './worker-self-push.mjs';
 import {validPrBase} from './publication-binding.mjs';
 import {redactOutput} from './redaction.mjs';
+import {PATCH_RETURN_CODE,WORKER_PATCH_NOTE} from './implementation-completion-words.mjs';
 const IMPLEMENTATION_SEALED_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify in the bridge workspace. The bridge seals the patch itself: when you finish, it saves the exact workspace diff. Do not copy, upload, export or hash the patch; a masked or shortened preview does not change the saved bytes. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. A sealed patch is a completed result: finish completed even when a check could not run or a choice remains, and list each check that did not run and each open choice in the report. Finish blocked only when you return no usable patch, with a reason code and detail that says what the requester must change, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
 // Every job that is not given push guidance (v3 Amendment 12): the sealed patch is the whole return and the owner publishes it.
 export const IMPLEMENTATION_NO_PUSH_GUIDANCE="Return the sealed patch and do not push a branch or open a pull request: the owner publishes it.";
@@ -61,12 +62,14 @@ export function implementationGuidance(base,assignment,{workspaceReads=false,wor
 }
 
 export function implementationSubmissionWarnings(assignment) {
-  const withheld=assignment?.execution_scope==='implementation'?assignment.scope_excluded?.length??0:0;
+  const excluded=assignment?.execution_scope==='implementation'?assignment.scope_excluded??[]:[];
+  const withheld=excluded.length,links=excluded.filter(({reason})=>reason?.startsWith('symlink')).length;
+  const why=links===0?'as sensitive':links===withheld?'because Dalan never follows links':`as sensitive or, for ${links}, because Dalan never follows links`;
   return [
     ...(assignment?.execution_scope==='implementation'&&typeof assignment.brief==='string'&&
       Buffer.byteLength(assignment.brief,'utf8')>=SPLIT_IMPLEMENTATION_BRIEF_BYTES
       ? [{code:'implementation_brief_large',message:'Split this implementation brief by result ID so each patch has a clear, independently verifiable scope.'}]:[]),
-    ...(withheld>0?[{code:'inputs_withheld',message:`${withheld} path(s) will be withheld from the worker's checkout as sensitive. The worker's checks will report not run (inputs_withheld), not passed or failed; the owner's check or CI checks the sealed result.`}]:[]),
+    ...(withheld>0?[{code:'inputs_withheld',message:`${withheld} path(s) will be withheld from the worker's checkout ${why}. The worker's checks will report not run (inputs_withheld), not passed or failed; the owner's check or CI checks the sealed result.${links?' A normal file in place of a link brings the checks back.':''}`}]:[]),
   ];
 }
 
@@ -116,5 +119,5 @@ export function leftOutFiles(evidence,say=reason=>reason) {
 export function implementationCompletionWarning(executionScope,outcome,evidence) {
   if(executionScope!=='implementation'||outcome!=='completed')return null;
   if(hasSealedWorkspacePatch(evidence))return null;
-  return {code:'implementation_patch_not_proven',message:'Completed implementation has no nonempty bridge-verified workspace patch. A separate sealed upload, if present, was not classified as a patch by this check.'};
+  return {code:PATCH_RETURN_CODE,message:WORKER_PATCH_NOTE};
 }

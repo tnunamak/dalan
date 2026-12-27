@@ -66,15 +66,15 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000,telemetry=null
       }
       return due;
     },
-    offerAlertResult(stall,delivered) {
+    offerAlertResult(stall,delivered,{diagnosticOnly=false}={}) {
       const offer=offers.get(stall.worker);
       if(offer?.callId===stall.call_id) {
         offer.alertPending=false;
-        if(delivered) offer.alerted=true;
+        if(delivered||diagnosticOnly) offer.alerted=true;
       }
-      if(delivered) {
+      if(delivered||diagnosticOnly) {
         remember(lastOfferAlert,stall.worker,now());
-        log({kind:'claim_offer_stalled',...stall});
+        log({kind:'claim_offer_stalled',...stall,...(diagnosticOnly?{diagnostic_only:true}:{})});
       }
     },
     // A list_pending call showed these rows: keep the first time each one was seen.

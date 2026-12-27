@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mkdtempSync,readdirSync,rmSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {mkdirSync,mkdtempSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from './store.mjs';
 import {saveWorkCheckpoint} from './work-recovery.mjs';
-import {ownerReportProjection} from './owner-report-return.mjs';
+import {ownerReportProjection,REPORT_NOTICE} from './owner-report-return.mjs';
+import {formatGetSummary} from './get-summary.mjs';
+import {projectWorkerStatus} from './worker-status-read.mjs';
+import {bridge} from './test-support/running-bridge.mjs';
+import {seedPinnedFixtureMirror} from './test-support/pinned-fixture-mirror.mjs';
 
 function fixture(t,scope='implementation') {
   const dir=mkdtempSync(join(tmpdir(),'dalan-finish-cont-')), file=join(dir,'db');
@@ -283,4 +288,48 @@ test('distinct checkpoint evidence continues across many turns; repeating one en
   f.release();
   assert.equal(f.get().status,'finished');
   assert.equal(f.count(),1);
+});
+
+test('only the exact owner reads the kept reason, and it is marked as worker text',t=>{
+  const f=fixture(t);
+  f.finish('reason: other, FIRST_SUMMARY','FIRST_RESULT');
+  const row=f.get();
+  const owner=ownerReportProjection(row,true);
+  assert.equal(owner.continuation_reason.result,'FIRST_RESULT');
+  assert.equal(owner.continuation_reason.report_text_is,REPORT_NOTICE);
+  const words=formatGetSummary(owner,{id:f.id,cli:'dalan'});
+  assert.match(words,/Kept first reason \(not a final report\)/);
+  assert.match(words,/FIRST_RESULT/);
+  const other=ownerReportProjection(row,false);
+  assert.doesNotMatch(JSON.stringify(other),/FIRST_/);
+  assert.doesNotMatch(formatGetSummary(other,{id:f.id,cli:'dalan'}),/FIRST_|Kept first reason/);
+  // The worker that holds the job, and one that does not.
+  f.store.destinationProfile=()=>({legacy:true});
+  const authority={claimId:f.claim.claim_id,subject:'fixture-subject',worker:'dot',connectionId:null};
+  let held=0;
+  assert.doesNotMatch(JSON.stringify(projectWorkerStatus(f.store,row,authority,()=>{held++;return row;})),/FIRST_/);
+  assert.equal(held,1);
+  assert.doesNotMatch(JSON.stringify(projectWorkerStatus(f.store,row,{...authority,subject:'other-subject'},()=>assert.fail('not the holder'))),/FIRST_/);
+});
+test('on a running Dalan a wait and the worker do not show the kept reason; the owner reads it',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'j-k-')), origin=join(dir,'origin'), work=join(dir,'work');
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  mkdirSync(origin);writeFileSync(join(origin,'a.txt'),'x\n');
+  const git=(...a)=>{const r=spawnSync('git',['-C',origin,'-c','user.name=f','-c','user.email=f@example.invalid',...a],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
+  git('init','-q','-b','main');git('add','.');git('commit','-qm','one');
+  seedPinnedFixtureMirror(origin,work,'dot','example-owner/fixture');
+  const b=await bridge(t,{worker:{repos:['example-owner/fixture'],workspaceAllowed:true},env:{DALAN_ENABLE_WORKSPACE:'1',DALAN_WORKSPACE_ROOT:work,DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE:origin}});
+  const id='kept_reason_0001', token='o'.repeat(64);
+  const sent=await b.admin('/submit',{method:'POST',body:{assignment:{schema_version:1,request_id:id,brief:'Change it.',inputs:[{github_repo:'example-owner/fixture',base_sha:git('rev-parse','HEAD')}],expected_output:'A patch',execution_scope:'implementation',scope_paths:['.']},
+    owner_token:token,queue_anyway:true,delivery:'none',consumer:'owner-digest',execution:'worker'}});
+  assert.equal(sent.status,200,JSON.stringify(sent.body));
+  const claim=await b.rpc('claim',{request_id:id,claimant:'run-a',acquisition_id:'a1'});
+  const first=await b.rpc('finish',{request_id:id,claim_id:claim.claim_id,outcome:'blocked',summary:'reason: other, FIRST_SUMMARY',result:'FIRST_RESULT'});
+  assert.equal(first.deferred,true,JSON.stringify(first));
+  assert.doesNotMatch(JSON.stringify(await b.rpc('get',{request_id:id,claim_id:claim.claim_id})),/FIRST_/);
+  const get=who=>b.admin(`/get?id=${id}`,{token:who}), wait=who=>b.admin(`/wait?id=${id}&timeout=1`,{token:who});
+  assert.equal((await get(token)).body.continuation_reason.result,'FIRST_RESULT');
+  const [waited,stranger]=await Promise.all([wait(token),wait('x'.repeat(64))]);
+  assert.equal(waited.body.status,'timeout',JSON.stringify(waited.body));
+  assert.doesNotMatch(JSON.stringify([waited.body,stranger.body,(await get('x'.repeat(64))).body]),/FIRST_/);
 });

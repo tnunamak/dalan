@@ -1354,7 +1354,7 @@ function retirementFixture(t) {
     const ws=Object.create(Workspace.prototype);
     Object.assign(ws,{store,activeChecks:new Set(),sweepMaterializedOrphans:async()=>0,
       freeBytes:async()=>Number.MAX_SAFE_INTEGER,sweepUnfinishedRemovals:async()=>{},sweepSetAside:async()=>0,sweepOrphanCaches:async()=>0,
-      sweepSharedCaches:async()=>0,sweepMirrors:async()=>0,sweepPreparedTombstones:()=>0});
+      sweepSharedCaches:async()=>0,sweepMirrors:async()=>0,packMirrors:async()=>0,sweepPreparedTombstones:()=>0});
     return ws.sweepExpired(()=>{});
   };
   return {f,index,pending,sweep,register,identity,observed,cut:name=>{failing=name;},

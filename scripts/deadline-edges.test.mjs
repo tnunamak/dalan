@@ -50,16 +50,16 @@ test('status limits live pickup obligations after the closure filter',t=>{
   assert.deepEqual(store.dispatchObligations().map(row=>row.request_id),['live-obligation-fixture']);
 });
 
-test('pickup and claim-denial episodes deliver once through a fake owner thread after a missing route',async t=>{
+test('start and claim-denial episodes deliver once through a fake owner thread after a missing route',async t=>{
   const {store,advance,now}=fixture(t);
   let lapse=1,denied=1;
   const actual=store.status.bind(store);
   store.status=options=>{
     const base=actual(options);
-    return {...base,by_worker:{dot:{pickup:{lapsed:lapse}}},claim_denied:{count:denied,request_ids:denied?['fixture-denied']:[]},
+    return {...base,by_worker:{dot:{start:{lapsed:lapse}}},claim_denied:{count:denied,request_ids:denied?['fixture-denied']:[]},
       subscriptions_active:1,subscription:{...base.subscription,auth_failures:0,expires_at:null}};
   };
-  store.deadlines.lapsedJobs=()=>lapse?[{request_id:'fixture-wait',deadline:'pickup',opened_at:stamp(origin-MIN)}]:[];
+  store.deadlines.lapsedStarts=()=>lapse?[{request_id:'fixture-wait',opened_at:stamp(origin-MIN)}]:[];
   const sent=[];
   const send=async envelope=>{sent.push(envelope);return {state:'accepted'};};
   const attention=threadId=>ownerAttention({db:store.db,threadId,send,log:()=>{},
@@ -77,7 +77,7 @@ test('pickup and claim-denial episodes deliver once through a fake owner thread 
   store.inTransaction(()=>bindOwnerAttention(store.db,store.w2Effects,'fixture-thread'));
   await tick('fixture-thread');
   await tick('fixture-thread');
-  const pickups=sent.filter(row=>row.message.includes('missed pickup or start deadline'));
+  const pickups=sent.filter(row=>row.message.includes('missed start deadline'));
   const denials=sent.filter(row=>row.message.includes('claim_denied:'));
   assert.equal(pickups.length,1);
   assert.equal(denials.length,1);
@@ -95,6 +95,6 @@ test('pickup and claim-denial episodes deliver once through a fake owner thread 
   assert.equal(used(),45);
   lapse=1;denied=1;advance(MIN);await tick('fixture-thread');
   advance(31*MIN);await tick('fixture-thread');
-  assert.equal(sent.filter(row=>row.message.includes('missed pickup or start deadline')).length,1);
+  assert.equal(sent.filter(row=>row.message.includes('missed start deadline')).length,1);
   assert.equal(sent.filter(row=>row.message.includes('claim_denied:')).length,2);
 });

@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 export const UNDELIVERED_MAX=50;
 /** Messages that waited go out together, at most this many in one. */
 export const BATCH_MAX=20;
+const UNREAD_PAGE_SIZE=20;
 const REFUSED_RETRY_MS=60*60_000;
 /** The wait after each send that did not arrive; the last one repeats until the message arrives or the owner reads it. */
 export const RETRY_WAITS_MS=[1,5,15,60].map(minutes=>minutes*60_000);
@@ -19,6 +20,7 @@ export function migrateAgentMessages(db) {
     read_at TEXT, UNIQUE(worker,dedupe)
   );
   CREATE INDEX IF NOT EXISTS agent_messages_unread ON agent_messages(created_at) WHERE read_at IS NULL;
+  CREATE INDEX IF NOT EXISTS agent_messages_unread_page ON agent_messages(created_at,message_id) WHERE read_at IS NULL;
   CREATE INDEX IF NOT EXISTS agent_messages_undelivered ON agent_messages(worker,created_at) WHERE read_at IS NULL AND state<>'delivered';
   CREATE INDEX IF NOT EXISTS agent_messages_sending ON agent_messages(delivery_event) WHERE state='sending';`);
   if(!db.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name='in_reply_to'").get())
@@ -32,6 +34,7 @@ export const noteEvent=(worker,threadId,rows)=>`notify:${worker}:batch-${createH
 
 const preview=text=>{const chars=Array.from(text);return chars.length>300?chars.slice(0,299).join('')+'…':text;};
 const shownState=state=>state==='sending'?'uncertain':state;
+const unreadMessage=row=>({message_id:row.message_id,worker:row.worker,state:shownState(row.state),written_at:row.created_at,text:preview(row.text)});
 const quote=text=>text.split(/\r\n|[\n\r\u2028\u2029]/).map(line=>'> '+line).join('\n');
 
 /** Dalan writes the head and marks each line of the agent, so no text of an agent can pass for a head or for the owner. */
@@ -46,7 +49,7 @@ export function deliveryText(worker,rows) {
 const STATE_NOTE=Object.freeze({
   stored:'Saved in your owner\'s inbox. It was not delivered yet.',
   delivered:'Saved in your owner\'s inbox, and delivered.',
-  held:'Saved in your owner\'s inbox. You reached the daily number of deliveries, so it goes out later, together with your other waiting messages.',
+  held:'Saved in your owner\'s inbox. You have written often today, so it goes out within the hour, together with your other waiting messages.',
   uncertain:'Saved in your owner\'s inbox. Nobody knows whether the delivery arrived, so Dalan does not send it again.',
 });
 /** What the agent gets back for its message. */
@@ -99,7 +102,19 @@ export function agentMessages(db) {
     unread(limit=20) {
       const {n}=db.prepare('SELECT count(*) n FROM agent_messages WHERE read_at IS NULL').get();
       const rows=db.prepare('SELECT * FROM agent_messages WHERE read_at IS NULL ORDER BY created_at DESC,rowid DESC LIMIT ?').all(limit);
-      return {total:n,messages:rows.map(row=>({message_id:row.message_id,worker:row.worker,state:shownState(row.state),written_at:row.created_at,text:preview(row.text)}))};
+      return {total:n,messages:rows.map(unreadMessage)};
+    },
+    // The same unread rows, with a fixed bound and an immutable tie-breaker. The count is of all unread
+    // messages at the time of this page, not of the remaining suffix.
+    unreadPage(before=null) {
+      const {n}=db.prepare('SELECT count(*) n FROM agent_messages WHERE read_at IS NULL').get();
+      const where=before===null?'':' AND (created_at,message_id)<(?,?)';
+      const args=before===null?[]:[before.created_at,before.message_id];
+      const rows=db.prepare('SELECT * FROM agent_messages WHERE read_at IS NULL'+where+
+        ' ORDER BY created_at DESC,message_id DESC LIMIT ?').all(...args,UNREAD_PAGE_SIZE+1);
+      const page=rows.slice(0,UNREAD_PAGE_SIZE), last=page.at(-1);
+      return {total:n,messages:page.map(unreadMessage),next_cursor:rows.length>UNREAD_PAGE_SIZE?
+        {created_at:last.created_at,message_id:last.message_id}:null};
     },
     open(id,at,{peek=false}={}) {
       const row=known(id);

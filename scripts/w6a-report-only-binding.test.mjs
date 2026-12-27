@@ -76,6 +76,7 @@ test('execute: no host check or workspace write is reachable, and a host-executi
   const submitted = bridge.cli(['submit', '--stdin', '--json', '--worker', 'lark', '--execution', 'host'], JSON.stringify(host));
   assert.notEqual(submitted.code, 0, submitted.stdout);
   assert.match(submitted.stdout + submitted.stderr, /repository acme\/project is not allowed for worker/);
+  assert.equal(JSON.parse(submitted.stderr.trim().split('\n').at(-1)).code, 'refused_before_send', 'a program can tell this no from a lost answer');
   assert.deepEqual(bridge.sql("SELECT request_id FROM assignments WHERE execution<>'none'"), [], 'no job with host execution exists');
 });
 

@@ -3,6 +3,8 @@ name: verify-dalan
 description: Prove Dalan's main user journeys through the real command on throwaway data. A first start, connecting a worker, sending a job and getting its patch, what the screens say, cancelling and correcting, refusals, the tools for agents, a slow computer, work in several rounds, drafts on GitHub, and keeping jobs over an update. Use when a change affects something a person or an agent sees or does in Dalan.
 ---
 
+**This recipe checks that the main paths work. It does not replace looking at the page that was changed.** So do both: run the journeys, then open what you changed, at phone and desktop size (for text in a terminal: in a narrow and a wide window), and compare it with the version before.
+
 ## Launch
 
 From the repository root, with Node.js 24 or newer, npm, Git and Python 3:
@@ -11,7 +13,7 @@ From the repository root, with Node.js 24 or newer, npm, Git and Python 3:
 python3 .agents/skills/verify-dalan/scripts/verify.py all --evidence-dir artifacts/verify-dalan
 ```
 
-Each journey packs this checkout, installs the package into a new folder and starts `dalan try --local` with its own home, state and port. No account, model or public address is used, and your own Dalan isn't read or changed. Every journey needs the network, because npm gets the packages that Dalan depends on; `update-keeps-jobs` also gets the last released Dalan. A slow or missing npm makes a journey red before its first claim: that says nothing about Dalan.
+Each journey packs this checkout, installs the package into a new folder and starts `dalan try --local` with its own home, state and port. No account, model or public address is used, and your own Dalan isn't read or changed. Every journey needs the network, because npm gets the packages that Dalan depends on; `update-keeps-jobs` also gets the last released Dalan. A network error reported by npm or a timeout during network-dependent package acquisition makes the journey BLOCKED before its first claim; a package-installation error that is not a network error remains FAIL.
 
 ## Doctor
 
@@ -21,7 +23,7 @@ Each journey packs this checkout, installs the package into a new folder and sta
 
 ## Drive
 
-See [the feature map in `.agents/skills/verify-dalan/features/README.md`](features/README.md). The map also lists what no journey covers. Each journey runs alone, with its name in place of `all`. Allow one to three minutes for each. It runs on Linux only. For a change to words or states on a screen, start with `screens-tell-what-matters`. For a change to a tool for agents, start with `an-agent-asks`.
+See [the feature map in `.agents/skills/verify-dalan/features/README.md`](../../../.agents/skills/verify-dalan/features/README.md). The map also lists what no journey covers. Each journey runs alone, with its name in place of `all`. Allow one to three minutes for each. It runs on Linux only. For a change to words or states on a screen, start with `screens-tell-what-matters`. For a change to a tool for agents, start with `an-agent-asks`.
 
 Don't add `--unconfined`: the worker must run in its normal confinement. The script approves a connection only when both of its own terminals show the same code.
 

@@ -18,7 +18,7 @@ import * as github from './steward-github.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
 import { PUBLISHER_ATTESTATION_FIELDS, publisherAttestationProblem, readPublisherIdentity, readPublisherCredential } from './publisher-credential.mjs';
 import { readEnv } from './env.mjs';
-import { terminalSafeLine } from './terminal-safe.mjs';
+import { excerpt, terminalSafeLine } from './terminal-safe.mjs';
 
 const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const usage = 'usage: dalan steward tick [--dry-run] [--json] | check [--json] | status [--json] | adopt OWNER/REPO#N [--json]';
@@ -223,7 +223,15 @@ function status(dir, policy, json) {
     const observed = new Map(rows.filter(row=>row.action==='pr_observed').map(row=>[row.object,row.detail]));
     const pulls = rows.filter(row => row.action === 'pr_state' && !['merged', 'closed'].includes(row.detail) && !['merged','closed'].includes(observed.get(row.object))).map(row => {
       const refused = rows.filter(r=>r.object===row.object&&r.action==='fix_job'&&parseDetail(r.detail).reason==='fix_not_sent').at(-1);
-      return { pull_request: row.object, state: row.detail, since: row.updated_at, ...(refused&&['fix_not_sent','needs_owner'].includes(row.detail)?{reason:parseDetail(refused.detail).message}:{}) };
+      // A pending readback is not a confirmed refusal. Show only the latest repair observation
+      // for this pull request, not a reason from a superseded repair or another pull request.
+      const latest = row.detail === 'fix_waiting' ? rows.filter(r => r.object === row.object && r.action === 'fix_job')
+        .reduce((last, r) => !last || r.updated_at >= last.updated_at ? r : last, null) : null;
+      const detail = parseDetail(latest?.detail);
+      const pending = ['retry', 'intent'].includes(latest?.state) && detail.reason === 'repair_readback_unverified' &&
+        typeof detail.message === 'string' && detail.message.trim()
+        ? excerpt(terminalSafeLine('Repair status unconfirmed: ' + detail.message.trim()), 300) : null;
+      return { pull_request: row.object, state: row.detail, since: row.updated_at, ...(refused&&['fix_not_sent','needs_owner'].includes(row.detail)?{reason:parseDetail(refused.detail).message}:pending?{reason:pending}:{}) };
     });
     const record = db?.stateCounts() ?? {};
     // Jobs the bridge could not give a state for, and the reason, so they are not lost in the record.

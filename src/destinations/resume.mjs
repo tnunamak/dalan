@@ -434,12 +434,17 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           else if(target.retire) {
             if(store.retireHeld(item.id,target.reason,{keepWait:true})) log({kind:"held_wake_retired",event_id:item.id,reason:target.reason});
           }
-          else if(target.ok) {
+          else {
+            // The end of the waiting time counts also when the check of the session fails or is not
+            // possible: before it the wake goes on waiting (a program missing now can come back),
+            // after it the wake is retired with the reason the last check gave. A check that
+            // succeeded keeps the window_expired words it already had.
             const ready=store.w2EventReadyMs?.(item.request_id,item.id);
             const currentTime=store.nowMs?.()??now();
             if(Number.isFinite(ready)&&currentTime>=ready+W2_LIMITS.continue.windowMs) {
-              if(store.retireHeld(item.id,'inbox_only:window_expired',{keepWait:true})) log({kind:'held_wake_retired',event_id:item.id,reason:'inbox_only:window_expired'});
-            } else if(store.releaseHeld(item.id)) released.push(item.id);
+              const reason=target.ok?'inbox_only:window_expired':target.reason??'inbox_only:window_expired';
+              if(store.retireHeld(item.id,reason,{keepWait:true})) log({kind:'held_wake_retired',event_id:item.id,reason});
+            } else if(target.ok&&store.releaseHeld(item.id)) released.push(item.id);
           }
         } catch {} // An unavailable read never authorizes a send or removes an inbox item.
       }

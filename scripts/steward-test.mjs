@@ -603,6 +603,19 @@ test('a repair refused for too many open jobs waits an hour between tries, then 
   assert.equal(new Set(payloads).size, 1);
 });
 
+test('a repair that the submit command itself refuses is a clear no: the reason shows, and the owner is asked after three', async () => {
+  const said = 'repository example/repo is not allowed for worker "local"';
+  const { w, payloads, state } = await refusedSends('job-repo-denied', () => submitFailure(1, JSON.stringify({ error: said, kind: 'local', code: 'refused_before_send' })));
+  for (let i = 1; i <= 3; i++) {
+    await w.pass();
+    assert.equal(state(), i === 3 ? 'terminal' : 'retry');
+    assert.equal(w.record.all().find(r => r.action === 'pr_state').detail, i === 3 ? 'needs_owner' : 'fix_not_sent');
+    w.advance(3600_000);
+  }
+  await w.pass();
+  assert.equal(payloads.length, 3);
+});
+
 test('after a day of too many open jobs the owner is asked', async () => {
   const { w, payloads, state } = await refusedSends('job-room-bound', () => tooManyOpenJobs());
   for (let i = 0; i < 24; i++) {

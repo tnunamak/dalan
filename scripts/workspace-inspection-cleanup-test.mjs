@@ -60,6 +60,9 @@ try {
     const workspace = path.join(home, 'workspace');
     fs.mkdirSync(workspace);
     fs.writeFileSync(path.join(workspace, '.git'), `gitdir: ${path.join(mirror, 'worktrees', 'request-unknown')}\n`);
+    // Git's own list in the mirror names the folder, so the mirror is known to be needed although the folder cannot be read.
+    fs.mkdirSync(path.join(mirror, 'worktrees', 'request-unknown'), { recursive: true });
+    fs.writeFileSync(path.join(mirror, 'worktrees', 'request-unknown', 'gitdir'), `${path.join(workspace, '.git')}\n`);
     const realRead = fs.readFileSync;
     fs.readFileSync = function (name, ...args) {
       if (String(name) === path.join(workspace, '.git')) throw Object.assign(new Error('injected inspection failure'), { code: 'EACCES' });
@@ -110,6 +113,8 @@ try {
       sweepOrphanCaches: async () => 0,
       sweepSharedCaches: async () => 0,
       sweepMirrors: async () => 0,
+      packMirrors: async () => 0,
+      damagedFolders: () => [],
       sweepPreparedTombstones: () => 0,
     };
     const summary = await Workspace.prototype.sweepExpired.call(receiver, () => {});

@@ -105,8 +105,9 @@ export function saveWorkCheckpoint(store,context,note) {
   // content into the unfenced legacy get projection or its notifications.
   // The insert, not the fixed public text, is evidence of a new checkpoint.
   store.progressInTransaction(work,claimId,'A continuation checkpoint was accepted.',subject,false,worker,null,{acceptedCheckpoint:true});
-  // A worker that builds on its own machine may not touch Dalan's workspace for a long time: its checkpoint shows that it has begun.
-  if(job.execution==='worker') {
+  // Unless the job runs here (host), the worker works on its own machine and may not touch Dalan's workspace for a long time:
+  // its checkpoint shows that it has begun.
+  if(job.execution!=='host') {
     store.deadlines.started(claimId,accepted_at,'worker_checkpoint');
     store.updatePickupClock(worker,accepted_at);
   }

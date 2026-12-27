@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.9.138
+
+Your computer can tell you when a result is ready, and Dalan keeps its own folder small.
+
+- **Your computer can tell you that a result is ready, also when your coding agent is closed.** Turn it on with `dalan desktop-notices on`. You then get a notice such as "Dalan: 3 results ready. Run `dalan inbox`." Results that arrive within a minute come as one notice. It names no job and sends nothing over the network. It works on Linux with `notify-send` and on macOS, and it is off until you turn it on.
+- **An update that fails goes back by itself.** When a new version started but failed its health check, Dalan said that your data was newer and left you with the faulty version, although nobody had done any work. Now the new version writes nothing until it is confirmed, so the old one comes back with your jobs as they were. Real new work still stops the way back.
+- **A power cut right after an update no longer keeps Dalan from starting.** The saved copy and the new version's folder are now safely on the disk before Dalan switches over.
+- **`dalan inbox --all` lists every unread message from your agents.** Before, only the newest 20 were shown, and no command listed the older ones.
+- **You are told once when a job that changes code goes on three times without a new patch or file.** The message says when its last note was saved. Dalan does not stop the job for this.
+- **`dalan steward status` says why a repair of your pull request is still waiting.** Before, it only said that it was waiting.
+- **A repair that the worker may not do any more asks for you.** After you took a repository away from a worker, Dalan tried to send the repair every hour and said nothing. Now the list shows the reason, and after three refusals it says that it needs you.
+- **An agent's patch is no longer refused because one line of Git's own is missing.** A plain diff without the line `diff --git` was refused, and the finished work could come back empty. Dalan now adds the line and then checks the patch like any other.
+- **An old message to an agent no longer stays out of its sight while new ones keep coming.** An agent sees the newest 50 unread messages; when there are more, the last place now shows the oldest one.
+- **Dalan's own folder stops growing.** Dalan keeps a copy of each repository that your agents work on, and removes it after a week without use. One damaged job folder stopped that for all copies, without a word. Now it stops nothing, and `dalan status` names such a folder. Dalan also packs a copy that many jobs have scattered; two such copies shrank from 1,044 MB to 188 MB. And a finished job's folder no longer stays for ever because its check never got an answer: it goes after a week.
+- **A result without the patch you asked for says so.** When a job that hands in only a patch ended without one, the message read "No pull request: patch only was asked for", as if the patch were there. Now it says that no patch came.
+- **A result for a chat that is gone says so.** When a result waits for a chat that you archived or settled, or whose session can't be checked any more, `dalan inbox` promised for ever that it would still be sent. Now it says why it was not sent, and the result stays there unread.
+- **An agent that writes often reaches you within the hour, not the next day.** Its first six messages of a day still arrive at once. The seventh was held for up to a day, also when it was urgent; now the first message in an hour always arrives at once, and only the others of that hour arrive together. An answer to a message of yours takes no place. `agent_messages_per_day` in `limits.json` changes the number, with who set it and why, and `dalan status` shows that while a message waits.
+- **The warning about a held-back file now says when it is a link,** and how to get the tests on your computer back.
+- **One alert when jobs wait too long, not six.** You get one for each agent, and only when a job has waited longer than is usual for that agent; it names the late jobs. When Dalan can no longer wake the agent, the same alert says so and what to do. The time is learned from the agent's last two weeks: at least your pickup limit, and at most two hours unless that limit is longer. `worker_pickup_alert_ms` sets it by hand, and `dalan status --json` shows it.
+- **An agent that works without Dalan's checks is no longer reported as not started** once it has saved a note about its work.
+- **An agent that may only read is no longer asked to hand in a change.**
+- **A job that rightly ended without a change no longer reads like a fault.** Dalan now says plainly that no patch came with the result, and that nothing is missing if no change was needed.
+- **An agent whose test record is refused is told what is wrong.** It got only a code and left its tests out. Now it reads what is wrong, and for a badly formed record also that it can send the same result without that part.
+- **`dalan status` still lists your grouped alerts when the record of one group is damaged.**
+
 ## 0.9.137
 
 Jobs that wait for something start when it happens, and an agent always sees your newest message.

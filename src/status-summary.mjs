@@ -104,6 +104,13 @@ export function ownerAttentionLine(attention) {
   const state=attention.state==='unknown'?`not observed: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state==='unresolved'?`unresolved: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state;
   return `Owner alerts: ${route} (${state})`;
 }
+// Only while messages wait: what holds them, who set that number and why, and where to read them now.
+export function heldAgentMessagesLine(attention,{cli='dalan'}={}) {
+  const m=attention?.agent_messages;
+  if(!m?.held) return null;
+  const who=m.set_by?`set by ${m.set_by}: ${m.why}`:"Dalan's default; agent_messages_per_day in limits.json changes it";
+  return terminalSafeLine(`${m.held===1?'1 message from an agent waits':`${m.held} messages from agents wait`} for the next hourly delivery. More than ${m.at_once_24h} a day from one agent arrive together (${who}). Read now: ${cli} inbox`);
+}
 const UNSEEN_LABELS={blocked_notes:['blocked note','blocked notes'],blocked_results:['blocked result','blocked results'],open_questions:['question','questions'],held:['job on hold','jobs on hold'],unresolved_alerts:['alert that could not be sent','alerts that could not be sent'],parked_effects:['automatic step that could not start','automatic steps that could not start'],refused_notes:['refused note','refused notes'],failed_commands:['job whose command failed at once','jobs whose command failed at once'],agent_messages:['message from an agent that did not reach your chat thread','messages from agents that did not reach your chat thread']};
 const UNSEEN_WHY={no_owner_thread:'no alert channel set',suppressed:'alerts were suppressed',unread:'not yet read'};
 // One short line when the owner has alerts they have not seen, whether or not anything was sent. Null when there are none.
@@ -172,6 +179,12 @@ export function diskLowLine(disk) {
   return `Disk almost full: ${gb(disk.free_bytes)} free on the disk with the job folders. Below ${gb(disk.low_below_bytes)} Dalan removes its unused copies early. If this stays, free some space on that disk: jobs, backups and updates can fail without it`;
 }
 
+// A finished job's folder that lost its link to the repository. Dalan removes it with its next clean-ups; it stops no other clean-up.
+export function damagedFolderLines(status) {
+  const ids=status?.damaged_job_folders??[],copies=status?.stuck_repository_copies??[];
+  return [...(!copies.length?[]:[terminalSafeLine(`Dalan cannot read or remove ${copies.length===1?'1 unused repository copy':`${copies.length} unused repository copies`}: ${copies.slice(0,3).join(', ')}${copies.length>3?` and ${copies.length-3} more`:''}. Its log says why; everything else is cleaned as usual.`)]),
+    ...(!ids.length?[]:[terminalSafeLine(`${ids.length===1?'The folder of 1 finished job is':`The folders of ${ids.length} finished jobs are`} damaged and still on disk: ${ids.slice(0,3).join(', ')}${ids.length>3?` and ${ids.length-3} more`:''}. The results are stored; everything else is cleaned as usual.`)])];
+}
 // A worker that asked for jobs or took one after the message was sent, and still has not confirmed it. Oldest first.
 function unreadWorkerMessageLines(status, now) {
   const unread=status?.unread_worker_messages??[],shown=unread.slice(0,5).map(m=>terminalSafeLine(
@@ -256,12 +269,15 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
+  const heldLine=heldAgentMessagesLine(status?.owner_attention,{cli});
+  if(heldLine) lines.push(heldLine);
   // The unseen counts and the two counts further down are kept a minute, or longer when counting is slow (Store.cachedStatusRead), so each line says when it
   // was counted.
   const countedAt=at=>typeof at==='string'&&!Number.isNaN(Date.parse(at))?` (counted ${new Date(at).toISOString().slice(11,19)} UTC)`:'';
   const unseenLine=ownerUnseenLine(status?.owner_attention?.unseen,{cli});
   if(unseenLine) lines.push(unseenLine+countedAt(status?.owner_attention?.unseen?.computed_at));
   lines.push(...unreadWorkerMessageLines(status, now));
+  lines.push(...damagedFolderLines(status));
   lines.push(...(status?.worker_unclaimed_ready_looks??[]).map(row=>terminalSafeLine(formatReadyLook(row))));
   lines.push(...ownerLimitLines(status, now));
   if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
@@ -401,6 +417,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   for (const w of workers) if (!w.queued && !w.claimed && !w.silent && w.sinceAsk < DAY_MS && w.sinceJob >= DAY_MS) lines.push(`${w.name} asks for jobs and gets none: its last one was ${age(w.sinceJob)} ago.`);
   for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(w.noCommands.free_gb!==undefined?cannotRunWords(w.name,w.noCommands):`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
   lines.push(...unreadWorkerMessageLines(status, now));
+  lines.push(...damagedFolderLines(status));
   lines.push(...(status?.worker_unclaimed_ready_looks??[]).map(row=>terminalSafeLine(formatReadyLook(row))));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push('', cancelled);

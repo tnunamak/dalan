@@ -5,10 +5,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store, loadRedeliveryLimits } from './store.mjs';
-import { ownerAttention, bindOwnerAttention, attentionRoute, workerNotesRoute } from './owner-attention.mjs';
+import { ownerAttention, attentionStatus, bindOwnerAttention, attentionRoute, workerNotesRoute } from './owner-attention.mjs';
 import { sanitizeAlertFields } from './alerts.mjs';
 import { agentMessages, noteEvent, UNDELIVERED_MAX } from './agent-messages.mjs';
 import { sealOwnerPolicy } from './w2-owner-policy.mjs';
+import { agentMessagesPerDay } from './limits.mjs';
+import { heldAgentMessagesLine } from './status-summary.mjs';
 
 const MINUTE=60_000, HOUR=60*MINUTE;
 function bench(t,{alerts='thread_alerts',notes=alerts}={}) {
@@ -119,9 +121,9 @@ for(const n of [21,50]) {
     for(const text of notes(n)) await b.owner.notify('fern',text);
     let looks=0;const reserve=b.store.w2Effects.reserve;
     b.store.w2Effects.reserve=(...args)=>{looks++;return reserve(...args);};
-    await minutes(b,23*60);
-    assert.equal(b.sent.length,6);assert.ok(looks<=24,`${looks} tries in a day`);
-    await minutes(b,70);
+    await minutes(b,59);
+    assert.equal(b.sent.length,6);assert.ok(looks<=1,`${looks} tries in an hour`);
+    await minutes(b,60*Math.ceil(n/20)+10);
     assert.deepEqual(words(b,6),notes(n));assert.equal(b.sent.length-6,Math.ceil(n/20));
   });
 }
@@ -165,9 +167,9 @@ test('a held message goes to a newly chosen thread once there is room; the new t
   const b=bench(t);
   for(let i=0;i<6;i++) await b.owner.notify('fern',`note ${i}`);
   assert.equal((await b.owner.notify('fern','seventh')).state,'held');
-  b.restart('thread_new');await minutes(b,60);
+  b.restart('thread_new');await minutes(b,50);
   assert.equal(b.sent.length,6);assert.equal(b.unread().messages[0].state,'held');
-  b.pass(23*HOUR);await minutes(b,10);
+  await minutes(b,20);
   assert.deepEqual(b.sent.slice(6).map(s=>s.threadId),['thread_new']);
   assert.equal(b.unread().messages[0].state,'delivered');
 });
@@ -222,15 +224,53 @@ test('over the daily number a message is held and goes out with the others in on
   for(let i=0;i<6;i++) {assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');b.pass(MINUTE);}
   for(const text of ['seventh','eighth']) {
     const held=await b.owner.notify('fern',text);
-    assert.equal(held.state,'held');assert.equal(held.retry_after,'2026-01-03T03:00:00.001Z');
+    assert.equal(held.state,'held');assert.equal(held.retry_after,'2026-01-02T04:05:00.001Z');
   }
   assert.equal((await b.owner.notify('moss','mine')).state,'delivered');
   assert.equal(await b.owner.alert('Dalan attention','a fault','alert-1'),true);
   await b.owner.flushNotes();const before=b.sent.length;
-  b.pass(24*HOUR-5*MINUTE);await b.owner.flushNotes();
-  assert.equal(b.sent.length,before+1);
+  b.pass(HOUR);await b.owner.flushNotes();
+  assert.equal(b.sent.length,before+1,'an hour after its last one, and not a day');
   assert.match(b.sent.at(-1).message,/^2 messages from your agent "fern"[\s\S]*> seventh[\s\S]*> eighth/);
+  const ninth=await b.owner.notify('fern','ninth');assert.equal(ninth.state,'held','one bundle an hour');
+  b.pass(HOUR+MINUTE);await b.owner.flushNotes();assert.equal(b.sent.length,before+2);
   assert.ok(b.unread().messages.every(m=>m.state==='delivered'));
+});
+
+test('over the daily number the first message in an hour still goes out at once',async t=>{
+  const b=bench(t);
+  for(let i=0;i<6;i++) await b.owner.notify('fern',`note ${i}`);
+  b.pass(HOUR+MINUTE);
+  assert.equal((await b.owner.notify('fern','urgent')).state,'delivered');
+  assert.equal((await b.owner.notify('fern','one more')).state,'held');
+});
+
+test('an answer to a message of the owner takes no place of the daily number, for that agent only',async t=>{
+  const b=bench(t);
+  for(const name of ['fern','moss']) for(let i=0;i<6;i++) await b.owner.notify(name,`note ${i}`);
+  const asked=b.store.tell('Which branch?','fern');
+  assert.equal((await b.owner.notify('fern','before it read the question')).state,'held');
+  b.store.ackMessage(asked.message_id,'fern');
+  assert.equal((await b.owner.notify('moss','not asked')).state,'held');
+  assert.equal((await b.owner.notify('fern','main')).state,'delivered');
+  assert.equal((await b.owner.notify('fern','and another thing')).state,'held','one question, one answer');
+});
+
+test('the owner sets the daily number with who and why, and the status shows them while a message waits',async t=>{
+  const b=bench(t),setting={value:1,set_by:'Sam',why:'a quiet week'};
+  b.store.limits.agentMessagesDaily=setting;
+  const view=()=>attentionStatus(b.store.db,'thread_alerts',true,b.store.w2Effects);
+  await b.owner.notify('fern','first');
+  assert.equal(heldAgentMessagesLine(view()),null);
+  assert.equal((await b.owner.notify('fern','second')).state,'held');
+  assert.deepEqual(view().agent_messages,{at_once_24h:1,set_by:'Sam',why:'a quiet week',held:1});
+  assert.equal(heldAgentMessagesLine(view()),'1 message from an agent waits for the next hourly delivery. More than 1 a day from one agent arrive together (set by Sam: a quiet week). Read now: dalan inbox');
+  agentMessages(b.store.db).open(b.unread().messages.find(m=>m.text==='second').message_id,b.store.stamp());
+  assert.equal(heldAgentMessagesLine(view()),null,'a message that was read waits no more');
+  assert.deepEqual(agentMessagesPerDay(undefined),{value:6,set_by:null,why:null});
+  assert.deepEqual(agentMessagesPerDay(setting),setting);
+  for(const bad of [6,null,{value:6},{...setting,value:0},{...setting,value:41},{...setting,why:' '},{...setting,until:'x'}])
+    assert.throws(()=>agentMessagesPerDay(bad),/invalid agent_messages_per_day/);
 });
 
 /** Use places of the last 24 hours, as sent alerts or messages do. */
@@ -342,4 +382,7 @@ test('the thread for messages: its own, else the one for alerts, and null for th
   assert.deepEqual(load({owner_thread_id:'thread_a',worker_notes_thread_id:'thread_b'}),['thread_a','thread_b']);
   assert.deepEqual(load({owner_thread_id:'thread_a',worker_notes_thread_id:null}),['thread_a',null]);
   assert.throws(()=>load({worker_notes_thread_id:'a b'}),/invalid worker_notes_thread_id/);
+  const setting={value:9,set_by:'Sam',why:'a busy week'};
+  load({agent_messages_per_day:setting});assert.deepEqual(loadRedeliveryLimits(file).agentMessagesDaily,setting);
+  assert.throws(()=>load({agent_messages_per_day:9}),/invalid agent_messages_per_day/);
 });

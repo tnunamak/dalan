@@ -175,6 +175,19 @@ function pathExistsOrThrow(file) {
   catch(error) { if(error.code==='ENOENT'||error.code==='ENOTDIR') return false; throw error; }
 }
 function spawnAsync(cmd,args,timeout=60000,env=process.env) { return new Promise(resolve=>{ let stderr='';const child=spawn(cmd,args,{stdio:['ignore','ignore','pipe'],timeout,env});child.stderr.on('data',b=>{if(stderr.length<300)stderr+=b;});child.on('error',error=>resolve({status:null,stderr:error.message}));child.on('close',status=>resolve({status,stderr})); }); }
+// The same for a command that starts others (git repack starts pack-objects, which outlives it): a stop reaches the whole group. The
+// group is that of a child which has not ended yet, so its number cannot belong to anyone else.
+function spawnGroup(cmd,args,timeout,env) {
+  let stderr='';const child=spawn(cmd,args,{stdio:['ignore','ignore','pipe'],env,detached:true});
+  const stop=()=>{ if(child.pid&&child.exitCode===null&&child.signalCode===null) try{process.kill(-child.pid,'SIGTERM');}catch{} };
+  const timer=setTimeout(stop,timeout);
+  child.stderr.on('data',b=>{if(stderr.length<300)stderr+=b;});
+  const done=new Promise(resolve=>{
+    child.on('error',error=>{clearTimeout(timer);resolve({status:null,stderr:error.message});});
+    child.on('close',status=>{clearTimeout(timer);resolve({status,stderr:stderr||(status===null?'it was stopped':'')});});
+  });
+  return {done,stop};
+}
 async function gitAsync(args) { const r=await spawnAsync('git',args,10000,gitEnv()); if(r.status!==0) throw new Error(`git failed: ${r.stderr.slice(0,300)}`); }
 // Go and uv write their module caches read-only, so make the tree writable before removing it.
 // A cache left behind costs disk space only, so a failure must not stop the rest of the cleanup.
@@ -183,6 +196,11 @@ async function removeCache(dir) {
   await spawnAsync('chmod',['-R','u+w',dir]);
   try{await fs.promises.rm(dir,{recursive:true,force:true});}catch(error){console.error(`cache cleanup failed for ${dir}: ${error.message}`);}
 }
+// A check of a finished result that never got an answer is not tried again (only an open one is), so its folder is kept a week for the owner.
+const UNANSWERED_CHECK_MS=7*86400000;
+// Each fetch leaves a pack or loose files. Past these counts a mirror is packed into one: 447 MB became 53, with every object kept.
+// A copy that takes longer than PACK_ONE_MS is left alone for a day, so that it cannot take the turn of the others each hour.
+const MIRROR_PACKS=20, MIRROR_LOOSE=2000, PACK_SWEEP_MS=60000, PACK_ONE_MS=3*60000, PACK_AGAIN_MS=86400000;
 const IDLE_CACHE_MS=7*86400000, MIRROR_IDLE_MS=7*86400000, mirrors=path.join(root,'mirrors');
 // The commit a job's checkout starts at: a review and a read-only job look at the head, any other job starts from the base.
 const checkoutShaOf=(a,input)=>(a.assignment.execution_scope==='read-only'||a.review)&&input.head_sha?input.head_sha:input.base_sha;
@@ -200,10 +218,16 @@ export function savedWorkspaceMirror(workspaceDir,requestId) {
     return actual.startsWith(allowed+path.sep)?actual:null;
   } catch { return null; }
 }
+// True only when the folder certainly has no .git: then it depends on no mirror. An inspection that fails for another reason says nothing.
+export function hasNoGitPointer(workspaceDir) {
+  try { fs.lstatSync(path.join(workspaceDir,'.git'));return false; } catch(error) { return error.code==='ENOENT'; }
+}
 // The same for a folder kept in set-aside, whose name is not that of its checkout.
 const keptFolderMirror=dir=>{ try { return savedWorkspaceMirror(dir,path.basename(fs.readFileSync(path.join(dir,'.git'),'utf8').trim())); } catch { return null; } };
 // Last-use clocks are file mtimes (no schema); touched at most once a minute.
 function touch(file) { try { const t=new Date();if(t-fs.statSync(file).mtime<60000) return;fs.utimesSync(file,t,t); } catch { try{fs.closeSync(fs.openSync(file,'a'));}catch{} } }
+// A run that borrows from a mirror without a job of its own keeps it in use this way.
+export const noteMirrorUse=dir=>{ if(dir.startsWith(mirrors+path.sep)) touch(path.join(dir,'dot-last-used')); };
 // Remove a directory that a concurrent check or submit may want next: the rename is atomic and sync, so no one can start using it after
 // the caller decided it was idle, and the slow delete runs on the tombstone.
 async function evictDir(dir) { const tomb=`${dir}.evicting-${randomUUID().slice(0,8)}`;fs.renameSync(dir,tomb);await removeCache(tomb); }
@@ -456,6 +480,32 @@ function hunkCountError(file,hunk,lines,index) {
   const right=hunk[0].replace(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/,(_,a,b)=>`@@ -${a},${old} +${b},${added} @@`);
   return coded('patch_hunk_count',`${file}: the hunk ${hunk[0]} has more lines than its header says, and git would leave them out without a message, from ${JSON.stringify(lines[index].slice(0,80))} on. Nothing was applied. Send the patch again with the header ${right}`);
 }
+// A plain diff (---, +++, hunks) without Git's own first line names its files just as clearly: give it that line instead of refusing
+// it. Only for a changed or a new file, and only when the whole text is such a diff; anything else goes on unchanged to patchPaths,
+// which judges the completed text like any other patch.
+export function withGitHeaders(patch) {
+  if(typeof patch!=='string'||!patch.trimStart().startsWith('--- ')||/^diff --git /m.test(patch)) return patch;
+  const lines=patch.split('\n'),out=[];
+  let hunkOld=0,hunkNew=0;
+  for(const [index,line] of lines.entries()) {
+    if(hunkOld>0||hunkNew>0) {
+      out.push(line);
+      if(line.startsWith('-')) hunkOld--;
+      else if(line.startsWith('+')) hunkNew--;
+      else if(line.startsWith(' ')||line==='') {hunkOld--;hunkNew--;}
+      continue;
+    }
+    const hunk=/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if(hunk) {hunkOld=hunk[1]===undefined?1:Number(hunk[1]);hunkNew=hunk[2]===undefined?1:Number(hunk[2]);}
+    else if(line.startsWith('--- ')) {
+      const file=/^\+\+\+ b\/([^\t]+)\t?$/.exec(lines[index+1]??'')?.[1];
+      if(!file||line!=='--- /dev/null'&&!namesPath(line,`--- a/${file}`)) return patch;
+      out.push(`diff --git a/${file} b/${file}`,...(line==='--- /dev/null'?['new file mode 100644']:[]));
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
 // Git ends a ---/+++ line with a tab when the name has a space in it.
 const namesPath=(line,expected)=>line===expected||expected.indexOf(' ',4)>0&&line===`${expected}\t`;
 function patchPaths(patch) {
@@ -477,7 +527,7 @@ function patchPaths(patch) {
       current=relative(match[1]);found.push(current);inHeader=true;oldHeader=false;newHeader=false;hunkOld=0;hunkNew=0;counted=null;
       continue;
     }
-    if(!current) {if(line.trim()) throw new Error('patch must start with diff --git');continue;}
+    if(!current) {if(line.trim()) throw new Error('patch must start with diff --git. Nothing was applied, and this patch is not part of your result. Put the line diff --git a/FILE b/FILE above the --- line of each file and send it again');continue;}
     const hunk=/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
     // git leaves out body lines beyond the counts of the header, and says nothing. A mail signature ('-- ') is no body line.
     if(!hunk&&counted&&/^[-+ ]/.test(line)&&line.trim()&&!/^(?:-- ?$|--- |\+\+\+ )/.test(line)) throw hunkCountError(current,counted,lines,index);
@@ -1275,7 +1325,7 @@ export class Workspace {
   // A restart cannot carry a running check over: its process belongs to this one. Near the end of the drain every check still at work
   // is stopped through the same host stop, with the same proof, as one whose claim ended. It is recorded as interrupted, never as
   // failed, and Dalan starts it again by itself (resumeInterruptedChecks), after the restart or at once when that is called off.
-  stopChecksForRestart() { this.restarting=true; }
+  stopChecksForRestart() { this.restarting=true;this.packing?.stop(); }
   restartCalledOff() { this.restarting=false;this.resumeDue=true; }
   // Checks of finished reports: they belong to no claim, so the store cannot count them.
   verificationsAtWork() { return new Set([...(this.materializationInFlight??[]),...(this.verificationInFlight??[])]).size; }
@@ -1451,6 +1501,7 @@ export class Workspace {
       if(!prepared) return false;
       const {dir,input}=prepared;
       if(patch!==undefined) {
+        patch=withGitHeaders(patch);
         assertAssignedPatchPaths(requestId,dir,assignment,patch);
         checkPatchToTree(dir,patch,scopeOf(assignment,trackedAtHead(dir)),assignment.execution_scope==='implementation');
         return true;
@@ -1544,6 +1595,11 @@ export class Workspace {
   // A worker's own finish hands its changes in, and a person who cancels gives them up. When Dalan ends a job, nobody did either.
   endedByDalan(requestId) {
     return this.store.db.prepare("SELECT actor FROM lifecycle_events WHERE request_id=? AND type IN ('completed','cancelled') ORDER BY id DESC LIMIT 1").get(requestId)?.actor==='system';
+  }
+  // Certain only while the event is there: it is kept for 90 days.
+  endedByOthers(requestId) {
+    const actor=this.store.db.prepare("SELECT actor FROM lifecycle_events WHERE request_id=? AND type IN ('completed','cancelled') ORDER BY id DESC LIMIT 1").get(requestId)?.actor;
+    return !!actor&&actor!=='system';
   }
   // What the worker was given: the checked-out commit, and on top of it the change that its sender sent along. Only what differs
   // from that is the worker's own.
@@ -1870,6 +1926,7 @@ export class Workspace {
   }
 
   apply(requestId,claimId,subject,patch,worker='dot',connectionId=undefined) { this.context(requestId,claimId,subject,true,worker,true);if(this.store.assignmentMetadata(requestId).review) throw new Error(JSON.stringify({error:'review_mode_read_only',message:'apply_patch is disabled for review submissions; read files, run_check, and report findings with finish.'}));const {dir,input,a}=this.ensure(requestId,claimId,subject,false,worker);
+    patch=withGitHeaders(patch);
     assertAssignedPatchPaths(requestId,dir,a.assignment,patch);
     const applied=this.store.transaction(()=>{
       const current=this.store.assignmentMetadata(requestId);
@@ -1925,9 +1982,19 @@ export class Workspace {
     return removed;
   }
   // A bare mirror goes when no active assignment or live workspace uses it and it was unused for 7 days, or the disk is low
-  // (oldest first, until space is back). The clock starts when the first sweep sees a mirror without a marker.
-  async sweepMirrors(pressure,minFree) {
+  // (oldest first, until space is back). A mirror without a marker was last used when it last changed. A mirror that cannot be removed
+  // or read stays, is named in the log and in `dalan status`, and stops no other.
+  async sweepMirrors(pressure,minFree,failed=()=>{}) {
     const db=this.store.db;
+    // Git keeps in the mirror itself which checkouts depend on it, so a job folder whose own .git is damaged still protects its mirror.
+    const hasCheckout=dir=>{
+      const list=path.join(dir,'worktrees');let names;
+      try{names=fs.readdirSync(list);}catch(error){return error.code!=='ENOENT';}
+      return names.some(name=>{
+        try{fs.lstatSync(path.dirname(path.resolve(list,name,fs.readFileSync(path.join(list,name,'gitdir'),'utf8').trim())));return true;}
+        catch(error){return error.code!=='ENOENT';}
+      });
+    };
     const mirrorsInUse=()=>{
       const paths=new Set();
       const jobs=db.prepare(`SELECT payload,target_worker FROM assignments WHERE status IN ('queued','claimed')
@@ -1937,9 +2004,7 @@ export class Workspace {
       }
       for(const row of db.prepare('SELECT request_id,path FROM workspaces').all()) {
         const common=savedWorkspaceMirror(row.path,row.request_id);
-        // An unreadable .git pointer could depend on any mirror.
-        if(!common)return null;
-        paths.add(common);
+        if(common) paths.add(common);
       }
       // Git shows what changed in a kept folder only with its mirror.
       const kept=path.join(root,'set-aside');
@@ -1949,15 +2014,22 @@ export class Workspace {
       }
       return paths;
     };
-    const inUse=mirrorsInUse();
-    if(!inUse)return 0;
     const found=[];
     const visit=async dir=>{
       if(path.basename(dir).includes('.evicting-')) { await removeCache(dir);return; }
-      let entries;try{entries=await fs.promises.readdir(dir,{withFileTypes:true});}catch{return;}
+      // The private folder of a running fetch. The next fetch of that mirror removes one that was left behind.
+      if(path.basename(dir).endsWith('.fetch-lock')) return;
+      let entries;
+      try{entries=await fs.promises.readdir(dir,{withFileTypes:true});}
+      catch(error){if(error.code!=='ENOENT') failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be read: ${error.message}`));return;}
       if(path.basename(dir).endsWith('.git')&&entries.some(entry=>entry.name==='HEAD')) {
         const marker=path.join(dir,'dot-last-used');let used;
-        try{used=fs.statSync(marker).mtimeMs;}catch{touch(marker);return;}
+        try{used=fs.statSync(marker).mtimeMs;}
+        catch {
+          used=Math.max(0,...[dir,path.join(dir,'objects'),path.join(dir,'objects','pack')].map(name=>{try{return fs.statSync(name).mtimeMs;}catch{return 0;}}));
+          touch(marker);
+          try{fs.utimesSync(marker,new Date(used),new Date(used));}catch{return;}
+        }
         found.push({dir,used});
         return;
       }
@@ -1967,16 +2039,61 @@ export class Workspace {
     let removed=0;
     for(const {dir,used} of found.sort((x,y)=>x.used-y.used)) {
       await yieldLoop();
-      if(inUse.has(dir)) continue;
       const stale=Date.now()-used>=MIRROR_IDLE_MS;
       if(!stale) { if(!pressure) continue; if(!(pressure=await this.freeBytes()<minFree)) break; }
       // Admission can publish a new queue row during traversal or the free-space probe.
       // The fresh check and rename have no await between them.
-      const current=mirrorsInUse();
-      if(!current||current.has(dir)||fs.existsSync(dir+'.fetch-lock')) continue;
-      try{await evictDir(dir);removed++;}catch(error){console.error(`mirror cleanup failed for ${dir}: ${error.message}`);}
+      if(mirrorsInUse().has(dir)||hasCheckout(dir)||fs.existsSync(dir+'.fetch-lock')) continue;
+      try{await evictDir(dir);removed++;}catch(error){failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be removed: ${error.message}`));}
     }
     return removed;
+  }
+  // Finished jobs whose folder has no usable .git any more. They stop nothing; `dalan status` names them until they are gone.
+  damagedFolders() {
+    return this.store.db.prepare(`SELECT w.request_id,w.path FROM workspaces w JOIN assignments a USING(request_id)
+      WHERE a.status IN ('finished','cancelled') ORDER BY w.created_at`).all()
+      .filter(row=>{try{fs.lstatSync(row.path);}catch{return false;}return !savedWorkspaceMirror(row.path,row.request_id);}).map(row=>row.request_id);
+  }
+  // Fetches never pack (src/mirror-fetch.mjs turns Git's own clean-up off, which would also drop checkouts and objects that jobs still
+  // use), so a mirror grew by a pack or by loose files with each fetch. This writes one new pack and then removes what it holds; objects
+  // that no branch names are kept too (-k). Jobs can read and fetch meanwhile. The most scattered go first, for a minute in each sweep.
+  async packMirrors(minFree,failed=()=>{},budgetMs=PACK_SWEEP_MS) {
+    const found=[],until=performance.now()+budgetMs;
+    this.packLater??=new Map();
+    const visit=async dir=>{
+      if(path.basename(dir).endsWith('.fetch-lock')) return;
+      let entries;try{entries=await fs.promises.readdir(dir,{withFileTypes:true});}catch{return;}
+      if(!path.basename(dir).endsWith('.git')||!entries.some(entry=>entry.name==='HEAD')) {
+        for(const entry of entries) if(entry.isDirectory()) await visit(path.join(dir,entry.name));
+        return;
+      }
+      const packDir=path.join(dir,'objects','pack');let packs=0,bytes=0;
+      for(const name of await fs.promises.readdir(packDir).catch(()=>[])) {
+        let stat;try{stat=fs.statSync(path.join(packDir,name));}catch{continue;}
+        // The unfinished pack of a run that was stopped serves nobody.
+        if(/^(?:tmp_|\.tmp-)/.test(name)&&Date.now()-stat.mtimeMs>=86400000) { try{fs.unlinkSync(path.join(packDir,name));}catch{}continue; }
+        if(name.endsWith('.pack')) { packs++;bytes+=stat.size; }
+      }
+      // Object names are spread evenly, so one of the 256 folders tells how many there are (Git counts the same way).
+      const loose=(await fs.promises.readdir(path.join(dir,'objects','17')).catch(()=>[])).length*256;
+      if((packs>MIRROR_PACKS||loose>MIRROR_LOOSE)&&!(this.packLater.get(dir)>Date.now())) found.push({dir,packs,bytes,weight:packs/MIRROR_PACKS+loose/MIRROR_LOOSE});
+    };
+    await visit(mirrors);
+    let packed=0;
+    for(const {dir,bytes} of found.sort((x,y)=>y.weight-x.weight)) {
+      if(this.restarting||performance.now()>=until) break;
+      // The old packs go only after the new one is complete, so both need room for a while.
+      if(fs.existsSync(dir+'.fetch-lock')||await this.freeBytes()<minFree+2*bytes+2**30) continue;
+      this.packing=spawnGroup('nice',['-n','19','git','-C',dir,'-c','pack.threads=2','-c','pack.windowMemory=100m','-c','pack.deltaCacheSize=64m',
+        'repack','-a','-d','-k','-q'],PACK_ONE_MS,gitEnv());
+      if(this.restarting) this.packing.stop();
+      const run=await this.packing.done;this.packing=null;
+      if(run.status===0) { packed++;continue; }
+      if(this.restarting) break;
+      this.packLater.set(dir,Date.now()+PACK_AGAIN_MS);
+      failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be packed: ${run.stderr.slice(0,200)}`));
+    }
+    return packed;
   }
   // A per-assignment cache whose assignment is not queued or claimed (terminal, or its workspace row already gone) serves nothing.
   async sweepOrphanCaches() {
@@ -2017,8 +2134,8 @@ export class Workspace {
     if(!this.store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status IN ('finished','cancelled')").get(requestId)) return null;
     if(!cacheOnly&&this.cleanupInFlight.has(requestId)) return null;
     if(!cacheOnly&&this.materializationInFlight?.has(requestId)) return null;
-    if(!cacheOnly&&(this.verificationInFlight?.has(requestId)||this.store.db.prepare(`SELECT 1 FROM delegated_result_obligations WHERE kind='verification' AND state IN ('open','unresolved')
-      AND report_id=(SELECT receipt_id FROM reports WHERE request_id=?)`).get(requestId))) return null;
+    if(!cacheOnly&&(this.verificationInFlight?.has(requestId)||this.store.db.prepare(`SELECT 1 FROM delegated_result_obligations WHERE kind='verification' AND (state='open' OR state='unresolved' AND updated_at>?)
+      AND report_id=(SELECT receipt_id FROM reports WHERE request_id=?)`).get(this.copiesSwept?new Date(Date.now()-UNANSWERED_CHECK_MS).toISOString():'',requestId))) return null;
     if(!cacheOnly) this.cleanupInFlight.add(requestId);
     try {
       const row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
@@ -2034,19 +2151,22 @@ export class Workspace {
         catch(error) { treeAbsent=error.code==='ENOENT'&&fs.lstatSync(worktrees,{throwIfNoEntry:false})?.isDirectory()===true; }
       }
       const mirror=treeAbsent?null:savedWorkspaceMirror(row.path,requestId);
-      if(!treeAbsent&&!mirror) return null;
+      // A checkout that lost its .git has no way back to a mirror. It goes only when somebody else than Dalan surely ended the job:
+      // what Dalan itself ended stays, because nobody can tell any more what changed in it. A record of another path is not touched.
+      const lostGit=!treeAbsent&&!mirror&&row.path===expectedPath&&this.copiesSwept===true&&hasNoGitPointer(row.path)&&this.endedByOthers(requestId);
+      if(!treeAbsent&&!mirror&&!lostGit) return null;
       const cache=path.join(caches,requestId);
       if(fs.existsSync(cache)) { await removeCache(cache); if(!fs.existsSync(cache)&&cacheOnly) return 'cache'; }
       if(cacheOnly) return null;
       if(row.path!==expectedPath) throw Object.assign(new Error('workspace cleanup path mismatch'),{request_id:requestId,cleanup_integrity:true});
       if(treeAbsent&&(pathExistsOrThrow(row.path)||fs.lstatSync(worktrees,{throwIfNoEntry:false})?.isDirectory()!==true)) return null;
       // When this throws, the tree stays, and the hourly sweep tries again.
-      if(!treeAbsent&&pathExistsOrThrow(row.path)&&this.endedByDalan(requestId)) this.setAsideChanges(requestId,row,row.path);
+      if(!treeAbsent&&!lostGit&&pathExistsOrThrow(row.path)&&this.endedByDalan(requestId)) this.setAsideChanges(requestId,row,row.path);
       const movedAside=!treeAbsent&&!pathExistsOrThrow(row.path);
       // Renamed first: a stop during the slow delete then leaves a folder that the hourly sweep finishes by its name, and never a
       // half-removed one in the job's place, which has no way back to its mirror and looks as if the worker had deleted files.
       const tomb=!treeAbsent&&pathExistsOrThrow(row.path)?`${row.path}.evicting-${randomUUID().slice(0,8)}`:null;
-      if(tomb) { fs.renameSync(row.path,tomb); await gitAsync(['-C',mirror,'worktree','remove','--force',row.path]); } // now only Git's own record of it
+      if(tomb) { fs.renameSync(row.path,tomb); if(mirror) await gitAsync(['-C',mirror,'worktree','remove','--force',row.path]); } // now only Git's own record of it
       this.forgetCheckout(requestId);
       if(tomb) await removeCache(tomb);
       return movedAside?'moved_aside':'removed';
@@ -2200,7 +2320,14 @@ export class Workspace {
     summary.workspaces_removed+=await this.sweepSetAside(failed);
     summary.caches_removed+=await this.sweepOrphanCaches();
     if(!pressure) summary.shared_caches_removed+=await this.sweepSharedCaches(false);
-    summary.mirrors_removed=await this.sweepMirrors(pressure,minFree);
+    const stuck=[];
+    summary.mirrors_removed=await this.sweepMirrors(pressure,minFree,(entry,error)=>{stuck.push(path.relative(path.join(mirrors,'workers'),entry.path));failed(entry,error);});
+    // One kind of removal at a time: the first sweep after a start removes unused repository copies only. The next ones also pack copies
+    // and remove the folders that no earlier version could give up. A copy that cannot be removed or read holds that back for one more
+    // sweep, not for ever; `dalan status` names it.
+    summary.mirrors_packed=pressure||!this.copiesSwept?0:await this.packMirrors(minFree,failed);
+    this.copiesSwept=!stuck.length||this.sweptBefore===true;this.sweptBefore=true;this.stuckCopies=stuck;
+    this.damagedJobFolders=this.damagedFolders();
     summary.prepared_tombstones_removed=this.sweepPreparedTombstones(failed);
     return summary;
   }
@@ -2300,7 +2427,10 @@ export class Workspace {
       // (workspaces, local dependencies) fails them all: say so here instead of offering checks that cannot run.
       const unsupported=baseRefusal||!readiness.ready?null:this.dependenciesUnsupported(assignment,dir,worker);
       const readinessRefusal=!readiness.ready?(readiness.reason||'host execution unavailable'):null;
-      const noHost=baseRefusal||readinessRefusal||(unsupported?`dependencies_unsupported: ${unsupported}; the owner's computer cannot run run_check in this repository: run the tests on your own computer if you have one, hand in the patch anyway, and say what was not tested`:null);
+      const withoutCheck=assignment.execution_scope==='implementation'
+        ?'run the tests on your own computer if you have one and the brief allows it, hand in the patch anyway, and say what was not tested'
+        :'go on without it, and say in your report what was not tested';
+      const noHost=baseRefusal||readinessRefusal||(unsupported?`dependencies_unsupported: ${unsupported}; the owner's computer cannot run run_check in this repository: ${withoutCheck}`:null);
       const refusalCode=refusal=>refusal.match(/^([a-z][a-z0-9_]*)(?::|$)/)?.[1]??'host_execution_unavailable';
       const noHostCode=baseRefusal?refusalCode(baseRefusal):readinessRefusal?'host_execution_unavailable':unsupported?'dependencies_unsupported':null;
       const ownerIds=namedRequested?declared.filter(id=>!isNamedCheck(id)):declared;

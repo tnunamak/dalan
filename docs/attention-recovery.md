@@ -26,7 +26,13 @@ used-up estimate, a job that an unknown delivery blocks) are sent only while
 fewer than 40 of these places are used, so ten stay free for real faults, among
 them a missed pickup or start deadline. Missed deadlines take at most five of
 those ten, so that many at once can't hide another fault. Each of your agents can
-have six messages a day delivered, all together 40.
+have six messages a day delivered at once. After them, the first message in an
+hour still arrives at once, and the others of that hour arrive together. Each
+message of yours that an agent has read makes room for one more, so an answer to
+you takes no place. All agents together have 40 deliveries a day. To change the
+six, write the number with who set it and why in `limits.json`:
+`"agent_messages_per_day": {"value": 12, "set_by": "Sam", "why": "one agent reports each test run"}`
+(1 to 40), and restart Dalan. `dalan status` shows all three while a message waits.
 Change the two limits with `dalan wake policy --max-attention-per-binding-24h N
 --max-attention-per-owner-24h N`; the share for repeating alerts is always four
 fifths. Messages from your agents have a count of their own, so alerts never use

@@ -164,8 +164,8 @@ test('deadline attention re-pages only after material growth and only for a witn
   const open=()=>{
     const s=new Store(file,{now:()=>now});
     const getStatus=s.status.bind(s);
-    s.status=options=>({...getStatus(options),by_worker:{w1:{pickup:{lapsed:count}}}});
-    s.deadlines.lapsedJobs=()=>witnessed&&count?[{request_id:'witness',deadline:'pickup',opened_at:new Date(origin-T).toISOString()}]:[];
+    s.status=options=>({...getStatus(options),by_worker:{w1:{start:{lapsed:count}}}});
+    s.deadlines.lapsedStarts=()=>witnessed&&count?[{request_id:'witness',opened_at:new Date(origin-T).toISOString()}]:[];
     return s;
   };
   store=open();
@@ -175,7 +175,7 @@ test('deadline attention re-pages only after material growth and only for a witn
   let accept=true;
   const owner={alert:async (_title,message,key,options)=>{
     if(key.startsWith('alert:dispatch_deadline:w1:')) {
-      assert.equal(options?.routine,false,'missed pickup or start deadline is a critical alert');
+      assert.equal(options?.routine,false,'missed start deadline is a critical alert');
       assert.equal(options?.deadline,true,'and it never takes all of the places kept for faults');
       attempted.push({key,message});
       if(accept)pages.push({key,message});
@@ -216,4 +216,18 @@ test('deadline attention re-pages only after material growth and only for a witn
   await tick(2);
   assert.equal(pages.length,6,'retry remains due when current growth is material even below the attempted peak');
   assert.deepEqual(attempted.at(-1),peak,'lower-count retry keeps the same key and historical message');
+  // A record of an earlier version counted missed pickups too: 9 then hides a rise from 2 to 6 missed starts.
+  store.db.prepare("UPDATE bridge_state SET value=json_remove(json_set(value,'$.sent',9),'$.of') WHERE key='dispatch_deadline:w1:page_count'").run();
+  await tick(2);
+  assert.equal(pages.length,6,'the count is learned again without an alert');
+  await tick(6);
+  assert.equal(pages.length,7);
+});
+
+test('many missed pickups do not hide a missed start',t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());migrateDispatchDeadlines(db);
+  const early='2026-12-01T00:00:00.000Z',later='2026-12-01T01:00:00.000Z';
+  for(let i=0;i<25;i++)db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,lapsed_at) VALUES(?,'w1','w','known',?,1,?)").run('p'+i,early,early);
+  db.prepare("INSERT INTO start_deadlines(claim_id,request_id,worker,opened_at,bound_ms,observable,lapsed_at) VALUES('c','late-start','w1',?,1,1,?)").run(later,later);
+  assert.deepEqual(new DispatchDeadlines(db).lapsedStarts('w1').map(row=>row.request_id),['late-start']);
 });

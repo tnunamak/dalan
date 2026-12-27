@@ -121,6 +121,13 @@ const itemOf=row=>{
 // `statusRead(key,compute)` is Store.cachedStatusRead on the bridge: the unseen counts scan finished jobs, so /status computes them at
 // most once per status window and says when (unseen.computed_at). Left out, the counts are exact as of now.
 const exactRead=(key,compute)=>{ const at=Date.now(); return {at,value:compute(at),computed_at:new Date(at).toISOString()}; };
+// The two stored records of a group of alerts. One of another shape was damaged from outside; every reader asks here first.
+const isText=v=>typeof v==='string';
+const isGroup=g=>[g?.eventId,g?.route,g?.kind].every(isText)&&Number.isFinite(g.due)&&Array.isArray(g.members)
+  &&g.members.every(m=>isText(m?.index)&&(g.closed===true||isText(m.line)))&&(g.selected===undefined||Array.isArray(g.selected)&&g.selected.every(isText));
+const isMember=m=>isText(m?.group)&&(m.sent===undefined||isText(m.sent));
+const readableGroup=value=>{try{const group=JSON.parse(value);return isGroup(group)?group:null;}catch{return null;}};
+
 export function attentionStatus(db,threadId,available=true,effects=null,statusRead=exactRead) {
   let rows=[];
   try {
@@ -149,9 +156,10 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
       const route=digest(JSON.stringify([ATTENTION_OWNER,binding.binding_id,binding.generation]));
       const groups=db.prepare('SELECT value FROM bridge_state WHERE key GLOB ? ORDER BY key DESC LIMIT 20').all(`attention:group-window:${route}:*`);
       for(const {value} of groups){
-        const group=JSON.parse(value),effect=db.prepare("SELECT state,reason,updated_ms FROM w2_effects WHERE owner_ref=? AND request_id='' AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1").get(ATTENTION_OWNER,group.eventId);
+        const group=readableGroup(value);if(!group)continue;
+        const effect=db.prepare("SELECT state,reason,updated_ms FROM w2_effects WHERE owner_ref=? AND request_id='' AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1").get(ATTENTION_OWNER,group.eventId);
         for(const member of group.members){
-          const selected=group.selected.includes(member.index), delivered=selected&&['host_accepted','turn_started','used'].includes(effect?.state);
+          const selected=!!group.selected?.includes(member.index), delivered=selected&&['host_accepted','turn_started','used'].includes(effect?.state);
           grouped.push({condition:member.eid,group:group.eventId,at:iso(effect?.updated_ms??member.at),
             state:delivered?'accepted':['suppressed','held'].includes(effect?.state)?'suppressed':selected&&['reserved','sending','uncertain'].includes(effect?.state)?'unresolved':'collected',
             reason:delivered?'collected_message':effect?.reason??null});
@@ -174,10 +182,14 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
       binding:digest(route).slice(0,12),kind:bindingKind(route),...rest,
       accepted_alerts_24h:accepted_alerts_24h??null,cap_suppressed_24h:cap_suppressed_24h??null,
     }))}:null;
+  // Messages of agents that wait for their hour, with the number that holds them and who set it.
+  let heldMessages=0;
+  try { heldMessages=db.prepare(`SELECT count(*) n FROM (SELECT 1 FROM agent_messages WHERE worker>'' AND read_at IS NULL AND state<>'delivered' AND state='held' LIMIT 1000)`).get().n; } catch { heldMessages=0; }
+  const agentMessagesView=raw?.agent_messages_24h?{at_once_24h:raw.agent_messages_24h.value,set_by:raw.agent_messages_24h.set_by,why:raw.agent_messages_24h.why,held:heldMessages}:null;
   const channel=threadId?'t3':'none';
   return {channel,state:!threadId||!available?'unresolved':statusItem?.state??'ready',
     reason:!threadId?'no_owner_thread':!available?'t3_unavailable':statusItem?.reason??null,
-    items:items.map(publicReceipt),...(grouped.length?{grouped}:{}),suppressed,budget,recovery:attentionRecovery(threadId,available,items,stuck),
+    items:items.map(publicReceipt),...(grouped.length?{grouped}:{}),suppressed,budget,...(agentMessagesView?{agent_messages:agentMessagesView}:{}),recovery:attentionRecovery(threadId,available,items,stuck),
     unseen:(read=>({...unseenView(read.value,Date.now(),{channel,suppressed:suppressed.length}),computed_at:read.computed_at}))(
       statusUnseenCounts(db,statusRead))};
 }
@@ -218,6 +230,8 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
       const last=db.prepare("SELECT revision,state,reason FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1").get(owner,requestId,eid);
       // Already delivered, on this route or on a legacy one: final. Report it done so the caller stops raising it.
       if(last&&accepted.has(last.state)) return {state:last.state,replayed:true};
+      // A send that began, or may have arrived, is the answer on every route: a changed route or binding must not read as "never sent".
+      if(last&&['sending','uncertain'].includes(last.state)) return {state:last.state,replayed:true};
       // Worker notes reach this shared gate after the notification ledger yields. An idle pause spends no attention reservation.
       if(paused()) {
         // Pause proves nothing about an earlier frame. Keep the existing occurrence
@@ -264,9 +278,6 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
   // The state lives in existing durable bridge_state records; the transport/quiet-hours and all daily caps remain in effect().
   // Every read of a group or of a member's record goes through readState, so one of another shape is as unreadable as broken JSON.
   // Only a closed group is without the words of its members.
-  const isGroup=g=>[g?.eventId,g?.route,g?.kind].every(v=>typeof v==='string')&&Number.isFinite(g.due)&&Array.isArray(g.members)
-    &&g.members.every(m=>typeof m?.index==='string'&&(g.closed===true||typeof m.line==='string'))&&(g.selected===undefined||Array.isArray(g.selected));
-  const isMember=m=>typeof m?.group==='string'&&(m.sent===undefined||typeof m.sent==='string');
   const shapes=[['attention:group-window:',isGroup],['attention:group-index:',isMember]];
   const readState=key=>{
     const value=db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key)?.value;
