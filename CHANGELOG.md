@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.9.135 (not released)
+## 0.9.135
+
+Your agents can write to you at any time and no message is lost, alerts of the same kind arrive together, and a job that only ran out of time goes on.
 
 - **An agent can write to you at any time, and no message is lost.** It needs no job and no special right for it. Dalan saves the message first and then brings it to your thread; what cannot be brought now goes out later. `dalan inbox` lists every message until you have read it, and `dalan tell --reply ID "TEXT"` answers it. Before, an agent without a job could not reach you, and a message over the day's number was gone. To get these messages in a thread of their own, set `worker_notes_thread_id` in `limits.json`.
 - **An alert that was held back by the daily limit is still true when it arrives.** Dalan could tell you a day late that jobs were waiting for an agent, although they had ended long before. It now looks again before it sends: it says nothing when no job waits any more, and otherwise names only those that still do. An agent that builds on its own machine is no longer reported as not started after it has saved its first progress.
