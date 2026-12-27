@@ -29,6 +29,17 @@ test('each finished change without a pull request says why, in one line', () => 
   assert.match(says({}, { word: { state: 'terminal', reason: 'some_new_code' }, publishes: true }), /Dalan did not open it \(some_new_code; see `dalan steward status`\)/);
 });
 
+test('a job that was to hand in a patch and changed no file says so, whatever its outcome', () => {
+  const empty = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+  const none = { diff_bytes: 0, diff_sha256: empty, patch_artifact: { kind: 'patch', size: 0, sha256: empty, artifact_id: 'art_0' } };
+  const line = (outcome, workspace_evidence) => {
+    const row = job({ requirements: { publication: 'patch_only' } }); Object.assign(row.report, { outcome, workspace_evidence }); return noPullRequestLine(row);
+  };
+  for (const outcome of ['completed', 'failed', 'blocked']) assert.equal(line(outcome, none), 'No patch: the job ended without a changed file, so nothing is attached.');
+  // A patch that the worker sent as a file of its own is a patch.
+  assert.equal(line('completed', { ...none, named_finish_patch_digests: [sha256] }), 'No pull request: patch only was asked for.');
+});
+
 test('no draft is promised for a change whose check failed or that touches .github, also before any pass', () => {
   const waits = { word: null, publishes: true }, change = file => ({ ...evidence, diff_preview: `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-a\n+b\n` });
   const withReport = fields => { const row = job(); Object.assign(row.report, fields); return row; };
