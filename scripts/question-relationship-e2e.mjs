@@ -90,10 +90,24 @@ if(args.includes('inspect')||args.includes('read')) {
       const before = notices();
       parent('running', ordinal);
       if (mode === 't3') {
-        // One listener checks the specific delivery on every event, without a gap when rearming.
+        // The release starts one try by itself. If that try fails, the bridge tries again when its retry is due. Here the clock
+        // stands still and delivery rounds run only on a tick, so each round without a message moves the clock on and ticks.
+        // The clock moves at most 40 s in all: the job's 60 s lease must not end.
         const label = `held wake dispatch after parent resumed at run ${ordinal}`;
         try {
-          await until(() => notices() > before, directoryChanges(adapter.home), { timeoutMs: 90000, label });
+          let moved = 0, told = '';
+          for (const deadline = Date.now() + 90000; notices() <= before;) {
+            const left = deadline - Date.now();
+            if (left <= 0) throw new Error(`timed out after 90000 ms waiting for ${label}`);
+            const arrived = await until(() => notices() > before, directoryChanges(adapter.home), { timeoutMs: Math.min(500, left), label })
+              .then(() => true, () => false);
+            if (arrived) break;
+            // Say why a try failed: the job's row keeps the reason only until the next try.
+            const failed = adapter.q("SELECT kind,state,attempts,last_error FROM notifications WHERE state<>'delivered' AND last_error<>''").map(row => JSON.stringify(row)).join(' ');
+            if (failed && failed !== told) console.log(`NOTE ${mode}: no message yet after the parent resumed at run ${ordinal}: ${told = failed}`);
+            if (moved < 40000) { moved += 500; await adapter.control({ op: 'advance', to: adapter.now + 500 }); }
+            await adapter.tick();
+          }
         } catch (error) {
           if (!error.message.endsWith(`waiting for ${label}`)) throw error;
           return error.message;
