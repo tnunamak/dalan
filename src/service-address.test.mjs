@@ -217,7 +217,44 @@ test('an address that needs a new approval says so instead of asking for patienc
   const view = { handle: { kind: 'durable' }, state: 'unverified' };
   assert.equal(addressProblem(view), null);
   assert.equal(addressProblem({ ...view, consentChange: { reason: 'review-requested' } }), 'terms');
-  assert.match(addressText({ state: 'terms', origin: 'https://a.invalid', stop: 'STOP' }, '/h'), /needs a new approval.*this command: STOP .*open-address/);
+  assert.match(addressText({ state: 'terms', origin: 'https://a.invalid', stop: 'STOP' }, '/h'), /needs a new approval.*To remove it: STOP$/);
+});
+
+test('a command that is needed to help is the end of the text, so that it can be copied', () => {
+  for (const state of ['renamed', 'elsewhere', 'blocked', 'terms', 'removing']) assert.match(addressText({ state, origin: 'https://a.invalid', stop: 'STOP' }, '/h'), / STOP$/, state);
+  for (const state of ['taken', 'unfinished', 'pausing', 'unconfirmed', 'closed']) assert.match(addressText({ state, origin: 'https://a.invalid' }, '/h'), / service open-address --home '?\/h'?$/, state);
+});
+
+test('a pause that the provider did not finish is told, and the command opens the address without a question', async t => {
+  const w = await world(t);
+  w.refuseWrites(true);
+  await assert.rejects(w.gozar.suspendRoute({ home: w.query.home, handle: w.saved.handle }));
+  w.refuseWrites(false);
+  assert.equal((await w.read()).state, 'suspending');
+  assert.equal(addressProblem(await w.read()), 'pausing');
+  assert.equal((await w.run()).published, true);
+  assert.deepEqual(w.asked, []);
+  assert.equal(addressProblem(await w.status()), null);
+});
+
+test('an opening that is cut off, and whose repair the provider refuses, is finished by the same command with one more yes', async t => {
+  const w = await world(t);
+  w.closeOutside();
+  const { unlink } = fs.promises;
+  const cut = t.mock.method(fs.promises, 'unlink', async file => { if (String(file).endsWith('.stopped')) throw new Error('cut off'); return unlink(file); });
+  syncBuiltinESMExports();
+  await assert.rejects(w.run());
+  cut.mock.restore(); syncBuiltinESMExports();
+  w.refuseWrites(true);
+  await assert.rejects(w.run());
+  w.refuseWrites(false);
+  assert.equal(addressProblem(await w.read()), 'pausing');
+  assert.equal(w.rules().length, 1);
+  const before = w.asked.length;
+  await assert.rejects(w.run(w.human(() => 'n')), { code: 'human_confirmation_mismatch' });
+  assert.equal((await w.run()).published, true);
+  assert.equal(w.asked.length, before + 2);
+  assert.equal(addressProblem(await w.status()), null);
 });
 
 test('the address of another install is not taken over, also with the same reference', async t => {
@@ -243,7 +280,7 @@ test('a removal that did not come to its end says how to finish it', async t => 
   await w.gozar.closeRoute({ home: w.query.home, handle: w.saved.handle, mode: 'remove' }).catch(() => {});
   w.refuseWrites(false);
   assert.equal(addressProblem(await w.read()), 'removing');
-  await assert.rejects(w.run(), /Nothing was changed\..*Run this command again until .* stop --route dalan-main/);
+  await assert.rejects(w.run(), /Nothing was changed\..*Run the command below again until .* stop --route dalan-main$/);
   assert.deepEqual(w.asked, []);
 });
 

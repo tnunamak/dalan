@@ -30,7 +30,7 @@ import { acquirePrivateLock, acquireUpdateLock } from './service-update-lock.mjs
 import { autoUpdateUnits, previousAutoUpdateFiles, setAutoUpdate } from './service-auto-update.mjs';
 import { installTrust, trustLines, SAME_UID_PLAN_LINE } from './service-trust.mjs';
 import { setSteward } from './service-steward.mjs';
-import { addressProblem, addressText, isRemovedAddress, openServiceAddress, readAddress, stopAddressCommand } from './service-address.mjs';
+import { addressProblem, addressReport, addressText, isRemovedAddress, openServiceAddress, readAddress } from './service-address.mjs';
 import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
 import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME, findLostKeys } from './lost-keys.mjs';
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
@@ -934,7 +934,7 @@ async function installServiceLocked(o, seams) {
       try { routeReply = existingHandle ? await readAddress(gozar, { home: routeHome, handle: existingHandle, origin: o.origin }) : await allocateRoute(o.origin); }
       catch (error) { if (previous?.route_handle && isRemovedAddress(error, existingHandle)) fail(addressText({ state: 'closed', origin: o.origin }, o.home)); throw error; }
       const problem = previous?.route_handle && addressProblem(routeReply, previous.target);
-      if (problem) fail(addressText({ state: problem, origin: o.origin, stop: stopAddressCommand({ home: routeHome, handle: existingHandle }) }, o.home));
+      if (problem) fail(addressText(addressReport(problem, { home: routeHome, handle: existingHandle, origin: o.origin }), o.home));
     }
     if (o.useGozar && external) requireExternalRoute(routeReply, o.origin, o.target.value);
     if (routeReply.origin !== o.origin) throw routeFailure(routeReply, 'Gozar returned a different address from the saved service origin.');
