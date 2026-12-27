@@ -118,7 +118,7 @@ try {
     git('clean', '-fdq');
     const build = await prep('[dot-build] a.py\nChange x to 3.');
     assert.match(build.expected_output, /run the named check with run_check/);
-    assert.match(build.expected_output, /cannot run the check, run the tests on your own computer if you have one, hand in the patch anyway, and say what was not tested/);
+    assert.match(build.expected_output, /cannot run the check, run the tests on your own computer if you have one and the brief allows it, hand in the patch anyway, and say what was not tested/);
     assert.equal(build.execution_scope, 'implementation'); assert.equal(build.inputs[0].base_sha, head); assert.ok(build.brief.startsWith('[dot-build] a.py'), 'no note before the build marker');
     write('a.py', 'x = 2\n');
     await assert.rejects(prep('[dot-build] a.py\nChange x to 3.'), /clean checkout/, 'tracked changes still refuse a build');

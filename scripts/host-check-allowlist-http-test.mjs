@@ -160,7 +160,17 @@ try {
     assert.deepEqual(wsClaim.available_checks,[],'a workspace lockfile offers no runnable check');
     assert.equal(wsClaim.host_execution_available,false);
     assert.match(wsClaim.host_execution_unavailable_reason,/^dependencies_unsupported: only root npm lockfiles with their workspaces/);
-    assert.match(wsClaim.host_execution_unavailable_reason,/run the tests on your own computer if you have one, hand in the patch anyway, and say what was not tested$/);
+    assert.match(wsClaim.host_execution_unavailable_reason,/run the tests on your own computer if you have one and the brief allows it, hand in the patch anyway, and say what was not tested$/);
+    // A job that only reads has no patch to hand in.
+    await call('finish',{request_id:wsId,claim_id:wsClaim.claim_id,outcome:'blocked',summary:'reason: scope_denied, fixture ends here',result:'The fixture ends here.'});
+    const wsRead={...wsAssignment,request_id:`req_${randomUUID()}`,execution_scope:'read-only',expected_output:'report'};
+    const readStore=new Store(dbPath);
+    try{readStore.submit(wsRead,'thread','environment','unsupported-http-owner',false,null,'normal',null,wsRead,null,null,'host');}finally{readStore.settlement.drain();readStore.db.close();}
+    const readClaim=await call('claim',{request_id:wsRead.request_id,claimant:'dot'});
+    assert(readClaim.claim_id,JSON.stringify(readClaim));
+    const readResult=await call('workspace_result',{request_id:wsRead.request_id,claim_id:readClaim.claim_id});
+    assert.match(JSON.stringify(readResult),/dependencies_unsupported: [^"]*go on without it, and say in your report what was not tested"/);
+    assert.doesNotMatch(JSON.stringify(readResult),/hand in the patch/);
     assert.equal(Object.hasOwn(wsClaim,'available_check_details'),false);
     console.log('PASS authenticated HTTP prepared run_check: on-demand preparation of the pinned lockfile, read-only real backend and persisted identity');
   }

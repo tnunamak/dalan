@@ -2284,7 +2284,10 @@ export class Workspace {
       // (workspaces, local dependencies) fails them all: say so here instead of offering checks that cannot run.
       const unsupported=baseRefusal||!readiness.ready?null:this.dependenciesUnsupported(assignment,dir,worker);
       const readinessRefusal=!readiness.ready?(readiness.reason||'host execution unavailable'):null;
-      const noHost=baseRefusal||readinessRefusal||(unsupported?`dependencies_unsupported: ${unsupported}; the owner's computer cannot run run_check in this repository: run the tests on your own computer if you have one, hand in the patch anyway, and say what was not tested`:null);
+      const withoutCheck=assignment.execution_scope==='implementation'
+        ?'run the tests on your own computer if you have one and the brief allows it, hand in the patch anyway, and say what was not tested'
+        :'go on without it, and say in your report what was not tested';
+      const noHost=baseRefusal||readinessRefusal||(unsupported?`dependencies_unsupported: ${unsupported}; the owner's computer cannot run run_check in this repository: ${withoutCheck}`:null);
       const refusalCode=refusal=>refusal.match(/^([a-z][a-z0-9_]*)(?::|$)/)?.[1]??'host_execution_unavailable';
       const noHostCode=baseRefusal?refusalCode(baseRefusal):readinessRefusal?'host_execution_unavailable':unsupported?'dependencies_unsupported':null;
       const ownerIds=namedRequested?declared.filter(id=>!isNamedCheck(id)):declared;
