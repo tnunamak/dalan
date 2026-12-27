@@ -110,7 +110,7 @@ For a valid claim, the output is kept only as audit evidence in a separate `late
 
 Operators can run `dalan pause --reason maintenance`, `dalan resume`, and `dalan reconcile ID --json`.
 
-**A pause ends by itself.** Say how long with `--for 30m` or `--for 2h`, or when it ends with `--until 2026-12-24T18:30:00Z`. Without either it lasts 60 minutes. The most is 24 hours; a longer pause is refused with `pause_too_long`, an unclear one with `invalid_pause_end`. The answer, `dalan status` and `dalan health` say when it ends (`paused_until` in `status --json`). At that time jobs go out again without a command, also to a worker that is waiting in `list_pending`, and also when Dalan was restarted in between. Pausing again sets a new end; `dalan resume` ends the pause at once.
+**A pause ends by itself.** Say how long with `--for 30m` or `--for 2h`, or when it ends with `--until 2026-12-24T18:30:00Z`. Without either it lasts 60 minutes. The most is 24 hours; a longer pause is refused with `pause_too_long`, an unclear one with `invalid_pause_end`. The answer and `dalan status` say when it ends (`paused_until` in `status --json`). At that time jobs go out again without a command, also to a worker that is waiting in `list_pending`, and also when Dalan was restarted in between. Pausing again sets a new end; `dalan resume` ends the pause at once.
 
 A pause that an older version set has no end: this version ends it 60 minutes after it first sees it. An older version does not know the end of a pause: after a return to one, a pause lasts until `dalan resume`. If the clock of the computer is put back, the pause keeps its length; if Dalan also restarts, it can last that length once more, counted from the restart.
 
