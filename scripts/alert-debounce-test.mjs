@@ -433,3 +433,33 @@ await test('historical migration fixtures retain columns already present on repl
   assert.deepEqual(h.row(),row,'replayed migration must preserve existing success evidence');
   await h.tick();assert.equal(h.count('attention','skipped_by_worker:'),1);
 }));
+
+await test('unread worker warning uses the owner alert route once, even across repeated service passes',()=>fixture(async h=>{
+  const sent=[];
+  for(let i=0;i<6;i++){
+    const {store}=h;
+    store.ownerUnreadMessageWarnings=()=>[{message_id:'unread-fixture',worker:'worker-a',created_at:new Date(origin).toISOString(),preview:'sanitized first words'}];
+    store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,'owner-thread'));
+    const attention=ownerAttention({db:store.db,threadId:'owner-thread',log:()=>{},stamp:()=>new Date(h.now).toISOString(),effects:store.w2Effects,transact:fn=>store.inTransaction(fn),sanitize:(title,message)=>({title,message}),send:async({threadId,message})=>{assert.equal(threadId,'owner-thread');sent.push(message);return {accepted:true};}});
+    await checkAlerts(store,()=>{},attention);h.advance(MIN);if(i===2)h.reopen();
+  }
+  const matching=sent.filter(s=>s.includes('worker_unread_message:'));
+  assert.equal(matching.length,1);assert.match(matching[0],/worker-a has not read a message since.*sanitized first words/);
+}));
+
+await test('ten delivery blocked jobs are collected durably across Store close and reopen',()=>fixture(async h=>{
+  const sent=[];
+  for(let i=0;i<10;i++){
+    const id=`blocked-group-${i}`;h.queue(id);
+    h.store.db.prepare("INSERT INTO claims(request_id,claim_id,claimant,claimed_at,state) VALUES(?,?,'fixture',?,'abandoned')").run(id,`claim-${id}`,new Date(h.now).toISOString());
+    h.store.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at,state) VALUES(?,?,?,?,?)').run(`note-${id}`,'t3',id,new Date(h.now).toISOString(),'uncertain_terminal');
+  }
+  const tick=async()=>{const {store}=h;store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,'owner-thread'));
+    const attention=ownerAttention({db:store.db,threadId:'owner-thread',log:()=>{},stamp:()=>new Date(h.now).toISOString(),effects:store.w2Effects,transact:fn=>store.inTransaction(fn),sanitize:(title,message)=>({title,message}),send:async({message})=>{sent.push(message);return {accepted:true};}});
+    await checkAlerts(store,()=>{},attention);
+  };
+  const pages=()=>sent.filter(m=>m.includes('delivery_blocks_job:'));
+  await tick();h.advance(30*MIN);await tick();assert.equal(pages().length,1);
+  h.reopen();h.advance(10*MIN);await tick();assert.equal(pages().length,2);
+  assert.match(pages()[1],/9 more alerts/);await tick();assert.equal(pages().length,2);
+}));

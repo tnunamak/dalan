@@ -75,3 +75,25 @@ test('a report that a command found no space left still counts beside a low disk
   db.prepare('INSERT INTO reports VALUES(?,?,?,?,?,?,?)').run('r','dot','blocked','reason: tests_not_runnable, no space left on device','ENOSPC: no space left on device\nFree disk: 0.2 GB',iso(-1000),'c');
   assert.deepEqual(cannotRunCommands(db,'dot',now),{at:iso(-1000),reason:'no space left'});
 });
+
+test('a disk signal after batch planning gives the same refusal and next step as a direct claim',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'low-disk-race-'));let clock=now;
+  const store=new Store(join(dir,'fixture.db'),{now:()=>clock,w1QualifiedReservationWidth:8});t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
+  const submit=(id,scope)=>store.submit(...withConsumer(Store,[{schema_version:1,request_id:id,brief:'fixture',inputs:[],expected_output:'fixture',execution_scope:scope},{mode:'none'},null,'owner'],'owner-digest'));
+  submit('disk-race-held','read-only');const held=store.claim('disk-race-held','batch-fixture','local-principal',8,null,'dot','hold');
+  submit('disk-race-build','implementation');
+  const args={next:1,available:1,worker:'dot',subject:'local-principal',claimant:'batch-fixture',connectionId:null,acquisitionId:'disk-race-batch',leaseMs:60_000};
+  let directError;
+  const batch=await store.claimBatch(args,(id,aid,mode)=>{
+    clock+=1000;
+    store.progress('disk-race-held',held.claim_id,'Free disk: 0.5 GB','local-principal',false,'dot');
+    try {return store.claim(id,args.claimant,args.subject,8,null,args.worker,aid,args.leaseMs,undefined,args.connectionId,mode);}
+    catch(error){directError=error;throw error;}
+  });
+  assert.equal(directError.code,'worker_low_disk');
+  const [slot]=batch.acquisition_receipt.slots;
+  assert.equal(slot.status,'not_granted');
+  assert.equal(slot.reason,directError.code);
+  assert.equal(slot.message,directError.message);
+  assert.deepEqual((await store.claimBatch(args,()=>assert.fail('sealed batch replays, not grants'))).acquisition_receipt,batch.acquisition_receipt);
+});
