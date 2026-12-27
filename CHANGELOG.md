@@ -8,6 +8,7 @@
 - **`dalan inbox --all` lists every unread message from your agents.** Before, only the newest 20 were shown, and no command listed the older ones.
 - **You are told once when a job that changes code goes on three times without a new patch or file.** The message says when its last note was saved. Dalan does not stop the job for this.
 - **`dalan steward status` says why a repair of your pull request is still waiting.** Before, it only said that it was waiting.
+- **A repair that the worker may not do any more asks for you.** After you took a repository away from a worker, Dalan tried to send the repair every hour and said nothing. Now the list shows the reason, and after three refusals it says that it needs you.
 - **The warning about a held-back file now says when it is a link,** and how to get the tests on your computer back.
 
 ## 0.9.137
