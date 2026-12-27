@@ -188,7 +188,10 @@ test('with one thread for both, an alert takes no place of the daily number of a
   for(let i=0;i<7;i++) assert.equal(await b.owner.alert('Dalan attention',`fault ${i}`,`notify:fern:fault-${i}`),true);
   for(let i=0;i<6;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
   assert.equal((await b.owner.notify('fern','note 6')).state,'held');
-  assert.equal(await b.owner.alert('Dalan attention','one more fault','alert-8'),true);
+  take(b,attentionRoute('thread_alerts'),ids(42,'alert:'));
+  assert.equal(await b.owner.alert('Dalan attention','a fault','the-50th'),true,'the six messages took none of the 50 places');
+  assert.equal(await b.owner.alert('Dalan attention','a fault','the-51st'),false);
+  assert.equal(total(b).used,50);
   assert.deepEqual([...new Set(b.sent.map(s=>s.threadId))],['thread_alerts']);
 });
 
