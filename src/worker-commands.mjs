@@ -6,9 +6,34 @@ export const CANNOT_RUN_MS = 60 * 60_000;
 // Only a job whose worker runs the commands: the checks of `host` run on the owner's computer, and `none` asks for no run.
 export const needsCommands = execution => execution === 'worker';
 
+// The worker's own bounded, exact measurement line. Quoted/code-fenced examples are not a signal.
+function freeDiskLine(value) {
+  let fenced=null, measurement=null;
+  for(const line of String(value??'').split(/\r?\n/)) {
+    const fence=line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if(fence) { if(!fenced)fenced=fence[1];else if(fenced[0]===fence[1][0]&&fence[1].length>=fenced.length&&/^ {0,3}(`{3,}|~{3,}) *$/.test(line))fenced=null;continue; }
+    if(fenced)continue;
+    const match=/^Free disk: ([0-9]+(?:\.[0-9]+)?) (GB|MB)$/.exec(line);
+    if(match){const n=Number(match[1])/(match[2]==='MB'?1000:1);if(Number.isFinite(n))measurement=n;}
+  }
+  return measurement;
+}
+export function workerDiskSignal(db,worker,nowMs) {
+  if(!Number.isFinite(nowMs))return null;
+  const since=new Date(nowMs-CANNOT_RUN_MS).toISOString(), now=new Date(nowMs).toISOString();
+  const rows=db.prepare(`SELECT created_at,note AS body,1 AS source FROM progress WHERE worker=? AND created_at>? AND created_at<=? AND instr(note,'Free disk:')>0
+    UNION ALL SELECT created_at,result AS body,2 AS source FROM reports WHERE worker=? AND created_at>? AND created_at<=? AND instr(result,'Free disk:')>0
+    ORDER BY created_at DESC,source DESC`).iterate(worker,since,now,worker,since,now);
+  for(const row of rows){const gb=freeDiskLine(row.body);if(gb!==null)return {at:row.created_at,free_gb:gb};}
+  return null;
+}
+export const lowDiskWords=(worker,{free_gb})=>`${worker} has ${free_gb} GB of free disk; build jobs wait or go to another worker.`;
+
 // {at, reason} or null, from the newest report of the last hour in which this worker gave up a job as impossible for it. A report
 // that completed is no proof either way: reviews of code quote the same error, and a job can be done without any command.
 export function cannotRunCommands(db, worker, nowMs) {
+  const disk=workerDiskSignal(db,worker,nowMs);
+  if(disk&&disk.free_gb<3)return {...disk,reason:'low free disk'};
   const [newest] = fullDiskReports(db, worker, nowMs, 1);
   return newest && !ranCommandSince(db, worker, newest) ? { at: newest, reason: 'no space left' } : null;
 }
@@ -42,10 +67,11 @@ export function ableFirst(list, lacks) {
 }
 
 const clock = at => `${new Date(at).toISOString().slice(11, 16)} UTC`;
-export const cannotRunWords = (worker, { at, reason }) => `${worker} could not run commands at ${clock(at)} (${reason})`;
+export const cannotRunWords = (worker, state) => state.free_gb!==undefined?lowDiskWords(worker,state):`${worker} could not run commands at ${clock(state.at)} (${state.reason})`;
 
 // What the reply to a send says when the job needs commands and its worker cannot run them. `other`: a worker that could take it.
 export function cannotRunWarning(worker, state, other = null) {
+  if(state.free_gb!==undefined)return lowDiskWords(worker,state);
   return `${cannotRunWords(worker, state)}, and this job needs them. It can still read and write code. ` + (other
     ? `Worker "${other}" has not reported this; you may name it for a new send.`
     : 'Free space on its computer, or send a job that needs no command.');

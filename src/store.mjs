@@ -1,4 +1,4 @@
-import { cannotRunCommands } from './worker-commands.mjs';
+import { cannotRunCommands, workerDiskSignal, lowDiskWords } from './worker-commands.mjs';
 import {openBridgeDatabase} from './restore-start-fence.mjs';
 import { DEFAULT_PAUSE_MS, pauseInterval, storedPause } from './operator-pause.mjs';
 import { validStatedMinutes } from './stated-minutes.mjs';
@@ -2523,7 +2523,7 @@ export class Store {
     if(row.boot_id!==null&&!(row.monotonic_deadline_ms>this.monotonicNow())) return null;
     const {payload,...reservation}=row;
     const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(reservation.subscription_id);
-    if(!this.admissionSubscriptionReady(sub)||!this.repositoryReady(JSON.parse(payload),worker)) return null;
+    if(!this.admissionSubscriptionReady(sub)||this.diskBuildHold(worker,JSON.parse(payload))||!this.repositoryReady(JSON.parse(payload),worker)) return null;
     return this.destinationBlockRecheck()(reservation.request_id)?null:reservation;
   }
   reserveAdmissionLane(id,worker) {
@@ -4025,7 +4025,7 @@ export class Store {
     const blocked=this.destinationBlockRecheck();
     let queued=0,queued_same_priority=0;
     for(const row of rows) {
-      if(isReleaseProbeRow(row)||blocked(row.request_id,row)||!this.repositoryReady(JSON.parse(row.payload),worker)) continue;
+      if(isReleaseProbeRow(row)||blocked(row.request_id,row)||this.diskBuildHold(worker,JSON.parse(row.payload))||!this.repositoryReady(JSON.parse(row.payload),worker)) continue;
       queued++;
       if(row.priority===priority&&(!callerWaiting||row.caller_waiting===1)) queued_same_priority++;
     }
@@ -4035,7 +4035,7 @@ export class Store {
   queuedRows(blocked=this.destinationBlockRecheck()) {
     // W1.1: re-wakes name work in the chooser's service order, the order claim() grants.
     return this.w1Arrange(this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,a.execution,a.required_capabilities,a.service_sequence,a.reserve_hold,a.delivery,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs(),'a')} AND ${claimable('a')}${this.legacyClosedSql('a')} ORDER BY ${listOrder(this.workers.legacy,this.orderStamp('a'))}`).all()
-      .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker)),{fillerOpen:true});
+      .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&!this.diskBuildHold(row.target_worker,JSON.parse(row.payload))&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker)),{fillerOpen:true});
   }
   // Break intervals [since, until or open] in ms. Owner since never reaches back before the previous break's end, so they are disjoint.
   breakIntervals(worker='dot') {
@@ -4128,6 +4128,21 @@ export class Store {
   // option retains the existing real-send versus preview behavior.
   // {at, reason} while this worker's own computer has no room to run a command, else null.
   cannotRunCommands(worker) { return cannotRunCommands(this.db,worker,this.nowMs()); }
+  diskBuildHold(worker,payload) {
+    if(payload?.execution_scope!=='implementation')return null;
+    const now=this.nowMs();
+    if(!Number.isFinite(now))return null;
+    // Never cache an observation from an uncommitted transaction: a rollback cannot create a disk hold.
+    if(this.db.isTransaction){const signal=workerDiskSignal(this.db,worker,now);return signal&&signal.free_gb<3?signal:null;}
+    const change=this.changeStamp();
+    this.diskSignals??=new Map();
+    let saved=this.diskSignals.get(worker);
+    if(!saved||saved.change!==change||now<saved.now||saved.signal&&now-Date.parse(saved.signal.at)>=60*60_000) {
+      saved={change,now,signal:workerDiskSignal(this.db,worker,now)};this.diskSignals.set(worker,saved);
+    }
+    return saved.signal&&saved.signal.free_gb<3?saved.signal:null;
+  }
+
   workerPickupEvidence(worker,{mode=null,record=false}={}) {
     mode??=this.workerMode(worker,{record});
     if(['push','poll'].includes(mode.evidenced_mode))return {mode,recent:false,holding:false,last_seen_at:null};
@@ -5544,6 +5559,7 @@ export class Store {
     const now=this.nowMs(), cadence=Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs);
     const assignment=this.db.prepare("SELECT payload,execution FROM assignments WHERE request_id=? AND status='queued' AND cancelled_at IS NULL").get(id);
     if(!assignment)return 'not_queued';
+    if(this.diskBuildHold(sub.worker,JSON.parse(assignment.payload)))return 'worker_low_disk';
     if(this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(id))return 'destination_blocked';
     if(this.namedWakeSubscription(sub)&&!this.repositoryOfferReady(JSON.parse(assignment.payload),sub.worker))return 'repository_not_ready';
     const approved=this.destinationApproval(id);
@@ -5924,7 +5940,8 @@ export class Store {
     const attemptsView=sameJobAttempts.attemptsView(this.db,id);
     const runs=sameJobAttempts.runsView(this,id), moved=sameJobAttempts.movedNotice(this.db,id);
     const pendingPark=['queued','claimed'].includes(a.status)?openPark(this.db,id):null;
-    const standing=[sameJobAttempts.standingNotice(this.db,id,a),sameJobAttempts.keptNotice(this.db,id,a)].filter(Boolean).join(' ');
+    const diskHold=a.status==='queued'?this.diskBuildHold(a.target_worker,JSON.parse(a.payload)):null;
+    const standing=[sameJobAttempts.standingNotice(this.db,id,a),sameJobAttempts.keptNotice(this.db,id,a),diskHold?lowDiskWords(a.target_worker,diskHold):null].filter(Boolean).join(' ');
     return {...(moved?{moved_notice:moved}:{}),...(standing?{dalan_notice:standing}:{}),...this.destinationFields(id),...(pendingPark?.state==='parked'?{waiting_for_question:{question_id:pendingPark.question_id,expires_at:iso(pendingPark.expires_ms)}}:{}),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,...history,...(attemptsView?{attempts:attemptsView}:{}),...(runs.length>1||runs[0]?.partial||moved?{runs}:{}),lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),...(report?{outcome_stages:outcomeStages(this.db,{id,report,consumer:a.consumer,delivery:resultDelivery,deliveryTerminalReason:terminalNotice?.terminal_reason,digest:this.exactResultDigest(id),readDigest:this.reportDigest(id)})}:{}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),publication_source:this.publicationSource(id,a),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
@@ -6856,7 +6873,7 @@ export class Store {
     const blocked=this.destinationBlockRecheck(), legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
     // W1-19: after the legacy cutover a queued legacy job is never granted, so it never wakes a worker (as listPending).
     return this.db.prepare(`SELECT request_id,consumer,payload,target_worker,execution,delivery,created_at FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('assignments')} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
-      .iterate(...workerNames).filter(row=>!(legacyClosed&&w1IsLegacyRow(row))&&!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&!this.inputAuthority.isBlocked(row.request_id)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
+      .iterate(...workerNames).filter(row=>!(legacyClosed&&w1IsLegacyRow(row))&&!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&!this.inputAuthority.isBlocked(row.request_id)&&!this.diskBuildHold(row.target_worker,JSON.parse(row.payload))&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
   }
   // Wake bit: queued work, or an expired own claim ready for regrant.
   hasWakeFor(worker) {
@@ -7213,7 +7230,7 @@ export class Store {
       AND substr(key,length('legacy_stranded_alert_retry:')+1) NOT IN (SELECT request_id FROM (${sql}))`).run(...params);
   }
   pendingVisible(a,worker,batch) {
-    return !isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
+    return !isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&!this.diskBuildHold(worker,JSON.parse(a.payload))&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
   }
   // W4.3: a job blocked on a revoked or unavailable input is never a queue head, so it cannot hold up later jobs.
   // A job that has moved to another worker since is not held back for what the worker before could not prepare.
@@ -8058,6 +8075,7 @@ export class Store {
     assertCurrentTransportSession(this.db);
     if(readinessOptedIn&&old&&acquisitionId!==null&&old.acquisition_id===acquisitionId) throw new Error('stale_authority: this acquisition cannot grant a new epoch');
     if(takeover&&this.leaseExpired(old)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until));
+    if(a.status==='queued'){const hold=this.diskBuildHold(worker,JSON.parse(a.payload));if(hold)throw Object.assign(new Error(lowDiskWords(worker,hold)),{code:'worker_low_disk'});}
     // W4: every new grant (claim, finish refill, policy acquire, handoff launch) checks drain health and this job's envelope.
     this.settlement.assertClaimableInTransaction(id);
     this.requireRepositoryReady(JSON.parse(a.payload),worker);
@@ -8750,7 +8768,7 @@ export class Store {
     const blocked=this.destinationBlockRecheck();
     let waiting=0;
     for(const row of rows) {
-      if(blocked(row.request_id,row)||!this.repositoryReady(JSON.parse(row.payload),worker)) continue;
+      if(blocked(row.request_id,row)||this.diskBuildHold(worker,JSON.parse(row.payload))||!this.repositoryReady(JSON.parse(row.payload),worker)) continue;
       if(++waiting===reserve) return reserve;
     }
     return waiting;
@@ -10953,9 +10971,11 @@ export class Store {
   }); }
   workerWakeSourceReady(row,blocked=this.destinationBlockRecheck()) {
     if(row.kind!=='event'||!['submit','rewake'].includes(row.wake_kind))return true;
-    const offered=this.db.prepare(`SELECT request_id,payload,target_worker,execution FROM assignments WHERE request_id=COALESCE(
+    const offered=this.db.prepare(`SELECT request_id,payload,target_worker,execution,status FROM assignments WHERE request_id=COALESCE(
       CASE WHEN json_valid(?1) THEN json_extract(?1,'$.data.request_id') END,?2)`).get(row.body,row.request_id);
     if(!offered)return true;
+    // The wake of a build waits here until the worker has room, and is then sent. Without a wake row the job would never be woken for.
+    if(offered.status==='queued'&&this.diskBuildHold(offered.target_worker,JSON.parse(offered.payload)))return false;
     if(row.wake_kind==='submit'){
       const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(row.subscription_id);
       if(this.subscriptionActive(sub)&&this.namedWakeSubscription(sub)&&this.ordinaryWakeCredit(sub,offered.request_id,this.limits)<=0)return false;
@@ -11038,7 +11058,7 @@ export class Store {
       WHERE a.target_worker=? AND a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs(),'a')} AND ${claimable('a')}${this.legacyClosedSql('a')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker)
-      .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker));
+      .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&!this.diskBuildHold(worker,JSON.parse(row.payload))&&this.repositoryOfferReady(JSON.parse(row.payload),worker));
     // rel91: a pickup obligation opens only for work this worker's claim would grant now (offerRefusals, in queue order).
     const refused=this.offerRefusalsInQueueOrder(rows,worker,blocked);
     return rows.filter(row=>!refused.has(row.request_id));
@@ -11390,7 +11410,7 @@ export class Store {
           AND ${live(statusNow,'a')} AND ${claimable('a')}${this.legacyClosedSql('a')}
           AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
           AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings x WHERE x.work=a.request_id)`).all()){
-      if(blocked(row.request_id,row)||!this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker))continue;
+      if(blocked(row.request_id,row)||this.diskBuildHold(row.target_worker,JSON.parse(row.payload))||!this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker))continue;
       const eligible=eligibleByWorker.get(row.target_worker);
       eligibleByWorker.set(row.target_worker,{
         count:(eligible?.count??0)+1,

@@ -546,7 +546,8 @@ const hasJobTools=(db,id)=>!!db.prepare(`SELECT 1 FROM tool_grants WHERE substr(
 const outsideBars=(store,from,to)=>store.workerUnmediatedEffects(from)!==true&&store.workerUnmediatedEffects(to)!==false;
 // Whether this worker lately could not run a command on its own computer (for example a full disk), so that a job that runs there
 // is not for it now. The store answers it, when it can tell. The answer must end with time: until then no job goes back to it.
-const cannotRun=(store,worker)=>{ try { return !!store.cannotRunCommands?.(worker); } catch { return false; } };
+const cannotRun=(store,worker)=>{ try { const state=store.cannotRunCommands?.(worker);return !!state&&state.free_gb===undefined; } catch { return false; } };
+const lowDisk=(store,worker,payload)=>store.diskBuildHold?.(worker,payload)??null;
 // The worker the job was sent to.
 const firstWorker=ledger=>ledger?.attempts[0].route.worker;
 // Why `to` may not take this job from `from`; null when it may: a send that named it would be taken, it is reachable, it has
@@ -562,6 +563,7 @@ function whyNot(store,a,payload,from,to) {
     return repo&&!profile.legacy&&!profile.allowsRepo(to,repo)&&!repoConfirmed(store.db,a.request_id,to,repo)?`${to} is not allowed for ${repo}`:'';
   }
   if(store.holdingBreak(to)||!heard(store,to)) return '';
+  if(lowDisk(store,to,payload))return `${to} has too little free disk for a new build`;
   if(a.execution==='worker'&&cannotRun(store,to)) return `${to} cannot run commands now`;
   if(!back&&outsideBars(store,from,to))
     return `${to} may change things outside Dalan, ${store.workerUnmediatedEffects(from)===false?`which ${from} may not`:`and nothing says that ${from} may`}`;
@@ -986,14 +988,14 @@ export function takeWaiting(store,worker,hasRoom) {
   if(!carrying(store)||store.limits.takeWaitingJobs!==true) return null;
   // While the bridge was down no worker could start its jobs, so that time does not count.
   const now=store.nowMs(), before=now-store.startedMs<TAKE_AFTER_MS?'':new Date(now-TAKE_AFTER_MS).toISOString();
-  const unable=[...store.workers.workers.keys()].filter(name=>cannotRun(store,name)), barred=new Map();
-  const rows=store.db.prepare(`SELECT a.request_id,${waitsFor} since,a.execution='worker' AND a.target_worker IN (SELECT value FROM json_each(?)) stuck,a.target_worker holder,json_extract(l.body,'$.attempts[0].route.worker') first FROM assignments a JOIN same_job_attempt_ledgers l ON l.job=a.request_id
+  const unable=[...store.workers.workers.keys()].filter(name=>cannotRun(store,name)), diskUnable=[...store.workers.workers.keys()].filter(name=>lowDisk(store,name,{execution_scope:'implementation'})), barred=new Map();
+  const rows=store.db.prepare(`SELECT a.request_id,${waitsFor} since,((a.execution='worker' AND a.target_worker IN (SELECT value FROM json_each(?))) OR (json_extract(a.payload,'$.execution_scope')='implementation' AND a.target_worker IN (SELECT value FROM json_each(?)))) stuck,a.target_worker holder,json_extract(l.body,'$.attempts[0].route.worker') first FROM assignments a JOIN same_job_attempt_ledgers l ON l.job=a.request_id
     WHERE a.status='queued' AND a.target_worker<>? AND (stuck OR a.created_at<=?) AND json_extract(l.body,'$.handOver')=1
       AND json_extract(l.body,'$.attempts[#-1].grant') IS NULL AND (stuck OR ${waitsFor}<=?)${onlyStated(store,worker)?"\n      AND json_extract(l.body,'$.minutes') IS NOT NULL":''}
       AND EXISTS(SELECT 1 FROM json_each(l.body,'$.routes') r WHERE json_extract(r.value,'$.worker')=?)
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=a.request_id)
-    ORDER BY a.priority='background',a.created_at`).all(JSON.stringify(unable),worker,before,before,worker);
+    ORDER BY a.priority='background',a.created_at`).all(JSON.stringify(unable),JSON.stringify(diskUnable),worker,before,before,worker);
   if(!rows.length||!hasRoom()) return null;
   // One that lately gave this sender's jobs of this kind back undone does not take more of them unasked.
   const may=(to,{from,a,payload})=>

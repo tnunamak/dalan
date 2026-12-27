@@ -50,6 +50,7 @@ export function workerPushGuidance({branch,target},assignment) {
 export function implementationGuidance(base,assignment,{workspaceReads=false,workerPush,execution=null,review=false,claimed=true}={}) {
   if(mayNeedFolder(assignment)) base+=' '+JOB_FOLDER_GUIDANCE;
   if(assignment?.execution_scope==='implementation') {
+    if(!review)base+=' If you use your own computer, put one measured line in your first progress note and at the end of your report: Free disk: N GB (or MB).';
     if(!review) base+=' '+changeRights(assignment,execution);
     const push=validPrBase(workerPush?.branch)&&validPrBase(workerPush.target)&&!(`refs/heads/${workerPush.branch}/`).startsWith(RESERVED_PUBLISHER_NAMESPACE);
     // What to do with GitHub comes first, where it is read. Before a claim nobody can say yet who opens the pull request.

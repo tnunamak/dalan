@@ -217,7 +217,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const mode = w.wake_mode;
     if (mode) lines.push(`Worker ${terminalSafeLine(name)} wake mode: ${terminalSafeLine(mode.evidenced_mode)}${mode.declared_mode ? ` (owner declared ${terminalSafeLine(mode.declared_mode)})` : ''}${mode.unattended ? '' : ', not unattended'}. ${terminalSafeLine(mode.evidence)}`);
   }
-  for(const [name,w] of byWorker) if(w.cannot_run_commands) lines.push(`Worker ${terminalSafeLine(cannotRunWords(name,w.cannot_run_commands))}. Jobs that need them go to another worker if one is allowed.`);
+  for(const [name,w] of byWorker) if(w.cannot_run_commands) lines.push(w.cannot_run_commands.free_gb!==undefined?terminalSafeLine(cannotRunWords(name,w.cannot_run_commands)):`Worker ${terminalSafeLine(cannotRunWords(name,w.cannot_run_commands))}. Jobs that need them go to another worker if one is allowed.`);
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
@@ -362,7 +362,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
     `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
   // Nothing is broken here, so this is a line and never a message.
   for (const w of workers) if (!w.queued && !w.claimed && !w.silent && w.sinceAsk < DAY_MS && w.sinceJob >= DAY_MS) lines.push(`${w.name} asks for jobs and gets none: its last one was ${age(w.sinceJob)} ago.`);
-  for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
+  for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(w.noCommands.free_gb!==undefined?cannotRunWords(w.name,w.noCommands):`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
   lines.push(...unreadWorkerMessageLines(status, now));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push('', cancelled);
