@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
-import { artifactSecretPlace, artifactSecretRule, maskText, redactLogEntry, redactOutput } from './redaction.mjs';
+import { artifactSecretPlace, artifactSecretRule, maskText, redactLogEntry, redactOutput, secretContent } from './redaction.mjs';
 
 const secret = ['hunter2', 'Zx9', 'kQ7'].join('-');
 
@@ -427,4 +427,19 @@ test('a list or record may hold anything beside its texts: nothing stops the fil
     }
     assert.ok(!JSON.stringify(redactOutput([other(), '--password', secret, other()])).includes(secret));
   }
+});
+
+test('an address with a password is hidden and refused at the very start of a changed line', () => {
+  for (const scheme of ['https', 'postgres', 'git+ssh', 'svn+https']) {
+    const address = `${scheme}://bob:${secret}@api.acme.io/v1`;
+    for (const sign of ['+', '-', '']) {
+      const line = `${sign}${address}`, patch = `@@ -1 +1 @@\n${line}\n tail`;
+      for (const text of [line, patch]) {
+        assert.ok(!maskText(text).includes(secret), `shown: ${scheme} ${sign}`);
+        assert.equal(artifactSecretRule(text), 'password_url', `${scheme} ${sign}`);
+        assert.ok(secretContent.test(text), `${scheme} ${sign}`);
+      }
+    }
+  }
+  for (const line of ['+https://api.acme.io/v1', '+postgres://user:pass@localhost/app']) assert.ok(!secretContent.test(`@@ -1 +1 @@\n${line}\n`), line);
 });
