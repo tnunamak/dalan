@@ -637,11 +637,33 @@ test('clear refusal count survives alternating codes, doubtful and lost answers'
   assert.equal(payloads.length,errors.length);
 });
 
-test('doubtful replies never spend the definite refusal budget', async () => {
-  const {w,state}=await refusedSends('job-room-unsure', n=>n<5&&tooManyOpenJobs({request_certainty:'unconfirmed'}));
-  for(let i=0;i<4;i++){await w.pass();assert.equal(state(),'retry');w.advance(3600_000);}
-  await w.pass();
-  assert.equal(state(),'done');
+test('an unsure refusal of a job that never arrived counts, and the owner is asked in the end', async () => {
+  const unsure = said => () => tooManyOpenJobs({ request_certainty: 'unconfirmed', ...said });
+  for (const [id, said, tries] of [['job-unsure-room', {}, 24], ['job-unsure-other', { code: 'scope_denied' }, 3]]) {
+    const { w, payloads, state } = await refusedSends(id, unsure(said));
+    for (let i = 1; i <= tries; i++) {
+      assert.equal((await w.pass()).counts.needs_owner, i === tries ? 1 : 0, `${id} ${i}`);
+      assert.equal(state(), i === tries ? 'terminal' : 'retry', `${id} ${i}`);
+      w.advance(3600_000);
+    }
+    await w.pass();
+    assert.equal(payloads.length, tries, id);
+  }
+});
+
+test('an unsure refusal does not count while nobody can say whether the job arrived', async () => {
+  for (const [id, lookup] of [['job-unsure-lost', new Error('transport lost')], ['job-unsure-hidden', Object.assign(new Error('not yours'), { http_status: 403, code: 'forbidden' })]]) {
+    const { w, state } = await refusedSends(id, n => n < 6 && tooManyOpenJobs({ code: 'scope_denied', request_certainty: 'unconfirmed' }));
+    const getJob = w.ops.getJob;
+    let sent = false;
+    const submit = w.ops.submit;
+    w.ops.submit = async args => { sent = true; return submit(args); };
+    // Only the look-up right after a try fails; the one an hour later finds nothing, so the same job goes out again.
+    w.ops.getJob = async asked => { if (sent && asked !== id) { sent = false; throw lookup; } return getJob(asked); };
+    for (let i = 0; i < 5; i++) { await w.pass(); assert.equal(state(), 'retry', `${id} ${i}`); w.advance(3600_000); }
+    await w.pass();
+    assert.equal(state(), 'done', id);
+  }
 });
 
 test('a fix job is never sent without failure evidence', async () => {
