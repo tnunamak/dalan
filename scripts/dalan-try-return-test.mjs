@@ -37,6 +37,30 @@ test('a trial that comes back after a restart of the computer waits for the cloc
   } finally { await run.close(); }
 });
 
+test('a trial that was closed while paused starts again, says so, and goes on when the pause ends', { timeout: 120_000 }, async () => {
+  const name = 'closed-while-paused';
+  const owner = (run, ...args) => { const done = spawnSync(process.execPath, [dalanBin, ...args], { env: { PATH: process.env.PATH, HOME: run.home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.port) }, cwd: runCwd, encoding: 'utf8' }); assert.equal(done.status, 0, done.stderr); return done.stdout; };
+  const first = await liveTry(name);
+  try { await first.until(/Self-check passed/); owner(first, 'pause', '--reason', 'inert reason', '--for', '5m'); } finally { await first.close(); }
+  const run = await liveTry(name);
+  try {
+    await Promise.race([run.until(/Dalan is paused until \d{4}-\d\d-\d\d \d\d:\d\d UTC \(inert reason\), so no job is handed out\./), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]);
+    assert.match(run.fullOut, /\n {2}DALAN_HOME=.* resume\n/);
+    const status = JSON.parse(owner(run, 'status', '--json'));
+    assert.deepEqual([status.paused, status.pause_reason], [true, 'inert reason']);
+    assert.doesNotMatch(run.fullOut, /Self-check/);
+    owner(run, 'resume');
+    await run.until(/The pause is over\. The trial goes on\./);
+    await run.until(/Self-check passed[^]*Waiting for your worker/);
+  } finally { await run.close(); }
+  // Ctrl-C while it waits is a normal stop.
+  const third = await liveTry(name);
+  try { await third.until(/Self-check passed/); owner(third, 'pause', '--reason', 'inert reason', '--for', '5m'); } finally { await third.close(); }
+  const last = await liveTry(name);
+  await last.until(/Dalan is paused/); await last.close();
+  assert.deepEqual(await last.finished, {});
+});
+
 test('the trial waits only for a clock check that ends by itself, and not for ever', async () => {
   const refuse = reason => new Error(`dalan connect start failed: dalan: clock_unverified: The bridge cannot bound the current time (${reason}), so it opens no pairing window.`);
   const attempt = async (error, failures = Infinity) => {

@@ -1,5 +1,5 @@
 import { localAlertEvent } from './diagnostic-events.mjs';
-import { beginDotLivenessAlert, skipDotLivenessAlert, settleDotLiveness } from './dot-liveness.mjs';
+import { beginDotLivenessAlert, leaveDotLivenessAlert, skipDotLivenessAlert, settleDotLiveness } from './dot-liveness.mjs';
 import { defaultPath } from './paths.mjs';
 import { addressText } from './service-address.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
@@ -11,7 +11,7 @@ import { loadRedeliveryLimits } from './store.mjs';
 import { stewardHealth } from './steward-health.mjs';
 import { redactSinkText, registerSecret } from './redaction.mjs';
 import { classifyDisposition } from './pickup-digest.mjs';
-import { sendAdaptivePickupAlerts } from './adaptive-pickup-alert.mjs';
+import { pickupAlertNamed, sendAdaptivePickupAlerts } from './adaptive-pickup-alert.mjs';
 import { cannotRunRepeatedly, fullDiskReports, ranCommandSince } from './worker-commands.mjs';
 import { lastSignMinute, watchTick, workerRhythm } from './worker-rhythm.mjs';
 import { workerResultsAlerts } from './worker-results.mjs';
@@ -400,6 +400,11 @@ export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log)
         skipDotLivenessAlert(store,liveness,reason);
         return false;
       }
+      // The alert for each worker ran first in this pass. One wait gets one alert.
+      if(pickupAlertNamed(store,'dot',liveness.request_id)){
+        leaveDotLivenessAlert(store.db,liveness);
+        return false;
+      }
       return beginDotLivenessAlert(store.db,liveness);
     });
   } catch {
@@ -435,7 +440,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddre
   // Optional ntfy page settings cannot block recording deadlines or using the approved T3 route.
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
   const send=ownerAttention?.alert??((title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
-  // One transaction for each worker: a fault here costs only this worker's clock, never the other alerts.
+  // Each worker's part is undone alone: a fault here costs only this worker's clock, never the other alerts.
   const pickupFault=(error_class,worker)=>log({kind:'pickup_alert_error',...(worker?{worker}:{}),error_class});
   try {
     for(const worker of store.workers.workers.keys()) try {store.openLostChannelDeadlines(worker);} catch {pickupFault('lost_channel_clock',worker);}

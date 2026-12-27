@@ -231,3 +231,29 @@ test('many missed pickups do not hide a missed start',t=>{
   db.prepare("INSERT INTO start_deadlines(claim_id,request_id,worker,opened_at,bound_ms,observable,lapsed_at) VALUES('c','late-start','w1',?,1,1,?)").run(later,later);
   assert.deepEqual(new DispatchDeadlines(db).lapsedStarts('w1').map(row=>row.request_id),['late-start']);
 });
+test('a damaged pause time counts as no pause, and stops nobody',t=>{
+  const h=fixture(t);h.add('hurt');h.add('well','other');
+  h.wake('w1',8);h.wake('w2',8,'other');
+  h.allStarted.add('dot').add('other');h.swept();
+  h.db.prepare("UPDATE pickup_deadlines SET paused_since='not a time' WHERE request_id='hurt'").run();
+  h.advance(5_000);h.allStarted.clear();h.swept();
+  assert.deepEqual(['hurt','well'].map(id=>[h.row(id).paused_since,h.row(id).paused_ms]),[[null,0],[null,5_000]]);
+  h.advance(T);h.swept();
+  assert.ok(h.row('hurt').lapsed_at&&h.row('well').lapsed_at);
+});
+test('a fault in one worker undoes only its own part; its clock then stands still until a pass succeeds',t=>{
+  const h=fixture(t);h.add('gone');h.add('late');h.add('well','other');
+  h.wake('w1',8);h.wake('w2',8,'other');
+  const faults=[],pass=()=>h.d.sweep(h.at(),{pickupClosure:row=>h.jobs.get(row.request_id).closed??null,claimStillActive:row=>h.claims.has(row.claim_id),
+    allLanesStarted:()=>false,onFault:worker=>faults.push(worker)});
+  h.db.exec("CREATE TRIGGER inert_fault BEFORE UPDATE OF lapsed_at ON pickup_deadlines WHEN NEW.worker='dot' BEGIN SELECT RAISE(ABORT,'inert fault'); END");
+  h.jobs.get('gone').closed='cancelled';h.advance(T);pass();
+  assert.deepEqual(faults,['dot']);
+  assert.equal(h.row('gone').closed_at,null,'what the pass wrote for this worker before the fault is undone');
+  assert.ok(h.row('well').lapsed_at,'the other worker is counted');
+  assert.equal(h.row('late').paused_since,h.at());
+  h.db.exec('DROP TRIGGER inert_fault');
+  h.advance(60_000);pass();
+  assert.equal(h.row('late').paused_ms,60_000,'the time of the fault does not count as waiting');
+  assert.ok(h.row('gone').closed_at&&h.row('late').lapsed_at);assert.deepEqual(faults,['dot']);
+});

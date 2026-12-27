@@ -89,6 +89,15 @@ export function skipDotLivenessAlert(store,{id,request_id},reason) {
     WHERE id=? AND request_id=? AND closed_ms IS NULL AND alert_state='reserved'`).run(store.nowMs(),reason,id,request_id);
 }
 
+/** The owner reads about this wait in another alert: this episode goes on for the requester's inbox, and sends none of its own. */
+export function leaveDotLivenessAlert(db,{id,request_id}) {
+  db.prepare(`UPDATE worker_liveness SET alert_state='not_attempted'
+    WHERE id=? AND request_id=? AND closed_ms IS NULL AND alert_state='reserved'`).run(id,request_id);
+}
+/** Did an alert of this kind reach the owner about this job's wait since `sinceMs`? */
+export const dotLivenessTold=(db,requestId,sinceMs)=>
+  !!db.prepare("SELECT 1 FROM worker_liveness WHERE request_id=? AND opened_ms>=? AND alert_state='accepted' LIMIT 1").get(requestId,sinceMs);
+
 export function beginDotLivenessAlert(db,{id,request_id}) {
   // Once permitted to call the sink, never retry an ambiguous outcome or process loss.
   return db.prepare(`UPDATE worker_liveness SET alert_state='unconfirmed'

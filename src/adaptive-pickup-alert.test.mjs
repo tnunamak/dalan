@@ -2,12 +2,13 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {migrateDispatchDeadlines} from './dispatch-deadlines.mjs';
-import {pickupAlertTime,sendAdaptivePickupAlerts} from './adaptive-pickup-alert.mjs';
+import {pickupAlertNamed,pickupAlertTime,sendAdaptivePickupAlerts} from './adaptive-pickup-alert.mjs';
+import {migrateDotLiveness} from './dot-liveness.mjs';
 const MIN=60000, time=Date.UTC(2026,11,1);
 function fixture(t) {
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
   db.exec("CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT);CREATE TABLE assignments(request_id TEXT PRIMARY KEY,target_worker TEXT,status TEXT,cancelled_at TEXT)");
-  migrateDispatchDeadlines(db);let now=time,free=2,paused=false,lost=()=>null;
+  migrateDispatchDeadlines(db);migrateDotLiveness(db);let now=time,free=2,paused=false,lost=()=>null;
   const sends=[];
   const transact=fn=>{db.exec('BEGIN');try{const x=fn();db.exec('COMMIT');return x;}catch(e){db.exec('ROLLBACK');throw e;}};
   const makeStore=()=>({db,nowMs:()=>now,stamp:()=>new Date(now).toISOString(),inTransaction:transact,paused:()=>paused,holdingBreak:()=>false,capacityHoldUntil:()=>null,deadlineCapacity:()=>({state:'known',free_lanes:free}),allDeadlineLanesStarted:()=>false,
@@ -17,7 +18,7 @@ function fixture(t) {
   const add=(id,minutes,excluded=0)=>{db.prepare("INSERT INTO assignments(request_id,target_worker,status,cancelled_at) VALUES(?,'dot','queued',NULL)").run(id);insert.run(id,new Date(now-minutes*MIN).toISOString(),null,null,excluded*MIN,0);};
   const taken=id=>{db.prepare("UPDATE assignments SET status='claimed' WHERE request_id=?").run(id);db.prepare("UPDATE pickup_deadlines SET closed_reason='claimed',closed_at=? WHERE request_id=? AND closed_at IS NULL").run(new Date(now).toISOString(),id);};
   const run=(limits={},send=async(_title,message,key)=>{sends.push({message,key});return {ok:true};})=>sendAdaptivePickupAlerts(makeStore(),limits,send);
-  return {db,history,add,taken,run,sends,advance:m=>now+=m*MIN,setFree:n=>free=n,pause:v=>paused=v,setLost:fn=>lost=fn};
+  return {db,store:makeStore,history,add,taken,run,sends,advance:m=>now+=m*MIN,setFree:n=>free=n,pause:v=>paused=v,setLost:fn=>lost=fn};
 }
 test('slow worker 31m selects 31m, not 25m; full wait is subtracted',async t=>{
   const f=fixture(t);f.history(31*MIN,45*MIN);f.add('slow',25);await f.run();assert.equal(f.sends.length,0);f.advance(7);await f.run();
@@ -134,4 +135,23 @@ test('a lost wake-up channel adds one sentence, changes no time, and its own fau
   assert.doesNotMatch(plain,/wake-up channel/);
   assert.match(await text(()=>({principal:'inert'})),/20 min\. Dalan could wake this worker before and cannot now: .*refresh its connection to Dalan there\.$/);
   assert.equal(await text(()=>{throw new Error('inert');}),plain);
+});
+test('a stored record with a time far ahead, no name or a time in another form does not silence a later job',async t=>{
+  const good={episode:'e',settled:false,at:new Date(time).toISOString(),jobs:['named']};
+  for(const wrong of [{at:'2999-01-01T00:00:00.000Z',settled:true},{episode:''},{not_before:'2999-01-01T00:00:00.000Z'},{not_before:'Dec 31 2026'}]) {
+    const f=fixture(t);f.add('named',5);
+    f.db.prepare("INSERT INTO bridge_state VALUES('pickup_alert_v1:'||?,?)").run('dot',JSON.stringify({...good,...wrong}));
+    await f.run();f.add('later',31);await f.run();
+    assert.equal(f.sends.length,1,JSON.stringify(wrong));assert.match(f.sends[0].message,/later/);
+  }
+});
+test('one wait gets one alert, whichever of the two alerts comes first',async t=>{
+  const f=fixture(t);f.add('waiting',31);
+  assert.equal(pickupAlertNamed(f.store(),'dot','waiting'),false);
+  await f.run();assert.equal(f.sends.length,1);
+  assert.equal(pickupAlertNamed(f.store(),'dot','waiting'),true);assert.equal(pickupAlertNamed(f.store(),'dot','another'),false);
+  const g=fixture(t);g.add('told',31);g.add('not-told',31);
+  const row=g.db.prepare('INSERT INTO worker_liveness(request_id,opened_ms,sampled_ms,alert_state,closed_ms) VALUES(?,?,?,?,?)');
+  row.run('told',time-30*MIN,time,'accepted',time);row.run('not-told',time-30*MIN,time,'unconfirmed',null);
+  await g.run();assert.equal(g.sends.length,1);assert.match(g.sends[0].message,/not-told/);assert.doesNotMatch(g.sends[0].message,/: told|, told/);
 });

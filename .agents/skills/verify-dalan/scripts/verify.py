@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import unittest.mock
 import uuid
 
 import github
@@ -31,7 +32,14 @@ class Blocked(Exception): pass
 class Failed(Exception): pass
 
 
-NPM_NETWORK_CODES={"ETIMEDOUT","ENOTFOUND","ECONNRESET","EAI_AGAIN","ECONNREFUSED","ENETUNREACH","EHOSTUNREACH"}
+NPM_NETWORK_CODES={"ETIMEDOUT","ENOTFOUND","ECONNRESET","EAI_AGAIN","ECONNREFUSED","ENETUNREACH","EHOSTUNREACH",
+                   "ECONNECTIONTIMEOUT","EIDLETIMEOUT","ERESPONSETIMEOUT","ETRANSFERTIMEOUT"}
+PROXY_NAMES={"http_proxy","https_proxy","no_proxy","npm_config_proxy","npm_config_http_proxy","npm_config_https_proxy","npm_config_noproxy"}
+
+
+def proxy_env(env):
+    """How this computer reaches the network. Only npm gets it: a journey itself talks to nobody outside."""
+    return {name:value for name,value in env.items() if name.lower() in PROXY_NAMES and value}
 
 
 def npm_network_code(output):
@@ -87,6 +95,13 @@ def exact_report(row,id,word):
 def clean_owned(root,home):
     # Only an empty directory beneath this newly made root may become a home.
     return home.parent==root and not home.is_symlink() and home.is_dir() and not list(home.iterdir())
+
+
+def reports_lost(db,done):
+    """The jobs, each with the word of the round before, whose own report is not in this copy of the database."""
+    kept={id:text for id,text in db.execute("SELECT request_id,result FROM reports")}
+    before=[None,*(word for _,word in done)]
+    return [id for (id,word),after in zip(done,before) if kept.get(id,"").strip()!="Fixture report "+word+(f" after {after}" if after else "")]
 
 
 def exact_file(directory,word,env=None):
@@ -153,18 +168,18 @@ class Run:
         # Install has no package lifecycle scripts and still fetches dependencies;
         # packing the local checkout is not a registry fetch.
         try:
-            code,output=self.call(self.npm,*args,cwd=cwd,timeout=timeout,expected=None)
+            code,output=self.call(self.npm,*args,cwd=cwd,timeout=timeout,expected=None,env={**proxy_env(os.environ),**self.env})
         except subprocess.TimeoutExpired:
-            if network:raise Blocked(f"npm {args[0]} did not finish within {timeout}s (network-dependent package acquisition)") from None
+            if network:raise Blocked(f"npm {args[0]} did not finish within {timeout}s. A slow network and Dalan's own package can both cause this; a time-out cannot tell which") from None
             raise
         if code:
             reason=npm_network_code(output) if network else None
             if reason:raise Blocked(f"npm {args[0]} network error {reason}")
             raise Failed(f"npm {args[0]} exit {code}")
 
-    def call(self,*args,cwd=None,timeout=40,expected=0):
+    def call(self,*args,cwd=None,timeout=40,expected=0,env=None):
         self.count+=1
-        p=subprocess.run(args,cwd=cwd or self.root,env=self.env,text=True,capture_output=True,timeout=timeout)
+        p=subprocess.run(args,cwd=cwd or self.root,env=env or self.env,text=True,capture_output=True,timeout=timeout)
         # Logs of local synthetic trial can contain generated connection credentials; do not retain them.
         safe=lambda s:re.sub(r'(?i)(?:Bearer\s+|(?:code|token|secret|key)"?[=: ]+"?)[A-Za-z0-9._-]{6,}',"[fixture-redacted]",s)
         # Pairing/status replies can carry resource URLs; preserve only the exit for connect commands.
@@ -216,13 +231,14 @@ class Run:
             time.sleep(.2)
         raise Blocked("deadline waiting for "+description)
 
-    def start_trial(self,pause=0):
+    def start_trial(self,pause=0,meanwhile=None):
         # src/try.mjs:788, 813: wait for real self-check and the queued own-worker job.
         if self.port is None:
             with socket.socket() as s:
                 s.bind(("127.0.0.1",0));self.port=s.getsockname()[1]
         self.bridge=self.start("trial",self.cli,"try","--local","--home",str(self.trial),"--port",str(self.port))
         if pause:self.hold_server(pause)
+        if meanwhile:meanwhile()
         self.wait(lambda:"Self-check passed" in self.raw("trial") and "Waiting for your worker." in self.raw("trial"),
                   "trial self-check")
         m=re.search(r"Job (req_[0-9a-f-]+) is queued for your worker",self.raw("trial"))
@@ -488,14 +504,18 @@ def rounds(run):
     claim(name+"backup-is-there",(run.root/"copy.bak").stat().st_size>0 and str(run.root/"copy.bak") in json.dumps(copy),"the copy at the place that the answer names",copy)
     run.dalan("restore",str(run.root/"copy.bak"),"--archive",str(run.root/"to-read.db"))
     with contextlib.closing(sqlite3.connect(f"file:{run.root/'to-read.db'}?immutable=1",uri=True)) as db:
-        kept={row[0] for row in db.execute("SELECT request_id FROM assignments")};whole="\n".join(db.iterdump())
-    lost=[word for _,word in done if "Fixture report "+word not in whole]
+        kept={row[0] for row in db.execute("SELECT request_id FROM assignments")};lost=reports_lost(db,done)
     claims([(name+"backup-can-be-read-without-dalan",{id for id,_ in done}|{waiting}<=kept,"every job of this run in the copy",sorted(kept)),
-            (name+"backup-holds-the-reports",not lost,"the report of every finished job in the copy",lost)])
-    # A trial that is paused doesn't start again: its own self-check needs a job. So the pause ends first.
-    stop(run.runner);run.procs.remove(run.runner);run.dalan("resume")
-    claims([(name+"resumed",json.loads(run.dalan("status","--json")).get("paused") is False,"no pause","still paused")])
-    run.stop_all();run.start_trial()
+            (name+"backup-holds-the-reports",not lost,"the report of every finished job at that job in the copy",lost)])
+    # The person closes Dalan while it is paused, and ends the pause the next morning.
+    stop(run.runner);run.procs.remove(run.runner);run.stop_all()
+    def next_morning():
+        run.wait(lambda:"Dalan is paused" in run.raw("trial"),"the start to say that Dalan is paused")
+        claims([says(name+"start-tells-the-pause",run.raw("trial"),"Dalan is paused until",reason," resume"),
+                (name+"pause-outlives-a-restart",json.loads(run.dalan("status","--json")).get("pause_reason")==reason,reason,"another reason or none")])
+        run.dalan("resume")
+        claims([(name+"resumed",json.loads(run.dalan("status","--json")).get("paused") is False,"no pause","still paused")])
+    run.start_trial(meanwhile=next_morning)
     all_returned("after-a-restart/")
     claims([(name+"withdrawal-outlives-a-restart",run.job(dropped)["status"]=="cancelled","cancelled",run.job(dropped)["status"]),
             (name+"waiting-job-outlives-a-restart",run.job(waiting)["status"]=="queued","queued",run.job(waiting)["status"])])
@@ -742,7 +762,10 @@ def offline_npm_and_health():
     assert npm_network_code("npm error code ENOTFOUND\n")=="ENOTFOUND"
     assert npm_network_code("npm error code ECONNRESET\n")=="ECONNRESET"
     assert npm_network_code("npm error code EAI_AGAIN\n")=="EAI_AGAIN"
+    for code in ("ECONNECTIONTIMEOUT","EIDLETIMEOUT","ERESPONSETIMEOUT","ETRANSFERTIMEOUT"):assert npm_network_code(f"npm error code {code}\n")==code
     assert npm_network_code("npm error code ETIMEDOUT\nnpm error code EINVAL\n") is None
+    assert proxy_env({"HTTPS_PROXY":"http://proxy.invalid:1","no_proxy":"inert.invalid","npm_config_https_proxy":"http://proxy.invalid:2","HTTP_PROXY":"","HOME":"/inert","INERT_TOKEN":"inert"})==\
+        {"HTTPS_PROXY":"http://proxy.invalid:1","no_proxy":"inert.invalid","npm_config_https_proxy":"http://proxy.invalid:2"}
     assert npm_network_code("npm error package mentions ENOTFOUND\n") is None
     with tempfile.TemporaryDirectory(prefix="dv-npm-unit-") as tmp:
         root=Path(tmp);home=root/"home";home.mkdir()
@@ -766,6 +789,9 @@ def offline_npm_and_health():
             except wanted:pass
             else:raise AssertionError((operation,case,network,wanted))
         run.npm_call("install","ok",network=True)
+        npm.write_text("#!/bin/sh\nprintf %s \"$HTTPS_PROXY\" >\""+str(root/"proxy")+"\"\n")
+        with unittest.mock.patch.dict(os.environ,{"HTTPS_PROXY":"http://proxy.invalid:1"}):run.npm_call("install","ok",network=True)
+        assert (root/"proxy").read_text()=="http://proxy.invalid:1" and "HTTPS_PROXY" not in run.env
         (home/"cache").mkdir();(home/"tmp").mkdir()
         before=files_in(home)
         (home/"cache"/"npm-file").write_text("fixture")
@@ -797,7 +823,12 @@ def offline():
         assert exact_file(root,word) and word in p.stdout and not exact_file(root,"wrong")
         (root/"other").write_text("fixture");assert not exact_file(root,word)
         before=files_in(root);(root/"other").write_text("changed");assert files_in(root)!=before
-    print("PASS offline/compare-code-report-home-worker-and-git")
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE reports(request_id TEXT,result TEXT)")
+        db.executemany("INSERT INTO reports VALUES(?,?)",[("one","Fixture report A"),("other","Fixture report B after A")])
+        assert reports_lost(db,[("one","A"),("two","B")])==["two"]  # the words are there, at another job
+        db.execute("UPDATE reports SET request_id='two' WHERE request_id='other'");assert reports_lost(db,[("one","A"),("two","B")])==[]
+    print("PASS offline/compare-code-report-home-worker-git-and-backup")
 
 
 JOURNEYS={"install-and-first-job":install,"connect-a-worker":connect,"send-a-job-and-get-the-result":result,

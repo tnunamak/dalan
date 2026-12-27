@@ -19,6 +19,8 @@ Each journey packs this checkout, installs the package into a new folder and sta
 
 - The folder for temporary files must have a short path, because Dalan's socket lies in it. Set `TMPDIR` to a short folder when the start fails with `EINVAL` or `home fits the Unix socket path limit`.
 - `BLOCKED` means that the journey couldn't be driven to its claim. It is not a pass. The command exits with 2, and with 1 after a `FAIL`.
+- Behind a proxy, set `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` as usual. The script gives them to npm and to nothing else.
+- No journey can run on this computer? Then say so, and say what stands in for it: the automatic tests of the changed code, run and named, and the changed screen or words read next to the version before. Name what stays unproven.
 - `offline` checks only the script's own comparisons. It doesn't start Dalan, so it proves nothing about the product.
 
 ## Drive

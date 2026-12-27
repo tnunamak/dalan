@@ -80,7 +80,7 @@ function workerLine(name, w, { now, oldestMs }) {
   const stallReason={no_claims:'no claims',polls_with_free_lanes_without_claiming:'polls with free lanes but claims nothing'};
   const stall=w.stall?.state==='stalled'?`stalled ${age(w.stall.stalled_for_ms)}, ${stallReason[w.stall.reason]??w.stall.reason}, since ${w.stall.since}`:w.stall?.state==='unknown'?'stall evidence unknown':null;
   const handbacks=w.unworked_handbacks;
-  const parts = [connection, `${queued} queued${waitingDetail(queued && oldestMs != null ? oldestMs : null, w.pickup?.waiting_turn)}`,
+  const parts = [connection, ...(w.capacity?.unknown_reason==='connection_lost'?['connection lost: Dalan cannot wake it']:[]), `${queued} queued${waitingDetail(queued && oldestMs != null ? oldestMs : null, w.pickup?.waiting_turn)}`,
     ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[]),...(stall?[stall]:[]),
     ...(handbacks?.last_24h>0?[`hand-backs without work: ${handbacks.last_hour} in 1 h, ${handbacks.last_24h} in 24 h`]:[]),
     ...(w.pickup&&w.start?[`pickup: ${w.pickup.open} open, ${w.pickup.lapsed} lapsed, ${w.pickup.eligible_not_woken} eligible not woken`,
@@ -143,7 +143,7 @@ export function unreadByReaderLine(byReader) {
 export const routeLine=route=>`Route ${terminalSafeLine(route.name)}: ${route.qualification==='qualified'?'qualified route':'compatibility route'}, ${terminalSafeLine(route.summary)}`;
 
 // When a pause ends by itself, in words; a service older than 0.9.120 reports no end.
-const pauseEnds = status => Number.isNaN(Date.parse(status?.paused_until)) ? ''
+export const pauseEnds = status => Number.isNaN(Date.parse(status?.paused_until)) ? ''
   : ` until ${new Date(status.paused_until).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
 // What Dalan's own folders take on disk (home-size.mjs); null from a service that does not measure it.

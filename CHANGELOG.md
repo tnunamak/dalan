@@ -5,6 +5,10 @@
 - **`dalan status` fits on one screen again.** Agents that work, have waiting jobs or were seen in the last day have a line each; the others share one. Messages that an agent has not read are counted for each agent, no longer listed one by one. `dalan status --all` shows everything, now also every unread message.
 - **Dalan's advice says `dalan` again, not a long path.** With an installed service, every command that Dalan told you to run began with `node` and a path of its own.
 - **The guides say at the start that jobs on a repository need Python 3.8 or newer.**
+- **A trial that you closed while it was paused starts again.** `dalan try` stopped at once with "bridge paused", and `dalan resume` could not help, because it needs a running Dalan. Now the trial starts, says that Dalan is paused, why and until when, and goes on when the pause ends or you end it.
+- **One damaged time in Dalan's records no longer stops its count of late jobs.** It stopped the count for all agents, without a word. Now the damaged time is repaired, and any other fault touches only the agent it belongs to.
+- **One wait gives one alert.** With the setting `dot_liveness_ladder` on, two alerts could tell you about the same waiting job.
+- **`dalan status` says when the connection to an agent is lost.** With `--all` its line says so; `--json` gives `connection_lost` as the reason why its free places are unknown.
 
 ## 0.9.138
 
@@ -24,7 +28,7 @@ Your computer can tell you when a result is ready, and Dalan keeps its own folde
 - **A result for a chat that is gone says so.** When a result waits for a chat that you archived or settled, or whose session can't be checked any more, `dalan inbox` promised for ever that it would still be sent. Now it says why it was not sent, and the result stays there unread.
 - **An agent that writes often reaches you within the hour, not the next day.** Its first six messages of a day still arrive at once. The seventh was held for up to a day, also when it was urgent; now the first message in an hour always arrives at once, and only the others of that hour arrive together. An answer to a message of yours takes no place. `agent_messages_per_day` in `limits.json` changes the number, with who set it and why, and `dalan status` shows that while a message waits.
 - **The warning about a held-back file now says when it is a link,** and how to get the tests on your computer back.
-- **One alert when jobs wait too long, not six.** You get one for each agent, and only when a job has waited longer than is usual for that agent; it names the late jobs. When Dalan can no longer wake the agent, the same alert says so and what to do. The time is learned from the agent's last two weeks: at least your pickup limit, and at most two hours unless that limit is longer. `worker_pickup_alert_ms` sets it by hand, and `dalan status --json` shows it.
+- **One alert when jobs wait too long, not six.** You get one for each agent, and only when a job has waited longer than is usual for that agent; it names the late jobs. When Dalan can no longer wake the agent, the same alert says so and what to do. The time is learned from the agent's last two weeks: at least your pickup limit, and at most two hours unless that limit is longer. An agent that took fewer than 20 jobs in that time gets your pickup limit itself. `worker_pickup_alert_ms` sets it by hand, and `dalan status --json` shows it.
 - **An agent that works without Dalan's checks is no longer reported as not started** once it has saved a note about its work.
 - **An agent that may only read is no longer asked to hand in a change.**
 - **A job that rightly ended without a change no longer reads like a fault.** Dalan now says plainly that no patch came with the result, and that nothing is missing if no change was needed.

@@ -44,6 +44,8 @@ test('a channel is lost only when it was there before, ended, and nothing else r
     h.store.recordWorkerCall(conn('never').subject,'list_pending','never');
     const lost=all.filter(w=>h.store.lostWakeChannel(w));
     assert.deepEqual(lost,['expired','revoked','refused','stopped']);
+    const why=h.store.status().by_worker;
+    assert.deepEqual(['never','expired','live'].map(w=>why[w].capacity.unknown_reason),['no_active_subscription','connection_lost',undefined]);
     h.subscribe('expired',3_600_000);
     assert.equal(h.store.lostWakeChannel('expired'),null,'a new channel ends it');
   } finally {h.done();}
