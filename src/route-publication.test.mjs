@@ -63,7 +63,9 @@ test('chooses the target each refresh and withdraws on a reference without home/
   assert.equal(fs.existsSync(urlFile), false);
 });
 
-test('says closed only when the address itself is gone, and takes over a new handle', async () => {
+test('says closed only when the address itself is gone, and takes over a new handle', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const looked = () => new Promise(resolve => setImmediate(resolve)), nextLook = () => { t.mock.timers.tick(5000); return looked(); };
   const { configDir, state, watch } = setup();
   const file = path.join(configDir, 'service-install.json'), write = generation => fs.writeFileSync(file, JSON.stringify({ gozar_home: '/gozar', route_handle: { kind: 'durable', id: 'd', generation } }));
   const views = { 1: { state: 'lost' }, 2: { state: 'published', published: origin, verification: { validUntil: { known: true, value: new Date(Date.now() + 300).toISOString() } } }, 3: { state: 'unverified' } };
@@ -72,16 +74,16 @@ test('says closed only when the address itself is gone, and takes over a new han
     if (handle.generation === 5) throw Object.assign(new Error('away'), { code: 'provider_unavailable' });
     return { handle, ...views[handle.generation] };
   } } };
-  const seen = async generation => { write(generation); const read = watch(); await sleep(60); return read(); };
+  const seen = async generation => { write(generation); const read = watch(); await looked(); return read(); };
   assert.equal(await seen(5), null);
   assert.equal(await seen(3), null);
   assert.deepEqual(await seen(1), { state: 'closed', origin });
   assert.deepEqual(await seen(4), { state: 'closed', origin });
-  write(1); const read = watch(); await sleep(60);
+  write(1); const read = watch(); await looked();
   assert.equal(read().state, 'closed');
-  write(5); await sleep(1100);
+  write(5); await nextLook();
   assert.equal(read().state, 'closed');
-  write(2); await sleep(1100);
+  write(2); await nextLook();
   assert.equal(read().state, 'open');
   state.active = false;
 });
