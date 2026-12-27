@@ -58,7 +58,8 @@ const sameRepo = (a,b) => typeof a==='string' && typeof b==='string' && a.toLowe
 // repair after a fault do not: they need the owner, like any other refusal.
 const waitsForRoom = error => error.code==='settlement_capacity_full' && error.subreason!=='repair_held_capacity' && ['declined','unconfirmed'].includes(error.request_certainty);
 const FIX_CAPACITY_MAX = 24;
-const definiteAnswer = error => Number.isInteger(error?.http_status) && error.http_status>=400 && error.http_status<500 && ![408,429].includes(error.http_status);
+// `dalan submit` also refuses by itself, before it asks the bridge: no such worker, or a repository that the worker may not read (any more).
+const definiteAnswer = error => error?.code==='refused_before_send' || Number.isInteger(error?.http_status) && error.http_status>=400 && error.http_status<500 && ![408,429].includes(error.http_status);
 const normalizedInputs = inputs => Array.isArray(inputs) ? inputs.map(v=>({...v,github_repo:typeof v.github_repo==='string'?v.github_repo.toLowerCase():v.github_repo})) : inputs;
 const parse = text => { try { return JSON.parse(text) ?? {}; } catch { return {}; } };
 const first = text => String(text ?? '').split('\n')[0].slice(0, 300);

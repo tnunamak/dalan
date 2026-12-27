@@ -43,7 +43,7 @@ import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.m
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
 import { formatUnread, isRepository, repositoryOf, takeDailyTurn, turnTaken, unreadLine } from '../src/unread-in-repository.mjs';
 import { isAgentMessageId } from '../src/agent-messages.mjs';
-import { buildInbox, formatInbox, withAgentWords, parseWhen, decideWords, decideWordList, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, withAgentWords, readAgentMessagePages, parseWhen, decideWords, decideWordList, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -838,7 +838,7 @@ async function inbox() {
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.
     await acknowledgeOwnerInboxStream(stream);
-    return {...box,...await readAgentMessages(),...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
+    return {...box,...await readAgentMessages(all),...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
@@ -847,11 +847,8 @@ async function inbox() {
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
 }
 // What agents wrote to the owner. A bridge that cannot answer costs the inbox only this part, and the inbox says so.
-async function readAgentMessages() {
-  try {
-    const got=await request('/agent-messages','GET',null,{'x-operator-key':operator()});
-    return got.total?{agent_messages:{total:got.total,items:got.messages.map(withAgentWords)}}:{};
-  } catch(error) { return {agent_messages:{error:String(error?.message??error).slice(0,200)}}; }
+async function readAgentMessages(all) {
+  return readAgentMessagePages(path=>request(path,'GET',null,{'x-operator-key':operator()}),{all});
 }
 // One line for this session’s own finished jobs, not announced before. Best effort:
 // with no bridge or no receipts it returns no notice and never fails, so a session-start hook stays quiet.
@@ -1356,16 +1353,20 @@ async function main() {
         }
         // In a trial the user may name the connected agent, for any kind of job; the bridge decides (trial-agent.mjs).
         const agentName=!routing&&bridgeKnowsName(home,policy,worker);
-        const targets=routing?.allowed_workers??(unnamed
+        // This command says no itself, before anything is sent: whoever runs it (the steward) must be able to tell that from a lost answer.
+        const refuse=error=>{ throw Object.assign(error,{local_code:'refused_before_send'}); };
+        const chosen=()=>routing?.allowed_workers??(unnamed
           ?(repoAsked===undefined?ownWorkers(policy):ownWorkers(policy).filter(name=>policy.allowsRepo(name,repoAsked))).slice(0,1)
-          :[(agentName?ownWorkers(policy)[0]:freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']),inputs=body.inputs;
-        if(unnamed&&!targets.length) throw new Error(`repository ${repoAsked} is not allowed for any worker; update one with dalan worker allow NAME OWNER/REPO`);
+          :[(agentName?ownWorkers(policy)[0]:freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']);
+        let targets; try { targets=chosen(); } catch(error) { refuse(error); }
+        const inputs=body.inputs;
+        if(unnamed&&!targets.length) refuse(new Error(`repository ${repoAsked} is not allowed for any worker; update one with dalan worker allow NAME OWNER/REPO`));
         for(const target of targets) {
           if(routing&&!policy.workers.has(target))throw new Error('unknown eligible worker '+target);
           if(Array.isArray(inputs)&&inputs.some(input=>input?.github_repo!==undefined)) {
             const repoName=inputs[0]?.github_repo;
             if(inputs.length!==1) throw new Error('one repository input per job; submit separate jobs for multiple repositories');
-            if(typeof repoName!=='string'||!policy.allowsRepo(target,repoName)) throw new Error(`repository ${typeof repoName==='string'?repoName:'(invalid repository)'} is not allowed for worker "${target}"; update it with dalan worker allow ${target} OWNER/REPO, or choose another worker`);
+            if(typeof repoName!=='string'||!policy.allowsRepo(target,repoName)) refuse(new Error(`repository ${typeof repoName==='string'?repoName:'(invalid repository)'} is not allowed for worker "${target}"; update it with dalan worker allow ${target} OWNER/REPO, or choose another worker`));
           }
         }
       }

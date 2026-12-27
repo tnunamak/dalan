@@ -138,6 +138,23 @@ try {
   assert(ws.read(hid,hc,'subject','src/counted.js').text==='1\ntwo\n\n4\n','both hunks arrived');
 }
 {
+  // A plain diff without Git's own first line is a patch too: a correct one was refused, and the work came back empty.
+  const [pid,pc]=openWith({execution_scope:'implementation',scope_paths:['src']});
+  const made='--- /dev/null\n+++ b/src/plain.js\n@@ -0,0 +1,3 @@\n+one\n+-- two\n+three\n';
+  assert(ws.apply(pid,pc,'subject',made).files.join()==='src/plain.js','a new file in a plain diff arrives');
+  // The removed line reads '--- two' in the diff: a line of the file, no header.
+  const edit='--- a/src/plain.js\n+++ b/src/plain.js\n@@ -1,3 +1,3 @@\n one\n--- two\n+++ 2\n three\n';
+  assert(ws.apply(pid,pc,'subject',edit+'--- /dev/null\n+++ b/src/plain2.js\n@@ -0,0 +1 @@\n+x\n').files.join()==='src/plain.js,src/plain2.js','an edit and a new file in one plain diff arrive');
+  assert(ws.read(pid,pc,'subject','src/plain.js').text==='one\n++ 2\nthree\n','the lines are as sent');
+  // The completed patch passes every check of a patch: the paths, the counts, one name for one file.
+  for(const [bad,why] of [[made.replaceAll('src/plain.js','other/plain.js'),'outside the scope'],[made.replaceAll('src/plain.js','../plain.js'),'outside the repository'],
+    [made.replaceAll('src/plain.js','.git/config'),'inside .git'],[made.replaceAll('plain.js','p3.js').replace('+1,3','+1,2'),'a wrong count'],[edit.replace('b/src','b/other'),'two names'],
+    ['--- a/src/plain.js\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-one\n-++ 2\n-three\n','a deletion without its header'],['text\n'+made,'text before it']]) {
+    let refused=false;try {ws.apply(pid,pc,'subject',bad);} catch {refused=true;}
+    assert(refused,`a plain diff is refused: ${why}`);
+  }
+}
+{
   // A new file under a build-output directory name (node_modules, .venv, target, __pycache__) would be dropped from the patch
   // without an error, so apply_patch refuses it with generated_path. Other new files in scope still apply.
   const [gid,gc]=openWith({execution_scope:'implementation',scope_paths:['src']});
