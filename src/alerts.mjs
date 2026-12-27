@@ -222,25 +222,6 @@ async function stewardRefusedAlerts(store,steward,send) {
       store.inTransaction(()=>named.forEach(remember));
   }
 }
-// One episode per worker: eligible queued work and no verified live subscription.
-// A poll or a valid lease does not count as push, so only the subscription count decides.
-// Held, blocked, scheduled-later and break-held work is not eligible and never raises it.
-const WORKER_PUSH_MISSING='worker_push_missing:';
-function workerPushMissingConditions(store,status) {
-  const conditions={};
-  for(const [worker,view] of Object.entries(status.by_worker??{})) {
-    const push=view.event_subscription;
-    const queued=push?.eligible_queued??0;
-    conditions[WORKER_PUSH_MISSING+worker]={
-      active:queued>0&&push.verified_live_subscriptions===0,
-      message:()=>`worker_push_missing: worker ${worker} has ${queued} eligible queued assignment(s) and no verified live subscription (${push.state}). Polling still works; push wake is not established by a poll or a lease. Inspect with dalan status --json.`
-    };
-  }
-  // A worker removed from the status must not leave its episode open.
-  for(const {condition} of store.db.prepare("SELECT condition FROM alert_episodes WHERE active=1 AND substr(condition,1,?)=?").all(WORKER_PUSH_MISSING.length,WORKER_PUSH_MISSING))
-    if(!conditions[condition])conditions[condition]={active:false};
-  return conditions;
-}
 // A worker that stops asking for jobs tells nobody, and a new job for it waits unseen. Two measures say that it stopped:
 // - it asks by itself all the time (a call for jobs in at least 20 of the 60 minutes before its last call) and is silent for 20 minutes;
 // - it is silent for longer than its own pauses usually are (worker-rhythm.mjs), whether Dalan wakes it or it comes once an hour.
@@ -435,6 +416,8 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddre
   await breakAlerts(store,send,limits);
   // Episodes opened under the old condition name continue under the current one.
   store.db.prepare("UPDATE OR IGNORE alert_episodes SET condition='skipped_by_worker' WHERE condition='skipped_by_dot'").run();
+  // A lost wake-up channel has no alert of its own any more (adaptive-pickup-alert.mjs names it). An open one ends without a word.
+  store.db.prepare("UPDATE alert_episodes SET active=0,started_at=NULL,last_change_at=?,attention_sent_at=NULL WHERE active=1 AND condition GLOB 'worker_push_missing:*'").run(store.stamp());
   await store.refreshStatusReads();
   const status=store.status({limits}),lead=Number(settings.ALERT_LEAD_MS||21600000);
   await dispatchDeadlineAlerts(store,status,send);
@@ -473,7 +456,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddre
   // Unknown (just started, or the provider cannot be asked) neither opens nor ends an episode.
   if(publicAddress) conditions.public_address_closed={active:publicAddress.state!=='open',delayMs:ADDRESS_ATTENTION_DELAY_MS,
     message:()=>`public_address_closed: ${addressText(publicAddress,home)}`};
-  Object.assign(conditions,workerPushMissingConditions(store,status),workerSilentConditions(store,status),workerCannotWorkConditions(store,status),deliveryBlocksJobConditions(store));
+  Object.assign(conditions,workerSilentConditions(store,status),workerCannotWorkConditions(store,status),deliveryBlocksJobConditions(store));
   for(const [name,{active,message,delayMs=ALERT_ATTENTION_DELAY_MS,hold=false,unsaid=false,routine=false}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);
     const now=store.stamp();

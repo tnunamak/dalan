@@ -65,6 +65,11 @@ function late(store,worker,afterMs) {
     .filter(row=>eligible.has(row.request_id)&&!store.pickupDeadlineClosure(row,()=>eligible))
     .map(row=>({id:row.request_id,ms:eligibleWaitMs(row,now)})).filter(row=>row.ms>=afterMs);
 }
+// The one cause that the owner can repair. It is only a hint, so its own fault must not cost the alert.
+function lostChannel(store,worker) {
+  try {return store.lostWakeChannel(worker)?' Dalan could wake this worker before and cannot now: its wake-up channel no longer works. It sees a job only when it asks by itself. Open the app where it runs and refresh its connection to Dalan there.':'';}
+  catch {return '';}
+}
 /**
  * The send ledger keeps one key from going out twice, whatever happens between two steps. So the episode is saved before the send, and
  * an episode without an outcome is sent again under its own key, with the jobs that wait then. A key that can never send gives way to a
@@ -87,7 +92,7 @@ export async function sendAdaptivePickupAlerts(store,limits,send,log=()=>{}) {
       });
       if(!alert)continue;
       const {state,jobs}=alert, names=jobs.slice(0,NAMED).map(job=>`${job.id} (${Math.floor(job.ms/MINUTE)} min)`).join(', ');
-      const text=`${worker}: ${jobs.length} ready job(s) waiting to be taken: ${names}${jobs.length>NAMED?` (+${jobs.length-NAMED} more)`:''}. ${usual.basis==='pickups'?'Usual for this worker: up to':'You are told after'} ${Math.round(usual.after_ms/MINUTE)} min.`;
+      const text=`${worker}: ${jobs.length} ready job(s) waiting to be taken: ${names}${jobs.length>NAMED?` (+${jobs.length-NAMED} more)`:''}. ${usual.basis==='pickups'?'Usual for this worker: up to':'You are told after'} ${Math.round(usual.after_ms/MINUTE)} min.${lostChannel(store,worker)}`;
       const outcome=result(await send('Dalan attention',text,`alert:adaptive_pickup:${worker}:${state.episode}`,{routine:false,deadline:true}));
       if(outcome==='retry')continue;
       store.inTransaction(()=>{

@@ -6,9 +6,9 @@ import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
 import {checkAlerts} from '../src/alerts.mjs';
 import {parseWorkers} from '../src/workers.mjs';
+import {declareWorkerMode} from '../src/worker-mode.mjs';
 
-// Row CS-49 (v3 Rv3-I): eligible queued work with no verified live subscription
-// raises one alert per worker. Blocked work alone does not; a poll or lease does not clear it.
+// A lost wake-up channel is a fact in the status and one sentence in the alert about waiting jobs. It has no alert of its own.
 const at=ms=>new Date(ms).toISOString();
 const conn=worker=>({issuer:'inert',subject:worker+'_subject',client_id:'fixture'});
 const job=id=>({schema_version:1,request_id:id,brief:'Inert alert input',inputs:[],execution_scope:'read-only',expected_output:'one observation'});
@@ -22,63 +22,68 @@ function fixture(names) {
     get now(){return now;},advance:ms=>{now+=ms;},
     submit:(id,w)=>store.submit(job(id),{mode:'none'},null,'fixture owner',false,null,'normal',null,job(id),null,w),
     subscribe:(w,ms)=>store.subscribe('sub_'+w,'https://fixture.invalid/hook','inert fixture secret',at(now+ms),conn(w).subject,w,conn(w)),
-    tick:()=>checkAlerts(store,()=>{},{alert:async()=>false}),
-    active:()=>store.db.prepare("SELECT condition FROM alert_episodes WHERE active=1 AND condition LIKE 'worker_push_missing:%' ORDER BY condition").all().map(r=>r.condition),
+    sent:[],
+    tick:()=>checkAlerts(store,()=>{},{
+      alert:async(title,message,key)=>{h.sent.push({title,message,key});return true;},
+      alertResult:async(title,message,key)=>{h.sent.push({title,message,key});return {ok:true,disposition:'host_accepted'};}}),
+    open:()=>store.db.prepare("SELECT condition FROM alert_episodes WHERE active=1 AND condition LIKE 'worker_push_missing:%'").all().map(r=>r.condition),
     done:()=>{store.db.close();rmSync(dir,{recursive:true,force:true});}};
   return h;
 }
 
-test('expired subscription with eligible queued work alerts that worker only',async()=>{
-  const h=fixture(['expired','live','blocked','idle']);
+test('a channel is lost only when it was there before, ended, and nothing else replaces it',()=>{
+  const h=fixture(['never','live','expired','revoked','refused','chosen','signal','runner']);
   try {
-    h.submit('j_expired','expired');h.submit('j_live','live');
-    h.subscribe('expired',1_000);h.subscribe('live',3_600_000);
-    h.submit('j_blocked','blocked');
-    h.store.db.prepare('INSERT INTO pr_claim_blocks VALUES(?,?,?,?)').run('j_blocked','pinned','observed',at(h.now));
+    for(const w of ['live','expired','revoked','refused','chosen','signal','runner']) h.subscribe(w,w==='live'?3_600_000:w==='revoked'||w==='refused'?3_600_000:1_000);
+    h.store.unsubscribe('sub_revoked');
+    h.store.db.prepare("UPDATE subscriptions SET auth_failures=3 WHERE id='sub_refused'").run();
+    declareWorkerMode(h.store.db,'chosen','poll',h.now);
+    h.store.signalPollSubject=worker=>worker==='signal'?'inert':null;
+    h.store.runnerState=worker=>worker==='runner'?'running':null;
     h.advance(2_000);
-    await h.tick();
-    assert.deepEqual(h.active(),['worker_push_missing:expired']);
-    const status=h.store.status().by_worker;
-    assert.equal(status.blocked.event_subscription.eligible_queued,0);
-    assert.equal(status.live.event_subscription.state,'live_verified');
+    h.store.recordWorkerCall(conn('never').subject,'list_pending','never');
+    const lost=['never','live','expired','revoked','refused','chosen','signal','runner'].filter(w=>h.store.lostWakeChannel(w));
+    assert.deepEqual(lost,['expired','revoked','refused']);
+    h.subscribe('expired',3_600_000);
+    assert.equal(h.store.lostWakeChannel('expired'),null,'a new channel ends it');
   } finally {h.done();}
 });
 
-test('a poll or a valid lease alone does not clear the alert; a verified subscription does',async()=>{
+test('ready jobs without a channel: the status says it, and no alert of that kind goes out',async()=>{
   const h=fixture(['w']);
   try {
-    h.submit('j1','w');h.submit('j2','w');
-    h.store.recordWorkerCall(conn('w').subject,'list_pending','w');
-    await h.tick();
-    assert.deepEqual(h.active(),['worker_push_missing:w'],'poll does not establish push');
-    h.store.claim('j1','claimer',conn('w').subject,8,undefined,'w');
-    await h.tick();
-    assert.deepEqual(h.active(),['worker_push_missing:w'],'a lease on one job does not establish push for the other');
-    h.subscribe('w',3_600_000);
-    await h.tick();
-    assert.deepEqual(h.active(),[],'verified live subscription clears it');
+    h.subscribe('w',1_000);h.submit('j1','w');h.advance(2_000);
+    for(let i=0;i<4;i++) {await h.tick();h.advance(40*60_000);}
+    const push=h.store.status().by_worker.w.event_subscription;
+    assert.equal(push.state,'expired');assert.equal(push.eligible_queued,1);assert.equal(push.verified_live_subscriptions,0);
+    assert.deepEqual(h.open(),[]);
+    assert.equal(h.sent.some(x=>x.message.includes('worker_push_missing')),false);
   } finally {h.done();}
 });
 
-test('a signal-poll worker with eligible queued work and no subscription alerts',async()=>{
-  const h=fixture(['muse']);
-  try {
-    h.store.signalPollSubject=worker=>worker==='muse';
-    h.submit('j1','muse');
-    await h.tick();
-    assert.equal(h.store.status().by_worker.muse.event_subscription.state,'signal_poll');
-    assert.deepEqual(h.active(),['worker_push_missing:muse']);
-  } finally {h.done();}
-});
-
-test('the alert clears when the queue empties',async()=>{
-  const h=fixture(['w']);
+test('an alert of the old kind that is open at the update ends without a word and does not come back',async()=>{
+  const h=fixture(['w','gone']);
   try {
     h.submit('j1','w');
-    await h.tick();
-    assert.deepEqual(h.active(),['worker_push_missing:w']);
-    h.store.claim('j1','claimer',conn('w').subject,8,undefined,'w');
-    await h.tick();
-    assert.deepEqual(h.active(),[]);
+    const open=h.store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,1,?,?,?)');
+    open.run('worker_push_missing:w',at(h.now),at(h.now),at(h.now));
+    open.run('worker_push_missing:gone',at(h.now),at(h.now),null);
+    for(let i=0;i<3;i++) {await h.tick();assert.deepEqual(h.open(),[]);h.advance(40*60_000);}
+    assert.equal(h.sent.some(x=>/worker_push_missing/.test(x.message+x.key)),false);
+  } finally {h.done();}
+});
+
+test('a job for a worker that lost its channel and says nothing gets one alert, with the cause; a worker without one gets none',async()=>{
+  const h=fixture(['w','never','away']);
+  try {
+    h.subscribe('w',1_000);h.subscribe('away',1_000);h.advance(2_000);
+    h.store.db.prepare("INSERT INTO scoped_worker_breaks(worker,since,reason) VALUES('away',?,'inert')").run(at(h.now));
+    for(const w of ['w','never','away']) h.submit('j_'+w,w);
+    const pickup=()=>h.sent.filter(x=>/ready job\(s\) waiting/.test(x.message)).map(x=>x.message);
+    for(let i=0;i<4;i++) {await h.tick();h.advance(5*60_000);}
+    assert.deepEqual(pickup(),[],'not before the usual time');
+    for(let i=0;i<20;i++) {await h.tick();h.advance(5*60_000);}
+    assert.equal(pickup().length,1);
+    assert.match(pickup()[0],/^w: .*j_w \(20 min\).*its wake-up channel no longer works/);
   } finally {h.done();}
 });

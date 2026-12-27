@@ -7,17 +7,17 @@ const MIN=60000, time=Date.UTC(2026,11,1);
 function fixture(t) {
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
   db.exec("CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT);CREATE TABLE assignments(request_id TEXT PRIMARY KEY,target_worker TEXT,status TEXT,cancelled_at TEXT)");
-  migrateDispatchDeadlines(db);let now=time,free=2,paused=false;
+  migrateDispatchDeadlines(db);let now=time,free=2,paused=false,lost=()=>null;
   const sends=[];
   const transact=fn=>{db.exec('BEGIN');try{const x=fn();db.exec('COMMIT');return x;}catch(e){db.exec('ROLLBACK');throw e;}};
   const makeStore=()=>({db,nowMs:()=>now,stamp:()=>new Date(now).toISOString(),inTransaction:transact,paused:()=>paused,holdingBreak:()=>false,capacityHoldUntil:()=>null,deadlineCapacity:()=>({state:'known',free_lanes:free}),allDeadlineLanesStarted:()=>false,
-    deadlineEligibility:()=>()=>new Set(db.prepare("SELECT request_id FROM assignments WHERE status='queued'").all().map(r=>r.request_id)),pickupDeadlineClosure:()=>null});
+    deadlineEligibility:()=>()=>new Set(db.prepare("SELECT request_id FROM assignments WHERE status='queued'").all().map(r=>r.request_id)),pickupDeadlineClosure:()=>null,lostWakeChannel:worker=>lost(worker)});
   const insert=db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,closed_at,closed_reason,paused_ms,ineligible_ms) VALUES(?,'dot','fixture','known',?,1200000,?,?,?,?)");
   const history=(ms,excluded=0)=>{for(let i=0;i<20;i++)insert.run('past'+i,new Date(time-ms-excluded).toISOString(),new Date(time).toISOString(),'claimed',excluded,0);};
   const add=(id,minutes,excluded=0)=>{db.prepare("INSERT INTO assignments(request_id,target_worker,status,cancelled_at) VALUES(?,'dot','queued',NULL)").run(id);insert.run(id,new Date(now-minutes*MIN).toISOString(),null,null,excluded*MIN,0);};
   const taken=id=>{db.prepare("UPDATE assignments SET status='claimed' WHERE request_id=?").run(id);db.prepare("UPDATE pickup_deadlines SET closed_reason='claimed',closed_at=? WHERE request_id=? AND closed_at IS NULL").run(new Date(now).toISOString(),id);};
   const run=(limits={},send=async(_title,message,key)=>{sends.push({message,key});return {ok:true};})=>sendAdaptivePickupAlerts(makeStore(),limits,send);
-  return {db,history,add,taken,run,sends,advance:m=>now+=m*MIN,setFree:n=>free=n,pause:v=>paused=v};
+  return {db,history,add,taken,run,sends,advance:m=>now+=m*MIN,setFree:n=>free=n,pause:v=>paused=v,setLost:fn=>lost=fn};
 }
 test('slow worker 31m selects 31m, not 25m; full wait is subtracted',async t=>{
   const f=fixture(t);f.history(31*MIN,45*MIN);f.add('slow',25);await f.run();assert.equal(f.sends.length,0);f.advance(7);await f.run();
@@ -117,4 +117,12 @@ test('a send that began and whose row another step settled is not repeated',asyn
   const f=fixture(t),keys=[];f.add('waiting',31);
   const send=async(_t,_message,key)=>{keys.push(key);return {ok:false,disposition:'conflict'};};
   await f.run({},send);f.advance(30);await f.run({},send);assert.equal(keys.length,1);
+});
+test('a lost wake-up channel adds one sentence, changes no time, and its own fault costs no alert',async t=>{
+  const text=async lost=>{const f=fixture(t);f.setLost(lost);f.add('late',19);await f.run();assert.equal(f.sends.length,0,'not earlier');f.advance(2);await f.run();
+    assert.equal(f.sends.length,1);return f.sends[0].message;};
+  const plain=await text(()=>null);
+  assert.doesNotMatch(plain,/wake-up channel/);
+  assert.match(await text(()=>({principal:'inert'})),/20 min\. Dalan could wake this worker before and cannot now: .*refresh its connection to Dalan there\.$/);
+  assert.equal(await text(()=>{throw new Error('inert');}),plain);
 });

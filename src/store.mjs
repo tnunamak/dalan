@@ -4151,6 +4151,15 @@ export class Store {
   workerMode(worker,{record=false}={}) {
     return (record?refreshWorkerMode:readOnlyWorkerMode)(this.db,worker,this.nowMs(),this.runnerState?.(worker)??null);
   }
+  // The newest wake-up channel of a worker that Dalan could wake before and cannot now: {principal}, else null. A worker that comes by
+  // itself, by the owner's choice or through its own runner or signal, has lost nothing.
+  lostWakeChannel(worker) {
+    if(this.signalPollSubject?.(worker)) return null;
+    const mode=this.workerMode(worker);
+    if(mode.runner||['poll','manual'].includes(mode.declared_mode)) return null;
+    if(this.activeSubscriptions().some(sub=>sub.worker===worker&&sub.verified_at&&this.admissionSubscriptionReady(sub))) return null;
+    return this.db.prepare('SELECT principal FROM subscriptions WHERE worker=? AND verified_at IS NOT NULL ORDER BY verified_at DESC,id DESC LIMIT 1').get(worker)??null;
+  }
   // Advice only: a verified pickup route, recent call, or an active held
   // claim suppresses the warning. Do not mutate claims; the mode's record
   // option retains the existing real-send versus preview behavior.
@@ -11270,7 +11279,9 @@ export class Store {
     return rows.filter(row=>!refused.has(row.request_id));
   }
   deadlineCapacity(worker) {
-    return this.workerCapacityEvidence(worker,this.activeSubscriptions().filter(sub=>sub.worker===worker),this.limits,this.capacity);
+    const subscriptions=this.activeSubscriptions().filter(sub=>sub.worker===worker);
+    // Without a channel its places are still counted for the one who held it, or nobody would be told that its jobs wait.
+    return this.workerCapacityEvidence(worker,subscriptions,this.limits,this.capacity,null,subscriptions.length?null:this.lostWakeChannel(worker)?.principal);
   }
   // Eligible jobs for this worker that have no open pickup row yet (read-only).
   unopenedPickupJobs(worker) {
@@ -11383,6 +11394,9 @@ export class Store {
     return {ready:true,alternate};
   }
   sweepDispatchDeadlines(policy=this.limits.dotLivenessLadder) { return this.inTransaction(()=>{
+    // No wake can start the clock of a job whose worker has lost its channel, so it starts here.
+    for(const worker of this.workers.workers.keys())
+      if(this.lostWakeChannel(worker)) this.openPickupDeadlines(worker,`lost:${worker}:${this.stamp()}`,{unopenedOnly:true});
     const eligible=this.deadlineEligibility();
     this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
       claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.pickupClockStopped(worker)});
@@ -11794,7 +11808,7 @@ export class Store {
     }
     return remember(countReserveIdleMinutes(start,now,cap,claimIntervals,waitIntervals));
   }
-  workerCapacityEvidence(worker,subscriptions,limits,capacity,stops=null) {
+  workerCapacityEvidence(worker,subscriptions,limits,capacity,stops=null,earlierPrincipal=null) {
     const byPrincipal=[...new Map(subscriptions.map(sub=>[sub.principal,sub])).values()];
     const scope=this.workers.laneScope==='worker'?'worker':'principal';
     const max=this.workerMaxClaims(worker,limits);
@@ -11806,7 +11820,7 @@ export class Store {
       free_lanes_for_callers:callerRoom===0?0:null,
       ...(max===null?{}:{worker_max_claims:max,worker_free_claims:Math.max(0,max-liveClaims)})};
     const unknown=reason=>({...workerCap,state:'unknown',scope,source:null,free_lanes:null,unknown_reason:reason});
-    const signalSubject=byPrincipal.length?null:this.signalPollSubject?.(worker);
+    const signalSubject=byPrincipal.length?null:this.signalPollSubject?.(worker)??earlierPrincipal;
     if(!byPrincipal.length&&!signalSubject) return unknown('no_active_subscription');
     const subject=byPrincipal[0]?.principal??signalSubject;
     const subjectKeys=this.db.prepare("SELECT DISTINCT c.lane_key FROM assignments a CROSS JOIN claims c USING(request_id) WHERE c.worker=? AND c.state='active' AND c.lane_scope='subject' AND a.status='claimed'").all(worker).map(row=>row.lane_key);
@@ -11822,7 +11836,7 @@ export class Store {
     const lanes=sub?this.subscriptionFreeLanes(sub,laneCapacity,capacity,null,stops):this.freeLanes(subject,worker,laneCapacity,capacity,null,stops);
     const callerLanes=this.claimRoomWithinGap(subject,worker,Math.min(lanes,callerRoom)).available;
     const laneEvidence=this.db.prepare("SELECT DISTINCT c.lane_scope,c.lane_key FROM assignments a CROSS JOIN claims c USING(request_id) WHERE c.worker=? AND c.state='active' AND a.status='claimed' ORDER BY c.lane_scope,c.lane_key").all(worker).map(row=>({lane_scope:row.lane_scope,lane_key:row.lane_key}));
-    return {...workerCap,state:'known',scope,source:sub?'subscription_policy':'signal_policy',free_lanes:lanes,free_lanes_for_callers:callerLanes,lane_capacity:Math.min(laneCapacity,capacity,max??Infinity),principal:scope==='principal'?subject:undefined,lane_evidence:laneEvidence};
+    return {...workerCap,state:'known',scope,source:sub?'subscription_policy':earlierPrincipal?'earlier_subscription':'signal_policy',free_lanes:lanes,free_lanes_for_callers:callerLanes,lane_capacity:Math.min(laneCapacity,capacity,max??Infinity),principal:scope==='principal'?subject:undefined,lane_evidence:laneEvidence};
   }
 }
 installAllocatorHolds(Store);
