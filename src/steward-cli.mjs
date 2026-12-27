@@ -228,7 +228,7 @@ function status(dir, policy, json) {
       const latest = row.detail === 'fix_waiting' ? rows.filter(r => r.object === row.object && r.action === 'fix_job')
         .reduce((last, r) => !last || r.updated_at >= last.updated_at ? r : last, null) : null;
       const detail = parseDetail(latest?.detail);
-      const pending = latest?.state === 'retry' && detail.reason === 'repair_readback_unverified' &&
+      const pending = ['retry', 'intent'].includes(latest?.state) && detail.reason === 'repair_readback_unverified' &&
         typeof detail.message === 'string' && detail.message.trim()
         ? excerpt(terminalSafeLine('Repair status unconfirmed: ' + detail.message.trim()), 300) : null;
       return { pull_request: row.object, state: row.detail, since: row.updated_at, ...(refused&&['fix_not_sent','needs_owner'].includes(row.detail)?{reason:parseDetail(refused.detail).message}:pending?{reason:pending}:{}) };

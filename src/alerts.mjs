@@ -236,19 +236,20 @@ function notesOnlyView(db,id) {
   // Use the same content identity as the continuation checkpoint (digest and
   // size). Merely sealing an identical artifact under a fresh id is not new
   // work. Checkpoint references remain evidence after artifact retention.
+  // A row that does not say when or what (an origin from before that column
+  // existed) is no evidence of a turn; it must not silence the job for ever.
   const firstSeen=new Map();
   const noteArtifact=(epoch,sha256,size)=>{
-    if(!Number.isSafeInteger(epoch)||epoch<1||typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||!Number.isSafeInteger(size)||size<0) return false;
+    if(!Number.isSafeInteger(epoch)||epoch<1||typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||!Number.isSafeInteger(size)||size<0) return;
     const key=JSON.stringify([sha256,size]);
     firstSeen.set(key,Math.min(epoch,firstSeen.get(key)??epoch));
-    return true;
   };
   for(const row of db.prepare("SELECT origin_epoch,sha256,size FROM artifacts WHERE request_id=? AND sealed=1 AND kind IN ('patch','upload','set-aside-patch')").all(id))
-    if(!noteArtifact(row.origin_epoch,row.sha256,row.size))return null;
+    noteArtifact(row.origin_epoch,row.sha256,row.size);
   for(const row of checkpoints) {
     let refs;
-    try {refs=JSON.parse(row.artifact_refs);} catch{return null;}
-    if(!Array.isArray(refs)||refs.some(ref=>!noteArtifact(row.epoch,ref?.sha256,ref?.size)))return null;
+    try {refs=JSON.parse(row.artifact_refs);} catch{continue;}
+    if(Array.isArray(refs))for(const ref of refs)noteArtifact(row.epoch,ref?.sha256,ref?.size);
   }
   // This is alert bookkeeping, not an authorization or continuation fact.
   // Remember observed sealed work so an expired artifact row cannot turn
@@ -262,7 +263,7 @@ function notesOnlyView(db,id) {
   let count=0,last=null;
   for(const row of completed) {
     if(row.epoch<=productive||row.continued_with_checkpoint!==1) {count=0;last=null;continue;}
-    if(last&&row.epoch!==last.epoch+1)count=0;
+    // A turn between these that lapsed or only asked saved nothing either.
     count++;last=row;
   }
   if(count<NOTES_ONLY_TURNS||!last)return null;

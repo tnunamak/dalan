@@ -173,13 +173,20 @@ test('notes-only continuation alert resets on newly sealed files or patches, not
   assert.match(f.calls[0].text,/3 continuation/);
 });
 
-test('notes-only continuation alert does not count a different continuation or a skipped epoch as consecutive',async t=>{
+test('notes-only continuation alert starts again after a different continuation, not after a lapsed turn',async t=>{
   const f=notesAlertFixture(t);
   f.step(1);f.step(2);f.step(3,{continued:0});f.step(4);
   await f.tick();assert.equal(f.calls.length,0);
-  f.step(6);f.step(7);await f.tick();assert.equal(f.calls.length,0);
-  f.step(8);await f.tick();assert.equal(f.calls.length,1);
+  f.step(6);await f.tick();assert.equal(f.calls.length,0);
+  f.step(8);await f.tick();assert.equal(f.calls.length,1,'turns 5 and 7 saved nothing either');
   assert.match(f.calls[0].text,/3 continuation/);
+});
+
+test('notes-only continuation alert is not silenced by an old sealed file of unknown origin',async t=>{
+  const f=notesAlertFixture(t);
+  f.artifact(null,'upload','c'.repeat(64));f.artifact(1,'patch',null);
+  f.step(1);f.step(2);f.step(3);await f.tick();
+  assert.equal(f.calls.length,1);
 });
 
 test('notes-only continuation alert leaves a job that only reads alone: its notes are its progress',async t=>{

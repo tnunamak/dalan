@@ -122,6 +122,10 @@ test('fix waiting displays only the latest recorded unconfirmed repair detail as
   note(c, 'fix_waiting');
   repair(d, 'old', 'repair_readback_unverified', 'unrelated state detail');
   note(d, 'fix_running');
+  // While the same repair is tried again its row is an intent and keeps the last known detail.
+  const e = repo + '#14';
+  repair(e, 'old', 'repair_readback_unverified', 'tried again', 'intent');
+  note(e, 'fix_waiting');
   record.close();
   const deps = { home };
   const { result } = await stewardCommand(['status', '--json'], deps);
@@ -131,6 +135,7 @@ test('fix waiting displays only the latest recorded unconfirmed repair detail as
   assert.ok(reason.length <= 300 && reason.endsWith('…'));
   assert.ok(!/[\n\x1b]/.test(reason));
   for (const object of [b, c, d]) assert.equal(got.get(object).reason, undefined);
+  assert.equal(got.get(e).reason, 'Repair status unconfirmed: tried again');
   const plain = (await stewardCommand(['status'], deps)).result;
   assert.ok(plain.split('\n').includes(a + '  fix waiting: ' + reason));
 });
