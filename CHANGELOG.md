@@ -12,6 +12,7 @@
 - **You see when a remote agent asks for jobs and takes none.** When it calls at least five times over half an hour and takes none, although jobs were ready for it, `dalan status` says so, and so do `dalan get` and `dalan wait` for a job that waits there. One odd job can make an agent leave all the others.
 - **What you write to a remote agent stays out of the list of processes.** `dalan note`, `answer` and `tell` take the text from standard input with `--stdin`, and an agent that writes through its Dalan tools always does it that way. The text may now begin with a dash.
 - **You see when one of your own limits stops work.** `dalan status` names the limit, its value now, and how many jobs it refused or took back in the last 24 hours. Before, only the sender saw the refusal, so a forgotten limit could keep an agent idle for hours. The count starts again when the service restarts.
+- **Your own worker no longer gives up on a busy computer.** `dalan worker run` could stop with "Could not prove that the command has stopped" although the command was over, because other programs on the computer had just ended.
 - **The folder of a finished job goes away completely,** also when Dalan stopped in the middle of deleting it. Before, a part of it could stay on the disk for good.
 
 ## 0.9.134

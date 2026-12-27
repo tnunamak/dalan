@@ -72,7 +72,7 @@ const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 
 // Existing jobs may carry a dash-leading ID (older submissions allowed one); lookup tools accept it so dalan_jobs results are usable.
 const existingRequestId = { type: 'string', pattern: '^[-\\w]{8,128}$', description: 'The request_id of an existing job; it may start with a dash.' };
 const inboxWorker = { type: 'string', minLength: 1, description: 'Optional worker name. If set, the CLI checks it.' };
-const inboxText = { type: 'string', minLength: 1, description: 'Message text. The CLI does not accept a leading dash.' };
+const inboxText = { type: 'string', minLength: 1, description: 'Message text.' };
 const messageId = { ...requestId, description: 'The message_id returned by dalan_tell.' };
 
 const workExecutionScopes = SUBMIT_SCOPES;

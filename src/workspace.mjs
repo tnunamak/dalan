@@ -2172,6 +2172,8 @@ export class Workspace {
       WHERE a.status IN ('finished','cancelled')`;
     const current=db.prepare(`${terminal} AND w.request_id=?`);
     const terminalTime=row=>Date.parse(row.status==='cancelled'?row.cancelled_at:row.finished_at)||0;
+    // First what is already given up: its room must not cost another finished job its folder.
+    await this.sweepUnfinishedRemovals(failed);
     // Below the free-space floor, retention no longer protects terminal workspaces: drop idle shared caches, then evict oldest first until above it.
     const minFree=workspaceDiskFloor();
     let pressure=await this.freeBytes()<minFree;
@@ -2195,7 +2197,6 @@ export class Workspace {
         if((await this.removeTerminalWorkspace(requestId))==='removed') summary.workspaces_removed++;
       } catch(error) { if(error.cleanup_integrity) throw error;failed({request_id:requestId},error); }
     }
-    await this.sweepUnfinishedRemovals(failed);
     summary.workspaces_removed+=await this.sweepSetAside(failed);
     summary.caches_removed+=await this.sweepOrphanCaches();
     if(!pressure) summary.shared_caches_removed+=await this.sweepSharedCaches(false);

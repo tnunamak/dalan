@@ -1913,9 +1913,6 @@ function compactClaimGrant(grant) {
 function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   if(!['list_pending','claim','progress','finish'].includes(name)) return reply;
   const recordListing=name==='list_pending'&&!!callId;
-  // A successful new grant, not a repeated receipt, ends the observed episode.
-  if(name==='claim'&&((reply.claim_id&&!reply.duplicate)||reply.claims?.some(claim=>claim.claim_id&&!claim.duplicate)))
-    readyLookWatch.granted(principal.worker);
   if(!batchClaimProfile) {
     if(recordListing) logPendingReply(reply,principal,callId);
     return reply;
@@ -1936,7 +1933,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const handoffs=handoff_claims??(reply.next_job?.claim_id?[{
     request_id:reply.next_job.request_id,claim_id:reply.next_job.claim_id,lease_expires_at:reply.next_job.lease_expires_at,...runCapFields(reply.next_job),
   }]:[]);
-  if(handoffs.some(claim=>claim.claim_id&&!claim.duplicate))readyLookWatch.granted(worker);
+  if(handoffs.some(claim=>claim.claim_id&&!claim.duplicate))readyLookWatch.claimed(worker);
   const reserved=handoffs.length+(name==='list_pending'?(reply.handoff_replays?.length??0):0);
   const {free_lanes,ready,ready_queued,available,desired,next,evidence,gap_wait_ms,unstarted_claim_limited}=batchRoom(principal,freeSlots,reserved);
   const demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
@@ -1979,7 +1976,8 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   }
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
-    if(principal.scopes?.has('dalan.work') && workers.workers.has(worker) && !reserved) {
+    // An agent that holds a job and does not say how many places are free may simply be busy.
+    if(principal.scopes?.has('dalan.work') && workers.workers.has(worker) && !reserved && (freeSlots!==undefined||!store.liveWorkerClaims(worker))) {
       try {readyLookWatch.observe({worker,callId,accepted:response.claims_accepted===true,
         recommended:recommended_claims,readyCount:ready_queued,readyIds:ready.map(item=>item.request_id).filter(id=>response.assignments?.some(item=>item.kind==='assignment'&&item.request_id===id&&!item.blocked))});} catch { /* never alter dispatch */ }
     }
@@ -3349,6 +3347,8 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
       }
       const args=p.arguments??{};
       let claimsReturned=0;
+      // Also a claim that Dalan refuses: the agent did try to take a job.
+      if(p.name==='claim') readyLookWatch.claimed(principal.worker);
       try {
         const claimed=p._meta?.[releaseMetadataKey];
         const incompatible=workerRelease.refusal(principal,claimed,p.name);
