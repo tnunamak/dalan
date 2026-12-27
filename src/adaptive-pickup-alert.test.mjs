@@ -14,7 +14,7 @@ function fixture(t) {
     deadlineEligibility:()=>()=>new Set(db.prepare("SELECT request_id FROM assignments WHERE status='queued'").all().map(r=>r.request_id)),pickupDeadlineClosure:()=>null});
   const insert=db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,closed_at,closed_reason,paused_ms,ineligible_ms) VALUES(?,'dot','fixture','known',?,1200000,?,?,?,?)");
   const history=(ms,excluded=0)=>{for(let i=0;i<20;i++)insert.run('past'+i,new Date(time-ms-excluded).toISOString(),new Date(time).toISOString(),'claimed',excluded,0);};
-  const add=(id,minutes,excluded=0)=>{db.prepare("INSERT INTO assignments VALUES(?,'dot','queued',NULL)").run(id);insert.run(id,new Date(now-minutes*MIN).toISOString(),null,null,excluded*MIN,0);};
+  const add=(id,minutes,excluded=0)=>{db.prepare("INSERT INTO assignments(request_id,target_worker,status,cancelled_at) VALUES(?,'dot','queued',NULL)").run(id);insert.run(id,new Date(now-minutes*MIN).toISOString(),null,null,excluded*MIN,0);};
   const taken=id=>{db.prepare("UPDATE assignments SET status='claimed' WHERE request_id=?").run(id);db.prepare("UPDATE pickup_deadlines SET closed_reason='claimed',closed_at=? WHERE request_id=? AND closed_at IS NULL").run(new Date(now).toISOString(),id);};
   const run=(limits={},send=async(_title,message,key)=>{sends.push({message,key});return {ok:true};})=>sendAdaptivePickupAlerts(makeStore(),limits,send);
   return {db,history,add,taken,run,sends,advance:m=>now+=m*MIN,setFree:n=>free=n,pause:v=>paused=v};

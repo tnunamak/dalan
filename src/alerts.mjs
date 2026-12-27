@@ -381,11 +381,11 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddre
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
   const send=ownerAttention?.alert??((title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
   const liveness=store.sweepDispatchDeadlines(limits.dotLivenessLadder??null);
-  // Pickup alerts run first and isolate their own errors, so an earlier throwing alert cannot starve them.
+  // Pickup alerts run first, so an earlier throwing alert cannot starve them, and their own fault stops no other alert.
   const sendResult=ownerAttention?.alertResult??(ownerAttention?.alert
     ?async(...args)=>{const ok=await ownerAttention.alert(...args);return {ok,disposition:ok?'host_accepted':'unconfirmed'};}
     :async(title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return {ok:false,disposition:'no_channel'};});
-  await sendAdaptivePickupAlerts(store,limits,sendResult,log);
+  try {await sendAdaptivePickupAlerts(store,limits,sendResult,log);} catch {log({kind:'pickup_alert_error',error_class:'attention_unconfirmed'});}
   if(liveness)await sendDotLivenessAlert(store,liveness,limits.dotLivenessLadder,sendResult,log);
   // W4: a settlement fault holds one job for repair; tell the operator once per fault (incident id, repair class, no job content).
   const faults=store.settlement.unalertedFaults();
