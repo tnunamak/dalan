@@ -100,6 +100,23 @@ def run():
     return code if code >= 0 else 1
 
 
+def clean(mirror):
+    """Remove what a cut-off fetch left, as the next fetch of this mirror would: only under both locks, and only our own."""
+    fd = os.open(mirror + '.fetch-mutex', os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('mirror fetch already in progress (kernel lock held)')
+        with open(mirror + '.fetch-owner.json', 'rb') as source:
+            if source.read(4096) != json.dumps({'version': 1, 'mirror': mirror}).encode():
+                raise RuntimeError('mirror fetch ownership receipt missing or corrupt; private attempt left untouched')
+        settle(mirror, nonblocking=True)
+        shutil.rmtree(mirror + '.fetch-lock')
+    finally:
+        os.close(fd)
+
+
 def settle(mirror, nonblocking=False):
     fd = os.open(mirror + '.fetch-writers', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -154,6 +171,9 @@ try:
         sys.exit(0)
     if sys.argv[1] == '--settle':
         settle(sys.argv[2])
+        sys.exit(0)
+    if sys.argv[1] == '--clean':
+        clean(sys.argv[2])
         sys.exit(0)
     if sys.argv[1] == '--anchor':
         anchor()

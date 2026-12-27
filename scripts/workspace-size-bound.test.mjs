@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { directoryChanges, every, until } from '../src/test-support/until.mjs';
 
 const scratch = path.join(os.homedir(), '.tmp'); fs.mkdirSync(scratch, { recursive: true });
@@ -81,7 +81,7 @@ test('a copy that cannot be removed is named, and holds the rest back for one mo
   t.after(() => { fs.renameSync = rename; });
   const started = new Workspace(store, true, { freeBytes: async () => 500 * GIB }), log = [], next = () => started.sweepExpired(entry => log.push(entry));
   assert.equal((await next()).workspaces_removed, 0); assert.deepEqual(started.stuckCopies, [name]); assert.match(log[0].reason, /could not be removed: injected/);
-  assert.equal(damagedFolderLines({ stuck_repository_copies: started.stuckCopies })[0], `Dalan cannot read or remove 1 unused repository copy: ${name}. Its log says why; everything else is cleaned as usual.`);
+  assert.equal(damagedFolderLines({ stuck_repository_copies: started.stuckCopies })[0], `Dalan cannot read or remove 1 repository copy: ${name}. Its log says why; everything else is cleaned as usual.`);
   assert.equal((await next()).workspaces_removed, 0); assert.equal((await next()).workspaces_removed, 1, 'the third sweep goes on although the copy is still stuck'); assert.equal(row(id), undefined);
   fs.renameSync = rename; await next(); assert.deepEqual([started.stuckCopies, fs.existsSync(copy)], [[], false]);
 });
@@ -93,6 +93,23 @@ test('low disk does not remove the private folder of a running fetch', async () 
   await low.sweepExpired(() => {});
   assert.ok(fs.existsSync(fetching)); assert.equal(fs.existsSync(mirrorOf('two')), false, 'an unused copy goes at once when the disk is low');
   fs.rmSync(path.dirname(fetching), { recursive: true });
+});
+
+test('what a cut-off download left goes after a day, and then the copy too; one that still runs or is not ours stays', async () => {
+  job('two'); await sweep();
+  const copy = mirrorOf('two'), left = `${copy}.fetch-lock`, owner = `${copy}.fetch-owner.json`, receipt = fs.readFileSync(owner), old = () => { ago(path.join(copy, 'dot-last-used'), 8); ago(left, 2); };
+  fs.mkdirSync(path.join(left, 'repo.git'), { recursive: true }); fs.writeFileSync(owner, 'odd'); old();
+  let { log } = await sweep();
+  assert.match(log[0].reason, /cut off could not be removed: .*receipt missing or corrupt/); assert.ok(fs.existsSync(left) && fs.existsSync(copy));
+  fs.writeFileSync(owner, receipt);
+  // A fetch that runs holds this lock.
+  const holder = spawn('python3', ['-c', "import fcntl,sys\nf=open(sys.argv[1],'r+')\nfcntl.flock(f,fcntl.LOCK_EX)\nprint('held',flush=True)\nsys.stdin.read()", `${copy}.fetch-mutex`], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const ended = new Promise(resolve => holder.once('close', resolve)); await new Promise(resolve => holder.stdout.once('data', resolve));
+  ({ log } = await sweep()); assert.match(log[0].reason, /already in progress/); assert.ok(fs.existsSync(left));
+  holder.stdin.end(); await ended;
+  ago(left, 0.5); ({ log } = await sweep()); assert.deepEqual(log, []); assert.ok(fs.existsSync(left), 'younger than a day');
+  old(); ({ log } = await sweep());
+  assert.deepEqual([log, fs.existsSync(left), fs.existsSync(copy)], [[], false, false]);
 });
 
 test('a pack run that is stopped for a restart ends with everything it started', async () => {

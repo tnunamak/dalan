@@ -184,7 +184,7 @@ export function diskLowLine(disk) {
 // A finished job's folder that lost its link to the repository. Dalan removes it with its next clean-ups; it stops no other clean-up.
 export function damagedFolderLines(status) {
   const ids=status?.damaged_job_folders??[],copies=status?.stuck_repository_copies??[];
-  return [...(!copies.length?[]:[terminalSafeLine(`Dalan cannot read or remove ${copies.length===1?'1 unused repository copy':`${copies.length} unused repository copies`}: ${copies.slice(0,3).join(', ')}${copies.length>3?` and ${copies.length-3} more`:''}. Its log says why; everything else is cleaned as usual.`)]),
+  return [...(!copies.length?[]:[terminalSafeLine(`Dalan cannot read or remove ${copies.length===1?'1 repository copy':`${copies.length} repository copies`}: ${copies.slice(0,3).join(', ')}${copies.length>3?` and ${copies.length-3} more`:''}. Its log says why; everything else is cleaned as usual.`)]),
     ...(!ids.length?[]:[terminalSafeLine(`${ids.length===1?'The folder of 1 finished job is':`The folders of ${ids.length} finished jobs are`} damaged and still on disk: ${ids.slice(0,3).join(', ')}${ids.length>3?` and ${ids.length-3} more`:''}. The results are stored; everything else is cleaned as usual.`)])];
 }
 // A worker that asked for jobs or took one after the message was sent, and still has not confirmed it. Oldest first.

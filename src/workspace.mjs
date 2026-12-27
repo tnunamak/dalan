@@ -179,12 +179,14 @@ function spawnAsync(cmd,args,timeout=60000,env=process.env) { return new Promise
 // group is that of a child which has not ended yet, so its number cannot belong to anyone else.
 function spawnGroup(cmd,args,timeout,env) {
   let stderr='';const child=spawn(cmd,args,{stdio:['ignore','ignore','pipe'],env,detached:true});
-  const stop=()=>{ if(child.pid&&child.exitCode===null&&child.signalCode===null) try{process.kill(-child.pid,'SIGTERM');}catch{} };
+  const signal=name=>{ if(child.pid&&child.exitCode===null&&child.signalCode===null) try{process.kill(-child.pid,name);}catch{} };
+  // After ten seconds nobody waits any longer, also not for the output of a process that outlived the first one.
+  let last;const stop=()=>{ signal('SIGTERM');last??=setTimeout(()=>{signal('SIGKILL');child.stderr.destroy();},10000); };
   const timer=setTimeout(stop,timeout);
   child.stderr.on('data',b=>{if(stderr.length<300)stderr+=b;});
   const done=new Promise(resolve=>{
     child.on('error',error=>{clearTimeout(timer);resolve({status:null,stderr:error.message});});
-    child.on('close',status=>{clearTimeout(timer);resolve({status,stderr:stderr||(status===null?'it was stopped':'')});});
+    child.on('close',status=>{clearTimeout(timer);clearTimeout(last);resolve({status,stderr:stderr||(status===null?'it was stopped':'')});});
   });
   return {done,stop};
 }
@@ -200,6 +202,7 @@ async function removeCache(dir) {
 const UNANSWERED_CHECK_MS=7*86400000;
 // Each fetch leaves a pack or loose files. Past these counts a mirror is packed into one: 447 MB became 53, with every object kept.
 // A copy that takes longer than PACK_ONE_MS is left alone for a day, so that it cannot take the turn of the others each hour.
+const CUT_OFF_FETCH_MS=86400000, mirrorLockFile=path.join(import.meta.dirname,'mirror-fetch-lock.py');
 const MIRROR_PACKS=20, MIRROR_LOOSE=2000, PACK_SWEEP_MS=60000, PACK_ONE_MS=3*60000, PACK_AGAIN_MS=86400000;
 const IDLE_CACHE_MS=7*86400000, MIRROR_IDLE_MS=7*86400000, mirrors=path.join(root,'mirrors');
 // The commit a job's checkout starts at: a review and a read-only job look at the head, any other job starts from the base.
@@ -2017,8 +2020,15 @@ export class Workspace {
     const found=[];
     const visit=async dir=>{
       if(path.basename(dir).includes('.evicting-')) { await removeCache(dir);return; }
-      // The private folder of a running fetch. The next fetch of that mirror removes one that was left behind.
-      if(path.basename(dir).endsWith('.fetch-lock')) return;
+      // The private folder of a fetch. Only a stop in the middle leaves one behind. The next fetch of that mirror removes it, but there may
+      // be none; it would then keep the copy as well. The locks of a fetch that still runs keep it safe.
+      if(path.basename(dir).endsWith('.fetch-lock')) {
+        let since;try{since=fs.lstatSync(dir).mtimeMs;}catch{return;}
+        if(Date.now()-since<CUT_OFF_FETCH_MS) return;
+        const run=await spawnAsync('python3',[mirrorLockFile,'--clean',dir.slice(0,-'.fetch-lock'.length)]);
+        if(run.status!==0) failed({scope:'mirrors',path:dir},new Error(`a download that was cut off could not be removed: ${run.stderr.slice(0,200)}`));
+        return;
+      }
       let entries;
       try{entries=await fs.promises.readdir(dir,{withFileTypes:true});}
       catch(error){if(error.code!=='ENOENT') failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be read: ${error.message}`));return;}
@@ -2044,6 +2054,8 @@ export class Workspace {
       // Admission can publish a new queue row during traversal or the free-space probe.
       // The fresh check and rename have no await between them.
       if(mirrorsInUse().has(dir)||hasCheckout(dir)||fs.existsSync(dir+'.fetch-lock')) continue;
+      // A run may have borrowed it since the round began.
+      try{if(fs.statSync(path.join(dir,'dot-last-used')).mtimeMs>used) continue;}catch{}
       try{await evictDir(dir);removed++;}catch(error){failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be removed: ${error.message}`));}
     }
     return removed;
