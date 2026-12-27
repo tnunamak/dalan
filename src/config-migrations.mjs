@@ -78,7 +78,7 @@ export const LIMITS_KEYS = Object.freeze([
   'recent_claim_work_ms', 'requester_allowance', 'settlement_capacity', 'settlement_horizon_ms', 'stale_claim_ms', 'start_bound_ms',
   't3_read_tools', 'worker_break_probe_ms', 'worker_break_silence_ms', 'worker_caller_reserve', 'worker_claim_hint',
   'worker_claim_lease_ms', 'worker_claim_min_gap_ms', 'worker_claim_silence_ms', 'worker_heartbeat_ms', 'worker_lane_capacity',
-  'worker_max_claims', 'worker_post_start_hold_ms', 'worker_run_cap_ms', 'worker_start_window_ms',
+  'worker_max_claims', 'worker_pickup_alert_ms', 'worker_post_start_hold_ms', 'worker_run_cap_ms', 'worker_start_window_ms',
 ]);
 const workerMap = (value, key) => {
   const map = value[key];

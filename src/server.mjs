@@ -5773,15 +5773,7 @@ setInterval(()=>{
       const {ready,next}=batchRoom({subject,worker},maxBatchPull);
       return ready.slice(0,next).some(item=>ids.includes(item.request_id))?true:null;
     });
-    for(const stall of due) {
-      const {worker,call_id,stall_ms,offered_unclaimed,granted,claim_requests}=stall;
-      void trackRestartEffect(()=>ownerNotices.alert('Dalan attention',`claim_offer_stalled: ${worker} left ${offered_unclaimed} offered jobs queued for ${Math.floor(stall_ms/60000)} minutes. ${claim_requests} claim calls, ${granted} grants from this offer.`,
-        `claim-offer-stalled:${worker}:${call_id}`)
-        .then(delivered=>phaseTrace.offerAlertResult(stall,delivered),error=>{
-          phaseTrace.offerAlertResult(stall,false);
-          log({kind:'claim_offer_alert_error',worker,error_class:'attention_unconfirmed'});
-        }));
-    }
+    for(const stall of due) phaseTrace.offerAlertResult(stall,false,{diagnosticOnly:true});
   } catch(error) { log({kind:'claim_offer_alert_error',error_class:'attention_unconfirmed'}); }
 },60000).unref();
 }

@@ -1063,6 +1063,7 @@
     "node --test src/restart-holder-finish.test.mjs",
     "node --test src/grant-lease-oracle.test.mjs",
     "node --test src/finish-continuation.test.mjs",
+    "node --test src/adaptive-pickup-alert.test.mjs",
     "node --test src/ready-look-watch.test.mjs",
     "node --test src/service-launchd-unload.test.mjs",
     "node scripts/pause-end-test.mjs"

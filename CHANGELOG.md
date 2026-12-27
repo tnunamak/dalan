@@ -9,6 +9,9 @@ Jobs that wait for something start when it happens, and an agent always sees you
 - **A session that was busy when its result came is woken when it is free,** within the 15 minutes in which the wake is valid. Nothing is sent for a result that you have already read or decided.
 - **An agent's work is kept when you decline its question.** The job could be closed while the agent was still working on it.
 - **An agent always sees your newest message.** With more than 50 unread messages it got only the 50 oldest. Now it gets the newest first, and a message that you send again with the same words counts as new. The older ones are counted and come into view as it reads.
+- **One alert when jobs wait too long, not six.** You get one for each agent, and only when a job has waited longer than is usual for that agent; it names the late jobs. When Dalan can no longer wake the agent, the same alert says so and what to do. The time is never under your pickup limit and never over two hours; `worker_pickup_alert_ms` sets it by hand, and `dalan status --json` shows it.
+- **An agent that works without Dalan's checks is no longer reported as not started** once it has saved a note about its work.
+- **An agent that may only read is no longer asked to hand in a change.**
 
 ## 0.9.136
 

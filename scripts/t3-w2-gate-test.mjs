@@ -547,7 +547,7 @@ test('a pending T3 return and unresolved owner attention survive a database upda
     sanitize:(title,text)=>({title,message:text}),log:()=>{},stamp:()=>new Date(f.w.now).toISOString(),
     ledger:{send:async()=>true}});
   for(const [key,disposition] of [['fixture-condition-1','uncertain'],
-      ['fixture-legacy-condition','refused:occurrence_route_switch_refused']]) {
+      ['fixture-legacy-condition','uncertain']]) {
     const again=await updated.alertResult('Fixture','unresolved',key);
     assert.deepEqual([again.ok,again.disposition],[false,disposition],key);
   }
