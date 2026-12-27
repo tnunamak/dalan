@@ -2154,6 +2154,11 @@ export class Store {
         migrateStatusAssignmentCounts(this.db);
         this.db.exec('PRAGMA user_version=92;');
       }
+      // Schema 93 also records genuine lease renewal, not a passive
+      // observation or restart credit. Unreleased schema-93 builds may
+      // already be open without this nullable additive field.
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='lease_renewed_at'").get())
+        this.db.exec('ALTER TABLE claims ADD COLUMN lease_renewed_at TEXT');
       if(version<93) {
         migrateFinishContinuations(this.db);
         migrateAgentMessages(this.db);
@@ -2238,7 +2243,14 @@ export class Store {
         AND request_id IN (SELECT request_id FROM assignments WHERE status='claimed')`).all()) {
         if(this.stopUnprovedHold(c.request_id,c.claim_id)) continue;
         const full=this.handoffAwaitingStart(c)?HANDOFF_START_MS:this.claimLeaseMs(c);
-        const before=this.absentSince(Date.parse(c.claimed_at)), credit=before?Math.min(away,Math.max(0,full-before)):away;
+        const claimed=Date.parse(c.claimed_at), renewed=Date.parse(c.lease_renewed_at);
+        const observedRenewal=Number.isFinite(renewed)&&renewed>=claimed&&renewed<=now;
+        const before=this.absentSince(observedRenewal?renewed:claimed);
+        // The last persisted look can predate a real worker renewal. Credit
+        // only the part of this absence after it, retaining the old formula
+        // for claims from a writer that never recorded a renewal.
+        const elapsed=observedRenewal?Math.max(0,now-Math.max(seen,renewed)):away;
+        const credit=before?Math.min(elapsed,Math.max(0,full-before)):elapsed;
         const shift=Math.min(credit,shiftOf(c.lease_deadline_at,c.lease_boot_id,c.lease_deadline_monotonic_ms,full));
         if(!shift) continue;
         moved++;
@@ -3831,8 +3843,8 @@ export class Store {
     if(handoffStartMs!==null)this.db.prepare('INSERT INTO pending_handoff_starts VALUES(?,?,?)').run(id,claim.claim_id,claim.epoch);
     if(!protocolNat(deadline))protocolError('invalid_lease');
     this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?,run_timeout_ms=?,
-      run_cap_deadline_at=?,run_cap_boot_id=?,run_cap_monotonic_ms=?,run_cap_exchange=? WHERE request_id=?`)
-      .run(iso(deadline),this.leaseBootId,this.monotonicDeadlineFor(deadline),runTimeoutMs,
+      lease_renewed_at=?,run_cap_deadline_at=?,run_cap_boot_id=?,run_cap_monotonic_ms=?,run_cap_exchange=? WHERE request_id=?`)
+      .run(iso(deadline),this.leaseBootId,this.monotonicDeadlineFor(deadline),runTimeoutMs,iso(activity),
         runCap?.run_cap_deadline_at??null,runCap?.run_cap_boot_id??null,runCap?.run_cap_monotonic_ms??null,runCap?.run_cap_exchange??null,id);
   }
   workerClaimLeaseCap(worker) {
@@ -3861,8 +3873,8 @@ export class Store {
     return this.transaction(()=>{
       const receipt=this.protocolMutationInTransaction(id,claimId,subject,worker,
       {...ctx,operation:'renew',args:{leaseMs:requestedLeaseMs}},({leaseUntil})=>{
-        this.db.prepare('UPDATE claims SET lease_ms=?,lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
-          .run(leaseMs,iso(leaseUntil),this.leaseBootId,this.monotonicDeadlineFor(leaseUntil),id,claimId);
+        this.db.prepare('UPDATE claims SET lease_ms=?,lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?,lease_renewed_at=? WHERE request_id=? AND claim_id=?')
+          .run(leaseMs,iso(leaseUntil),this.leaseBootId,this.monotonicDeadlineFor(leaseUntil),this.stamp(),id,claimId);
         const claim=this.assertClaim(id,claimId,subject,worker);
         const expiresAt=this.leaseExpiresAt(claim);
         this.protocolEventInTransaction(id,'renewed',{lease_ms:leaseMs,lease_deadline_at:expiresAt},claim.epoch);
@@ -4608,9 +4620,14 @@ export class Store {
       this.db.prepare('UPDATE claims SET last_claim_activity_at=? WHERE request_id=? AND claim_id=?').run(at,id,claimId);
       return null;
     }
-    const expiresAt=iso(deadline);
-    this.db.prepare('UPDATE claims SET last_claim_activity_at=?,lease_ms=?,lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
-      .run(at,leaseMs,expiresAt,this.leaseBootId,this.monotonicDeadlineFor(deadline),id,claimId);
+    const expiresAt=iso(deadline), monotonic=this.monotonicDeadlineFor(deadline);
+    const previousMono=this.leaseMonotonicDeadline(claim);
+    // A hard cap can make an otherwise successful call write the same lease
+    // deadline. That is no renewal of the hold and buys no more restart credit.
+    const extended=previousMono===null?deadline>Date.parse(this.normalLeaseExpiresAt(claim)):
+      Number.isFinite(monotonic)&&monotonic>previousMono;
+    this.db.prepare('UPDATE claims SET last_claim_activity_at=?,lease_ms=?,lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?,lease_renewed_at=? WHERE request_id=? AND claim_id=?')
+      .run(at,leaseMs,expiresAt,this.leaseBootId,monotonic,extended?at:claim.lease_renewed_at??null,id,claimId);
     return this.leaseExpiresAt({...claim,lease_deadline_at:expiresAt});
   }
   handoffWorkingLeaseMs(worker) {
@@ -5888,7 +5905,7 @@ export class Store {
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) { const work=this.pullQueue.row(id);if(work)return this.pullQueue.project(work);throw new Error('assignment not found'); }
     this.assertProtocolAvailable(id);
     const claimRow=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
-    const claim=claimRow&&(({acquisition_id,tool_calls,last_tool,last_tool_at,last_tool_error,first_workspace_tool_at,destination_revision,run_timeout_ms,run_cap_monotonic_ms,run_cap_boot_id,run_cap_deadline_at,run_cap_exchange,...rest})=>({...rest,...(run_timeout_ms==null?{}:{
+    const claim=claimRow&&(({acquisition_id,tool_calls,last_tool,last_tool_at,last_tool_error,first_workspace_tool_at,destination_revision,lease_renewed_at,run_timeout_ms,run_cap_monotonic_ms,run_cap_boot_id,run_cap_deadline_at,run_cap_exchange,...rest})=>({...rest,...(run_timeout_ms==null?{}:{
       run_deadline_at:iso(Date.parse(rest.claimed_at)+run_timeout_ms),heartbeat_interval_ms:Math.max(1,Math.floor(this.claimLeaseMs(rest)/3))
     }),...(run_cap_deadline_at?{run_cap_deadline_at}:{}),...(destination_revision?{destination_revision}:{}),lease_expires_at:this.leaseExpiresAt(claimRow),activity:Store.toolActivity(claimRow),...this.transportSessionEnd(rest.transport_session_id),...this.stopUnprovedView(claimRow)}))(claimRow);
     const report=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
