@@ -5,10 +5,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store, loadRedeliveryLimits } from './store.mjs';
-import { ownerAttention, bindOwnerAttention, attentionRoute, workerNotesRoute } from './owner-attention.mjs';
+import { ownerAttention, attentionStatus, bindOwnerAttention, attentionRoute, workerNotesRoute } from './owner-attention.mjs';
 import { sanitizeAlertFields } from './alerts.mjs';
 import { agentMessages, noteEvent, UNDELIVERED_MAX } from './agent-messages.mjs';
 import { sealOwnerPolicy } from './w2-owner-policy.mjs';
+import { agentMessagesPerDay } from './limits.mjs';
+import { heldAgentMessagesLine } from './status-summary.mjs';
 
 const MINUTE=60_000, HOUR=60*MINUTE;
 function bench(t,{alerts='thread_alerts',notes=alerts}={}) {
@@ -233,6 +235,40 @@ test('over the daily number a message is held and goes out with the others in on
   const ninth=await b.owner.notify('fern','ninth');assert.equal(ninth.state,'held','one bundle an hour');
   b.pass(HOUR+MINUTE);await b.owner.flushNotes();assert.equal(b.sent.length,before+2);
   assert.ok(b.unread().messages.every(m=>m.state==='delivered'));
+});
+
+test('over the daily number the first message in an hour still goes out at once',async t=>{
+  const b=bench(t);
+  for(let i=0;i<6;i++) await b.owner.notify('fern',`note ${i}`);
+  b.pass(HOUR+MINUTE);
+  assert.equal((await b.owner.notify('fern','urgent')).state,'delivered');
+  assert.equal((await b.owner.notify('fern','one more')).state,'held');
+});
+
+test('an answer to a message of the owner takes no place of the daily number, for that agent only',async t=>{
+  const b=bench(t);
+  for(const name of ['fern','moss']) for(let i=0;i<6;i++) await b.owner.notify(name,`note ${i}`);
+  const asked=b.store.tell('Which branch?','fern');
+  assert.equal((await b.owner.notify('fern','before it read the question')).state,'held');
+  b.store.ackMessage(asked.message_id,'fern');
+  assert.equal((await b.owner.notify('moss','not asked')).state,'held');
+  assert.equal((await b.owner.notify('fern','main')).state,'delivered');
+  assert.equal((await b.owner.notify('fern','and another thing')).state,'held','one question, one answer');
+});
+
+test('the owner sets the daily number with who and why, and the status shows them while a message waits',async t=>{
+  const b=bench(t),setting={value:1,set_by:'Sam',why:'a quiet week'};
+  b.store.limits.agentMessagesDaily=setting;
+  const view=()=>attentionStatus(b.store.db,'thread_alerts',true,b.store.w2Effects);
+  await b.owner.notify('fern','first');
+  assert.equal(heldAgentMessagesLine(view()),null);
+  assert.equal((await b.owner.notify('fern','second')).state,'held');
+  assert.deepEqual(view().agent_messages,{at_once_24h:1,set_by:'Sam',why:'a quiet week',held:1});
+  assert.equal(heldAgentMessagesLine(view()),'1 message from an agent waits for the next hourly delivery. More than 1 a day from one agent arrive together (set by Sam: a quiet week). Read now: dalan inbox');
+  assert.deepEqual(agentMessagesPerDay(undefined),{value:6,set_by:null,why:null});
+  assert.deepEqual(agentMessagesPerDay(setting),setting);
+  for(const bad of [6,null,{value:6},{...setting,value:0},{...setting,value:41},{...setting,why:' '},{...setting,until:'x'}])
+    assert.throws(()=>agentMessagesPerDay(bad),/invalid agent_messages_per_day/);
 });
 
 /** Use places of the last 24 hours, as sent alerts or messages do. */

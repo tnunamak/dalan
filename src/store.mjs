@@ -4,7 +4,7 @@ import { DEFAULT_PAUSE_MS, pauseInterval, storedPause } from './operator-pause.m
 import { validStatedMinutes } from './stated-minutes.mjs';
 import { migrateStatusAssignmentCounts, readStatusAssignmentCounts, statusAssignmentWorkers } from './status-assignment-counts.mjs';
 import {assertNamedFinishPatch,assertPatchEvidenceBinding,endedUnchanged} from './patch-evidence-binding.mjs';
-import { refuseEmptyLimits } from './limits.mjs';
+import { agentMessagesPerDay, refuseEmptyLimits } from './limits.mjs';
 import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { REVIEW_MARK } from './review-cohort.mjs';
@@ -672,6 +672,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   // Who gets the messages that agents write with notify_owner: this thread, else the one for alerts. null: only the inbox.
   const workerNotesThreadId=value.worker_notes_thread_id===undefined?ownerThreadId:value.worker_notes_thread_id;
   if(workerNotesThreadId!==null&&!T3_THREAD_ID.test(typeof workerNotesThreadId==='string'?workerNotesThreadId:'')) throw new Error('invalid worker_notes_thread_id');
+  const agentMessagesDaily=agentMessagesPerDay(value.agent_messages_per_day);
   // W4 settlement: how many jobs may be open at once, and how long after submit a job is ended if nothing else ended it.
   const settlementCapacity=value.settlement_capacity;
   // Each submit charges the job and its reserved transitions at once, so a smaller capacity could not admit any job.
@@ -688,7 +689,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   }
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
-  return {...carrySettings,maxFencedClaimDropsPerJob,...(value.question_limit===undefined?{}:{questionLimit}),...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementRelationshipCapacity===undefined?{}:{settlementRelationshipCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,workerNotesThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,...(Object.keys(workerMaxUnstartedClaims).length?{workerMaxUnstartedClaims}:{}),...(Object.keys(workerLongestStatedMinutes).length?{workerLongestStatedMinutes}:{}),workerClaimLeaseMs,...(Object.keys(workerPickupAlertMs).length?{workerPickupAlertMs}:{}),...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(sameJobAttemptsSetting?{sameJobAttempts:sameJobAttemptsSetting}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {...carrySettings,maxFencedClaimDropsPerJob,...(value.question_limit===undefined?{}:{questionLimit}),...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementRelationshipCapacity===undefined?{}:{settlementRelationshipCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,workerNotesThreadId,agentMessagesDaily,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,...(Object.keys(workerMaxUnstartedClaims).length?{workerMaxUnstartedClaims}:{}),...(Object.keys(workerLongestStatedMinutes).length?{workerLongestStatedMinutes}:{}),workerClaimLeaseMs,...(Object.keys(workerPickupAlertMs).length?{workerPickupAlertMs}:{}),...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(sameJobAttemptsSetting?{sameJobAttempts:sameJobAttemptsSetting}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -1021,7 +1022,8 @@ export class Store {
   // The one W2 action ledger (v3:347). The root of a chain and the readiness of an event are read here, never taken from a caller.
   get w2Effects() {
     return this.w2EffectsLedger??=createW2Effects({db:this.db,clock:()=>this.nowMs(),wallClock:Date.now,
-      rootOf:requestId=>this.w2ChainRoot(requestId),readyOf:(requestId,eventId)=>this.w2EventReadyMs(requestId,eventId)});
+      rootOf:requestId=>this.w2ChainRoot(requestId),readyOf:(requestId,eventId)=>this.w2EventReadyMs(requestId,eventId),
+      notesPerDay:()=>this.limits.agentMessagesDaily});
   }
   /** The root of a job's chain: the root recorded when it was admitted, else the link walk (jobs admitted before the record). */
   w2ChainRoot(requestId) {

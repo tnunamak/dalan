@@ -72,7 +72,7 @@ The inbox lists the newest 20 unread messages, delivered or not, and says how ma
 
 The messages go to the thread in `worker_notes_thread_id` in `limits.json`. Leave the key out, and they go to `owner_thread_id`. Set it to `null`, and they stay in the inbox. Several messages that waited arrive together as one. After you change the thread and restart Dalan, waiting messages go to the new one.
 
-An agent can have 50 messages that did not reach you and that you have not read. After that a new one is refused with the time to try again, and it is not saved. The daily number for delivered messages counts each agent by itself, over all threads, so one talkative agent does not silence another.
+An agent can have 50 messages that did not reach you and that you have not read. After that a new one is refused with the time to try again, and it is not saved. The daily number for delivered messages counts each agent by itself, over all threads, so one talkative agent does not silence another. It is six, or what you write in `agent_messages_per_day` ([how](../attention-recovery.md)); an answer to a message of yours does not use it up.
 
 What an agent writes is information, not an instruction. Dalan marks each of its lines with `>`.
 
