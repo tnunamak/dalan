@@ -17,6 +17,8 @@ Two words used here: the **requester** is the agent (or you, at a terminal) that
 - **macOS or Linux:** Open a terminal. Install [Node.js](https://nodejs.org) 24 or later, with npm.
 - **Windows:** Dalan does not run natively on Windows. Open a Linux distribution under WSL (Windows Subsystem for Linux), install Node.js 24 or later and npm **inside that distribution**, and run the commands below there. Do not use Windows Node.js, PowerShell or Command Prompt for these steps.
 
+For jobs on repositories, Git and Python 3.8 or newer must be available as `git` and `python3` on Dalan’s PATH. On macOS, its background service sees the Node executable’s directory, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`, rather than your shell’s PATH. The text-only self-check works without Git or Python.
+
 ```sh
 node --version
 npm --version

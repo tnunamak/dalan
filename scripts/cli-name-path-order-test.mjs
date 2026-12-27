@@ -71,3 +71,16 @@ test('npm exec with a project-local package never advises a bare dalan, which on
   assert.equal(onlyThroughNpx(script, env), true);
   assert.equal(dalanCommand({ HOME: root, ...env }, script), 'npx @tnunamak/dalan', 'advice that the own shell can run');
 });
+
+test('the version that the service runs still calls itself dalan when the dalan on PATH handed over to it', t => {
+  const { root, selfPath, newDir, oldDir } = fixture(t);
+  const pkg = path.join(root, 'lib', 'node_modules', '@tnunamak', 'dalan'), bin = path.join(root, 'bin'), script = path.join(pkg, 'bin', 'dalan.mjs');
+  fs.mkdirSync(path.dirname(script), { recursive: true }); fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(pkg, 'package.json'), '{"name":"@tnunamak/dalan"}'); fs.writeFileSync(script, '#!/usr/bin/env node\n', { mode: 0o755 });
+  fs.symlinkSync(script, path.join(bin, 'dalan'));
+  assert.equal(cliCommand(selfPath, { PATH: bin, DALAN_FOLLOWED: '1' }), 'dalan');
+  const quoted = `node '${fs.realpathSync(selfPath)}'`;
+  assert.equal(cliCommand(selfPath, { PATH: bin }), quoted, 'without a hand-over the name would start another version');
+  assert.equal(cliCommand(selfPath, { PATH: oldDir, DALAN_FOLLOWED: '1' }), quoted, 'another program with that name');
+  assert.equal(cliCommand(selfPath, { PATH: newDir, DALAN_FOLLOWED: '1' }), 'dalan');
+});

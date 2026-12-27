@@ -141,8 +141,9 @@ test('owner status names only long-unread messages when the worker has since ask
     assert.match(shown,/has not read your message of 30 min ago/);
     assert.equal((shown.match(/First line/g)??[]).length,1);
     const many=format({...status,unread_worker_messages:Array(7).fill(items[0])},{home:'/fixture',now:T0+30*MIN});
-    assert.equal((many.match(/First line/g)??[]).length,5);
-    assert.match(many,/And 2 more unread/);
+    // The full view keeps every message; the short screen says it once per worker, with the number.
+    if(format===formatStatusSummary) assert.equal((many.match(/First line/g)??[]).length,7);
+    else assert.match(many,/has not read 7 of your messages \(oldest 30 min ago\)/);
   }
 });
 

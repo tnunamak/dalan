@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.139
+
+- **`dalan status` fits on one screen again.** Agents that work, have waiting jobs or were seen in the last day have a line each; the others share one. Messages that an agent has not read are counted for each agent, no longer listed one by one. `dalan status --all` shows everything, now also every unread message.
+- **Dalan's advice says `dalan` again, not a long path.** With an installed service, every command that Dalan told you to run began with `node` and a path of its own.
+- **The guides say at the start that jobs on a repository need Python 3.8 or newer.**
+
 ## 0.9.138
 
 Your computer can tell you when a result is ready, and Dalan keeps its own folder small.
