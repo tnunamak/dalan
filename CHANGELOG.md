@@ -4,6 +4,10 @@
 
 - **Your computer can tell you that a result is ready, also when your coding agent is closed.** Turn it on with `dalan desktop-notices on`. You then get a notice such as "Dalan: 3 results ready. Run `dalan inbox`." Results that arrive within a minute come as one notice. It names no job and sends nothing over the network. It works on Linux with `notify-send` and on macOS, and it is off until you turn it on.
 - **An update that fails goes back by itself.** When a new version started but failed its health check, Dalan said that your data was newer and left you with the faulty version, although nobody had done any work. Now the new version writes nothing until it is confirmed, so the old one comes back with your jobs as they were. Real new work still stops the way back.
+- **A power cut right after an update no longer keeps Dalan from starting.** The saved copy and the new version's folder are now safely on the disk before Dalan switches over.
+- **`dalan inbox --all` lists every unread message from your agents.** Before, only the newest 20 were shown, and no command listed the older ones.
+- **You are told once when a job that changes code goes on three times without a new patch or file.** The message says when its last note was saved. Dalan does not stop the job for this.
+- **`dalan steward status` says why a repair of your pull request is still waiting.** Before, it only said that it was waiting.
 - **The warning about a held-back file now says when it is a link,** and how to get the tests on your computer back.
 - **One alert when jobs wait too long, not six.** You get one for each agent, and only when a job has waited longer than is usual for that agent; it names the late jobs. When Dalan can no longer wake the agent, the same alert says so and what to do. The time is never under your pickup limit and never over two hours; `worker_pickup_alert_ms` sets it by hand, and `dalan status --json` shows it.
 - **An agent that works without Dalan's checks is no longer reported as not started** once it has saved a note about its work.

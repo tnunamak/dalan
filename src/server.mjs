@@ -108,7 +108,7 @@ import { noPullRequestLine, stewardWord } from './no-pull-request.mjs';
 import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf, repoPolicy, trustsWorkerAnywhere } from './steward-policy.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
-import { agentMessages } from './agent-messages.mjs';
+import { agentMessages, isAgentMessageId } from './agent-messages.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
@@ -4995,6 +4995,12 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/agent-messages'&&req.method==='GET') { // what agents wrote to the owner with notify_owner
       adminOperator(req);
       const message=url.searchParams.get('id');
+      if(message===null&&url.searchParams.get('page')==='1') {
+        const at=url.searchParams.get('before_at'), mid=url.searchParams.get('before_id');
+        if((at===null)!==(mid===null)||(at!==null&&(at.length>128||!at||!isAgentMessageId(mid))))
+          throw new Error('invalid agent message page cursor');
+        return json(res,200,agentMessages(store.db).unreadPage(at===null?null:{created_at:at,message_id:mid}));
+      }
       return json(res,200,message===null?agentMessages(store.db).unread():
         store.transaction(()=>agentMessages(store.db).open(id(message,'message_id'),store.stamp(),{peek:url.searchParams.get('peek')==='1'})));
     }

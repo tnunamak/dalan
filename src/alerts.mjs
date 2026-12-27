@@ -222,6 +222,79 @@ async function stewardRefusedAlerts(store,steward,send) {
       store.inTransaction(()=>named.forEach(remember));
   }
 }
+// A saved continuation is not a hand-back and must stay allowed. Three
+// consecutive saved turns without distinct sealed work warrant an owner
+// observation, not a new limit. A job that only reads hands in a report and
+// never a patch, so its notes are its progress: only implementation jobs count. Checkpoint text is private: report only
+// the existing job reference, the count, and when its last note was saved.
+const NOTES_ONLY_TURNS=3;
+const NOTES_ONLY_ALERT='notes_only_continuations:';
+const NOTES_ARTIFACT_EPOCH='notes_only_artifact_epoch:';
+
+function notesOnlyView(db,id) {
+  const completed=db.prepare("SELECT epoch,worker,checkpoint_seq,continued_with_checkpoint FROM finish_continuations WHERE request_id=? AND state='continued' ORDER BY epoch").all(id);
+  const checkpoints=db.prepare('SELECT seq,epoch,worker,accepted_at,artifact_refs FROM work_checkpoints WHERE request_id=? ORDER BY seq').all(id);
+  // Use the same content identity as the continuation checkpoint (digest and
+  // size). Merely sealing an identical artifact under a fresh id is not new
+  // work. Checkpoint references remain evidence after artifact retention.
+  const firstSeen=new Map();
+  const noteArtifact=(epoch,sha256,size)=>{
+    if(!Number.isSafeInteger(epoch)||epoch<1||typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||!Number.isSafeInteger(size)||size<0) return false;
+    const key=JSON.stringify([sha256,size]);
+    firstSeen.set(key,Math.min(epoch,firstSeen.get(key)??epoch));
+    return true;
+  };
+  for(const row of db.prepare("SELECT origin_epoch,sha256,size FROM artifacts WHERE request_id=? AND sealed=1 AND kind IN ('patch','upload','set-aside-patch')").all(id))
+    if(!noteArtifact(row.origin_epoch,row.sha256,row.size))return null;
+  for(const row of checkpoints) {
+    let refs;
+    try {refs=JSON.parse(row.artifact_refs);} catch{return null;}
+    if(!Array.isArray(refs)||refs.some(ref=>!noteArtifact(row.epoch,ref?.sha256,ref?.size)))return null;
+  }
+  // This is alert bookkeeping, not an authorization or continuation fact.
+  // Remember observed sealed work so an expired artifact row cannot turn
+  // a previously productive run back into a notes-only turn.
+  const name=NOTES_ARTIFACT_EPOCH+id;
+  const prior=db.prepare('SELECT value FROM alert_cursors WHERE name=?').get(name)?.value??0;
+  if(!Number.isSafeInteger(prior)||prior<0)return null;
+  let productive=prior;
+  for(const epoch of firstSeen.values())productive=Math.max(productive,epoch);
+  if(productive>prior)db.prepare('INSERT INTO alert_cursors(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=max(value,excluded.value)').run(name,productive);
+  let count=0,last=null;
+  for(const row of completed) {
+    if(row.epoch<=productive||row.continued_with_checkpoint!==1) {count=0;last=null;continue;}
+    if(last&&row.epoch!==last.epoch+1)count=0;
+    count++;last=row;
+  }
+  if(count<NOTES_ONLY_TURNS||!last)return null;
+  const saved=checkpoints.findLast(row=>row.epoch===last.epoch&&row.worker===last.worker&&row.seq>last.checkpoint_seq);
+  if(!saved||!Number.isFinite(Date.parse(saved.accepted_at)))return null;
+  return {count,savedAt:new Date(Date.parse(saved.accepted_at)).toISOString()};
+}
+
+// The original job-bound alert route already enforces daily and per-chain
+// caps, pause, stable occurrence replay, and unknown-send handling. Use it,
+// not a second transport or a new grouping/delivery policy.
+export async function notesOnlyContinuationAlerts(store,send) {
+  const {db}=store;
+  const jobs=db.prepare(`SELECT a.request_id FROM assignments a
+    WHERE a.status IN ('queued','claimed') AND a.cancelled_at IS NULL AND (a.valid_until IS NULL OR a.valid_until>?)
+    AND json_extract(a.payload,'$.execution_scope')='implementation'
+    AND NOT EXISTS(SELECT 1 FROM job_deletions d WHERE d.request_id=a.request_id)
+    AND NOT EXISTS(SELECT 1 FROM alert_episodes e WHERE e.condition=?||a.request_id AND e.attention_sent_at IS NOT NULL)
+    AND (SELECT count(*) FROM finish_continuations f WHERE f.request_id=a.request_id AND f.state='continued' AND f.continued_with_checkpoint=1)>=?
+    ORDER BY a.request_id`).all(store.stamp(),NOTES_ONLY_ALERT,NOTES_ONLY_TURNS);
+  for(const {request_id:id} of jobs) {
+    if(!db.prepare(`SELECT 1 FROM assignments a WHERE request_id=? AND status IN ('queued','claimed') AND cancelled_at IS NULL
+      AND (valid_until IS NULL OR valid_until>?) AND NOT EXISTS(SELECT 1 FROM job_deletions d WHERE d.request_id=a.request_id)`).get(id,store.stamp()))continue;
+    const view=notesOnlyView(db,id);
+    if(!view)continue;
+    const shown=terminalSafeLine(id),condition=NOTES_ONLY_ALERT+id;
+    const text=`Job ${shown} has had ${view.count} continuations without saving a new patch or file. Last saved in those turns: a progress note at ${view.savedAt}. Dalan has not stopped the job for this. Inspect it with dalan get ${shown} and decide whether to let it continue or split the work.`;
+    if(await send('Dalan attention',text,`alert:${condition}`,{requestId:id}))
+      db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,0,NULL,?,?) ON CONFLICT(condition) DO UPDATE SET attention_sent_at=excluded.attention_sent_at').run(condition,store.stamp(),store.stamp());
+  }
+}
 // A worker that stops asking for jobs tells nobody, and a new job for it waits unseen. Two measures say that it stopped:
 // - it asks by itself all the time (a call for jobs in at least 20 of the 60 minutes before its last call) and is silent for 20 minutes;
 // - it is silent for longer than its own pauses usually are (worker-rhythm.mjs), whether Dalan wakes it or it comes once an hour.
@@ -488,6 +561,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddre
   }
   await stewardRefusedAlerts(store,steward,send);
   try { await workerResultsAlerts(store,send); } catch { log({kind:'worker_results_alert_error'}); }
+  try { await notesOnlyContinuationAlerts(store,send); } catch { log({kind:'notes_only_continuation_alert_error'}); }
   const denials=store.denialNotes();
   if(denials.matches.length) {
     // This diagnostic is journal-only; content remains on the original authenticated job read.

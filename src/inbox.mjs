@@ -202,11 +202,47 @@ export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrenc
 // What an agent wrote with notify_owner, for the CLI: marked as its words, with the two things the owner can do.
 export const withAgentWords=message=>({...message,text_is:REPORT_NOTICE,
   next:[`dalan get ${message.message_id}`,`dalan tell --reply ${message.message_id} "..."`]});
+// Read the existing owner list route. Paging is opt-in so older bridges and the default
+// 20-message display retain their original response shape. Each cursor names a strict suffix.
+export async function readAgentMessagePages(readPage,{all=false}={}) {
+  const items=[];
+  let total=0, cursor=null, legacy=false;
+  const seen=new Set();
+  try {
+    do {
+      const route=all?'/agent-messages?page=1'+(cursor?
+        '&before_at='+encodeURIComponent(cursor.created_at)+'&before_id='+encodeURIComponent(cursor.message_id):''):'/agent-messages';
+      const got=await readPage(route);
+      if(!Number.isSafeInteger(got?.total)||got.total<0||!Array.isArray(got.messages))
+        throw new Error('invalid agent message page');
+      total=got.total;
+      items.push(...got.messages.map(withAgentWords));
+      if(!all) break;
+      if(!Object.hasOwn(got,'next_cursor')) { legacy=true; break; }
+      cursor=got.next_cursor;
+      if(cursor!==null) {
+        if(typeof cursor?.created_at!=='string'||typeof cursor?.message_id!=='string'||!got.messages.length)
+          throw new Error('invalid agent message page cursor');
+        const key=JSON.stringify([cursor.created_at,cursor.message_id]);
+        if(seen.has(key)) throw new Error('agent message page cursor did not advance');
+        seen.add(key);
+      }
+    } while(cursor!==null);
+    return all||total||items.length?{agent_messages:{total,items,...(legacy&&total>items.length?{older_bridge:true}:{}),
+      ...(all&&!legacy&&total!==items.length?{listing_changed:true}:{})}}:{};
+  } catch(error) {
+    const note=String(error?.message??error).slice(0,200);
+    return {agent_messages:items.length?{total,items,partial_read:note}:{error:note}};
+  }
+}
+
 function agentMessageLines(found,own) {
   if(!found) return [];
   if(found.error) return [terminalSafeLine(`messages from agents could not be read: ${found.error}`)];
   const lines=found.items.map(m=>`${terminalSafeLine(`message  ${m.message_id}  ${m.worker}  ${m.state}  ${m.written_at}  ${quoted(firstLine(m.text))}`)}  read: ${own(m.next[0])}  answer: ${own(m.next[1])}`);
-  if(found.total>found.items.length) lines.push(`and ${found.total-found.items.length} older unread messages from agents`);
+  if(found.partial_read) lines.push(terminalSafeLine(`messages from agents partially read: ${found.partial_read}`));
+  else if(found.listing_changed) lines.push(`Unread messages changed while listing; ${found.total} unread at the last page. Run ${own('dalan inbox --all')} again for the latest list.`);
+  else if(found.total>found.items.length) lines.push(`and ${found.total-found.items.length} older unread messages from agents (${found.older_bridge?'older bridge; update it to use ':''}${own('dalan inbox --all')})`);
   return lines;
 }
 
