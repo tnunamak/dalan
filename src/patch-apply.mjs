@@ -1467,16 +1467,32 @@ export function applyPatch({ dir, patch, sha256, baseSha, env, checkOnly = false
   try { run = runGit(dir, ['apply', '-'], body, env); }
   catch(error) {
     const failed=restore(before);
-    if(failed.length) throw new Error(`git apply stopped and ${failed.join(', ')} could not be restored`,{cause:error});
+    if(failed.length) throw Object.assign(new Error(`git apply stopped and ${failed.join(', ')} could not be restored`,{cause:error}),{partly_changed:true});
     throw error;
   }
   if (run.status !== 0) {
-    const failed = restore(before), reason = (run.stderr || run.error?.message || '').trim().slice(0, 300);
-    throw new Error(failed.length
+    const failed = restore(before), reason = (run.stderr || run.error?.message || (run.signal ? `git was stopped by ${run.signal}` : '')).trim().slice(0, 300);
+    throw Object.assign(new Error(failed.length
       ? `git apply failed after a clean check, and ${failed.join(', ')} could not be restored; the checkout is partially changed: ${reason}`
-      : `git apply failed after a clean check; every touched file was restored to its earlier content: ${reason}`);
+      : `git apply failed after a clean check; every touched file was restored to its earlier content: ${reason}`), failed.length ? { partly_changed: true } : {});
   }
   return files;
+}
+
+export const STOP_SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 };
+// Runs `write`, which must not stop halfway: Ctrl-C or another stop signal waits until it has finished or has put everything back.
+// Returns its value and the signal that came, or null; an error carries the signal as `stopped`. The caller then stops.
+export async function holdStops(write) {
+  let stopped = null;
+  const hear = signal => { stopped ??= signal; };
+  for (const signal of Object.keys(STOP_SIGNALS)) process.on(signal, hear);
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  // `write` is synchronous, so Node hears of the signal only when its loop turns: once to come to the poll, once to be behind it.
+  const heard = async () => { await turn(); await turn(); for (const signal of Object.keys(STOP_SIGNALS)) process.off(signal, hear); return stopped; };
+  let value;
+  try { value = write(); }
+  catch (error) { throw Object.assign(error, { stopped: await heard() }); }
+  return { value, stopped: await heard() };
 }
 
 // `dalan apply` onto files that no longer fit the patch, for the person at the keyboard: which files, that nothing changed, and

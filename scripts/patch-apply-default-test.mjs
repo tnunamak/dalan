@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { OWNER_SETTING } from '../src/delegated-frozen-requirements.mjs';
 import { changedFilesTitle } from '../src/public-text.mjs';
-import { applyPatch, materializeDecision, publicationVerificationLine, ghLoginCount, checkReceiptProblem, w4DisclosureGate } from '../src/patch-apply.mjs';
+import { applyPatch, holdStops, materializeDecision, publicationVerificationLine, ghLoginCount, checkReceiptProblem, w4DisclosureGate } from '../src/patch-apply.mjs';
 import { readPublicationTarget, judgeTarget, patternMatches } from '../src/publication-target.mjs';
 import { publicationBase } from '../src/publication-binding.mjs';
 import { publisherCommitIdentity } from '../src/publisher-credential.mjs';
@@ -281,7 +281,7 @@ test('recording a decision and applying locally do not go through publication', 
   const AsyncFunction = (async () => {}).constructor;
   const cli = new AsyncFunction('command', 'args', 'fakes', `const {
     fs, os, path, process, request, receipt, positionalRequestId, decideWords, option,
-    parsedArgs, refuseParsedUnknown, refuseUnknownOptions, indexArtifacts, download, applyPatch, resolveUploadedApplyPatch,
+    parsedArgs, refuseParsedUnknown, refuseUnknownOptions, indexArtifacts, download, applyPatch, holdStops, resolveUploadedApplyPatch,
     patchMatchesWorktree, worktreeRoot, listPatchFiles, warnLater, materialize, readMaterializeGrant, assertPatchToApply,
   } = fakes;
   const json = true;
@@ -297,6 +297,7 @@ test('recording a decision and applying locally do not go through publication', 
   const id = got.request_id, dir = '/fixture/checkout', events = [];
   const unexpected = () => assert.fail('unexpected fixture operation');
   const fakes = {
+    holdStops,
     fs: { mkdtempSync: () => '/fixture/scratch', readFileSync: () => Buffer.from('synthetic sealed fixture patch'), rmSync: () => {} },
     os: { tmpdir: () => '/fixture' }, path,
     process: { cwd: () => dir, stdout: { isTTY: false } },
