@@ -679,8 +679,10 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
       const carried = repositoryOfCorrected(rawArgs.revises, earlier.value, rawArgs.execution_scope ?? rawArgs.assignment?.execution_scope,
         { repository: () => 'pass repo and base', change: 'pass execution_scope "implementation"', readOnly: () => 'pass execution_scope "read-only"' });
       if (carried) {
-        shorthand.args = { ...shorthand.args, repo: carried.repo, base: carried.base, assignment: { ...shorthand.args.assignment, ...(carried.scope_paths ? { scope_paths: rawArgs.assignment?.scope_paths ?? carried.scope_paths } : {}) } };
-        shorthand.defaulted = [...shorthand.defaulted, `repo: taken over from ${rawArgs.revises}, ${carried.repo} at ${carried.base}`];
+        // A commit without a repository is another commit of the same one.
+        const base = rawArgs.base ?? carried.base;
+        shorthand.args = { ...shorthand.args, repo: carried.repo, base, assignment: { ...shorthand.args.assignment, ...(carried.scope_paths ? { scope_paths: rawArgs.assignment?.scope_paths ?? carried.scope_paths } : {}) } };
+        shorthand.defaulted = [...shorthand.defaulted, `repo: taken over from ${rawArgs.revises}, ${carried.repo} at ${base}`];
       }
     } catch (e) { return { isError: true, value: { error: e.message, code: e.code, fix: e.fix, request_certainty: 'not_sent' } }; }
   }

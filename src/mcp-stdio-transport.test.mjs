@@ -460,4 +460,8 @@ test('a correction by an agent stays with the repository of the job it corrects'
   assert.deepEqual([sent[1].execution_scope,sent[1].inputs[0].base_sha],['implementation',sha]);
   await correct({assignment:{inputs:[]}});
   assert.deepEqual(sent[2].inputs,[],'inputs that the agent names itself win');
+  // A commit alone is another commit of the same repository: the agent has pushed a repair.
+  const repaired='b'.repeat(40), moved=await correct({execution_scope:'implementation',base:repaired});
+  assert.deepEqual([sent[3].inputs.map(input=>[input.github_repo,input.base_sha]),sent[3].scope_paths],[[['acme/project',repaired]],['src']]);
+  assert.match(JSON.stringify(moved.structuredContent),new RegExp(`acme/project at ${repaired}`));
 });

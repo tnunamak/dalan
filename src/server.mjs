@@ -1,4 +1,5 @@
 import {createReadyLookWatch,formatReadyLook} from './ready-look-watch.mjs';
+import { leftOutOfCorrected } from './correction-repository.mjs';
 import { unknownJobHelp } from './unknown-job-help.mjs';
 import { questionReminderInterval } from './w2-question-park.mjs';
 import { unreadInRepository } from './unread-in-repository.mjs';
@@ -4261,7 +4262,8 @@ const adminServer=http.createServer(async(req,res)=>{
       if(isNew) {
         // checkRetry has already verified the prior owner's capability and the active worker.
         const priorAssignment=revises?.require_active_prior===true?store.get(revises.prior_id).assignment:null;
-        const inheritedExclusions=priorAssignment?.scope_excluded;
+        // Every correction that keeps the limit of its first job also keeps out the files that were kept out of that job.
+        const inheritedExclusions=priorAssignment?priorAssignment.scope_excluded:revises?leftOutOfCorrected(store.get(revises.prior_id).assignment,payload):undefined;
         order=await compileWorkOrder({assignment:payload,privateOwnerProse,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
           render:renderAssignment,

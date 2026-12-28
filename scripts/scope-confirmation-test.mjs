@@ -60,7 +60,7 @@ function token(worker) {
 }
 const env={...process.env};
 for(const key of Object.keys(env))if(key.startsWith('DALAN_')||key.startsWith('DOT_BRIDGE_'))delete env[key];
-Object.assign(env,{HOME:home,NODE_ENV:'test',DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
+Object.assign(env,{HOME:home,DALAN_HOME:home,NODE_ENV:'test',DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
   DALAN_AUTH_MODE:'oauth',DALAN_TEST_OAUTH:'1',DALAN_ENABLE_WORKSPACE:'0',DALAN_CATALOG_PROFILE:'stable',
   DALAN_GITHUB_URL_ACME_PROJECT:fixture,DOT_BRIDGE_GITHUB_URL_ACME_PROJECT:fixture,
   DALAN_GITHUB_URL_ACME_OTHER:fixture,DOT_BRIDGE_GITHUB_URL_ACME_OTHER:fixture,DALAN_ALLOW_PRIVATE_WEBHOOKS:'1',PATH:bin+path.delimiter+process.env.PATH});
@@ -252,7 +252,7 @@ try {
   assert.deepEqual(listed(),['acme/project'],'the usual answer is for this job only');
   // The question names the worker, the repository, what "always" means and the command that ends it.
   assert.match(once.screen,/for this job only/);assert.match(once.screen,/all later jobs of worker alpha may read acme\/other/);
-  assert.match(once.screen,/To undo it: .*worker deny alpha acme\/other/);
+  assert.match(once.screen,/To undo it: dalan worker deny alpha acme\/other/);
   // With --json it is neither offered nor taken.
   const asJson=await askAt('req_always_json',short=>'always '+short,'--json');
   assert.notEqual(asJson.code,0);assert.doesNotMatch(asJson.screen,/later jobs/);assert.deepEqual(states('req_always_json'),['pending']);assert.deepEqual(listed(),['acme/project']);
@@ -286,6 +286,26 @@ try {
   }
   const again=correct(changeFirst,'--change');
   assert.equal(again.status,0,again.stderr);assert.equal(payload(again).execution_scope,'implementation');assert.equal(payload(again).inputs[0].base_sha,sha);
+  // What was kept out of the first job stays out of its correction, also when the owner has shortened the list of sensitive paths since.
+  // A correction with paths of its own is a new choice.
+  const policyFile=path.join(config,'submission-policy.json'), sensitive=paths=>fs.writeFileSync(policyFile,JSON.stringify({version:1,sensitive_paths:paths}),{mode:0o600});
+  for(const name of ['private','docs']){fs.mkdirSync(path.join(fixture,name));fs.writeFileSync(path.join(fixture,name,'page.md'),name+'\n');}
+  git(['-C',fixture,'add','.']);git(['-C',fixture,'commit','-qm','two folders']);const wide=git(['-C',fixture,'rev-parse','HEAD']);
+  sensitive(['private']);
+  const wideJob=(id,more={})=>({...repoJob(id,'acme/project'),inputs:[{github_repo:'acme/project',base_sha:wide}],scope_paths:['.'],execution_scope:'implementation',...more});
+  const wideFile=path.join(home,'wide.json');fs.writeFileSync(wideFile,JSON.stringify(wideJob('req_correct_wide')));
+  const wideFirst=cli('submit','--file',wideFile,'--worker','alpha','--consumer','owner-digest','--execution','none','--json');assert.equal(wideFirst.status,0,wideFirst.stderr);
+  const leftOut=run=>(payload(run).scope_excluded??[]).map(entry=>entry.path);
+  assert.deepEqual(leftOut(wideFirst),['private/page.md']);
+  sensitive(['docs']);
+  for(const options of [['--change'],['--repo','acme/project','--base',wide,'--change'],['--base',wide,'--change']]) {
+    const kept=correct('req_correct_wide',...options);assert.equal(kept.status,0,kept.stderr);
+    assert.deepEqual(leftOut(kept).sort(),['docs/page.md','private/page.md'],options.join(' '));
+  }
+  fs.writeFileSync(wideFile,JSON.stringify(wideJob('req_correct_own_paths',{scope_paths:['private'],brief:'Only the private folder.'})));
+  const own=spawnSync(process.execPath,['bin/dalan.mjs','correct','req_correct_wide','--file',wideFile,'--worker','alpha','--consumer','owner-digest','--execution','none','--json'],{cwd:repo,env,encoding:'utf8'});
+  assert.equal(own.status,0,own.stderr);assert.deepEqual([payload(own).scope_paths,leftOut(own)],[['private'],[]]);
+  fs.rmSync(policyFile);
 
   // Decline settles with no job, and the same job is not offered again.
   const declined=repoJob('req_scope_declined','acme/other','CANARY decline me.');

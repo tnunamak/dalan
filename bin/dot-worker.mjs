@@ -1069,13 +1069,13 @@ async function main() {
         if(held.revision!==revision) throw Object.assign(new Error(`${adviceRefusal('confirmation_stale',`The held job is now at revision ${held.revision}, not ${revision}.`)} Nothing was confirmed. Run dalan approve ${id} to see it.`),{code:'confirmation_stale'});
         const allow=decision==='confirm'?repositoryToAllow(held):null;
         const answer=await requireHuman({digest:held.revision,what:`${decision} held job ${id}`,preview:renderScopeConfirmation(held,{decision}),
-          always:allow&&`\nThe usual answer is for this job only. You can also answer "always": then all later jobs of worker ${allow.worker} may read ${allow.repo}, and you are not asked again.\nTo undo it: ${cli} worker deny ${allow.worker} ${allow.repo}`});
+          always:allow&&`\nThe usual answer is for this job only. You can also answer "always": then all later jobs of worker ${allow.worker} may read ${allow.repo}, and you are not asked again.\nTo undo it: ${dalanCommand()} worker deny ${allow.worker} ${allow.repo}`});
         headers['x-dalan-scope-confirmation']=scopeConfirmationProof(ownerSecret,held,decision);
         result=await request('/confirmation','POST',{id,revision,decision},headers);
         if(answer==='always') {
           // This job first: if it can no longer be confirmed, nothing wider is allowed either.
           try { console.error((await changeWorkerRepository({action:'allow',name:allow.worker,repo:allow.repo,file:workersFilePath()})).result); }
-          catch(error) { throw new Error(`This job is confirmed, but "always" was not stored: ${error?.message??error}. Later jobs are held as before. To allow the repository: ${cli} worker allow ${allow.worker} ${allow.repo}`); }
+          catch(error) { throw new Error(`This job is confirmed, but "always" was not stored: ${error?.message??error}. Later jobs are held as before. To allow the repository: ${dalanCommand()} worker allow ${allow.worker} ${allow.repo}`); }
         }
         break;
       }

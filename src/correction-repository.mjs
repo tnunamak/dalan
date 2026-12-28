@@ -24,3 +24,12 @@ export function limitOfCorrected(job,repo) {
   const {inputs,scope_paths:paths}=job?.assignment??{};
   return Array.isArray(paths)&&Array.isArray(inputs)&&inputs.some(input=>input?.github_repo&&plainName(input.github_repo)===plainName(repo))?paths:null;
 }
+
+/** The files that were kept out of the corrected job, when the correction has its repository and its exact limit. They stay out, also
+ *  after the owner's list of sensitive paths became shorter: who may have them now gets them in a new job, or with paths of its own. */
+export function leftOutOfCorrected(prior,assignment) {
+  const paths=assignment?.scope_paths, limit=Array.isArray(assignment?.inputs)?limitOfCorrected({assignment:prior},assignment.inputs[0]?.github_repo):null;
+  if(!limit||!Array.isArray(paths)||!Array.isArray(prior.scope_excluded)) return [];
+  const asked=new Set(paths);
+  return asked.size===new Set(limit).size&&limit.every(path=>asked.has(path))?prior.scope_excluded:[];
+}
