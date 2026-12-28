@@ -365,13 +365,25 @@ def returned(run,name,id,word,after=None):
     claim(name+"-listed-once",n==1,"one finished entry",n)
 
 
+def recent_job_claims(name,jobs,previous,current):
+    ids=[j["request_id"] for j in jobs]
+    return [(name+"recent-includes-just-sent",current in ids,"the job just sent",ids),
+            (name+"recent-newest-first",ids[:2]==[current,previous],
+             "the new job first, the earlier job second",ids)]
+
+
 def result(run):
     run.start_trial();run.worker()
     run.dalan("worker","allow","local",DEMO)
+    previous=None
     for n in ("first","second"):
         id,word=send(run)
+        if previous is not None:
+            jobs=json.loads(run.dalan("recent-jobs","--json"))["jobs"]
+            claims(recent_job_claims("send-a-job-and-get-the-result/",jobs,previous,id))
         run.finish(id)
         returned(run,"send-a-job-and-get-the-result/"+n,id,word)
+        previous=id
 
 
 def update(run):
