@@ -5706,7 +5706,8 @@ async function releaseFollowups() {
       if(heldView(store.db,held.request_id)?.status!=='held') continue;
       let replay;
       try { replay=releaseBody(store,held,outcome); }
-      catch(error) { settle(store,held.request_id,'cancelled',`release_refused: ${String(error?.message).slice(0,500)}`); continue; }
+      // Its stored text could not be opened or read now (a key or storage fault). Ending the job would erase that text, so it waits.
+      catch(error) { deferFollowup(held,'start_not_prepared',String(error?.message)); continue; }
       let reply;
       try { reply=await acceptedRecoveryReplay.send(replay,
         ()=>heldView(store.db,held.request_id)?.status==='held'&&mayRun(held,priorOutcome(store.db,held.prior_id,store.nowMs())),
