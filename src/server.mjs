@@ -1,4 +1,5 @@
 import {createReadyLookWatch,formatReadyLook} from './ready-look-watch.mjs';
+import { unknownJobHelp } from './unknown-job-help.mjs';
 import { questionReminderInterval } from './w2-question-park.mjs';
 import { unreadInRepository } from './unread-in-repository.mjs';
 import { STATED_MINUTES_TOO_LONG, statedMinutesRefusal, tooLongFor } from './stated-minutes.mjs';
@@ -2676,7 +2677,12 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
       catch { /* No work stamp if the grant was replaced, cancelled or expired. */ }
     }
     return result;
-  } catch(e) { error=redactNote(String(e?.message??e)); if(e.destination&&typeof a?.request_id==='string')notifyAttachedWaiter(a.request_id); throw e; }
+  } catch(e) {
+    error=redactNote(String(e?.message??e)); if(e.destination&&typeof a?.request_id==='string')notifyAttachedWaiter(a.request_id);
+    let help=null; try { help=unknownJobHelp(store.db,{message:e?.message,requestId:a?.request_id,worker:principal.worker,subject:principal.subject}); } catch { /* the plain refusal stands */ }
+    if(help) { e.message=help; console.error(JSON.stringify({kind:'unknown_job_id',worker:principal.worker,tool:name})); }
+    throw e;
+  }
   finally {
     try {
       const rid=a?.request_id;
