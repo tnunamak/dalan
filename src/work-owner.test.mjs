@@ -249,7 +249,9 @@ test('person status gives only useful action instructions',()=>{
   const long=noAgentTookLine({count:6,items:Array.from({length:6},(_,i)=>({...q,request_id:'q'+i}))});
   assert.doesNotMatch(long,/--mark-read|dalan get/); assert.match(long,/dalan questions ID/);
   const truncated=noAgentTookLine({count:60,items:Array.from({length:50},(_,i)=>({...q,request_id:'q'+i}))});
-  assert.match(truncated,/--mark-read/);
+  assert.match(truncated,/All of them: dalan status --all --json/); assert.doesNotMatch(truncated,/--mark-read/);
+  const counted=noAgentTookLine({count:60,items:Array.from({length:50},(_,i)=>({...q,request_id:'q'+i})),unread_results:{count:3,oldest_at:q.since,more_than_yesterday:null}});
+  assert.match(counted,/--mark-read/,'results that are counted but not shown');
 });
 
 test('a few are named, many are one line, and what only a person may decide keeps its name',async t=>{

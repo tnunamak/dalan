@@ -12,6 +12,10 @@ import {test} from 'node:test';
 import {TOOLS,cliError,handleFrame,RESULT_CAP_BYTES} from './mcp-stdio.mjs';
 import {adminRequestContext,requesterTransportFields} from './requester-advice.mjs';
 
+// The tools name the session that reads. A run outside every agent has none, and then the command line gets one more option.
+for(const key of ['CODEX_THREAD_ID','T3CODE_THREAD_ID'])delete process.env[key];
+process.env.CLAUDE_CODE_SESSION_ID='00000000-0000-4000-8000-000000000001';
+
 function startWait(t,{seconds=1,signal}={}) {
   const child = new EventEmitter();
   child.stdin = new EventEmitter();
@@ -416,4 +420,44 @@ test('oversize forecast, wait, result and inbox have actionable complete continu
   assert.equal(inbox.omitted_items,rows.length-inbox.items.length);assert.match(inbox.inbox_continuation.next,/dalan inbox --all --since all --json/);
   const artifact=valid(await call(t,'dalan_artifact',{request_id:'req_cap_fixture',artifact_id:'art_fixture_large'},{request_id:'req_cap_fixture',artifacts:[{id:'art_fixture_large',sha256:'a'.repeat(64),size:600000}]}));
   assert.equal(artifact.code,'work_artifact_inline_limit');assert.match(artifact.next_step,/dalan artifact/);
+});
+
+test('a long report keeps its beginning, in valid JSON, and says where it is cut',async t=>{
+  const long='The finding: '+'🦑 one more line of evidence.\n'.repeat(3000), rows=Array.from({length:50},(_,i)=>({id:`row-${i}`,description:'z'.repeat(1200)}));
+  const report={outcome:'completed',summary:'Read all of it.',result:long};
+  for(const body of [{status:'finished',request_id:'req_cap_fixture',progress:rows,report},{status:'finished',request_id:'req_cap_fixture',report:long}]) {
+    const got=valid(await call(t,'dalan_result',{request_id:'req_cap_fixture'},body)), shown=got.report.result??got.report;
+    assert.ok(shown.startsWith(long.slice(0,15000)),'the beginning is there');assert.ok(shown.isWellFormed());
+    assert.ok(shown.endsWith(`[cut here: the whole text has ${Buffer.byteLength(long)} bytes]`));
+    if(got.report.result)assert.deepEqual({...got.report,result:null},{outcome:'completed',summary:'Read all of it.',result:null});
+    assert.equal(got.status,'finished');assert.ok(got.output_truncated.shortened_fields.includes('report'));
+    assert.match(got.output_truncated.next,/dalan get req_cap_fixture --json/);
+  }
+});
+
+test('a correction by an agent stays with the repository of the job it corrects',async t=>{
+  const sha='a'.repeat(40), sent=[], spawn=childProcess.spawn;
+  let scope='read-only';
+  const earlier=()=>({request_id:'req_first_fixture',status:'claimed',assignment:{execution_scope:scope,scope_paths:['src'],inputs:[{github_repo:'acme/project',base_sha:sha,head_sha:sha}]}});
+  childProcess.spawn=(_file,args)=>{
+    const child=new EventEmitter(), verb=args[1];
+    child.stdin=new EventEmitter(); child.stdout=new EventEmitter(); child.stderr=new EventEmitter(); child.kill=()=>true;
+    child.stdin.end=input=>queueMicrotask(()=>{
+      if(verb==='submit')sent.push(JSON.parse(input));
+      child.stdout.emit('data',JSON.stringify(verb==='submit'?{request_id:JSON.parse(input).request_id,status:'queued'}:earlier())+'\n');child.emit('close',0,null);
+    });
+    return child;
+  };
+  syncBuiltinESMExports();
+  t.after(()=>{childProcess.spawn=spawn;syncBuiltinESMExports();});
+  const correct=async args=>(await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'dalan_correct',arguments:{revises:'req_first_fixture',brief:'Only the staging part.',...args}}})).result;
+  await correct({});
+  assert.deepEqual([sent[0].inputs.map(input=>[input.github_repo,input.base_sha]),sent[0].scope_paths,sent[0].execution_scope],[[['acme/project',sha]],['src'],'read-only']);
+  scope='implementation';
+  const refused=await correct({});
+  assert.equal(refused.isError,true);assert.match(refused.structuredContent.error,/could change files in acme\/project.*nothing was sent/);assert.equal(sent.length,1);
+  await correct({execution_scope:'implementation'});
+  assert.deepEqual([sent[1].execution_scope,sent[1].inputs[0].base_sha],['implementation',sha]);
+  await correct({assignment:{inputs:[]}});
+  assert.deepEqual(sent[2].inputs,[],'inputs that the agent names itself win');
 });

@@ -96,7 +96,7 @@ test('a refusal of Dalan as a whole waits a short time that does not grow, and f
   let clock=now;
   const store={db,nowMs:()=>clock,transaction:fn=>fn()}, again=code=>{const wait=deferHeldFollowup(store,'after-a-first',code);clock+=wait.delayMs;return wait.delayMs;};
   assert.deepEqual([1,2,3].map(()=>again('service_unavailable')),[30000,60000,120000]);
-  for(const code of ['bridge_quiescing','service_updating','recovery_point_unverified'])
+  for(const code of ['bridge_quiescing','service_updating','recovery_point_unverified','repository_download'])
     for(let i=0;i<20;i++)assert.equal(again(code),15000,code);
   assert.deepEqual(dueFollowups(db,20,clock).map(r=>r.request_id),['after-a-first'],'it is tried again within 15 seconds');
   assert.equal(again('service_unavailable'),240000);
@@ -109,6 +109,7 @@ test('a general 503 deferral leaves later due jobs available, and is durable unt
   assert.equal(followup503Code({status:503,body:{diagnostic_code:'confined_workspace_unavailable'}}),'confined_workspace_unavailable');
   assert.equal(followup503Code({status:503,body:{code:'bridge_quiescing'}}),'bridge_quiescing');
   assert.equal(followup503Code({status:503,body:{error:'not now'}}),'service_unavailable');
+  assert.equal(followup503Code({status:503,body:{code:'DOT_BRIDGE_INFRASTRUCTURE',repository_download:{}}}),'repository_download','a running first download is no refusal');
   assert.equal(followup503Code({status:503,body:{}}),'service_unavailable');
   assert.deepEqual(dueFollowups(db,1,now).map(r=>r.prior_id),['a-first']);
   const wait=deferHeldFollowup(store,'after-a-first','service_unavailable');

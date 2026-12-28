@@ -143,8 +143,8 @@ export function noAgentTookLine(list,cli='dalan',{steps=true,now=Date.now()}={})
   const what=item=>item.question_id?item.only_a_person?'a question that only you may decide':'a question':item.outcome;
   const advice=(many,items=list.items)=>{
     // Hidden items may be questions or results. Give result commands only
-    // for a result we actually know is present.
-    const hasResult=items.some(item=>!item.question_id&&item.outcome!=='ended');
+    // when a result is shown or counted.
+    const hasResult=items.some(item=>!item.question_id&&item.outcome!=='ended')||list.unread_results?.count>0;
     return [
       hasResult?`Read a result: ${cli} get ID.`:'',
       items.some(item=>item.question_id)?`A question: ${cli} questions ID.`:'',

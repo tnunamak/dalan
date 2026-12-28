@@ -66,7 +66,7 @@ const count=(texts,id)=>texts.filter(text=>text.includes(id)).length;
 test('the sender hears of it when it is ready, once more after a day, and after two days the person does, once',async t=>{
   const w=world(t), id=w.finish({thread:A}), {texts}=w.threads.get(A);
   await w.pass(2*HOUR); assert.equal(count(texts,id),1); await w.pass(21*HOUR); assert.equal(count(texts,id),1);
-  await w.pass(2*HOUR); assert.equal(count(texts,id),2); assert.match(texts[1],/no other message comes to this thread/); assert.equal(w.person.length,0);
+  await w.pass(2*HOUR); assert.equal(count(texts,id),2); assert.match(texts[1],/Each that has waited a day is named here only once\./); assert.equal(w.person.length,0);
   await w.pass(DAY); assert.equal(count(w.person,id),1); assert.match(w.person[0],/^\[dalan\] 1 finished result not read, the oldest 2 days/); assert.ok(!w.person[0].includes('WORKER WORDS'));
   await w.pass(5*DAY); assert.deepEqual([count(texts,id),count(w.person,id)],[2,1]); assert.equal(w.owner.forPerson().unread_results.count,1,'it stays in the number');
   w.read(id); assert.equal(w.owner.forPerson().unread_results.count,0);
@@ -82,6 +82,15 @@ test('when no message can reach the sender, the person hears after one day',asyn
   const w=world(t), notListed=w.finish({thread:B}), session=w.finish(), gone=w.finish({thread:A}); w.threads.get(A).gone=true;
   await w.pass(23*HOUR); assert.equal(w.person.length,0); await w.pass(2*HOUR);
   assert.deepEqual([notListed,session,gone].map(id=>count(w.person,id)),[1,1,1]); assert.match(w.person[0],/sent by claude:0{8}-/); assert.equal(w.person.length,1); assert.equal(w.threads.get(B).texts.length,0,'a thread that is not on the list gets nothing');
+});
+
+test('a thread that can be reached again still gets its one message after the person heard, but not for a result a week old',async t=>{
+  for(const [days,times] of [[3,1],[8,0]]) {
+    const w=world(t,{wake:[B]}), id=w.finish({thread:A}), {texts}=w.threads.get(A);
+    await w.pass(days*DAY); assert.deepEqual([count(w.person,id),count(texts,id)],[1,0]);
+    w.messages.setRule({list:'only',kind:'thread',id:A}); await w.pass(2*DAY);
+    assert.deepEqual([count(w.person,id),count(texts,id)],[1,times],`after ${days} days`);
+  }
 });
 
 test('one message a day at most, and none when nothing is new',async t=>{
@@ -202,18 +211,18 @@ async function replay(t,seed,steps=order(seed)) {
       case 0: case 1:
         if(!w.store.paused()&&jobs.length<12) {
           const thread=[A,B,null][b%3];
-          const id=w.finish({thread,consumer:thread?`t3:${thread}`:'owner-digest'});
+          const id=w.finish(thread?{thread}:{consumer:'owner-digest'});
           jobs.push({id,thread,done:w.store.nowMs(),closed:false,heard:false});
         } break;
       case 2:
         if(j&&!j.closed) {
           if(j.thread)w.read(j.id);else w.store.recordConsumed(j.id,'get',['owner-digest']);
-          j.closed=true;
+          j.closed=true;j.closedAt=w.store.nowMs();
         } break;
       case 3:
-        if(j&&!j.closed){w.store.markInboxRead(j.id,'inbox-mark-read');j.closed=true;} break;
+        if(j&&!j.closed){w.store.markInboxRead(j.id,'inbox-mark-read');j.closed=true;j.closedAt=w.store.nowMs();} break;
       case 4:
-        if(j&&!j.closed){w.store.transaction(()=>w.store.recordDecision(j.id,'accepted',{actor:'owner',via:'fixture'}));j.closed=true;} break;
+        if(j&&!j.closed){w.store.transaction(()=>w.store.recordDecision(j.id,'accepted',{actor:'owner',via:'fixture'}));j.closed=true;j.closedAt=w.store.nowMs();} break;
       case 5: fileAsStale(w.store); break;
       case 6: w.at([MIN,HOUR,DAY,3*DAY][a%4]); break;
       case 7: w.start(); break;
@@ -239,7 +248,9 @@ async function replay(t,seed,steps=order(seed)) {
     for(let n=1;n<w.personAt.length;n++)assert.ok(w.personAt[n]-w.personAt[n-1]>=DAY,context+' person daily limit');
     for(const [thread,row] of w.threads) {
       for(const message of row.texts.slice(seenThreads.get(thread))) for(const job of jobs.filter(j=>message.includes(j.id))) {
-        assert.ok(!job.closed&&job.thread===thread,context+' sender got a closed or different job');
+        // A send with an uncertain outcome keeps its text, so that nothing arrives twice: it may name a job that was closed after it was written.
+        const written=w.store.db.prepare('SELECT created_ms FROM thread_messages WHERE text=?').get(message)?.created_ms;
+        assert.ok((!job.closed||written<=job.closedAt)&&job.thread===thread,context+' sender got a closed or different job');
         assert.ok(count(row.texts,job.id)<=2,context+' sender reminder repeated');
       }
       seenThreads.set(thread,row.texts.length);
@@ -269,10 +280,12 @@ async function minimise(seed,steps) {
   return kept;
 }
 
+// DALAN_UNREAD_FULL_RANDOM=1 runs all 20,000; 1/4, 2/4, 3/4 and 4/4 split them over four processes.
+const fullRandom=process.env.DALAN_UNREAD_FULL_RANDOM, [part,parts]=(fullRandom??'1').split('/').map((n,i,all)=>all.length===2?(i?+n:+n%+all[1]):0).concat(1).slice(0,2);
 test('fixed random orders agree with the real Store and the reminder wire',async()=>{
   // Full replay is explicit because making 20,000 complete Store fixtures in the
   // normal suite would measure setup and disk rather than the notification rules.
-  const seeds=process.env.DALAN_UNREAD_FULL_RANDOM==='1'?Array.from({length:20000},(_,i)=>i+1):[1,7,41,137];
+  const seeds=fullRandom?Array.from({length:20000},(_,i)=>i+1).filter(n=>n%parts===part):[1,7,41,137,3016];
   for(const seed of seeds) {
     const steps=order(seed);
     try { await ownReplay(seed,steps); }

@@ -64,6 +64,24 @@ Object.assign(env,{HOME:home,NODE_ENV:'test',DALAN_PORT:'0',DALAN_BIND_HOST:'127
   DALAN_AUTH_MODE:'oauth',DALAN_TEST_OAUTH:'1',DALAN_ENABLE_WORKSPACE:'0',DALAN_CATALOG_PROFILE:'stable',
   DALAN_GITHUB_URL_ACME_PROJECT:fixture,DOT_BRIDGE_GITHUB_URL_ACME_PROJECT:fixture,
   DALAN_GITHUB_URL_ACME_OTHER:fixture,DOT_BRIDGE_GITHUB_URL_ACME_OTHER:fixture,DALAN_ALLOW_PRIVATE_WEBHOOKS:'1',PATH:bin+path.delimiter+process.env.PATH});
+// A person at a terminal: runs a command on one, answers its first question, prints exit code and screen.
+const TERMINAL=`
+import json,os,pty,re,select,subprocess,sys,time
+ours,its=pty.openpty()
+p=subprocess.Popen(json.loads(sys.argv[1]),stdin=its,stdout=its,stderr=its,start_new_session=True);os.close(its)
+seen=b"";said=False;end=time.monotonic()+50
+while time.monotonic()<end:
+    if select.select([ours],[],[],.1)[0]:
+        try:part=os.read(ours,65536)
+        except OSError:break
+        if not part:break
+        seen+=part
+        if not said and re.search(rb"type the first [^\\n]*: (\\x1b\\[[0-9;]*[A-Z])*$",seen):said=True;os.write(ours,(sys.argv[2]+"\\r").encode())
+    elif p.poll() is not None:break
+try:code=p.wait(timeout=5)
+except subprocess.TimeoutExpired:p.kill();code=p.wait()
+print(json.dumps({"code":code,"screen":seen.decode(errors="replace").replace("\\r","")}))
+`;
 let server,db,port,secret,operatorKey,stderr='',exited=false;
 function git(args){const r=spawnSync('git',args,{env,encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();}
 function admin(route,body,headers={},method='POST') {return new Promise((resolve,reject)=>{
@@ -217,6 +235,50 @@ try {
   // The person saw every fact the revision binds, not only the revision and worker.
   for(const fact of ['repos','acme/other','scope','deliver','disclosure','valid_until','task','CANARY confirm from the command line','cost ceiling','retention']) assert.ok(done.stderr.includes(fact),'the held-job preview does not show '+fact);
   assert.equal((await submit(viaCli)).status,200);assert.equal(count('assignments',viaCli.request_id),1);
+
+  // On a real terminal the owner can also answer "always" for this worker and this repository.
+  const onTerminal=(answer,...args)=>{const r=spawnSync('python3',['-c',TERMINAL,JSON.stringify([process.execPath,'bin/dot-worker.mjs',...args]),answer],{cwd:repo,env,encoding:'utf8',timeout:60000});
+    assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout);};
+  const listed=()=>JSON.parse(cli('worker','list','alpha').stdout).workers[0].repos;
+  const askAt=async(id,answer,...flags)=>{const a=repoJob(id,'acme/other'),h=await submit(a);assert.equal(h.status,409,id+' is held');
+    return {a,...onTerminal(answer(h.body.confirmation.revision.slice(7,13)),'approve',id,'--revision',h.body.confirmation.revision,...flags)};};
+  // Enter alone, or "always" without the characters, approves nothing at all.
+  for(const [id,answer] of [['req_always_enter',''],['req_always_word','always']]) {
+    const no=await askAt(id,()=>answer);assert.notEqual(no.code,0);assert.match(no.screen,/Nothing was approved/);
+    assert.deepEqual(states(id),['pending']);assert.deepEqual(listed(),['acme/project']);
+  }
+  const once=await askAt('req_always_once',short=>short);
+  assert.equal(once.code,0,once.screen);assert.deepEqual(states('req_always_once'),['confirmed']);
+  assert.deepEqual(listed(),['acme/project'],'the usual answer is for this job only');
+  // The question names the worker, the repository, what "always" means and the command that ends it.
+  assert.match(once.screen,/for this job only/);assert.match(once.screen,/all later jobs of worker alpha may read acme\/other/);
+  assert.match(once.screen,/To undo it: .*worker deny alpha acme\/other/);
+  // With --json it is neither offered nor taken.
+  const asJson=await askAt('req_always_json',short=>'always '+short,'--json');
+  assert.notEqual(asJson.code,0);assert.doesNotMatch(asJson.screen,/later jobs/);assert.deepEqual(states('req_always_json'),['pending']);assert.deepEqual(listed(),['acme/project']);
+  const always=await askAt('req_always_yes',short=>'always '+short);
+  assert.equal(always.code,0,always.screen);assert.match(always.screen,/From now on, alpha can read acme\/other/);
+  assert.deepEqual(listed(),['acme/project','acme/other'],'dalan worker list shows it');
+  assert.equal((await submit(always.a)).status,200,'the job itself is admitted');
+  assert.equal((await submit(repoJob('req_always_next','acme/other'))).status,200,'and the next one with no question');
+  const undone=cli('worker','deny','alpha','acme/other');assert.equal(undone.status,0,undone.stderr);assert.deepEqual(listed(),['acme/project']);
+  assert.equal((await submit(repoJob('req_always_undone','acme/other'))).body.code,'confirmation_required','after the undo the next job is held again');
+  // A decline never offers it.
+  const no=await askAt('req_always_decline',short=>'always '+short,'--decline');
+  assert.notEqual(no.code,0);assert.doesNotMatch(no.screen,/later jobs/);assert.deepEqual(listed(),['acme/project']);
+
+  // A correction by --brief stays with the repository of the job it corrects, and never takes over the right to change files.
+  const sent=(name,scope)=>{const file=path.join(home,name+'.json');fs.writeFileSync(file,JSON.stringify({...repoJob('req_correct_'+name,'acme/project'),execution_scope:scope}));
+    const run=cli('submit','--file',file,'--worker','alpha','--consumer','owner-digest','--execution','none');assert.equal(run.status,0,run.stderr);return 'req_correct_'+name;};
+  const correct=(id,...more)=>spawnSync(process.execPath,['bin/dalan.mjs','correct',id,'--brief','Same task, but look at the staging part only.','--worker','alpha','--consumer','owner-digest','--execution','none',...more,'--json'],{cwd:repo,env,encoding:'utf8'});
+  const payload=run=>JSON.parse(db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(JSON.parse(run.stdout).request_id).payload);
+  const readFirst=sent('read','read-only'), corrected=correct(readFirst);
+  assert.equal(corrected.status,0,corrected.stderr);assert.match(corrected.stderr,/taken over from req_correct_read: acme\/project at [0-9a-f]{40}, limited to README\.md/);
+  assert.deepEqual([payload(corrected).inputs.map(i=>[i.github_repo,i.base_sha]),payload(corrected).scope_paths,payload(corrected).execution_scope],[[['acme/project',sha]],['README.md'],'read-only']);
+  const changeFirst=sent('change','implementation'), jobs=()=>db.prepare('SELECT count(*) n FROM assignments').get().n, before=jobs(), refused=correct(changeFirst);
+  assert.notEqual(refused.status,0);assert.match(refused.stderr+refused.stdout,/could change files in acme\/project.*nothing was sent/);assert.equal(jobs(),before,'nothing was sent');
+  const again=correct(changeFirst,'--change');
+  assert.equal(again.status,0,again.stderr);assert.equal(payload(again).execution_scope,'implementation');assert.equal(payload(again).inputs[0].base_sha,sha);
 
   // Decline settles with no job, and the same job is not offered again.
   const declined=repoJob('req_scope_declined','acme/other','CANARY decline me.');

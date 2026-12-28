@@ -340,7 +340,7 @@ export const dueFollowups = (db, limit = 20, nowMs = Date.now()) => db.prepare(`
   ORDER BY h.created_at,h.request_id LIMIT ?`).all(new Date(nowMs).toISOString(),new Date(nowMs).toISOString(),limit);
 const waitCode=value=>typeof value==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(value)?value:'service_unavailable';
 // The one word a refused start waits under, whatever shape the 503 body took.
-export const followup503Code = reply => waitCode(reply.body?.diagnostic_code ?? reply.body?.code ?? reply.body?.error);
+export const followup503Code = reply => reply.body?.repository_download ? 'repository_download' : waitCode(reply.body?.diagnostic_code ?? reply.body?.code ?? reply.body?.error);
 // Refusals that sending a changed job would not cure. `refused` is the table's word for a text it does not know.
 const NOT_THE_JOB=new Set(['refused','w1_configuration_unverified','owner_verification_config_unavailable','agent_not_connected']);
 // The table reads every "invalid NAME" as a fault of the job, but NAME can also be a setting of this Dalan (limits.json). Only these are the job's.
@@ -369,9 +369,10 @@ export function refusalWords(code,refusal) {
 // refusal that never ends is not retried every half second. The refusal
 // count is durable in the reason, so a restart keeps the pause and the
 // owner's one alert (keyed by job and code) is not sent again.
-// A refusal of Dalan as a whole ends by itself (a restart, an update, a backup that is not checked yet). Its pause is short and does
+// A refusal of Dalan as a whole ends by itself (a restart, an update, a backup that is not checked yet), and so does the first download
+// of the job's repository (src/first-download.mjs), which stops with an error of its own when it no longer moves. Its pause is short and does
 // not grow. No pause is long: the job must not sit idle after Dalan takes jobs again.
-const PASSING=new Set(['bridge_quiescing','service_updating','recovery_point_unverified']), PASSING_MS=15000;
+const PASSING=new Set(['bridge_quiescing','service_updating','recovery_point_unverified','repository_download']), PASSING_MS=15000;
 export const endsByItself=code=>PASSING.has(code);
 export function deferHeldFollowup(store,id,code='service_unavailable') {
   const held=row(store.db,id);

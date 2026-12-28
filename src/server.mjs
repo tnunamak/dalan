@@ -5742,7 +5742,7 @@ async function releaseFollowups() {
       try { reply=await acceptedRecoveryReplay.send(replay,
         ()=>heldView(store.db,held.request_id)?.status==='held'&&mayRun(held,priorOutcome(store.db,held.prior_id,store.nowMs())),
         permit=>adminRequest(socket,'/submit',{method:'POST',payload:replay,acceptedRecoveryReplay:permit}).then(
-          body=>({status:200,body}),error=>{if(error.kind==='http')return {status:error.http_status,body:{error:error.message,code:error.code,diagnostic_code:error.diagnostic_code,verdict:error.verdict}};throw error;})); }
+          body=>({status:200,body}),error=>{if(error.kind==='http')return {status:error.http_status,body:{error:error.message,code:error.code,diagnostic_code:error.diagnostic_code,verdict:error.verdict,repository_download:error.repository_download}};throw error;})); }
       catch(error) {
         // Only the answer may be lost. A job that is in the queue has started, and must not read as held until the next try.
         if(store.hasAssignment(held.request_id)||store.pullQueue.row(held.request_id)) { followupDeferrals.forget(held.request_id); settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
