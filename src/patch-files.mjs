@@ -3,7 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const git = (dir, args, input, env, encoding = 'utf8') => spawnSync((env ?? process.env).DALAN_GIT || 'git', ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env });
+const git = (dir, args, input, env, encoding = 'utf8', limits = {}) => spawnSync((env ?? process.env).DALAN_GIT || 'git', ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env, ...limits });
+
+// A few packed bytes can stand for a very large file. Git unpacks it in one piece, so it is refused by the size that the patch itself names.
+export const UNPACKED_MOST = 64 * 2 ** 20;
+export function unpackedSize(patch) {
+  const text = patch.toString('latin1');
+  if (!text.includes('GIT binary patch')) return 0;
+  let sum = 0;
+  for (const [, size] of text.matchAll(/^(?:literal|delta) (\d+)\r?$/gm)) sum += Number(size);
+  return sum;
+}
 
 // Refuse ambiguous byte sequences while inspection is still read-only.
 export function decodePatchPathOutput(bytes) {
@@ -49,15 +59,17 @@ export function listPatchFiles(dir, body, env, runGit = git) {
 export function stackPatches({ dir, base, patches, scratch, env = process.env, runGit = git, timeoutMs = 60000 }) {
   const deadline = performance.now() + timeoutMs;
   const run = (args, input, encoding) => {
-    if (performance.now() > deadline) throw new Error('it takes too long to apply');
-    const result = runGit(dir, args, input, own, encoding);
+    const left = Math.floor(deadline - performance.now());
+    const result = left > 0 ? runGit(dir, args, input, own, encoding, { timeout: left, killSignal: 'SIGKILL' }) : null;
+    if (!result || result.error?.code === 'ETIMEDOUT') throw new Error('it takes too long to apply');
     if (result.error || result.status !== 0) throw new Error((result.stderr?.toString() || result.error?.message || 'git failed').trim().slice(0, 300));
     return result.stdout;
   };
   let own = env;
   const objects = path.resolve(dir, run(['rev-parse', '--git-path', 'objects']).trim());
   fs.mkdirSync(path.join(scratch, 'objects'));
-  own = { ...env, GIT_INDEX_FILE: path.join(scratch, 'index'), GIT_OBJECT_DIRECTORY: path.join(scratch, 'objects'),
+  // The size of a file that is rebuilt from an old one is not in the patch in plain words; Git itself stops above this one.
+  own = { ...env, GIT_ALLOC_LIMIT: '512m', GIT_INDEX_FILE: path.join(scratch, 'index'), GIT_OBJECT_DIRECTORY: path.join(scratch, 'objects'),
     GIT_ALTERNATE_OBJECT_DIRECTORIES: [objects, env.GIT_ALTERNATE_OBJECT_DIRECTORIES].filter(Boolean).join(path.delimiter) };
   run(['read-tree', base]);
   for (const [at, patch] of patches.entries()) {

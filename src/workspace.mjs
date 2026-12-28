@@ -41,7 +41,7 @@ import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { runInCheckerLane } from './checker-lane.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
 import { uploadedArtifactId, decodeUploadedPatch, uploadedChange, UPLOADED_PATCH_MAX_BYTES } from './uploaded-apply-patch.mjs';
-import { listPatchFiles, stackPatches, statIfPresent, switchFiles } from './patch-files.mjs';
+import { listPatchFiles, stackPatches, UNPACKED_MOST, unpackedSize, statIfPresent, switchFiles } from './patch-files.mjs';
 import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
 import { startsOver } from './runner-claim.mjs';
@@ -652,6 +652,7 @@ function applyPatchToTree(dir,patch,scope=null,implementation=false,onAdmit=null
 // name of a rename, and the source of a copy too, whose text would otherwise be readable under the new name. Afterwards the result is
 // judged again: only ordinary files, and no path that was not named. `use` gets the result; the index is gone when it returns.
 function withUploadedChange({dir,base,patches,assignment},use) {
+  if(patches.reduce((sum,patch)=>sum+unpackedSize(patch),0)>UNPACKED_MOST) throw new Error(`its files unpack to more than ${UNPACKED_MOST/2**20} MiB`);
   const env=gitEnv(),scope=scopeOf(assignment,trackedAtHead(dir));
   const files=new Set(listPatchFiles(dir,Buffer.concat(patches),env));
   for(const file of files) {
@@ -667,7 +668,7 @@ function withUploadedChange({dir,base,patches,assignment},use) {
   try {
     // A new file whose header names it as a changed one is completed as for apply_patch.
     const inputs=patches.length>1?patches:[normalizeGrantedNewFiles(dir,withGitHeaders(patches[0].toString('utf8')),scope,true)];
-    const change=stackPatches({dir,base,patches:inputs,scratch,env});
+    const change=stackPatches({dir,base,patches:inputs,scratch,env,timeoutMs:10000}); // the bridge answers nobody meanwhile
     for(const {path:file,from,to} of change.entries) {
       if(!files.has(file)) throw new Error(`the patch changes ${file} without naming it`);
       if([from,to].some(mode=>mode!==null&&mode!=='100644'&&mode!=='100755')) throw new Error(`${file}: symlink or submodule denied; the mode of a file is 100644 or 100755`);
@@ -3057,8 +3058,9 @@ export class Workspace {
         if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
         undoFiles=switchFiles(dir,change);
         this.noteIgnoredWritten(requestId,dir,change.entries.map(entry=>entry.path));
-        const left=this.diff(dir,input.base_sha).omissions.find(item=>['too_many_untracked_files','diff_total_cap'].includes(item.reason));
-        if(left) throw new Error(`the result cannot carry all of it: ${left.path} and more would be left out (${LEFT_OUT_WORDS[left.reason]}; the limit is ${UNTRACKED_FILE_COUNT} new files and ${DIFF_TOTAL_CAP/2**20} MiB)`);
+        const left=this.diff(dir,input.base_sha).omissions.find(item=>['too_many_untracked_files','diff_total_cap','too_large'].includes(item.reason));
+        if(left) throw new Error(left.reason==='too_large'?`the result cannot carry ${left.path}: it is larger than ${UNTRACKED_FILE_CAP/2**20} MiB`
+          :`the result cannot carry all of it: ${left.path} and more would be left out (${LEFT_OUT_WORDS[left.reason]}; the limit is ${UNTRACKED_FILE_COUNT} new files and ${DIFF_TOTAL_CAP/2**20} MiB)`);
       }));
     } catch(error) {
       if(undoFiles&&!undo()) throw new Error(`${error.message}. Part of it is still in the workspace: undo that before you finish again`,{cause:error});

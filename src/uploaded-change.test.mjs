@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { deflateSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 
@@ -146,6 +147,27 @@ test('what is refused names its reason, for one diff and for a series',()=>{
   f.commit('Many');
   refused(f,f.send(f.series()),/limit is 200 new files/);
   assert.equal(f.send('some notes\n\n'+quoted).reason,'no_unified_diff','notes that show a diff are no change');
+});
+
+test('a small upload that unpacks to a very large file is refused at once, and one that the result cannot carry says so',()=>{
+  for(const [size,reason] of [[70*2**20,/unpack to more than 64 MiB/],[9*2**20,/cannot carry big\.bin: it is larger than 8 MiB/]]) {
+    const f=fixture();f.commit('big',()=>f.put('big.bin',Buffer.alloc(size)));
+    const patch=f.work('diff','--binary',f.base,'HEAD');assert.ok(patch.length<2**20,'the upload is small');
+    const began=performance.now(),result=f.send(patch);
+    assert.equal(result.adopted,false);assert.match(result.detail,reason);f.clean();
+    if(size>64*2**20) assert.ok(performance.now()-began<1000,'Git is not asked');
+  }
+});
+
+test('a file rebuilt from an old one to a huge size is stopped by Git, not by the memory of the computer',()=>{
+  const f=fixture(),varint=n=>{const out=[];do {out.push(n%128+(n>=128?128:0));n=Math.floor(n/128);} while(n);return out;};
+  // A delta that copies the five bytes of bytes.bin, and says that the result has 4 GiB.
+  const delta=Buffer.from([...varint(5),...varint(4*2**30),0x90,5]),packed=deflateSync(delta),set='0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~';
+  const word=Buffer.concat([packed,Buffer.alloc((4-packed.length%4)%4)]);let line='';
+  for(let at=0;at<word.length;at+=4) {let n=word.readUInt32BE(at),five='';for(let i=0;i<5;i++) {five=set[n%85]+five;n=Math.floor(n/85);} line+=five;}
+  const oid=String(f.git('rev-parse','HEAD:bytes.bin')).trim(),size=String.fromCharCode(packed.length<=26?64+packed.length:70+packed.length);
+  const result=f.send(`diff --git a/bytes.bin b/bytes.bin\nindex ${oid}..${'1'.repeat(40)} 100644\nGIT binary patch\ndelta ${delta.length}\n${size}${line}\n\ndelta ${delta.length}\n${size}${line}\n\n`);
+  assert.equal(result.adopted,false);assert.match(result.detail,/allocate \d+ over limit/);f.clean();
 });
 
 test('a widened shape opens no path that the job may not change',()=>{
