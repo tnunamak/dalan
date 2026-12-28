@@ -283,11 +283,23 @@ try {
   const ago=h=>new Date(Date.now()-h*3600000).toISOString();
   writeDb(db=>{ const up=db.prepare('UPDATE reports SET created_at=? WHERE request_id=?'); up.run(ago(100),oldA.request_id); up.run(ago(200),oldB.request_id); up.run(ago(300),oldC.request_id); });
   box=await inbox(); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,fresh.request_id].sort()); assert.equal(box.older_unread_continuation.checked,false); assert.equal(box.delivered_t3,0);
-  assert.match((await cli('inbox','--producer',producer)).stdout,/older unread results outside this window were not checked and may exist; run .*--since all/);
+  assert.match((await cli('inbox','--producer',producer)).stdout,/older unread results outside this window, and jobs that this Dalan does not know, were not checked and may exist; run .*--since all/);
   box=await inbox('--producer',producer,'--since','all'); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,oldA.request_id,oldB.request_id,oldC.request_id,fresh.request_id].sort()); assert.equal(box.hidden_older,0);
   box=await inbox('--producer',producer,'--since','5d'); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,oldA.request_id,fresh.request_id].sort());
   box=await inbox('--producer',producer,'--since',ago(250)); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,oldA.request_id,oldB.request_id,fresh.request_id].sort());
   assert.notEqual((await cli('inbox','--producer',producer,'--since','soon')).code,0);
+  // A job that waited for another one and was ended with it stays listed for its session, however old, until the session looks at everything.
+  { const first=await claim(await submit()), waiting=`req_${randomUUID()}`;
+    const held=await run([process.execPath,'bin/dalan.mjs','submit','--deliver','none','--producer-thread',producer,'--stdin','--json','--after',first.request_id],JSON.stringify({schema_version:1,request_id:waiting,brief:'waits',inputs:[],expected_output:'x',execution_scope:'read-only'}));
+    assert.equal(held.code,0,held.stderr);
+    writeDb(db=>db.prepare('UPDATE held_followups SET created_at=? WHERE request_id=?').run(ago(100),waiting));
+    await finish(first,'blocked');
+    await waitFor(()=>writeDb(db=>db.prepare('SELECT state FROM held_followups WHERE request_id=?').get(waiting).state==='cancelled'),'the end of the waiting job');
+    const listed=(await inbox()).items.find(i=>i.request_id===waiting);
+    assert.equal(listed?.group,'cancelled_unread'); assert.match(listed.reason,/predecessor_not_completed/);
+    writeDb(db=>{ db.prepare("UPDATE held_followups SET reason='cancelled_by_owner' WHERE request_id=?").run(waiting); });
+    await cli('get',first.request_id,'--consumer','owner-digest','--json');
+  }
   // 8. A transport notice is displayed, but only observed consumption moves a result out of unread.
   const sentOne=await claim(await submit()), uncertainOne=await claim(await submit());
   await finish(sentOne); await finish(uncertainOne);

@@ -146,29 +146,34 @@ export async function downloadInSteps({ mirror, url, pins, owner, lock, git, fet
       if (same && edge && shallow() === edge) break; // the source itself ends here
     }
     // The contents. Asked for in the order of their paths, the versions of one file travel together and Git sends the differences only.
-    const run = async (args, input = 'ignore') => {
-      const child = spawn('git', args, { stdio: stdio(input) }), out = []; let errors = '';
-      child.stdout.on('data', data => out.push(data)); child.stderr.on('data', data => { if (errors.length < 1000) errors += data; });
+    // Each line goes to `line` as it comes: for a long history the whole answer would not fit into memory.
+    const run = async (args, line = () => {}, input = 'ignore') => {
+      const child = spawn('git', args, { stdio: stdio(input) }); let errors = '', rest = Buffer.alloc(0);
+      child.stdout.on('data', data => {
+        const text = rest.length ? Buffer.concat([rest, data]) : data; let start = 0;
+        for (let end; (end = text.indexOf(10, start)) >= 0; start = end + 1) line(text.subarray(start, end));
+        rest = Buffer.from(text.subarray(start));
+      });
+      child.stderr.on('data', data => { if (errors.length < 1000) errors += data; });
       const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
       if (code !== 0) throw new Error(errors || 'git failed');
-      return Buffer.concat(out);
     };
-    function* lines(buffer) { for (let start = 0, end; (end = buffer.indexOf(10, start)) >= 0; start = end + 1) yield buffer.subarray(start, end); }
     const missing = async () => {
       const list = []; let total = 0;
-      for (const line of lines(await run(['-C', repo, 'rev-list', '--objects', '--missing=print', ...pins]))) {
+      await run(['-C', repo, 'rev-list', '--objects', '--missing=print', ...pins], line => {
         total++; if (line[0] === 63) list.push(line.toString('latin1', 1, 41));
-      }
+      });
       return { list, total };
     };
     let { list, total } = await missing(), last = null;
     if (list.length) {
       const place = new Map(), open = new Set(list); let n = 0;
-      for (const line of lines(await run(['-C', repo, 'log', '-m', '--raw', '--no-abbrev', '--no-renames', '--root', '--format=', ...pins]))) {
-        if (line[0] !== 58) continue;
+      // Merges are left out: a version that only a merge has gets no place and comes first.
+      await run(['-C', repo, 'log', '--raw', '--no-abbrev', '--no-renames', '--root', '--format=', ...pins], line => {
+        if (line[0] !== 58) return;
         const oid = line.toString('latin1', 56, 96); // ":mode mode old new X\tpath"
         if (open.delete(oid)) place.set(oid, [line.subarray(line.indexOf(9) + 1).toString('latin1'), n++]);
-      }
+      });
       const none = ['', 0];
       list.sort((a, b) => { const x = place.get(a) ?? none, y = place.get(b) ?? none; return x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : x[1] - y[1]; });
     }
@@ -196,11 +201,13 @@ export async function downloadInSteps({ mirror, url, pins, owner, lock, git, fet
       git(['init', '--bare', source]);
       for (const name of fs.readdirSync(packDir(repo)).filter(name => name.endsWith('.pack'))) {
         const pack = fs.openSync(path.join(packDir(repo), name), 'r');
-        try { await run(['-C', source, 'unpack-objects', '-q'], pack); } finally { fs.closeSync(pack); }
+        try { await run(['-C', source, 'unpack-objects', '-q'], undefined, pack); } finally { fs.closeSync(pack); }
       }
     }
     clearInterval(timer);
-    return { repo: source, failed, done: () => tell({ state: 'done', bytes: storedBytes(repo) }), remove: () => fs.rmSync(home, { recursive: true, force: true }) };
+    return { repo: source, failed, done: () => tell({ state: 'done', bytes: storedBytes(repo) }), 
+      // Into the lock's folder first, which goes as a whole: a stop halfway would leave a folder that looks like an open download.
+      remove: () => fs.renameSync(home, path.join(lock, FIRST_DOWNLOAD_FOLDER)) };
   } catch (error) {
     clearInterval(timer);
     failed(error);

@@ -10,7 +10,7 @@ import { quoted, REPORT_NOTICE } from './owner-report-return.mjs';
 // How many unrecognised receipt IDs the plain-text inbox names; the JSON form lists all of them.
 export const UNKNOWN_IDS_SHOWN=5;
 export const OLDER_UNREAD_CONTINUATION=Object.freeze({checked:false,next:'dalan inbox --all --since all',
-    note:'Older unread results outside this window were not checked and may exist; run the next command, or dalan_inbox with since all, to list them. Nothing was marked read.'});
+    note:'Older unread results outside this window, and jobs that this Dalan does not know, were not checked and may exist; run the next command, or dalan_inbox with since all, to list them. Nothing was marked read.'});
 export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake','dot_pickup_stall','running'];
 export const decideWords='accepted|applied|useful_no_change|useful_negative|not_useful';
 export const decideWordList=decideWords.replaceAll('|',', ').replace(/, (\w+)$/,' or $1');
@@ -264,7 +264,7 @@ function agentMessageLines(found,own) {
 export function formatInbox(inbox,own=text=>text) {
   const hidden=inbox.hidden_older?`${inbox.hidden_older} older item${inbox.hidden_older===1?'':'s'} hidden (--since all to show)`:'';
   const continuation=inbox.older_unread_continuation&&!inbox.hidden_older?
-    `older unread results outside this window were not checked and may exist; run ${own(inbox.older_unread_continuation.next)} to list them (nothing was marked read)`:'';
+    `older unread results outside this window, and jobs that this Dalan does not know, were not checked and may exist; run ${own(inbox.older_unread_continuation.next)} to list them (nothing was marked read)`:'';
   const partial=inbox.partial_read?`Inbox partially read: could not check ${inbox.partial_read.unresolved_receipts} receipt(s) on ${inbox.partial_read.failed_pages.length} page(s). Try again for the full inbox.`:'';
   const gaps=(inbox.inbox_gaps??[]).map(g=>terminalSafeLine(`gap  ${g.requestId??'-'}  ${g.reason}  (an item the bridge could not show; it is not lost)`));
   // A finished job whose owner check is still open is waiting, not lost: the result shows here when the check settles.

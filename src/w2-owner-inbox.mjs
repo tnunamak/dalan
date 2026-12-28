@@ -227,15 +227,16 @@ const BLOCKER_LIKE=['%BLOCKED:%','%QUESTION:%'];
  * `more` says older ones exist beyond the bound. Open questions have no age limit and sit outside the caller's `limit`, but
  * they are bounded too: at most RECENT_INBOX_ID_LIMIT of them, oldest first, and `more_questions` (also folded into `more`)
  * says newer ones were cut; they surface as the older ones are answered, so no question starves behind newer arrivals.
- * `unfinished` adds every request without an end, however old, and lifts the bound to SESSION_INBOX_ID_LIMIT: with it the
- * list leaves out only what ended before the window, so a session's inbox can use it in place of a walk over its receipts.
+ * `unfinished` adds every request that an inbox lists whatever its age: without an end, ended while it waited for another job (that row
+ * has no time of its end), or finished with its check still open. It lifts the bound to SESSION_INBOX_ID_LIMIT: with it the
+ * list leaves out only what ended before the window, and receipts of jobs that this bridge does not know, so a session's inbox can use it in place of a walk over its receipts.
  */
 export function recentOwnerRequestIds(db,{sinceMs,unfinished=false,limit=unfinished?SESSION_INBOX_ID_LIMIT:RECENT_INBOX_ID_LIMIT,consumer,offset,after}) {
   if(consumer!==undefined) return recentSessionNoticeIds(db,{sinceMs,limit,consumer,offset,after});
   if(!Number.isFinite(sinceMs))throw new Error('since must be a time in milliseconds');
   const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),unfinished?SESSION_INBOX_ID_LIMIT:RECENT_INBOX_ID_LIMIT);
-  const hasLiveness=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_liveness'").get();
-  const hasPolicy=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get();
+  const has=table=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+  const hasLiveness=has('worker_liveness'), hasPolicy=has('policy_work_orders');
   // Open questions page outside the caller's bound: the cap counts only other rows (rn is per open_q partition), so newer
   // recent ids can never cut an old question; `more` still reports recent rows past the cap. The question partition has its own
   // bound (RECENT_INBOX_ID_LIMIT), so more than that many unanswered requests cannot make the answer unbounded (R-038).
@@ -257,6 +258,8 @@ export function recentOwnerRequestIds(db,{sinceMs,unfinished=false,limit=unfinis
       ${hasPolicy?'UNION ALL SELECT request_id,created_at,0 FROM policy_work_orders WHERE created_at>=?1 OR cancelled_at>=?1':''}
       ${unfinished?"UNION ALL SELECT request_id,created_at,0 FROM assignments WHERE status NOT IN ('finished','cancelled')":''}
       ${unfinished&&hasPolicy?"UNION ALL SELECT request_id,created_at,0 FROM policy_work_orders WHERE state='queued'":''}
+      ${unfinished&&has('held_followups')?"UNION ALL SELECT request_id,created_at,0 FROM held_followups WHERE state='cancelled' AND reason IS NOT 'cancelled_by_owner'":''}
+      ${unfinished&&has('delegated_result_obligations')?"UNION ALL SELECT request_id,created_at,0 FROM delegated_result_obligations WHERE kind='verification' AND state='open'":''}
     ) GROUP BY request_id
     ) WHERE rn<=CASE open_q WHEN 1 THEN ?5 ELSE ?4 END ORDER BY at DESC`).all(since,BLOCKER_LIKE[0],BLOCKER_LIKE[1],cap+1,RECENT_INBOX_ID_LIMIT+1);
   const moreQuestions=rows.some(r=>r.open_q&&r.rn>RECENT_INBOX_ID_LIMIT);
