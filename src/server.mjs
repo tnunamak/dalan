@@ -119,6 +119,7 @@ import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerBuildRead, isExactOwnerArtifact, REPORT_NOTICE } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-consent.mjs';
+import {withReusedStatements} from './reused-statements.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,sessionNoticeOwnsRequest,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
 import {buildReceiptIndex} from './receipt-index.mjs';
 import {workArtifactProjection,bindWorkArtifact,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
@@ -141,7 +142,7 @@ import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest 
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
 import { preparationPause, preparationTry, tellPreparationFailed } from './destinations/preparation-wait.mjs';
-import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, startWaitsFor, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
+import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, refusalWords, startWaitsFor, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
@@ -4729,18 +4730,21 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/owner-states'&&req.method==='POST') {
       if(!Array.isArray(body.items)||body.items.length>500) throw new Error('items must be an array of at most 500');
       // Each row costs about a millisecond of the one thread that answers everybody, so others get a turn after every 20 rows.
-      const states=[];
-      for(const item of body.items) {
-        if(states.length&&states.length%20===0) await new Promise(resolve=>setImmediate(resolve));
-        if(res.destroyed) return; // the caller hung up
+      const states=[], statements=new Map();
+      const stateOf=item=>{
         const requestId=id(item?.id);
-        states.push(readOwnedState(store,requestId,item.capability,() => {
+        return readOwnedState(store,requestId,item.capability,() => {
           if(Object.hasOwn(body,'notice_consumer')) {
             if(!sessionNoticeOwnsRequest(store.db,requestId,body.notice_consumer)) return {request_id:requestId,error:'not_owned'};
             return {...ownerStateRow(requestId),notice_consumer:body.notice_consumer};
           }
           return ownerStateRow(requestId);
-        }));
+        });
+      };
+      for(let from=0;from<body.items.length;from+=20) {
+        if(from) await new Promise(resolve=>setImmediate(resolve));
+        if(res.destroyed) return; // the caller hung up
+        states.push(...withReusedStatements(store.db,statements,()=>body.items.slice(from,from+20).map(stateOf)));
       }
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.
       const paused=store.paused(), dotBreak=!!store.holdingBreak();
@@ -5684,7 +5688,7 @@ function deferFollowup(held,code,refusal) {
     log({kind:'followup_release_deferred',request_id:held.request_id,reason:code,refusals:wait.refusals,retry_at:wait.retryAt});
   if(!endsByItself(code)&&wait.refusals>=TELL_AFTER_REFUSALS)
     void ownerNotices.alert('Dalan attention',
-      `followup_start_refused: job ${held.request_id} waits to start after ${held.prior_id}; its start was refused (${code==='start_refused'&&refusal?safeDiagnostic(refusal,300):code}) and Dalan keeps trying with growing pauses. It is not lost; inspect with dalan get ${held.request_id}, or end it with dalan cancel ${held.request_id}.`,
+      `followup_start_refused: job ${held.request_id} waits to start after ${held.prior_id}; its start was refused (${refusalWords(code,refusal)}) and Dalan keeps trying with growing pauses. It is not lost; inspect with dalan get ${held.request_id}, or end it with dalan cancel ${held.request_id}.`,
       `alert:followup_start_refused:${held.request_id}:${code}`,{routine:true,groupKind:'followup_start_refused'})
       .catch(error=>log({kind:'followup_alert_error',request_id:held.request_id,reason:String(error?.message).slice(0,200)}));
 }
@@ -5702,7 +5706,8 @@ async function releaseFollowups() {
       if(heldView(store.db,held.request_id)?.status!=='held') continue;
       let replay;
       try { replay=releaseBody(store,held,outcome); }
-      catch(error) { settle(store,held.request_id,'cancelled',`release_refused: ${String(error?.message).slice(0,500)}`); continue; }
+      // Its stored text could not be opened or read now (a key or storage fault). Ending the job would erase that text, so it waits.
+      catch(error) { deferFollowup(held,'start_not_prepared',String(error?.message)); continue; }
       let reply;
       try { reply=await acceptedRecoveryReplay.send(replay,
         ()=>heldView(store.db,held.request_id)?.status==='held'&&mayRun(held,priorOutcome(store.db,held.prior_id,store.nowMs())),

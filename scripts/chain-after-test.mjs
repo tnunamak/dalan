@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -287,4 +288,26 @@ test('cancelling a routed predecessor before acquire cancels its held child, eve
     assert.equal(read.cancelled_reason,'predecessor_not_completed: req_routed_cancel_prior ended cancelled');
     assert.ok(!(await b.pending()).includes('req_routed_cancel_next'));
   } finally { if(b.server)await b.stop(); b.cleanup(); }
+});
+
+test('a waiting job whose stored text cannot be opened keeps it, waits, and starts when it can', async () => {
+  const b = bridge();
+  try {
+    await b.start();
+    b.ok(b.submit('req_shut_prior'));
+    b.ok(b.submit('req_shut_next', ['--after', 'req_shut_prior']));
+    const change = (sql, ...values) => { const db = new DatabaseSync(b.dbFile()); try { db.exec('PRAGMA busy_timeout=5000'); return db.prepare(sql).run(...values); } finally { db.close(); } };
+    const read = () => { const db = new DatabaseSync(b.dbFile(), { readOnly: true }); try { return db.prepare("SELECT submit_body,state,reason FROM held_followups WHERE request_id='req_shut_next'").get(); } finally { db.close(); } };
+    const text = read().submit_body, shut = `not to be opened ${text.slice(0, 40)}`;
+    change("UPDATE held_followups SET submit_body=? WHERE request_id='req_shut_next'", shut);
+    await b.finish('req_shut_prior', 'completed');
+    let now; for (let i = 0; i < 100 && !(now = read()).reason; i++) await scheduler.wait(100);
+    assert.equal(now.state, 'held', now.reason);
+    assert.equal(now.submit_body, shut, 'the stored text is still there');
+    assert.equal(b.get('req_shut_next').start_refused.code, 'start_not_prepared');
+    change("UPDATE held_followups SET submit_body=?,reason=NULL WHERE request_id='req_shut_next'", text);
+    const started = await b.settled('req_shut_next');
+    assert.equal(started.status, 'queued');
+    assert.ok(started.assignment.brief.startsWith(brief));
+  } finally { await b.stop(); b.cleanup(); }
 });
