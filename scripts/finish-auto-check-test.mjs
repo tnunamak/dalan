@@ -47,6 +47,7 @@ const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_
 const cleanupFault = path.join(home, 'throw-on-digest-cleanup');
 const cleanupMarker = path.join(home, 'digest-cleanup-threw');
 const retryFixture = path.join(home, 'retry-check-request');
+const fullDisk = path.join(home, 'full-disk-at-report');
 const installFixtureControls = `
   import fs from 'node:fs';
   import path from 'node:path';
@@ -54,6 +55,11 @@ const installFixtureControls = `
 
   const retryFixture = ${JSON.stringify(retryFixture)};
   const retriesHere = requestId => fs.existsSync(retryFixture) && fs.readFileSync(retryFixture, 'utf8') === requestId;
+  const snapshotInTransaction = Workspace.prototype.snapshotInTransaction;
+  Workspace.prototype.snapshotInTransaction = function(...args) {
+    if (fs.existsSync(${JSON.stringify(fullDisk)})) { fs.rmSync(${JSON.stringify(fullDisk)}); throw new Error('No space left on device'); }
+    return snapshotInTransaction.call(this, ...args);
+  };
   const check = Workspace.prototype.check;
   const checkBeforeFinish = Workspace.prototype.checkBeforeFinish;
   Workspace.prototype.check = async function(requestId, ...args) {
@@ -434,6 +440,25 @@ try {
   await call('finish',{request_id:bad,claim_id:badClaim,outcome:'blocked',summary:'reason: patch_does_not_apply, the uploaded patch does not apply to the base',result:'The uploaded patch does not apply.',artifact_ids:['art_uploaded_change_02']});
   assert.equal(rows('SELECT outcome FROM reports WHERE request_id=?',bad)[0]?.outcome,'blocked');
   console.log('PASS an uploaded patch that does not apply refuses a completed finish with a progress note; blocked still stores');
+
+  // 14a (again). A finish that fails behind the uploaded change, or that is turned back, leaves the folder as it was: the same change
+  // can come again, and the note about it is there once.
+  const twice=submit('host'),twiceClaim=await claimJob(twice);
+  await upload(twice,twiceClaim,'art_uploaded_change_03',patch('twice.txt'));
+  const handIn={request_id:twice,claim_id:twiceClaim,summary:'done',result:'Patch uploaded.',artifact_ids:['art_uploaded_change_03']};
+  const folder=rows('SELECT path FROM workspaces WHERE request_id=?',twice)[0]?.path??path.join(home,'work/worktrees',twice);
+  fs.writeFileSync(fullDisk,'');
+  const failedLate=await callRaw('finish',{...handIn,outcome:'completed'});
+  assert.equal(failedLate.isError,true,JSON.stringify(failedLate).slice(0,400));
+  assert(rows("SELECT 1 FROM progress WHERE request_id=? AND note LIKE '[bridge] applied%'",twice).length===1,'the finish failed behind the adoption: '+failedLate.content[0].text);
+  assert.equal(fs.existsSync(path.join(folder,'twice.txt')),false,'the change is out again');
+  const turnedBack=await call('finish',{...handIn,outcome:'blocked',summary:'reason: tests_not_runnable, the typecheck did not run here'});
+  assert.equal(turnedBack.deferred,true,JSON.stringify(turnedBack));
+  assert.equal(fs.existsSync(path.join(folder,'twice.txt')),false,'also after a finish that is turned back');
+  await call('finish',{...handIn,outcome:'completed'});
+  assert(JSON.parse(rows('SELECT workspace_evidence FROM reports WHERE request_id=?',twice)[0].workspace_evidence).patch_artifact?.size>0);
+  assert.equal(rows("SELECT 1 FROM progress WHERE request_id=? AND note LIKE '[bridge] applied%'",twice).length,1);
+  console.log('PASS a finish with an uploaded patch that failed late can come again as it was');
 
   // 14b. A sealed patch finished blocked for a caveat is turned back once; the completed finish then stores the patch.
   const sp=submit('host'),spClaim=await claimJob(sp);

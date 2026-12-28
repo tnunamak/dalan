@@ -2187,7 +2187,7 @@ async function main() {
             const target=path.join(tmp,`${candidate.artifact_id}.diff`);
             await download(candidate.artifact_id,target,headers);
             return fs.readFileSync(target);
-          });
+          },dir);
           if(!selected) throw new Error(got.report?'this result has no patch artifact (nothing to apply)'
             :`not applied: ${id} has no result yet${got.status==='checking'?'; its checks still run':''}. Wait for it with ${applyCli} wait ${id}, then apply it.`);
           ({artifact:art,patch}=selected);

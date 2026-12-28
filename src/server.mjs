@@ -3115,6 +3115,14 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'consume_answer': return store.consumeAnswer(id(a.request_id),id(a.claim_id,'claim_id'),str(a.question_id,'question_id',128),subject,worker,commandContext('consume',{question_id:a.question_id}),connectionId);
     case 'finish':
       { const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
+        // An uploaded change that was applied for this call. If the call does not store a report, the change goes back out, so the same call can come again.
+        let adoption=null;
+        const takeBack=()=>{
+          if(!adoption?.adopted||adoption.already) return;
+          let undone=false;try { undone=workspace.undoAdoptedPatch(adoption); } catch { /* logged below */ }
+          if(!undone) log({kind:'upload_adopt_not_undone',request_id:requestId});
+        };
+        try {
         const finishClaim=store.assertFinishClaim(requestId,claimId,subject,worker,{finishing:true});
         // A replaced or revoked connection learns connection_not_live before any question or artifact error. Read-only; expired and foreign claims return early.
         workspaceFence();
@@ -3178,7 +3186,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           // would act under a grant that ended at the deadline (v3:195). The finish transaction still snapshots the worktree.
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(a.outcome==='completed'||a.outcome==='blocked')&&!store.heldNativeEpoch(requestId,claimId)) {
             // A worker that sent its change as an uploaded file gets it applied here, so checks and the stored patch see it.
-            let adoption=null,adoptionError=null;
+            let adoptionError=null;
             if(attachments) workspace.verifyFinishAttachments(attachments,{bytes:false});
             try { adoption=workspace.adoptUploadedPatch(requestId,claimId,subject,worker,a.artifact_ids??[],attachments); }
             catch(error) {
@@ -3192,12 +3200,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             finishFence();
             workspaceScopeFence(requestId);
             // The wait for a check is bounded for every job. Host readiness never holds intake (v3 W5.3 item 2).
-            let pending;
-            try { pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true,connectionId}); }
-            catch(error) {
-              if(error.code==='bridge_quiescing'&&adoption?.adopted&&!workspace.undoAdoptedPatch(adoption)) log({kind:'upload_adopt_not_undone',request_id:requestId});
-              throw error;
-            }
+            const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true,connectionId});
             finishFence();
             workspaceScopeFence(requestId);
             if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
@@ -3253,6 +3256,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           pendingIntake.busy=null;
           receipt=storeFinish();
         }
+        if(receipt.deferred) takeBack();
+        adoption=null;
         traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
         if(receipt.deferred||receipt.moved) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
@@ -3281,6 +3286,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           json_extract(fields,'$.verification.reason') reason FROM delegated_results WHERE report_id=?`).get(receipt.receipt_id):null;
         return finishReply({...receipt,...repaired.marks,...(recorded?.state?{verification_state:recorded.state,
           ...(recorded.reason?{verification_reason:recorded.reason}:{})}:{})},{principal,requestId,claimId,outcome:a.outcome,signal});
+        } catch(error) { takeBack();throw error; }
       }
     case 'list_files': case 'read_file': {
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');

@@ -14,6 +14,8 @@ import { workGrantProblem } from './publication-authority.mjs';
 import { adviceFor } from './requester-advice.mjs';
 import { writableScope, patchEditedFiles } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
+import { decodePatchPathOutput, listPatchFiles, onePatch, restore, snapshot, statIfPresent } from './patch-files.mjs';
+export { decodePatchPathOutput, listPatchFiles };
 import { PUBLICATION_LOG, recordPublication } from './forge-verification.mjs';
 import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { hasDraftDispatchEvidence, hasLegacyTerminalDraftHistory, publicationOperationId } from './publication-operations.mjs';
@@ -1398,60 +1400,6 @@ export function worktreeRoot(dir, env, runGit=git) {
   return root.status === 0 ? decodePatchPathOutput(root.stdout).replace(/\r?\n$/, '') : null;
 }
 
-function statIfPresent(file) {
-  try { return fs.lstatSync(file); }
-  catch(error) { if(error.code==='ENOENT'||error.code==='ENOTDIR') return null; throw error; }
-}
-
-// What the patch can touch, read before it runs: each named file's bytes, mode or link target, or its absence, and the
-// directories that do not exist yet (a new file may create them).
-function snapshot(root, files) {
-  const entries = [], newDirs = new Set();
-  for (const file of new Set(files)) {
-    const target = path.join(root, file);
-    const stat = statIfPresent(target);
-    if (!stat) {
-      entries.push({ target, absent: true });
-      for (let parent = path.dirname(target); parent.startsWith(root + path.sep) && !statIfPresent(parent); parent = path.dirname(parent)) newDirs.add(parent);
-    } else if (stat.isSymbolicLink()) entries.push({ target, link: fs.readlinkSync(target) });
-    else if (stat.isFile()) entries.push({ target, data: fs.readFileSync(target), mode: stat.mode & 0o7777 });
-    else if (stat.isDirectory()) entries.push({ target, dir: true, mode: stat.mode & 0o7777 });
-    else entries.push({ target, opaque: true });
-  }
-  return { entries, newDirs: [...newDirs].sort((a, b) => b.length - a.length) };
-}
-
-// Puts every snapshotted file back. A file that already equals its snapshot is not rewritten, so a read-only directory
-// that stopped the patch does not stop the restore. Returns the names it could not restore. The order matters when the
-// patch turned a file into a folder or a folder into a file: first the new files go, then the new folders, then each old
-// folder comes back, and last the old files and links.
-function restore(snap) {
-  const failed = [];
-  const attempt = (entries, put) => { for (const entry of entries) { try { put(entry, statIfPresent(entry.target)); } catch { failed.push(path.basename(entry.target)); } } };
-  const clear = (target, now) => { if (now?.isDirectory()) fs.rmdirSync(target); else if (now) fs.unlinkSync(target); };
-  attempt(snap.entries.filter(entry => entry.absent), (entry, now) => clear(entry.target, now));
-  for (const dir of snap.newDirs) { try { fs.rmdirSync(dir); } catch {} }
-  attempt(snap.entries.filter(entry => entry.dir), (entry, now) => {
-    if (now?.isDirectory()) return;
-    clear(entry.target, now);
-    fs.mkdirSync(entry.target, { recursive: true }); fs.chmodSync(entry.target, entry.mode);
-  });
-  attempt(snap.entries.filter(entry => entry.link !== undefined || entry.data), (entry, now) => {
-    if (entry.link !== undefined) {
-      if (now?.isSymbolicLink() && fs.readlinkSync(entry.target) === entry.link) return;
-      clear(entry.target, now);
-      fs.mkdirSync(path.dirname(entry.target), { recursive: true });
-      fs.symlinkSync(entry.link, entry.target);
-    } else {
-      if (now?.isFile() && (now.mode & 0o7777) === entry.mode && fs.readFileSync(entry.target).equals(entry.data)) return;
-      clear(entry.target, now);
-      fs.mkdirSync(path.dirname(entry.target), { recursive: true });
-      fs.writeFileSync(entry.target, entry.data, { mode: entry.mode }); fs.chmodSync(entry.target, entry.mode);
-    }
-  });
-  return failed;
-}
-
 // The patch must apply onto the job's base or a descendant of it, so HEAD has to contain base. Returns null when it does,
 // else the reason in one sentence.
 export function baseProblem(dir, baseSha, env, runGit=git) {
@@ -1465,46 +1413,17 @@ export function baseProblem(dir, baseSha, env, runGit=git) {
   return anc.status === 0 ? null : `could not compare base and HEAD: ${anc.stderr.trim()}`;
 }
 
-// Refuse ambiguous byte sequences while inspection is still read-only.
-export function decodePatchPathOutput(bytes) {
-  const decoded = bytes.toString('utf8');
-  if (!Buffer.from(decoded, 'utf8').equals(bytes)) throw new Error('not applied: patch path inspection is not valid UTF-8');
-  return decoded;
-}
-
-// The files a patch names, renames as old and new, read from the patch alone (no check against the tree).
-function patchPaths(dir, body, env, direction, runGit) {
-  const numstat = runGit(dir, ['apply', '--numstat', '-z', ...direction, '-'], body, env, 'buffer');
-  if (numstat.error || numstat.status !== 0) throw new Error(`git apply --numstat failed: ${(numstat.stderr?.toString('utf8') || numstat.error?.message || '').trim().slice(0, 300)}`);
-  const records = decodePatchPathOutput(numstat.stdout).split('\0');
-  const files = [];
-  for (let index = 0; index < records.length; index++) {
-    const record = records[index];
-    if (!record) continue;
-    const firstTab = record.indexOf('\t'), secondTab = record.indexOf('\t', firstTab + 1);
-    if (firstTab < 0 || secondTab < 0) throw new Error('git apply --numstat returned an invalid path record');
-    const file = record.slice(secondTab + 1);
-    if (file) files.push(file);
-    else {
-      const oldPath = records[index + 1], newPath = records[index + 2];
-      if (!oldPath || !newPath) throw new Error('git apply --numstat returned an incomplete rename record');
-      files.push(oldPath, newPath);
-      index += 2;
-    }
-  }
-  return files;
-}
-
-export function listPatchFiles(dir, body, env, runGit=git) {
-  // Some git apply versions report only the destination in forward numstat.
-  // Ask the same parser in reverse too, so rollback captures both endpoints
-  // without interpreting a human-readable rename summary or its quoting.
-  return [...new Set([...patchPaths(dir, body, env, [], runGit), ...patchPaths(dir, body, env, ['--reverse'], runGit)])];
-}
-
-export function resolveUploadedApplyPatch(got, inspectionDir, fetch) {
+// `checkout`: where the patch will go. It holds the job's base commit, on which the commits of a series are put together.
+export function resolveUploadedApplyPatch(got, inspectionDir, fetch, checkout) {
+  const asOne=patches=>{
+    const base=got.report?.workspace_evidence?.base_sha??got.assignment?.inputs?.[0]?.base_sha,problem=baseProblem(checkout,base);
+    if(problem) throw new Error(`not applied: ${problem}`);
+    const scratch=fs.mkdtempSync(path.join(inspectionDir,'commits-'));
+    try { return onePatch({dir:checkout,base,patches,scratch}); }
+    catch(error) { throw new Error(`not applied: the uploaded commits do not fit the job's base commit: ${error.message}`,{cause:error}); }
+  };
   const writable=got.assignment?.execution_scope==='implementation'?writableScope(got.assignment):null,allowsPath=writable?(file,text)=>writable(file,patchEditedFiles(text)):null;
-  return selectUploadedPatch(got,{fetch,parseFiles:patch=>listPatchFiles(inspectionDir,patch),allowsPath});
+  return selectUploadedPatch(got,{fetch,parseFiles:patch=>listPatchFiles(inspectionDir,patch),allowsPath,...(checkout?{asOne}:{})});
 }
 
 // Checks the digest, the base and `git apply --check`, then applies. Preflight failures touch nothing; a failed apply
