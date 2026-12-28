@@ -76,6 +76,7 @@
   "node --test src/saved-copy.test.mjs",
   "node --test src/unread-return.test.mjs",
   "node --test src/unknown-job-help.test.mjs",
+  "node --test src/unread-presentation-words.test.mjs",
   "node scripts/thread-messages-e2e.mjs",
   "node scripts/stated-minutes-e2e.mjs",
   "node scripts/took-none-e2e.mjs",

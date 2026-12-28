@@ -279,7 +279,7 @@ export function formatInbox(inbox,own=text=>text) {
   gaps.push(...agentMessageLines(inbox.agent_messages,own));
   // The whole computer's number, the same as in `dalan status`; the list below may be a part of it.
   const notRead=notReadWords(inbox.not_read);
-  if(notRead) gaps.push(`On this computer: ${notRead}${inbox.not_read.items_omitted>0?`; ${inbox.not_read.items_omitted} not shown here. All of them: ${own('dalan status --all --json')}`:''}`);
+  if(notRead) gaps.push(`On this computer: ${notRead} (waiting for the person)${inbox.not_read.items_omitted>0?`; ${inbox.not_read.items_omitted} not shown here. All of them: ${own('dalan status --all --json')}`:''}`);
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
   const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
   const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';
@@ -318,7 +318,7 @@ export function formatInbox(inbox,own=text=>text) {
     const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.status}  ${i.updated_at??''}`;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker?i.worker+'  ':''}${state}${i.title?'  '+i.title:''}${why}  -> ${i.next.map(own).join(' | ')}`));
   }
-  lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${continuation?`; ${continuation}`:''}${unrecognised?`; ${unrecognised}`:''}`);
+  lines.push(`This inbox window: ${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${continuation?`; ${continuation}`:''}${unrecognised?`; ${unrecognised}`:''}`);
   return lines.join('\n');
 }
 
@@ -367,7 +367,11 @@ export function formatNotice(items,{shown=5}={}) {
   if(!items.length) return null;
   const listed=items.slice(0,shown).map(i=>`${i.request_id}${i.status==='finished'?'':` (${i.status})`} "${i.title.length>60?i.title.slice(0,57)+'...':i.title}"`);
   const more=items.length>shown?`, and ${items.length-shown} more`:'';
-  return terminalSafeLine(`Dalan: ${items.length} finished job${items.length===1?'':'s'} you have not read: ${listed.join(', ')}${more}. Read one with dalan_result or dalan get ID; list all with dalan_inbox or dalan inbox --all.`);
+  const ended=items.filter(i=>i.group==='cancelled_unread'||i.status==='cancelled'||i.status==='ended').length;
+  const finished=items.length-ended;
+  const counts=[finished?`${finished} finished job${finished===1?'':'s'}`:'',ended?`${ended} ended job${ended===1?'':'s'}`:''].filter(Boolean).join(' and ');
+  const read=finished?(ended?' Read a finished result with dalan_result or dalan get ID;':' Read one with dalan_result or dalan get ID;'):'';
+  return terminalSafeLine(`Dalan: ${counts} you have not read: ${listed.join(', ')}${more}.${read}${finished?' list':' List'} all with dalan_inbox or dalan inbox --all.`);
 }
 
 const INBOX_TIMEOUT_NOTICE='The inbox could not be read in time. Run `dalan inbox` to try again.';
