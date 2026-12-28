@@ -107,3 +107,42 @@ test('a flush of the disk counts only when the command says that it worked', () 
   assert.deepEqual([0, 1, null, 'throws'].map(status => flushDisk('/x', { platform: 'linux', run: run(status) })), [true, false, false, false]);
   assert.equal(flushDisk('/x', { platform: 'darwin', run: () => { throw new Error('not asked'); } }), false);
 });
+
+test('the way-back measurement uses practice data and reports each file stage', async t => {
+  const { runMeasurement } = await import('../scripts/way-back-measure.mjs');
+  const report = runMeasurement({ files: 12, dbMiB: 1, settleMs: 0 });
+  assert.equal(report.files, 12);
+  assert.ok(report.databaseBytes > 1024 * 1024);
+  const rows = new Map(report.rows.map(row => [row.step, row]));
+  assert.ok(rows.get('copyAhead').copies >= 12);
+  assert.ok(rows.get('finishCopy').copies > 0);
+  assert.ok(rows.get('verify saved and stopped inventories').filesRead >= 24);
+  assert.ok(rows.get('replaceTree .local').copies >= 12);
+  assert.equal(rows.get('replaceTree .local').service, 'stopped on rollback');
+  assert.ok(rows.get('syncRollbackTree .local (measurement only)').fsync > 0);
+});
+
+test('if a practice tree runs out of room while staged, the old tree and the saved copy are left intact', async t => {
+  const { replaceTree } = await import('./service-update.mjs');
+  const w = world(t), { home, target, put } = w;
+  put('.config/a', 'settings');
+  put('.local/a', 'saved data', 0o640);
+  fs.symlinkSync('a', path.join(home, '.local/link'));
+  finishCopy(home, target, ROOTS);
+  const roots = { '.config': true, '.local': true };
+  const saved = snapshotMarker(target, roots);
+  put('.local/a', 'candidate data');
+  put('.local/only-in-candidate', 'new file');
+  const live = snapshotMarker(home, roots);
+  assert.throws(() => replaceTree(path.join(target, '.local'), path.join(home, '.local'), {
+    copy(_src, stage) {
+      fs.mkdirSync(stage); fs.writeFileSync(path.join(stage, 'part'), 'incomplete');
+      throw Object.assign(new Error('practice disk full'), { code: 'ENOSPC' });
+    },
+  }), { code: 'ENOSPC' });
+  assert.deepEqual(snapshotMarker(home, roots), live);
+  assert.deepEqual(snapshotMarker(target, roots), saved);
+  assert.ok(!fs.readdirSync(home).some(name => name.startsWith('.local.restore-')));
+  replaceTree(path.join(target, '.local'), path.join(home, '.local'));
+  assert.deepEqual(snapshotMarker(home, roots), saved);
+});
