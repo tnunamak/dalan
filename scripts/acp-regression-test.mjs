@@ -222,7 +222,7 @@ try {
         },
         withReadScope:x=>x,withExpectedWait:()=> 'stale queue estimate',
         attachedAdmission:r=>({status:r.status,execution:r.execution,...(r.status==='queued'?r.admission:{})}),
-        Refusal:class extends Error{},transient:()=>false,
+        Refusal:class extends Error{},transient:()=>false,sendThroughDownload:send=>send(),
       });
       const result=await acquire({}, {root:true,requestRoot:'req_fixture',brief:'fixture',priority:'normal'},
         {abort:new AbortController(),promptRequestId:'local',observations:[]});

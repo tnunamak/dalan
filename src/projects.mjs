@@ -342,6 +342,9 @@ export function prepareGithubRepo(input,{worker}={}) {
         'mirror fetch already in progress',
         'mirror fetch ownership receipt missing or corrupt',
         'mirror fetch timed out',
+        'git rev-list printed nothing for 600 seconds',
+        'git log printed nothing for 600 seconds',
+        'git unpack-objects printed nothing for 600 seconds',
         'fetch writers still settling',
         'Mirror fetch requires Python 3.8+ on Linux or macOS',
       ].find(message => lines.some(line => line.includes(message)));

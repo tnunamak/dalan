@@ -1427,7 +1427,7 @@ async function main() {
       // that was lost; a request ID never makes a second job.
       const send=async()=>{
         const tell=line=>console.error(`dalan: ${line}`), fromMcp=process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'; // an MCP call has a time limit of its own
-        const waiting={tell,...(fromMcp?{limitMs:60_000}:{})};
+        const waiting={tell,dryRun,...(fromMcp?{limitMs:60_000}:{})};
         if(dryRun) return sendThroughDownload(()=>sendOnce(),waiting);
         try { return await sendThroughDownload(()=>sendAfterClockStop(()=>sendOnce(),{tell}),waiting); }
         catch(error) {

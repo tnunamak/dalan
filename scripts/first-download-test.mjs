@@ -17,6 +17,76 @@ import { isMainThread, parentPort, Worker, workerData } from 'node:worker_thread
 const self = fileURLToPath(import.meta.url), REPO = 'fixture/large', OVERRIDE = 'DALAN_GITHUB_REPO_URL_FIXTURE_SLARGE';
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+async function unitChecks() {
+  const { runLocalGit, sendThroughDownload } = await import('../src/first-download.mjs');
+  const { otherPinFailure } = await import('../src/mirror-fetch.mjs');
+  await test('local Git that prints nothing ends, and output extends the quiet deadline', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'first-local-git-')), oldPath = process.env.PATH;
+    try {
+      const file = path.join(root, 'git');
+      fs.writeFileSync(file, '#!/bin/sh\nexec /bin/sleep "${FIRST_LOCAL_GIT_HANG:-60}"\n', {mode:0o700});
+      process.env.PATH = root + path.delimiter + oldPath;
+      assert.equal(typeof runLocalGit, 'function');
+      await assert.rejects(runLocalGit(['-C',root,'rev-list'], input=>[input,'pipe','pipe'], undefined, 'ignore', 100), /git rev-list printed nothing/);
+      fs.writeFileSync(file, '#!/bin/sh\nfor n in 1 2 3 4 5; do /bin/sleep .1; echo "$n"; done\n');
+      const lines = [];
+      await runLocalGit(['-C',root,'log'], input=>[input,'pipe','pipe'], line=>lines.push(line.toString()), 'ignore', 400);
+      assert.deepEqual(lines, ['1','2','3','4','5']);
+    } finally { process.env.PATH = oldPath; fs.rmSync(root, {recursive:true,force:true}); }
+  });
+  const how = (bytes, files=0) => Object.assign(new Error('still running'), {kind:'http', repository_download:{bytes,files_have:files,files_total:9}});
+  await test('falling byte and file counts do not prolong a stuck download', async () => {
+    let clock=0, calls=0;
+    const result=sendThroughDownload(async()=>{ if(++calls>400)throw Error('kept waiting'); throw how(calls%2?50:10,calls%2?2:1); }, {now:()=>clock,pause:async ms=>{clock+=ms;}});
+    await assert.rejects(result,/still running/);
+    assert.equal(clock,600000);
+    assert.equal(calls,301);
+    clock=0; calls=0;
+    assert.equal(await sendThroughDownload(async()=>{++calls;if(calls===400)return 'done';throw how(50,Math.floor(clock/300000));},{now:()=>clock,pause:async ms=>{clock+=ms;}}),'done','a new file high-water counts even if bytes stay flat');
+  });
+  await test('a preview waits without promising to send a job', async () => {
+    let clock=0, calls=0;const said=[];
+    assert.equal(await sendThroughDownload(async()=>{if(++calls>2)return 'preview';throw how(50);},{dryRun:true,now:()=>clock,pause:async ms=>{clock+=ms;},tell:x=>said.push(x)}),'preview');
+    assert.match(said[0],/preview; no job is sent/);
+    assert.doesNotMatch(said[0],/The job is sent when it is complete/);
+  });
+  await test('only a missing pin of another download permits a fresh try', () => {
+    const a='a'.repeat(40), b='b'.repeat(40);
+    const status={state:'failed',pins:[a],error:'fatal: remote error: upload-pack: not our ref '+a};
+    assert.equal(typeof otherPinFailure,'function');
+    assert.equal(otherPinFailure(status,[b]),true);
+    assert.equal(otherPinFailure(status,[a,b]),false);
+    assert.equal(otherPinFailure({...status,error:'connection reset'},[b]),false);
+    assert.equal(otherPinFailure({...status,pins:undefined},[b]),false);
+  });
+  await test('a shared download that failed on another pin is tried once with the requested pin', async () => {
+    const { firstDownload } = await import('../src/mirror-fetch.mjs');
+    const { writeJson, statusFile } = await import('../src/first-download.mjs');
+    const root=fs.mkdtempSync(path.join(os.tmpdir(),'first-other-pin-')), source=path.join(root,'source'), mirror=path.join(root,'mirror');
+    let child;
+    try {
+      const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+      git('init','-q',source);
+      fs.writeFileSync(path.join(source,'file'),'fixture');
+      git('-C',source,'add','file');git('-C',source,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture');
+      const pin=git('-C',source,'rev-parse','HEAD'), bad='f'.repeat(40);
+      git('init','-q','--bare',mirror);
+      fs.mkdirSync(path.dirname(statusFile(mirror)));
+      child=spawn(process.execPath,['-e',`const fs=require('node:fs'); const file=process.argv[1];
+        process.stdin.resume();process.stdin.once('end',()=>setTimeout(()=>{const s=JSON.parse(fs.readFileSync(file));
+          s.state='failed';s.error='fatal: not our ref '+s.pins[0];s.at=Date.now();fs.writeFileSync(file+'.new',JSON.stringify(s));fs.renameSync(file+'.new',file);},Number(process.argv[2])));
+        console.log('ready');`,statusFile(mirror),'200'],{stdio:['pipe','pipe','pipe']});
+      await once(child.stdout,'data');
+      writeJson(statusFile(mirror),{state:'running',pid:child.pid,pins:[bad],at:Date.now()});
+      child.stdin.end(); await once(child.stdin,'finish');
+      // The caller can see either the still-running or freshly failed shared attempt.
+      const status=firstDownload(mirror,'file://'+source,process.env,[pin],20000);
+      assert.equal(status,null);assert.equal(git('-C',mirror,'cat-file','-t',pin),'commit');
+    } finally { child?.kill();fs.rmSync(root,{recursive:true,force:true}); }
+  });
+
+}
+
 // One job's look at the repository, as the admission scan does it: in a thread, asked again while the download runs.
 if (!isMainThread) {
   const { prepareGithubRepo } = await import('../src/projects.mjs');
@@ -30,7 +100,10 @@ if (!isMainThread) {
     if (!answer.download) process.exit(answer.mirror ? 0 : 1);
     await pause(200);
   }
+} else if (process.argv[2] === '--unit') {
+  await unitChecks();
 } else {
+  await unitChecks();
   const MB = Number(process.env.FIRST_DOWNLOAD_MB ?? 6), RATE = Number(process.env.FIRST_DOWNLOAD_RATE ?? 700000);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'first-download-')), served = path.join(root, 'served.git');
   const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 2 ** 28 }).trim();
