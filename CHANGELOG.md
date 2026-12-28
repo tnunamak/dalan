@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.140
+
+Dalan stays quick when it has many old jobs, and a job that waits for another one is safer.
+
+- **The inbox and the count of what you used open faster after many jobs.** With 100,000 old jobs, `dalan inbox --all` takes 1.9 seconds instead of 2.3, and the count for the last 30 days takes a quarter of the time.
+- **A waiting job stays when Dalan can't read its stored text for a moment.** Dalan ended such a job and its text was gone. Now the job waits, Dalan tries again with growing pauses, and you are told.
+- **When a waiting job can't start, the message says why.** It named only a short code. Now it also gives the reason in the words of the refusal.
+
 ## 0.9.139
 
 A paused trial starts again, and `dalan status` fits on one screen.
