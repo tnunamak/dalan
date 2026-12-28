@@ -120,3 +120,14 @@ test('a message with only results that come back is sent again when it never arr
   const other=w.finish({thread:A}); await w.pass(23*HOUR); w.wire.cut=true; await w.pass(2*HOUR); w.read(other); w.wire.cut=false;
   await w.pass(3*HOUR); assert.equal(count(texts,other),1,'it was read meanwhile');
 });
+
+test('both sender and daily reminder name a complete list when they omit names',async t=>{
+  const w=world(t), ids=Array.from({length:25},()=>w.finish({thread:A}));
+  await w.pass(HOUR);
+  assert.match(w.threads.get(A).texts[0],/and 5 more still waiting: dalan inbox --turn --all/);
+  const all=w.owner.turnLine({thread:A},{all:true});
+  assert.ok(ids.every(id=>all.includes(id)));
+  await w.pass(3*DAY);
+  const text=w.person.at(-1);
+  assert.match(text,/and 5 more\. All of them: dalan status --all --json/);
+});

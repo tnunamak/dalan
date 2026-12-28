@@ -127,9 +127,9 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
   const ready=rows=>rows.filter(row=>row.question_id!==''||!store.verificationSettling(row.request_id));
   const asWho=({consumer=null,thread=null})=>({consumer:isSessionNoticeConsumer(consumer)?consumer:null,thread:isThreadId(thread)?thread:null});
   /** What one agent hears of, for seven days. `consumer` is its session, `thread` its T3 thread. */
-  function forAgent(asked) {
+  function forAgent(asked,{all=false}={}) {
     const who=asWho(asked); if(who.consumer===null&&who.thread===null) return [];
-    return ready(open().filter(row=>row.age<BACK_MS).flatMap(row=>same(row.sender,who)?[{...row,helper:false}]:row.reached>=2&&same(row.above,who)?[{...row,helper:true}]:[]).sort((a,b)=>Number(a.read)-Number(b.read))); // a new answer stands before patches that only wait for a decision
+    return ready(open().filter(row=>all||row.age<BACK_MS).flatMap(row=>same(row.sender,who)?[{...row,helper:false}]:row.reached>=2&&same(row.above,who)?[{...row,helper:true}]:[]).sort((a,b)=>Number(a.read)-Number(b.read))); // a new answer stands before patches that only wait for a decision
   }
   const brief=row=>row.question_id?`${row.request_id} (${row.human?'a question that only a person may decide: show it to them':'the worker asks something'}: dalan questions ${row.request_id})`
     :`${row.request_id} (${row.outcome==='ended'?'no worker finished it, and it was ended':['completed','blocked','failed'].includes(row.outcome)?row.outcome:'finished'}${row.read?', read but not decided: dalan decide':': dalan get'} ${row.request_id}${row.helper?'; a helper of yours sent it':''})`;
@@ -145,16 +145,17 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
     return rows;
   }
   /** What an agent hears as its turn begins. It names jobs, states and commands only, never a word that a worker wrote. */
-  const turnLine=(who,{all=false}={})=>{ const rows=all?forAgent(who):today(who,forAgent(who)); return rows.length?words(rows,all?rows.length:SAID):null; };
+  const turnLine=(who,{all=false}={})=>{ const rows=all?forAgent(who,{all:true}):today(who,forAgent(who)); return rows.length?words(rows,all?rows.length:SAID):null; };
   /** The same with a reply of Dalan, for a long turn and for agents without a hook. Only what has waited a while. */
   const replyLine=who=>{ const rows=today(who,forAgent(who).filter(row=>row.age>=replyAfterMs&&!row.read)); return rows.length?words(rows):null; };
   /** What stands before the person until somebody closes it. A patch that was read and never decided is a number of its own. */
-  function forPerson() {
+  function forPerson({all=false}={}) {
     const rows=ready(open().filter(row=>row.reached===PERSON)), unread=rows.filter(row=>!row.read).sort((a,b)=>Number(!!b.human)-Number(!!a.human)); // first what only a person may decide
-    const results=unread.filter(row=>!row.question_id), count=results.length;
+    const results=unread.filter(row=>!row.question_id), count=results.length, shown=all?unread:unread.slice(0,LISTED), items_omitted=unread.length-shown.length;
     return {count:unread.length,undecided:rows.length-unread.length,
       unread_results:{count,...(count?{oldest_at:results.reduce((least,row)=>row.at<least?row.at:least,results[0].at)}:{}),more_than_yesterday:moreThanYesterday(db,count,store.nowMs())},
-      items:unread.slice(0,LISTED).map(row=>({request_id:row.request_id,...(row.question_id?{question_id:row.question_id,...(row.human?{only_a_person:true}:{})}:{outcome:row.outcome}),
+      items_omitted,...(items_omitted?{items_next:"dalan status --all --json"}:{}),
+      items:shown.map(row=>({request_id:row.request_id,...(row.question_id?{question_id:row.question_id,...(row.human?{only_a_person:true}:{})}:{outcome:row.outcome}),
       since:row.at,...(row.sender??row.above?{sent_by:(row.sender??row.above).thread??(row.sender??row.above).session}:{})}))};
   }
   /** Every result that nobody of its line has read, whoever it is with now. */

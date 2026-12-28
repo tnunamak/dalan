@@ -845,7 +845,7 @@ async function inbox() {
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.
     await acknowledgeOwnerInboxStream(stream);
-    return {...box,...await readAgentMessages(all),...await readNotRead(),...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
+    return {...box,...await readAgentMessages(all),...await readNotRead(box.items),...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
@@ -854,9 +854,16 @@ async function inbox() {
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
 }
 // How many finished results nobody has read, on this whole computer. A bridge without the route says nothing here.
-async function readNotRead() {
-  try { const unread=await request('/owner-inbox/not-read','GET',null,{'x-operator-key':operator()}); return unread?.count>0?{not_read:unread}:{}; }
-  catch { return {}; }
+async function readNotRead(items) {
+  try {
+    const full=await request('/owner-inbox/not-read?all=1','GET',null,{'x-operator-key':operator()});
+    const unread=full.unread_results??full;
+    if(!(unread?.count>0)) return {};
+    if(!Array.isArray(full.items)) return {not_read:unread}; // older bridge
+    const shown=new Set(items.map(item=>item.request_id));
+    const items_omitted=full.items.filter(item=>!item.question_id&&!shown.has(item.request_id)).length;
+    return {not_read:{...unread,items_omitted,...(items_omitted?{items_next:'dalan status --all --json'}:{})}};
+  } catch { return {}; }
 }
 // What agents wrote to the owner. A bridge that cannot answer costs the inbox only this part, and the inbox says so.
 async function readAgentMessages(all) {
@@ -1660,6 +1667,16 @@ async function main() {
       if(operatorKey!==null) {
         try { wake=wakeStatus(await request('/w2/wake/status','GET',null,{'x-operator-key':operatorKey},2000,true)); }
         catch { wake={...wakeStatus(),reason:'bridge_status_unavailable'}; }
+      }
+      if(json&&args.includes('--all')&&result.waiting_for_person?.count>0) {
+        try {
+          const full=await request('/owner-inbox/not-read?all=1','GET',null,{'x-operator-key':operator()});
+          if(!Array.isArray(full.items)||full.items.length!==full.count) throw new Error('incomplete list');
+          result={...result,waiting_for_person:full};
+        } catch {
+          result={...result,waiting_for_person:{...result.waiting_for_person,items_list_error:'Full unread list unavailable. Check the bridge and try again.'}};
+          process.exitCode=1;
+        }
       }
       result = {...result,caller_routes:(await import('../src/caller-route-status.mjs')).callerRoutes(undefined,{workers:result.configured_workers??Object.keys(result.by_worker??{})}),wake,trust:readTrustForHome(home)};
       if(operatorKey!==null&&process.env.DALAN_ENABLE_FORGE_OBSERVATION_RECORD==='1') {

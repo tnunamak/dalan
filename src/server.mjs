@@ -4710,7 +4710,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const who={consumer:url.searchParams.get('consumer'),thread:url.searchParams.get('thread')};
       return json(res,200,{line:url.searchParams.get('reply')==='1'?workOwner.replyLine(who):workOwner.turnLine(who,{all:url.searchParams.get('all')==='1'})});
     }
-    if(url.pathname==='/owner-inbox/not-read'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); return json(res,200,workOwner.forPerson().unread_results); }
+    if(url.pathname==='/owner-inbox/not-read'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); return json(res,200,url.searchParams.get('all')==='1'?workOwner.forPerson({all:true}):workOwner.forPerson().unread_results); }
     if(url.pathname==='/owner-inbox/unread'&&req.method==='GET') {
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       return json(res,200,unreadInRepository(store.db,{repository:url.searchParams.get('repository'),nowMs:store.nowMs()}));

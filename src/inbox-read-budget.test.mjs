@@ -280,3 +280,8 @@ test('a cancelled held row displays no missing worker or brief', () => {
   assert.match(text,/cancelled_unread  held-fixture  cancelled/);
   assert.doesNotMatch(text,/undefined/);
 });
+
+test('inbox tells how many unread results are not named and gives the complete-list command',()=>{
+  const text=inbox.formatInbox({total:0,items:[],not_read:{count:120,items_omitted:70}});
+  assert.match(text,/120 finished results not read; 70 not shown here\. All of them: dalan status --all --json/);
+});
