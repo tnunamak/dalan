@@ -16,14 +16,14 @@ const every=['filing-settles-nothing','store-first','one-a-day'];
 const check=(name,rules,promises)=>new Promise(done=>{
   const cfg=join(dir,`${name}.cfg`);
   writeFileSync(cfg,`SPECIFICATION Spec\nCONSTANTS\n  Rules = {${rules.map(rule=>`"${rule}"`).join(', ')}}\n  Results = {r1, r2}\n`+
-    promises.map(promise=>`${promise==='LeadHears'?'PROPERTY':'INVARIANT'} ${promise}\n`).join('')+'CHECK_DEADLOCK FALSE\n');
+    promises.map(promise=>`${promise==='PersonHears'?'PROPERTY':'INVARIANT'} ${promise}\n`).join('')+'CHECK_DEADLOCK FALSE\n');
   execFile(command,[...first,'-json','-workers','4','-config',cfg,spec],{cwd:dir,encoding:'utf8',timeout:240000,maxBuffer:1<<26},(error,stdout,stderr)=>{
     let result; try { result=JSON.parse(stdout.trim().split('\n').at(-1)); } catch { assert.fail(`no JSON from the checker: ${stdout}${stderr}`.slice(0,2000)); }
     done({code:error?.code??0,result});
   });
 });
 test('with all rules every promise holds',async()=>{
-  const {code,result}=await check('all',every,['CountedUntilRead','OnceEach','OneLeadMessageADay','SenderFirst','LeadHears']); assert.equal(code,0,`${result.name??result.status}`);
+  const {code,result}=await check('all',every,['CountedUntilRead','OnceEach','OnePersonMessageADay','SenderFirst','PersonHears']); assert.equal(code,0,`${result.name??result.status}`);
 });
-for(const [rule,promise] of [['filing-settles-nothing','CountedUntilRead'],['filing-settles-nothing','LeadHears'],['store-first','OnceEach'],['one-a-day','OneLeadMessageADay']])
+for(const [rule,promise] of [['filing-settles-nothing','CountedUntilRead'],['filing-settles-nothing','PersonHears'],['store-first','OnceEach'],['one-a-day','OnePersonMessageADay']])
   test(`without "${rule}" ${promise} breaks`,async()=>{ const {code,result}=await check(`${rule}-${promise}`,every.filter(x=>x!==rule),[promise]); assert.ok([12,13].includes(code),`exit ${code}`); if(code===12) assert.equal(result.name,promise); });

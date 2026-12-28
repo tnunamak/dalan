@@ -1,6 +1,6 @@
 ---------------------------- MODULE UnreadReturn ----------------------------
 (* Finished results that nobody has read. After a day they come back to their sender, once and in one message; what is still unread a day
-   later, or has a sender that no message reaches, goes to the lead once, in at most one message a day. It is counted until it is read or decided. *)
+   later, or has a sender that no message reaches, goes to the person once, in at most one message a day. It is counted until it is read or decided. *)
 EXTENDS Integers, FiniteSets
 CONSTANTS Rules, Results
 On(r) == r \in Rules
@@ -54,7 +54,7 @@ Fair == WF_vars(Day) /\ SF_vars(Lead) /\ WF_vars(Arrives) /\ WF_vars(Done)
 Spec == Init /\ [][Next]_vars /\ Fair
 CountedUntilRead == \A r \in Results : Open(r) => Shown(r)
 OnceEach == ~bad /\ \A r \in Results : said1[r] <= 1 /\ said2[r] <= 1
-OneLeadMessageADay == leadMsgs <= 1
+OnePersonMessageADay == leadMsgs <= 1
 SenderFirst == \A r \in Results : said2[r] > 0 => age[r] >= 1
-LeadHears == \A r \in Results : <>[](~old) => (Open(r) ~> (st[r] = "closed" \/ said2[r] > 0))
+PersonHears == \A r \in Results : <>[](~old) => (Open(r) ~> (st[r] = "closed" \/ said2[r] > 0))
 =============================================================================
