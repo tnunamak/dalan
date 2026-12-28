@@ -1,4 +1,4 @@
-import { limitOfCorrected, repositoryOfCorrected } from './correction-repository.mjs';
+import { repositoryOfCorrected, sameRepository } from './correction-repository.mjs';
 import { boundedReadResult } from "./requester-read-cap.mjs";
 import {INVALID_SUBMIT_CONTROLS,SUBMIT_SCOPES,SUBMIT_EXECUTIONS,SUBMIT_PRIORITIES,SUBMIT_PUBLICATIONS,validateMcpSubmitControls} from './submit-controls.mjs';
 import { MAX_STATED_MINUTES } from './stated-minutes.mjs';
@@ -671,34 +671,27 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   catch (e) { return { isError: true, value: { error: e.message, code: e.code, fix: e.fix, request_certainty: 'not_sent' } }; }
   let args = rawArgs, filled = [], excludeSensitive = false;
   const shorthand = expandShorthand(rawArgs);
-  // A correction is about the repository of the job it corrects, unless it names inputs itself.
-  if (extraFlags[0] === '--revises' && rawArgs.repo === undefined && rawArgs.assignment?.inputs === undefined) {
+  // A correction is about the repository of the job it corrects, unless it names inputs itself. The bridge fills in that job's paths.
+  let correction = false;
+  if (extraFlags[0] === '--revises') {
     const earlier = await readJob(rawArgs.revises, { peek: true });
     if (earlier.isError) return earlier;
-    try {
+    if (rawArgs.repo === undefined && rawArgs.assignment?.inputs === undefined) try {
       const carried = repositoryOfCorrected(rawArgs.revises, earlier.value, rawArgs.execution_scope ?? rawArgs.assignment?.execution_scope,
         { repository: () => 'pass repo and base', change: 'pass execution_scope "implementation"', readOnly: () => 'pass execution_scope "read-only"' });
       if (carried) {
         // A commit without a repository is another commit of the same one.
         const base = rawArgs.base ?? carried.base;
-        shorthand.args = { ...shorthand.args, repo: carried.repo, base, assignment: { ...shorthand.args.assignment, ...(carried.scope_paths ? { scope_paths: rawArgs.assignment?.scope_paths ?? carried.scope_paths } : {}) } };
+        shorthand.args = { ...shorthand.args, repo: carried.repo, base };
         shorthand.defaulted = [...shorthand.defaulted, `repo: taken over from ${rawArgs.revises}, ${carried.repo} at ${base}`];
       }
     } catch (e) { return { isError: true, value: { error: e.message, code: e.code, fix: e.fix, request_certainty: 'not_sent' } }; }
-  }
-  // Naming the same repository again does not end the limit to some of its paths.
-  if (extraFlags[0] === '--revises' && rawArgs.repo !== undefined && rawArgs.assignment?.scope_paths === undefined) {
-    const earlier = await readJob(rawArgs.revises, { peek: true });
-    if (earlier.isError) return earlier;
-    const limited = limitOfCorrected(earlier.value, rawArgs.repo);
-    if (limited) {
-      shorthand.args = { ...shorthand.args, assignment: { ...shorthand.args.assignment, scope_paths: limited } };
-      shorthand.defaulted = [...shorthand.defaulted, `scope_paths: taken over from ${rawArgs.revises}`];
-    }
+    const inputs = shorthand.args.repo === undefined ? shorthand.args.assignment?.inputs : [{ github_repo: shorthand.args.repo }];
+    correction = sameRepository(earlier.value.assignment, { inputs });
   }
   // A job that the sender names may be a repeat of one the bridge has; then what the folder holds now does not stop it.
   const named = rawArgs.assignment?.request_id;
-  try { ({ args, filled, excludeSensitive = false } = await completeRequest(shorthand.args, { preview: forecast || rawArgs.dry_run === true,
+  try { ({ args, filled, excludeSensitive = false } = await completeRequest(shorthand.args, { correction, preview: forecast || rawArgs.dry_run === true,
     ...(named === undefined ? {} : { accepted: async () => !(await readJob(named, { peek: true })).isError }) })); filled = [...shorthand.defaulted, ...filled]; }
   catch (e) {
     const earlier = named === undefined && e.code === 'build_input_unpublished' ? '\nIf you sent this job before, it may exist already: look with dalan_jobs.' : '';
@@ -1106,7 +1099,7 @@ export function workOfferRepositoryRefusal(args) {
   return null;
 }
 
-export function createRequesterWorkRoute({call, credential, homeCredential,savedOwnerCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=offered=>completeRequest(offered,{accepted:async()=>!(await readJob(offered.assignment?.request_id,{peek:true})).isError}),answerReceiptsDir}) {
+export function createRequesterWorkRoute({call, credential, homeCredential,savedOwnerCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=(offered,options={})=>completeRequest(offered,{...options,accepted:async()=>!(await readJob(offered.assignment?.request_id,{peek:true})).isError}),answerReceiptsDir}) {
   const unavailable=(code,message,detail)=>({kind:'work_error',code,message,...(detail?{detail}:{})});
   const esc=encodeURIComponent;
   function receiptStatus(id,token,delivery='none') {
@@ -1246,7 +1239,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       }
       let excludeSensitive=false;
       if(rawArgs.assignment!==undefined&&submitsAssignment) {
-        try { ({args,filled,excludeSensitive=false}=await complete(rawArgs)); }
+        try { ({args,filled,excludeSensitive=false}=await complete(rawArgs,{correction:correcting})); }
         catch(e) {
           // The reply about unpushed work names the folder, the files and the choices: it goes out whole.
           if(e?.request_certainty==='not_sent') return asResult({isError:true,value:{code:e.code,error:e.message,request_certainty:'not_sent',selected_worker:null}});

@@ -1,15 +1,15 @@
 // What a correction takes over from the job it corrects, and what it never does.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {limitOfCorrected,repositoryOfCorrected} from './correction-repository.mjs';
+import {keptFromCorrected,repositoryOfCorrected,sameRepository} from './correction-repository.mjs';
 
 const sha='a'.repeat(40), words={repository:(repo,commit)=>`--repo ${repo} --base ${commit}`,change:'--change',readOnly:(repo,commit)=>`--repo ${repo} --base ${commit}`};
 const job=(assignment={})=>({assignment:{execution_scope:'read-only',inputs:[{github_repo:'acme/project',base_sha:sha,head_sha:sha}],...assignment}});
 const take=(value,scope)=>repositoryOfCorrected('req_fixture_1',value,scope,words);
 
-test('the repository, its commit and the paths go along; permissions do not',()=>{
+test('the repository and its commit go along; permissions do not, and the bridge fills in the paths',()=>{
   assert.deepEqual(take(job()),{repo:'acme/project',base:sha});
-  assert.deepEqual(take(job({scope_paths:['src'],publication:'draft_pr',tools:['x'],required_capabilities:['y']})),{repo:'acme/project',base:sha,scope_paths:['src']});
+  assert.deepEqual(take(job({scope_paths:['src'],publication:'draft_pr',tools:['x'],required_capabilities:['y']})),{repo:'acme/project',base:sha});
   assert.equal(take(job({inputs:[]})),null,'a text job stays one');
 });
 
@@ -27,10 +27,27 @@ test('what cannot be taken over whole is refused, not dropped',()=>{
   assert.throws(()=>take({status:'finished'}),/has the text of job req_fixture_1 no longer/);
 });
 
-test('naming the same repository again does not end the limit to some paths',()=>{
-  const limited=job({execution_scope:'implementation',scope_paths:['src']});
-  for(const repo of ['acme/project','Acme/Project','https://github.com/acme/project','https://github.com/acme/project.git']) assert.deepEqual(limitOfCorrected(limited,repo),['src']);
-  assert.equal(limitOfCorrected(limited,'acme/other'),null);
-  assert.equal(limitOfCorrected(job(),'acme/project'),null);
-  assert.equal(limitOfCorrected({status:'finished'},'acme/project'),null);
+test('one repository in any spelling is the same one',()=>{
+  const {assignment}=job();
+  for(const github_repo of ['acme/project','Acme/Project','https://github.com/acme/project','https://github.com/acme/project.git']) assert.equal(sameRepository(assignment,{inputs:[{github_repo}]}),true);
+  for(const other of [{inputs:[{github_repo:'acme/other'}]},{inputs:[]},{},undefined]) assert.equal(sameRepository(assignment,other),false);
+  assert.equal(sameRepository(undefined,assignment),false);
+});
+
+test('a correction that names no paths has the paths the first job asked for, without what was kept out',()=>{
+  const {assignment:prior}=job({scope_paths:['README.md','src/a.mjs'],scope_excluded:[{path:'src/.env'}]}), named=more=>({inputs:prior.inputs,...more}), left_out=prior.scope_excluded;
+  const asked=(scope_paths,more={})=>({requested:{scope_paths},omitted:{requested:0},...more});
+  assert.deepEqual(keptFromCorrected(prior,asked(['.']),named()),{scope_paths:['.'],left_out},'not the list that was left at that commit');
+  assert.deepEqual(keptFromCorrected(prior,asked(['src']),named({scope_paths:[]})),{scope_paths:['src','README.md'],left_out},'with the file that its text named');
+  assert.deepEqual(keptFromCorrected(prior,asked([],{rewritten:[{rule:'scope_defaulted_to_repository'}]}),named()),{scope_paths:['.'],left_out});
+  // Nothing certain is known about what it asked for: only what it had.
+  for(const diff of [null,undefined,{},asked([]),{...asked(['.']),omitted:{requested:1}}]) assert.deepEqual(keptFromCorrected(prior,diff,named()).scope_paths,prior.scope_paths);
+  assert.deepEqual(keptFromCorrected({...prior,scope_paths:['src'],scope_excluded:undefined},asked(['.']),named()),{scope_paths:['src'],left_out:[]},'nothing was left out: the stored paths are the asked ones');
+  // Its own paths: the same ones keep out the same files, others are a new choice.
+  assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['.']})),{left_out});
+  assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['./.']})),{left_out});
+  assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['src/a.mjs','README.md']})),{left_out});
+  assert.equal(keptFromCorrected(prior,asked(['.']),named({scope_paths:['src']})),null);
+  assert.equal(keptFromCorrected(prior,asked(['.']),{inputs:[{github_repo:'acme/other'}]}),null);
+  assert.equal(keptFromCorrected(null,null,named()),null);
 });

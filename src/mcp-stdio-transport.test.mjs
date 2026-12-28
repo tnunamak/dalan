@@ -452,16 +452,19 @@ test('a correction by an agent stays with the repository of the job it corrects'
   t.after(()=>{childProcess.spawn=spawn;syncBuiltinESMExports();});
   const correct=async args=>(await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'dalan_correct',arguments:{revises:'req_first_fixture',brief:'Only the staging part.',...args}}})).result;
   await correct({});
-  assert.deepEqual([sent[0].inputs.map(input=>[input.github_repo,input.base_sha]),sent[0].scope_paths,sent[0].execution_scope],[[['acme/project',sha]],['src'],'read-only']);
+  assert.deepEqual([sent[0].inputs.map(input=>[input.github_repo,input.base_sha]),sent[0].scope_paths,sent[0].execution_scope],[[['acme/project',sha]],undefined,'read-only'],'no paths: the bridge fills in those of the first job');
   scope='implementation';
   const refused=await correct({});
   assert.equal(refused.isError,true);assert.match(refused.structuredContent.error,/could change files in acme\/project.*nothing was sent/);assert.equal(sent.length,1);
   await correct({execution_scope:'implementation'});
-  assert.deepEqual([sent[1].execution_scope,sent[1].inputs[0].base_sha],['implementation',sha]);
+  assert.deepEqual([sent[1].execution_scope,sent[1].inputs[0].base_sha,sent[1].scope_paths],['implementation',sha,undefined]);
   await correct({assignment:{inputs:[]}});
   assert.deepEqual(sent[2].inputs,[],'inputs that the agent names itself win');
   // A commit alone is another commit of the same repository: the agent has pushed a repair.
   const repaired='b'.repeat(40), moved=await correct({execution_scope:'implementation',base:repaired});
-  assert.deepEqual([sent[3].inputs.map(input=>[input.github_repo,input.base_sha]),sent[3].scope_paths],[[['acme/project',repaired]],['src']]);
+  assert.deepEqual([sent[3].inputs.map(input=>[input.github_repo,input.base_sha]),sent[3].scope_paths],[[['acme/project',repaired]],undefined]);
   assert.match(JSON.stringify(moved.structuredContent),new RegExp(`acme/project at ${repaired}`));
+  // Another repository is new work: it gets the whole repository, as every change job does.
+  await correct({execution_scope:'implementation',repo:'acme/other',base:sha}); assert.deepEqual(sent[4].scope_paths,['.']);
+  await correct({assignment:{inputs:[{github_repo:'acme/project',base_sha:sha}],execution_scope:'implementation'}}); assert.equal(sent[5].scope_paths,undefined);
 });

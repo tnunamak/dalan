@@ -61,7 +61,7 @@ import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
 import { connectCommand, dalanCommand, ownCommands } from '../src/connect-cli.mjs';
 import { workerAllowNotice } from '../src/client-approval.mjs';
-import { limitOfCorrected, repositoryOfCorrected } from '../src/correction-repository.mjs';
+import { repositoryOfCorrected, sameRepository } from '../src/correction-repository.mjs';
 import { renderScopeConfirmation, scopeConfirmationProof } from '../src/scope-confirmation.mjs';
 import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
@@ -1204,17 +1204,17 @@ async function main() {
       let repoGiven=parsedArgs.has('--repo'), carried=null;
       // A correction by --brief is about the repository of the job it corrects, unless it names one itself.
       const corrected=briefGiven?option('--revises'):undefined;
-      let limited=null;
+      let correction=false;
       if(corrected) {
         const earlier=await submitBridgeRequest('/get?id='+encodeURIComponent(corrected)+'&peek=1','GET',null,{'x-owner-capability':receipt(corrected).token});
-        if(repoGiven) limited=limitOfCorrected(earlier,option('--repo'));
-        else {
+        if(!repoGiven) {
           const again=(repo,commit)=>`${cli} correct ${corrected} --brief "..." --repo ${repo} --base ${commit}`;
           carried=repositoryOfCorrected(corrected,earlier,parsedArgs.has('--change')?'implementation':undefined,
             {repository:again,change:`${cli} correct ${corrected} --brief "..." --change`,readOnly:again});
-          if(carried) { repoGiven=true; limited=carried.scope_paths??null; if(parsedArgs.has('--base')) carried.base=option('--base'); }
+          if(carried) { repoGiven=true; if(parsedArgs.has('--base')) carried.base=option('--base'); }
         }
-        if(limited) body={...body,scope_paths:limited};
+        // The bridge fills in the paths of the job that is corrected.
+        correction=repoGiven&&sameRepository(earlier?.assignment,{inputs:[{github_repo:carried?.repo??option('--repo')}]});
       }
       let excludeSensitive=false, filledIn=[];
       // What leaves this computer with the job is said once the bridge has taken it.
@@ -1226,13 +1226,13 @@ async function main() {
         if(!repo||SUBMIT_OPTIONS.includes(repo)) throw jobFix('--repo needs OWNER/REPO', `${cli} submit --brief "what to do" --repo OWNER/REPO`);
         if(parsedArgs.values('--base').length>1) throw jobFix('--base was given more than once','keep one --base, then run the same command again');
         let completed;
-        try { completed=await completeRequest({repo,...(revision!==undefined?{base:revision}:{}),assignment:{...body,...(parsedArgs.has('--change')?{execution_scope:'implementation'}:{})}},{say:value=>`--base ${value}`,preview:parsedArgs.has('--dry-run')}); }
+        try { completed=await completeRequest({repo,...(revision!==undefined?{base:revision}:{}),assignment:{...body,...(parsedArgs.has('--change')?{execution_scope:'implementation'}:{})}},{correction,say:value=>`--base ${value}`,preview:parsedArgs.has('--dry-run')}); }
         catch(e) { if(e.code==='build_input_unpublished') e.message+='\nIf you sent this job before, it may exist already: look with `'+cli+' jobs --json`.';
           if(!e.code||e.request_certainty==='not_sent') throw e; throw jobFix(`${e.message}; nothing was sent`, e.unreachable?ONLINE_FIX:'check the repository and branch name, or name a branch that is pushed with --base BRANCH'); }
         const {assignment,...plain}=completed.args;
         body=plain.repo===undefined?assignment:{...assignment,inputs:[repositoryInput(plain)]};
         excludeSensitive=completed.excludeSensitive===true; filledIn=completed.filled;
-        if(carried||limited) process.stderr.write(`dalan: taken over from ${corrected}: ${[...(carried?[`${carried.repo} at ${carried.base}`]:[]),...(limited?[`limited to ${limited.join(', ')} (for other paths, send a job file)`]:[])].join(', ')}\n`);
+        if(carried) process.stderr.write(`dalan: taken over from ${corrected}: ${carried.repo} at ${carried.base}\n`);
       }
       // --brief makes up the ID. When the reply to an equal earlier send of this session was lost, that send's ID is used again.
       let repeated=false;
@@ -1273,7 +1273,7 @@ async function main() {
         body.inputs=pinned.inputs;
         for(const line of pinned.filled) if(!sharing(line)) process.stderr.write(`dalan: pinned ${line}\n`); else shared.push(`dalan: pinned ${line}\n`);
         // A working-tree input of a job file: its review gets the whole repository, secret files left out.
-        if(pinned.excludeSensitive) { excludeSensitive=true; if(body.scope_paths===undefined) body.scope_paths=['.']; }
+        if(pinned.excludeSensitive) { excludeSensitive=true; if(body.scope_paths===undefined&&!parsedArgs.has('--revises')) body.scope_paths=['.']; }
       }
       for(const line of filledIn) if(!sharing(line)) process.stderr.write(`dalan: ${line}\n`); else shared.push(`dalan: ${line}\n`);
       const id=body.request_id, review=parsedArgs.has('--review'), background=parsedArgs.has('--background'), worker=option('--worker');

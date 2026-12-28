@@ -96,14 +96,14 @@ store.submit(body('t-many', { execution_scope: 'implementation', scope_paths: ma
   log('capped totals and string-only output entries survive next_queued');
 }
 {
-  // Resume entries keep the next_queued shape they always had (request_id only); the projection must not add or carry keys for them.
-  // This pins today's behavior only. That a resume entry can take a slot ahead of fresh work is an older behavior and not changed here.
+  // A resume entry says that it is an interrupted job, so that a worker does not take it for a new one; it has none of the fields of a new job.
+  // That a resume entry can take a slot ahead of fresh work is an older behavior and not changed here.
   const real = store.listPending.bind(store);
   store.listPending = () => [{ kind: 'assignment', request_id: 'r-resume', resume: true, idle_seconds: 130, previous_epoch: 1, note: 'resume' }, ...real('dot')];
   const next = store.nextQueued(2, null, 'dot').next_queued;
   store.listPending = real;
-  assert(JSON.stringify(next[0]) === '{"request_id":"r-resume"}', 'resume entry changed shape: ' + JSON.stringify(next[0]));
-  log('a resume entry in next_queued is unchanged');
+  assert(JSON.stringify(next[0]) === '{"request_id":"r-resume","resume":true,"previous_epoch":1,"idle_seconds":130,"note":"resume"}', 'resume entry changed shape: ' + JSON.stringify(next[0]));
+  log('a resume entry in next_queued is marked as interrupted');
 }
 {
   const next = store.nextQueued(3, null, 'dot').next_queued;

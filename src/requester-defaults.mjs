@@ -324,7 +324,7 @@ function bridgeWidensReadOnly(a) {
   return a.execution_scope === 'read-only' && a.read_paths === undefined && a.read_list === undefined && a.scope_text === undefined &&
     a.protocol === undefined && !(Array.isArray(a.output_paths) && a.output_paths.length) && inputs.length <= 1 && inputs[0]?.input_patch === undefined;
 }
-export async function completeRequest(args, { resolve, resolveChange=resolveGithubPullRequestChange, allowRepository=requesterRepositoryAllowance(), ...local } = {}) {
+export async function completeRequest(args, { resolve, resolveChange=resolveGithubPullRequestChange, allowRepository=requesterRepositoryAllowance(), correction = false, ...local } = {}) {
   const filled = [];
   local.change = args.assignment?.execution_scope === 'implementation';
   const context = requesterContext(local);
@@ -377,7 +377,9 @@ export async function completeRequest(args, { resolve, resolveChange=resolveGith
   // that holds one (one .env is enough), as plain `dalan submit` does for the same shape.
   // Only the plain read-only shape the bridge widens itself loses scope_paths; any other read-only job (read lists, a protocol,
   // outputs, a patch, several inputs) keeps the explicit "." it always got. A scope_paths that is not a list is left for the bridge to refuse.
-  if (a && pinned && !attached && (a.scope_paths === undefined || Array.isArray(a.scope_paths) && !a.scope_paths.length)) {
+  // A correction that names no paths has those of the job it corrects; the bridge knows them and fills them in.
+  if (a && correction) { if (Array.isArray(a.scope_paths) && !a.scope_paths.length) delete a.scope_paths; }
+  else if (a && pinned && !attached && (a.scope_paths === undefined || Array.isArray(a.scope_paths) && !a.scope_paths.length)) {
     if (bridgeWidensReadOnly(a)) delete a.scope_paths;
     else a.scope_paths = ['.'];
     filled.push('scope_paths: whole repository (secret files stay withheld)');

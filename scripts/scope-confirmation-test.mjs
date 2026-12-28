@@ -273,7 +273,7 @@ try {
   const correct=(id,...more)=>spawnSync(process.execPath,['bin/dalan.mjs','correct',id,'--brief','Same task, but look at the staging part only.','--worker','alpha','--consumer','owner-digest','--execution','none',...more,'--json'],{cwd:repo,env,encoding:'utf8'});
   const payload=run=>JSON.parse(db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(JSON.parse(run.stdout).request_id).payload);
   const readFirst=sent('read','read-only'), corrected=correct(readFirst);
-  assert.equal(corrected.status,0,corrected.stderr);assert.match(corrected.stderr,/taken over from req_correct_read: acme\/project at [0-9a-f]{40}, limited to README\.md/);
+  assert.equal(corrected.status,0,corrected.stderr);assert.match(corrected.stderr,/taken over from req_correct_read: acme\/project at [0-9a-f]{40}\n[^]*limited to README\.md/);
   assert.deepEqual([payload(corrected).inputs.map(i=>[i.github_repo,i.base_sha]),payload(corrected).scope_paths,payload(corrected).execution_scope],[[['acme/project',sha]],['README.md'],'read-only']);
   const changeFirst=sent('change','implementation'), jobs=()=>db.prepare('SELECT count(*) n FROM assignments').get().n, before=jobs(), refused=correct(changeFirst);
   assert.notEqual(refused.status,0);assert.match(refused.stderr+refused.stdout,/could change files in acme\/project.*nothing was sent/);assert.equal(jobs(),before,'nothing was sent');
@@ -298,10 +298,40 @@ try {
   const leftOut=run=>(payload(run).scope_excluded??[]).map(entry=>entry.path);
   assert.deepEqual(leftOut(wideFirst),['private/page.md']);
   sensitive(['docs']);
+  // After the first job a file was pushed and another one is gone: the correction works on what is there now.
+  fs.writeFileSync(path.join(fixture,'NEW.md'),'new\n');fs.rmSync(path.join(fixture,'docs','page.md'));fs.writeFileSync(path.join(fixture,'docs','next.md'),'next\n');
+  git(['-C',fixture,'add','-A','.']);git(['-C',fixture,'commit','-qm','a push']);const pushed=git(['-C',fixture,'rev-parse','HEAD']);
   for(const options of [['--change'],['--repo','acme/project','--base',wide,'--change'],['--base',wide,'--change']]) {
     const kept=correct('req_correct_wide',...options);assert.equal(kept.status,0,kept.stderr);
     assert.deepEqual(leftOut(kept).sort(),['docs/page.md','private/page.md'],options.join(' '));
   }
+  // Every way of sending has one rule: a job file, the agents' tool with inputs of its own, a reading job, and a correction of a correction.
+  const dalan=(args,input)=>spawnSync(process.execPath,['bin/dalan.mjs',...args],{cwd:repo,env,encoding:'utf8',input,timeout:60000}), route=['--worker','alpha','--consumer','owner-digest','--execution','none','--json'];
+  const byFile=(name,first,more)=>{const file=path.join(home,name+'.json');fs.writeFileSync(file,JSON.stringify({...wideJob('req_file_'+name),scope_paths:undefined,brief:'Again: '+name,...more}));return dalan(['correct',first,'--file',file,...route]);};
+  const byTool=(first,args)=>{const run=dalan(['mcp'],[{jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'fixture',version:'1'}}},{jsonrpc:'2.0',method:'notifications/initialized'},
+    {jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'dalan_correct',arguments:{revises:first,worker:'alpha',execution:'none',consumer:'owner-digest',...args}}}].map(line=>JSON.stringify(line)+'\n').join(''));
+    const line=run.stdout.split('\n').find(text=>text.includes('"id":2'));assert.ok(line,run.stderr+run.stdout);return {status:0,stderr:'',stdout:JSON.parse(line).result.content[0].text};};
+  const at=(base_sha,github_repo='acme/project')=>[{github_repo,base_sha}];
+  const readAll=path.join(home,'read-all.json');fs.writeFileSync(readAll,JSON.stringify({...wideJob('req_correct_read_all'),execution_scope:'read-only',scope_paths:undefined}));
+  sensitive(['private']);
+  const readFirstAll=cli('submit','--file',readAll,...route);assert.equal(readFirstAll.status,0,readFirstAll.stderr);
+  assert.deepEqual([payload(readFirstAll).scope_paths.sort(),leftOut(readFirstAll)],[['README.md','docs'],['private/page.md']],'stored as what was left of the repository at that commit');
+  const folder=path.join(home,'folder.json');fs.writeFileSync(folder,JSON.stringify(wideJob('req_correct_folder',{scope_paths:['docs']})));
+  assert.equal(cli('submit','--file',folder,...route).status,0);
+  sensitive([]);
+  const readable=run=>{assert.equal(run.status,0,run.stderr);const {scope_paths}=payload(run),within=file=>scope_paths.some(entry=>entry==='.'||entry===file||file.startsWith(entry+'/'));
+    return ['README.md','NEW.md','docs/page.md','docs/next.md','private/page.md'].filter(file=>within(file)&&!leftOut(run).includes(file));};
+  const chain=byFile('chain-1','req_correct_wide',{inputs:at(pushed)});
+  for(const [name,run] of Object.entries({
+    'job file':byFile('all','req_correct_wide',{inputs:at(pushed)}), 'other spelling':byFile('spelling','req_correct_wide',{inputs:at(pushed,'Acme/Project')}),
+    'tool, own inputs':byTool('req_correct_wide',{brief:'Look again.',assignment:{inputs:at(pushed),execution_scope:'implementation'}}),
+    'reading job, new commit':correct('req_correct_read_all','--base',pushed), 'reading job, tool':byTool('req_correct_read_all',{brief:'Look once more.',assignment:{inputs:at(pushed)}}),
+    'correction of a correction':byFile('chain-2',JSON.parse(chain.stdout).request_id,{inputs:at(pushed)}),
+  })) assert.deepEqual(readable(run),['README.md','NEW.md','docs/page.md','docs/next.md'],name);
+  for(const [name,run] of Object.entries({'job file':byFile('folder-all','req_correct_folder',{inputs:at(pushed)}),
+    'tool, own inputs':byTool('req_correct_folder',{brief:'Only the folder.',assignment:{inputs:at(pushed),execution_scope:'implementation'}}), 'command, read only':correct('req_correct_folder','--repo','acme/project','--base',pushed)}))
+    assert.deepEqual(readable(run),['docs/page.md','docs/next.md'],'one folder: '+name);
+  sensitive(['docs']);
   fs.writeFileSync(wideFile,JSON.stringify(wideJob('req_correct_own_paths',{scope_paths:['private'],brief:'Only the private folder.'})));
   const own=spawnSync(process.execPath,['bin/dalan.mjs','correct','req_correct_wide','--file',wideFile,'--worker','alpha','--consumer','owner-digest','--execution','none','--json'],{cwd:repo,env,encoding:'utf8'});
   assert.equal(own.status,0,own.stderr);assert.deepEqual([payload(own).scope_paths,leftOut(own)],[['private'],[]]);

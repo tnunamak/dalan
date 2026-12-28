@@ -11,7 +11,8 @@ export function unpackedSize(patch) {
   const text = patch.toString('latin1');
   if (!text.includes('GIT binary patch')) return 0;
   let sum = 0;
-  for (const [, size] of text.matchAll(/^(?:literal|delta) (\d+)\r?$/gm)) sum += Number(size);
+  // Git reads the number as C does: more blanks, a sign or more words after it do not change it.
+  for (const [, sign, size] of text.matchAll(/^(?:literal|delta)[ \t\v\f]*([+-]?)(\d+)/gm)) sum += sign === '-' ? Infinity : Number(size);
   return sum;
 }
 

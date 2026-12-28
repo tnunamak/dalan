@@ -188,7 +188,7 @@ test('ReturningPollDoesNotDiscloseBlockedMetadata', t => {
   assert.ok(!JSON.stringify(listing).includes('theirs'), 'another credential\'s held claim is not named');
   const hint = f.store.nextQueued(5, null, 'dot', { generation: 'subject:subject_c' });
   assert.deepEqual(hint.next_queued.map(x => x.request_id), ['mine']);
-  assert.match(hint.next_action, /^1 queued/, 'the hint count does not include another credential\'s held claim');
+  assert.match(hint.next_action, /^1 interrupted and 5 lanes free: claim mine /, 'the hint count does not include another credential\'s held claim');
   assert.deepEqual(f.findings('theirs'), [], 'a foreign tuple is not scanned, so nothing is recorded against it');
   assert.deepEqual(f.store.db.prepare('SELECT request_id,claim_id,epoch,state FROM claims ORDER BY request_id').all().map(r => ({ ...r })), before, 'no claim follows a read');
   // A poll with no stable worker credential is refused, never answered for someone else.

@@ -1,7 +1,7 @@
 // Test-only preload (node --import), set by scripts/test-runner-env.mjs (the shared test environment) for every test process: when src/store.mjs loads,
 // name the consumer of fixture submits and isolate Git commands from the invoking worktree.
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,8 @@ for (const key of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECT
 // Numbered config pairs (GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n) carry caller config too.
 for (const key of Object.keys(process.env))
   if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key)) delete process.env[key];
+// Many tests make their folders in ~/.tmp, and a new computer does not have it.
+mkdirSync(join(homedir(), '.tmp'), { recursive: true, mode: 0o700 });
 const gitRoot = mkdtempSync(join(tmpdir(), 'dalan-fixture-git-'));
 const gitConfig = join(gitRoot, 'config');
 writeFileSync(gitConfig, '', {mode:0o600});

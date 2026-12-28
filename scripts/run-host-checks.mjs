@@ -2,8 +2,6 @@
 // Runs the tests that need a real check on this host. The ordinary suite skips them (DALAN_HOST_CHECKS=0 in the hosted shards), so
 // without this list a fault in "a worker runs a check on your computer" passes every pull request. Here a skip is a failure.
 import { spawnSync } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { testRunnerEnv } from './test-runner-env.mjs';
 
@@ -15,8 +13,6 @@ const files = [
   'sandbox-source-exemption-test.mjs', 'install-gate-test.mjs', 'workspace-disk-test.mjs', 'check-test-paths-test.mjs',
 ];
 const env = { ...testRunnerEnv(root), DALAN_HOST_CHECKS: '1', DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL: '1' };
-// The tests make their folders in it, as with the other runners; a new computer does not have it.
-fs.mkdirSync(path.join(os.homedir(), '.tmp'), { recursive: true, mode: 0o700 });
 const failed = [];
 for (const file of files) {
   const started = Date.now();

@@ -1,5 +1,5 @@
 import {createReadyLookWatch,formatReadyLook} from './ready-look-watch.mjs';
-import { leftOutOfCorrected } from './correction-repository.mjs';
+import { keptFromCorrected, keptPathsNote } from './correction-repository.mjs';
 import { unknownJobHelp } from './unknown-job-help.mjs';
 import { questionReminderInterval } from './w2-question-park.mjs';
 import { unreadInRepository } from './unread-in-repository.mjs';
@@ -4257,13 +4257,18 @@ const adminServer=http.createServer(async(req,res)=>{
       // Before the checks of the job, which use the queue waits, and again after them: they can take longer than a figure is kept.
       const refreshForecast=()=>store.refreshForecasts(()=>[assignedWorker],meta.task_kind??(body.review===true?'review':payload.execution_scope??'unknown'));
       await refreshForecast();
-      let order=null;
+      let order=null, keptNote=null;
       const preparedCheckDefinitions=new Map();
       if(isNew) {
         // checkRetry has already verified the prior owner's capability and the active worker.
         const priorAssignment=revises?.require_active_prior===true?store.get(revises.prior_id).assignment:null;
-        // Every correction that keeps the limit of its first job also keeps out the files that were kept out of that job.
-        const inheritedExclusions=priorAssignment?priorAssignment.scope_excluded:revises?leftOutOfCorrected(store.get(revises.prior_id).assignment,payload):undefined;
+        // Decided here for every way of sending: a correction that names no paths has those of its first job, without the files kept out of it.
+        const kept=revises?keptFromCorrected(store.get(revises.prior_id).assignment,readAdmissionRecord(store.db,revises.prior_id).scope_diff,payload):null;
+        const inheritedExclusions=priorAssignment?priorAssignment.scope_excluded:kept?.left_out;
+        if(kept?.scope_paths&&priorAssignment?.paged_read_scope!==true) {
+          payload={...payload,scope_paths:kept.scope_paths};
+          keptNote=keptPathsNote(revises.prior_id,kept.scope_paths);
+        }
         order=await compileWorkOrder({assignment:payload,privateOwnerProse,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
           render:renderAssignment,
@@ -4358,7 +4363,7 @@ const adminServer=http.createServer(async(req,res)=>{
             order?.check_readiness?.host_check_observation,preparedCheckDefinitions);
       }
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):(existingRequest??store.get(payload.request_id)).destination_approval?.snapshot??null;
-      const submissionWarnings=[...(order?.warnings??[]),...publicTitleWarnings(payload),...implementationSubmissionWarnings(payload),
+      const submissionWarnings=[...(keptNote?[keptNote]:[]),...(order?.warnings??[]),...publicTitleWarnings(payload),...implementationSubmissionWarnings(payload),
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
       const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);};
       const warnNoCommands=()=>{
