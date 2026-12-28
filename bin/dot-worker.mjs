@@ -962,6 +962,40 @@ async function main() {
   parsedArgs?.assertRequiredValues();
   const help=resolveHelp([command,...args]);
   if(help){ if(help.stream==='stdout') console.log(help.text); else console.error(help.text); process.exitCode=help.code; return; }
+  // The one way a repository is allowed or denied: `dalan worker allow|deny`, and "always" at a held job.
+  const workersFilePath=()=>readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
+  async function changeWorkerRepository({action,name,repo,file}) {
+    // Enroll first: a database failure must not leave newly granted repository authority without a relationship.
+    const workerDb=path.join(root,'bridge.db'); if(!fs.existsSync(file)&&!hasInstallation(home)) throw notInstalled();
+    if(action==='allow') {
+      const db=openBridgeDatabaseIfPresent(workerDb);
+      try {
+        if(db) {
+          db.exec('PRAGMA busy_timeout=5000');
+          if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
+        }
+      } finally { db?.close(); }
+    }
+    const policyFile=action==='deny'?workerRepoDenialFile(file,defaultPath(home,'.config/dot-bridge/workers.json')):file;
+    const result=updateWorkerRepoPolicy(policyFile,name,action,repo);
+    if(json) return {result,plainOutput:false};
+    const line=`${name}: ${result.mode}${result.repos?.length?` (${result.repos.join(', ')})`:''}${result.denied?.length?` except ${result.denied.join(', ')}`:''}${result.reset_to_audited?.length?`\nthe audit log failed its checkpoint, so workers.json was reset to the audited grants; allow again: ${result.reset_to_audited.map(item=>`${item.worker}${item.repos.length?` (${item.repos.join(', ')})`:''}`).join('; ')}`:''}`;
+    let notice='';
+    if(action==='allow'&&!result.reset_to_audited?.length) {
+      let connections=[]; try { connections=(await request('/connect/list','GET',null,{'x-operator-key':operator()},2500,true))?.connections??[]; } catch { /* no live sign-in list: name no provider */ }
+      notice=`\n${workerAllowNotice(name,repo,connections)}`;
+    }
+    return {result:line+notice,plainOutput:true};
+  }
+  /** The one repository for which a job is held, when "always" would settle exactly that; null for anything else, and then nothing wider is offered. */
+  function repositoryToAllow(held) {
+    const {worker,exceeds,scopes}=held.snapshot??{}, asked=[...new Set(scopes?.repositories??[])];
+    if(json||exceeds?.length!==1||exceeds[0]!=='repo'||typeof worker!=='string') return null;
+    try {
+      const profile=loadOwnerWorkers(workersFilePath()), closed=asked.filter(repo=>!profile.allowsRepo(worker,repo));
+      return profile.workers.has(worker)&&closed.length===1&&/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(closed[0])?{worker,repo:closed[0]}:null;
+    } catch { return null; }
+  }
   switch (command) {
     case 'attachment': {
       if(args[0]==='verify') {
@@ -1033,11 +1067,19 @@ async function main() {
         const held=(await request('/confirmation?review=1&id='+encodeURIComponent(id),'GET',null,headers))?.confirmation;
         if(!held||held.state!=='pending'||held.expired) throw new Error(`No pending confirmation is held for job ${id}${held?` (it is ${held.expired?'expired':held.state})`:''}. Nothing was confirmed.`);
         if(held.revision!==revision) throw Object.assign(new Error(`${adviceRefusal('confirmation_stale',`The held job is now at revision ${held.revision}, not ${revision}.`)} Nothing was confirmed. Run dalan approve ${id} to see it.`),{code:'confirmation_stale'});
-        await requireHuman({digest:held.revision,what:`${decision} held job ${id}`,preview:renderScopeConfirmation(held,{decision})});
+        const allow=decision==='confirm'?repositoryToAllow(held):null;
+        const answer=await requireHuman({digest:held.revision,what:`${decision} held job ${id}`,preview:renderScopeConfirmation(held,{decision}),
+          always:allow&&`\nThe usual answer is for this job only. You can also answer "always": then all later jobs of worker ${allow.worker} may read ${allow.repo}, and you are not asked again.\nTo undo it: ${cli} worker deny ${allow.worker} ${allow.repo}`});
         headers['x-dalan-scope-confirmation']=scopeConfirmationProof(ownerSecret,held,decision);
+        result=await request('/confirmation','POST',{id,revision,decision},headers);
+        if(answer==='always') {
+          // This job first: if it can no longer be confirmed, nothing wider is allowed either.
+          try { console.error((await changeWorkerRepository({action:'allow',name:allow.worker,repo:allow.repo,file:workersFilePath()})).result); }
+          catch(error) { throw new Error(`This job is confirmed, but "always" was not stored: ${error?.message??error}. Later jobs are held as before. To allow the repository: ${cli} worker allow ${allow.worker} ${allow.repo}`); }
+        }
+        break;
       }
-      result=revision===null?await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers)
-        :await request('/confirmation','POST',{id,revision,decision},headers);
+      result=await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers);
       break;
     }
     case 'grants': {
@@ -1048,7 +1090,7 @@ async function main() {
     case 'worker': {
       const [action,name,repo,...extra]=args.filter(a=>a!=='--json');
       if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker prompt NAME [--for muse|chatgpt] [--json]');
-      const file=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
+      const file=workersFilePath();
       if(action==='prompt') {
         // --for APP prints what to paste into that app once, so that it checks for jobs by itself.
         if(repo==='--for'&&name&&extra.length===1) {
@@ -1101,28 +1143,7 @@ async function main() {
         break;
       }
       if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json]');
-      // Enroll first: a database failure must not leave newly granted repository authority without a relationship.
-      const workerDb=path.join(root,'bridge.db'); if(!fs.existsSync(file)&&!hasInstallation(home)) throw notInstalled();
-      if(action==='allow') {
-        const db=openBridgeDatabaseIfPresent(workerDb);
-        try {
-          if(db) {
-            db.exec('PRAGMA busy_timeout=5000');
-            if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
-          }
-        } finally { db?.close(); }
-      }
-      const policyFile=action==='deny'?workerRepoDenialFile(file,defaultPath(home,'.config/dot-bridge/workers.json')):file;
-      result=updateWorkerRepoPolicy(policyFile,name,action,repo);
-      if(!json) {
-        const line=`${name}: ${result.mode}${result.repos?.length?` (${result.repos.join(', ')})`:''}${result.denied?.length?` except ${result.denied.join(', ')}`:''}${result.reset_to_audited?.length?`\nthe audit log failed its checkpoint, so workers.json was reset to the audited grants; allow again: ${result.reset_to_audited.map(item=>`${item.worker}${item.repos.length?` (${item.repos.join(', ')})`:''}`).join('; ')}`:''}`;
-        let notice='';
-        if(action==='allow'&&!result.reset_to_audited?.length) {
-          let connections=[]; try { connections=(await request('/connect/list','GET',null,{'x-operator-key':operator()},2500,true))?.connections??[]; } catch { /* no live sign-in list: name no provider */ }
-          notice=`\n${workerAllowNotice(name,repo,connections)}`;
-        }
-        result=line+notice; plainOutput=true;
-      }
+      ({result,plainOutput}=await changeWorkerRepository({action,name,repo,file}));
       break;
     }
     case 'submit': {
