@@ -17,7 +17,7 @@ Dalan removes a copy that no job has used for a week, or earlier when the disk i
 Git cannot continue a pack that was cut off, so `src/first-download.mjs` asks for less at a time and keeps its steps in `first-download/` inside the mirror:
 
 1. The commits and folders, without the contents of files (`--filter=blob:none`), first 1,000 commits deep and then deeper.
-2. The contents, by their object names, sorted by path. Versions of one file then travel together and Git sends the differences. In Git's own order, the objects of Dalan's repository took 2.5 to 3.6 times as many bytes.
+2. The contents, by their object names, sorted by path. This request does not name the commits that are here already: GitHub would take their files for present and leave them out. Versions of one file then travel together and Git sends the differences. In Git's own order, the objects of Dalan's repository took 2.5 to 3.6 times as many bytes.
 3. Then the ordinary fetch below runs once. It finds everything there, checks it and publishes the names.
 
 A step grows to about five seconds of the line's speed, between 1 and 32 MB, and gets smaller after a cut. A server that does not know the filter sends contents with the commits; then only the depth steps divide the download, and a very large single commit is one step.

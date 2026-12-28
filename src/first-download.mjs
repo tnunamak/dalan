@@ -25,7 +25,10 @@ export function writeJson(file, value) { fs.writeFileSync(file + '.new', JSON.st
 export const statusFile = mirror => path.join(mirror, FIRST_DOWNLOAD_FOLDER, 'status.json');
 export const readStatus = mirror => read(statusFile(mirror));
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
-export const stillRuns = status => status?.state === 'running' && Number.isSafeInteger(status.pid) && alive(status.pid);
+// It writes its status every second, and the last part, which is silent, has two minutes. After a power cut another program can have its
+// process number, so an old status alone is no sign of life.
+const STATUS_OLD_MS = 600000;
+export const stillRuns = (status, now = Date.now()) => status?.state === 'running' && Math.abs(now - status.at) < STATUS_OLD_MS && Number.isSafeInteger(status.pid) && alive(status.pid);
 
 const packDir = repo => path.join(repo, 'objects', 'pack');
 // Everything that has arrived, the open pack included.
@@ -104,14 +107,17 @@ export async function downloadInSteps({ mirror, url, pins, owner, lock, git, fet
     // Named on the command line only, so that the address is never written to the configuration.
     const remote = ['-c', `remote.first-download.url=${url}`, '-c', 'remote.first-download.promisor=true', '-c', 'remote.first-download.partialclonefilter=blob:none',
       '-c', 'http.lowSpeedLimit=1', '-c', 'http.lowSpeedTime=120'];
+    // The commits are here already, so a server that is told of them takes their files for present and leaves them out. Git's own fetch of
+    // missing objects names nothing either.
+    const ALONE = ['-c', 'fetch.negotiationAlgorithm=noop'];
     let empty = 0, silent = 0;
     // One transfer. `smaller` is stored before it starts, so that a stop in the middle also makes the next try smaller.
-    const step = async (args, options, size, least, most) => {
+    const step = async (args, options, size, least, most, settings = []) => {
       dropUnfinished(repo);
       const before = storedBytes(repo), since = performance.now(), wanted = plan[size];
       plan[size] = Math.max(least, Math.floor(wanted / 4)); save();
       try {
-        await fetch([...remote, '-C', repo, 'fetch', '--no-auto-maintenance', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', '--filter=blob:none', ...options, 'first-download', ...args], STEP_LIMIT_MS);
+        await fetch([...remote, ...settings, '-C', repo, 'fetch', '--no-auto-maintenance', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', '--filter=blob:none', ...options, 'first-download', ...args], STEP_LIMIT_MS);
       } catch (error) {
         if (!lineWasCut(error.message)) throw error;
         // Nothing came at all: the server or the line is away, and a smaller step would not help.
@@ -173,7 +179,7 @@ export async function downloadInSteps({ mirror, url, pins, owner, lock, git, fet
       tell({ files_have: Math.max(0, status.files_total - list.length) });
       while (at < list.length) {
         const count = plan.files;
-        if (await step(list.slice(at, at + count), [], 'files', 1, MOST_FILES) === null) continue;
+        if (await step(list.slice(at, at + count), [], 'files', 1, MOST_FILES, ALONE) === null) continue;
         at += count;
         tell({ files_have: Math.max(0, status.files_total - (list.length - at)) });
       }

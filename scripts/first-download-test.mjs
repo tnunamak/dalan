@@ -88,8 +88,8 @@ if (!isMainThread) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 
   const jobs = new Set();
-  const job = (home, sha) => {
-    const env = { ...process.env, DALAN_WORKSPACE_ROOT: home, [OVERRIDE]: `http://127.0.0.1:${server.address().port}/served.git` };
+  const job = (home, sha, name = 'served.git') => {
+    const env = { ...process.env, DALAN_WORKSPACE_ROOT: home, [OVERRIDE]: `http://127.0.0.1:${server.address().port}/${name}` };
     delete env.DOT_BRIDGE_WORKSPACE_ROOT;
     const child = spawn(process.execPath, [self, '--job', sha], { env, stdio: ['ignore', 'pipe', 'pipe'] }), answers = []; let rest = '', errors = '';
     jobs.add(child); child.once('close', () => jobs.delete(child));
@@ -163,9 +163,32 @@ if (!isMainThread) {
       assert(line.sent - clean < 2 * Math.min(32 * 2 ** 20, Math.max(2 ** 20, 5 * RATE)) * 1.5, 'no start begins again');
     });
 
+    // Real small repositories failed here: told which commits are present, a server with a bitmap index, as GitHub has, leaves their files out.
+    await test('a small repository arrives with all its files', async () => {
+      reset(); const small = path.join(root, 'small.git'), home = path.join(root, 'small');
+      git('init', '-q', '--bare', '-b', 'main', small); git('-C', small, 'config', 'uploadpack.allowFilter', 'true');
+      const who = 'committer Fixture <fixture@example.invalid>', file = (name, text) => `M 100644 inline ${name}\ndata ${text.length}\n${text}\n`;
+      execFileSync('git', ['-C', small, 'fast-import', '--quiet'], { input: `commit refs/heads/main\nmark :1\n${who} 1700000000 +0000\ndata 2\na\n${file('README', 'one\n')}`
+        + `commit refs/heads/side\nmark :2\n${who} 1700000001 +0000\ndata 2\nb\nfrom :1\n${file('README', 'two\n')}`
+        + `commit refs/heads/main\nmark :3\n${who} 1700000002 +0000\ndata 2\nc\nfrom :1\nmerge :2\n${file('README', 'two\n')}\n` });
+      git('-C', small, 'repack', '-adbq');
+      const tip = git('-C', small, 'rev-parse', 'main'), result = await job(home, tip, 'small.git').ended;
+      assert.equal(result.code, 0, JSON.stringify(result));
+      git('-C', mirrorOf(home), 'fsck', '--full', '--strict');
+      assert.doesNotMatch(git('-C', mirrorOf(home), 'rev-list', '--objects', '--missing=print', tip), /^\?/m, 'no file is missing');
+    });
+
     await test('a repository that is not there is refused at once', async () => {
       reset(); const since = performance.now(), result = await job(path.join(root, 'none'), 'f'.repeat(40)).ended;
       assert.equal(result.code, 1); assert.match(result.answers.at(-1).error, /base SHA cannot be fetched/); assert(performance.now() - since < 10000);
+    });
+
+    await test('after a power cut, another program with the same process number is not the download', async () => {
+      const { stillRuns } = await import('../src/first-download.mjs');
+      const status = { state: 'running', pid: process.pid, at: 1e12 };
+      assert.equal(stillRuns(status, 1e12 + 130000), true, 'the silent last part still runs');
+      assert.equal(stillRuns(status, 1e12 + 600000), false);
+      assert.equal(stillRuns({ ...status, state: 'done' }, 1e12), false);
     });
 
     await test('the sender waits for the download, also through a restart, and gives up only when nothing moves', async () => {
