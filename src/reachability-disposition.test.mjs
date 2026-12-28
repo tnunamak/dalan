@@ -22,3 +22,9 @@ test('a matching explicit route reaches the named reader without a native exempt
     delivery: 'resume:codex:fixture-reader',
   }), consumer);
 });
+
+test('a job that waits for another one keeps the way back of the session that sent it, now and when it is released', () => {
+  for (const admission of ['direct', 'held'])
+    assert.equal(assertReachableWithDisposition(consumer, selectReachabilityDisposition(admission, 'native_followed')), consumer);
+  assert.equal(selectReachabilityDisposition('policy', 'native_followed'), 'inbox_only');
+});

@@ -3,11 +3,12 @@ import { assertConsumerReachable } from './consumer.mjs';
 const INBOX = 'inbox_only';
 const NATIVE = 'native_followed';
 
-// Policy and held follow-ups do not store a verified native decision. Only a
-// directly admitted job can use a mode validated by ordinary admission.
+// A policy job never carries a return decision. A held job is sent by a session that still follows it, as a direct one is, and it is admitted
+// again with the same words when the earlier job ends. Should the session be gone by then, the agent above it or the person hears of the
+// result (src/work-owner.mjs), so a refusal at that moment would only lose the job.
 export function selectReachabilityDisposition(admission, selectedMode) {
-  if (admission === 'policy' || admission === 'held') return INBOX;
-  if (admission !== 'direct') throw new TypeError('reachability requires an admission path');
+  if (admission === 'policy') return INBOX;
+  if (admission !== 'direct' && admission !== 'held') throw new TypeError('reachability requires an admission path');
   return selectedMode === NATIVE ? NATIVE : INBOX;
 }
 

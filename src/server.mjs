@@ -3848,7 +3848,8 @@ const adminServer=http.createServer(async(req,res)=>{
       // A held job is replayed later, so a missing consumer is refused now, not when the predecessor ends.
       const heldConsumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment?.schema_version);
       if(!heldReplayCandidate&&!(typeof id==='string'&&store.hasAssignment(id)))
-        assertReachable(heldConsumer,body,parseDelivery(body.delivery===undefined?'none':body.delivery),selectReachabilityDisposition('held'));
+        assertReachable(heldConsumer,body,parseDelivery(body.delivery===undefined?'none':body.delivery),
+          selectReachabilityDisposition('held',store.returnModeOf(body.return_mode===undefined?null:{mode:body.return_mode,route:body.return_route})));
       admissionAction(body.action,body.assignment?.schema_version);
       // The name is kept as it was given: who is connected is checked again when the job is released.
       if(trialWorker&&!heldReplayCandidate) workerOfTrial(body.worker,trialAgent());
@@ -3951,7 +3952,6 @@ const adminServer=http.createServer(async(req,res)=>{
       // A retry that omits the consumer keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
       const sentConsumer=typeof body.consumer==='string'?body.consumer:undefined;
       const consumer=sentConsumer===undefined&&store.hasAssignment(body.assignment.request_id)?null:admissionConsumer(sentConsumer,body.assignment.schema_version);
-      // A release replay is a new admission. Recheck the current delivery, but do not convert the held request into native evidence.
       if(!retry) {
         const heldAdmission=submitsAfter||(follows!==null&&hasHeldFollowup(store.db,body.assignment.request_id));
         const selectedMode=store.returnModeOf(returnRequest,w2Horizon);

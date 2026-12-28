@@ -241,6 +241,21 @@ test('a held --after job checked when held is checked again when it is released,
   } finally { await bridge.stop(); }
 });
 
+test('a job that waits for another one is taken from a followed Claude session like any other', async () => {
+  const bridge = await bridgeUp('http-held-followed');
+  try {
+    const first = job();
+    assert.equal((await bridge.call('/submit', 'POST', submitBody(first, { consumer: 'owner-digest' }))).status, 200);
+    const reader = { consumer: `session:claude:${CLAUDE_ID}` }, followed = { return_mode: 'native_followed', return_route: 'claude-transcript' };
+    const prior = { prior_id: first.request_id, prior_token: 'owner-x' };
+    const alone = await bridge.call('/submit', 'POST', submitBody(job(), { ...reader, after: prior }));
+    assert.equal(alone.body.code, 'consumer_unreachable', 'a session that nothing follows is still refused');
+    const held = job();
+    const out = await bridge.call('/submit', 'POST', submitBody(held, { ...reader, ...followed, after: prior }));
+    assert.equal(out.body.status, 'held', JSON.stringify(out.body));
+  } finally { await bridge.stop(); }
+});
+
 // The real CLI against a real bridge, inside a Claude session.
 function cli(bridge, args, extra = {}) {
   return new Promise(resolve => {
