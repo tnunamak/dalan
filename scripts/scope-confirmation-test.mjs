@@ -334,6 +334,12 @@ try {
     assert.deepEqual(readable(run),['docs/page.md','docs/next.md'],'one folder: '+name);
   // Sent twice, it is one job; with a wrong token it is refused, and the refusal tells no paths of the first job.
   const twice=dalan(['correct','req_correct_wide','--file',path.join(home,'all.json'),...route]);assert.equal(twice.status,0,twice.stderr);assert.equal(JSON.parse(twice.stdout).duplicate,true);
+  // An older version stored the paths that its command had filled in. The same correction, sent again after the update, finds that job.
+  const old={...wideJob('req_old_version'),brief:'As the older command sent it.',inputs:at(pushed)}, link={prior_id:'req_old_first',prior_token:'owner-req_old_first'};
+  assert.equal((await submit(wideJob('req_old_first',{scope_paths:['docs']}))).status,200);
+  const stored=await submit(old,{revises:link});assert.equal(stored.status,200,JSON.stringify(stored.body));
+  const {scope_paths:_,...bare}=old, repeated=await submit(bare,{revises:link});
+  assert.equal(repeated.status,200,JSON.stringify(repeated.body));assert.equal(repeated.body.duplicate,true);
   const foreign=await submit({...wideJob('req_foreign_token'),scope_paths:undefined},{revises:{prior_id:'req_correct_folder',prior_token:'owner-of-something-else'}});
   assert.notEqual(foreign.status,200);assert.doesNotMatch(JSON.stringify(foreign.body),/docs/);
   sensitive(['docs']);

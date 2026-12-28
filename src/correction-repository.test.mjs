@@ -43,7 +43,7 @@ test('a correction that names no paths has the paths the first job asked for, wi
   // Nothing certain is known about what it asked for: only what it had.
   for(const diff of [null,undefined,{},asked([]),{...asked(['.']),omitted:{requested:1}}]) assert.deepEqual(keptFromCorrected(prior,diff,named()).scope_paths,prior.scope_paths);
   assert.deepEqual(keptFromCorrected({...prior,scope_paths:['src'],scope_excluded:undefined},asked(['.']),named()),{scope_paths:['src'],left_out:[],paged:null},'nothing was left out: the stored paths are the asked ones');
-  assert.deepEqual(keptFromCorrected({...prior,scope_paths:['src/a.mjs']},asked(['src/']),named({scope_text:'Only a.'})).scope_paths,['src/'],'a folder with a slash; prose is no path');
+  assert.deepEqual(keptFromCorrected({...prior,scope_paths:['src/a.mjs']},asked(['src/']),named({scope_text:'Only a.'})).scope_paths,['src'],'a folder with a slash; prose is no path');
   // Its own paths: the same ones keep out the same files, others are a new choice.
   assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['.']})),{left_out,paged:null});
   assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['./.']})),{left_out,paged:null});

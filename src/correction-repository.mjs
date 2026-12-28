@@ -39,7 +39,7 @@ function askedPaths(prior,diff) {
   if(!listed(asked)) return diff.rewritten?.some(change=>change.rule==='scope_defaulted_to_repository')?['.']:stored;
   // Files that its text named beside those paths belong to it too.
   const folders=asked.map(plainPath), covered=file=>folders.some(entry=>entry==='.'||file===entry||file.startsWith(`${entry}/`));
-  return [...asked,...stored.filter(file=>!covered(file))];
+  return [...folders,...stored.filter(file=>!covered(file))];
 }
 const same=(a,b)=>{ if(!listed(a)||!listed(b)) return false; const left=new Set(a.map(plainPath)),right=new Set(b.map(plainPath)); return left.size===right.size&&[...left].every(value=>right.has(value)); };
 
@@ -58,3 +58,6 @@ export function keptFromCorrected(prior,diff,assignment) {
 /** The sentence for the sender, when the correction reads less than the whole repository. */
 export const keptPathsNote=(id,paths)=>paths.length===1&&paths[0]==='.'?null
   :`limited to ${paths.slice(0,10).join(', ')}${paths.length>10?` and ${paths.length-10} more`:''}, like the job that it corrects, ${id}. For other paths, name them in scope_paths`;
+/** The paths that a job was first sent with, from its own record: a repeat of a correction is the same job, also when the first job has been
+ *  deleted since, or when an older version stored it. Undefined when the record does not say it for certain. */
+export const sentPaths=diff=>diff?.omitted?.requested===0&&Array.isArray(diff.requested?.scope_paths)?diff.requested.scope_paths:undefined;

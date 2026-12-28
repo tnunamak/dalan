@@ -752,10 +752,12 @@ function scanRepository(input,worker) {
   return {files,diff,diffFiles,symlinks,regularFiles,read:file=>git(mirror,['cat-file','blob',`${revision}:${file}`])};
 }
 // A job with very many left-out files is stored with the exact list of the files it got (paged_read_scope), without the others. What it
-// did not get is read from its own commit again: every ordinary file inside the paths it asked for that is not on that list.
+// did not get is read from its own commit again: every ordinary file inside the paths it asked for that is not on that list. When its own
+// files do not all lie inside those paths, the paths were misread, and then every file that it did not get stays out.
 function leftOutOfPagedJob({input,files,asked},scan) {
+  const scope=paths(asked,'scope_paths'),inside=files.every(file=>within(file,scope))?scope:['.'];
   const seen=scan(input),got=new Set(files),secret=new Set(diffSecretLocations(seen.diff,seen.diffFiles).map(hit=>hit.path));
-  return seen.regularFiles.filter(file=>within(file,asked)&&!got.has(file)).map(file=>({path:file,reason:secret.has(file)?secretInChange:'kept out of the corrected job'}));
+  return seen.regularFiles.filter(file=>within(file,inside)&&!got.has(file)).map(file=>({path:file,reason:secret.has(file)?secretInChange:'kept out of the corrected job'}));
 }
 function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],pagedCorrected=null,allowPagedReadScope=false,pagedReadPrior=null,admittedNonRepoNames=[],onPolicy}={},inertOwnerProse=false,requesterSnapshot=null) {
   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};

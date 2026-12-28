@@ -1,5 +1,5 @@
 import {createReadyLookWatch,formatReadyLook} from './ready-look-watch.mjs';
-import { keptFromCorrected, keptPathsNote, namesPaths } from './correction-repository.mjs';
+import { keptFromCorrected, keptPathsNote, namesPaths, sentPaths } from './correction-repository.mjs';
 import { unknownJobHelp } from './unknown-job-help.mjs';
 import { questionReminderInterval } from './w2-question-park.mjs';
 import { unreadInRepository } from './unread-in-repository.mjs';
@@ -3992,7 +3992,9 @@ const adminServer=http.createServer(async(req,res)=>{
       // it. Only for the sender of that job; checkRetry below refuses anybody else.
       let kept=null, keptNote=null;
       const ownsPrior=()=>{ try { store.owner(revises.prior_id,revises.prior_token); return store.hasAssignment(revises.prior_id); } catch { return false; } };
-      if(revises&&ownsPrior()) {
+      const sent=revises&&retry&&!namesPaths(body.assignment)?sentPaths(readAdmissionRecord(store.db,body.assignment.request_id).scope_diff):undefined;
+      if(sent) { if(sent.length) body.assignment={...body.assignment,scope_paths:sent}; }
+      else if(revises&&ownsPrior()) {
         const prior=store.get(revises.prior_id).assignment;
         kept=keptFromCorrected(prior,readAdmissionRecord(store.db,revises.prior_id).scope_diff,body.assignment);
         if(kept?.scope_paths&&!(revises.require_active_prior===true&&prior.paged_read_scope===true)) {

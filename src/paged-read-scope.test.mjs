@@ -90,6 +90,12 @@ test('a correction of a job in a large project never gets what that job did not 
   const read = validateSubmission(job('read-only'),{ worker: 'dot', allowPagedReadScope: true, scanInput, pagedCorrected });
   assert.equal(read.paged_read_scope,true);
   assert.deepEqual([...read.scope_paths].sort(),[...got,'packages/new.mjs'].sort(),'the same files and the new one, not private/p.md');
+  // The folder in any spelling that a job may use, and a spelling that is not understood: never a file more.
+  for (const spelled of ['packages','packages/','./packages','./packages/','packages//','elsewhere']) {
+    const files = got.filter(file => file.startsWith('packages/') && !file.startsWith('packages/m1/'));
+    const again = validateSubmission({ ...job('implementation'), scope_paths: ['packages'] },{ worker: 'dot', scanInput, pagedCorrected: { input: first, files, asked: [spelled] } });
+    assert.ok(again.scope_excluded.some(entry => entry.path === 'packages/m1/a.mjs'),spelled);
+  }
   const change = validateSubmission(job('implementation'),{ worker: 'dot', scanInput, pagedCorrected });
   assert.deepEqual(change.scope_paths,['.']);
   assert.ok(change.scope_excluded.some(entry => entry.path === 'private/p.md') && !change.scope_excluded.some(entry => entry.path === 'docs/config.md'));
