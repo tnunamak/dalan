@@ -29,7 +29,7 @@ those ten, so that many at once can't hide another fault. Each of your agents ca
 have six messages a day delivered at once. After them, the first message in an
 hour still arrives at once, and the others of that hour arrive together. Each
 message of yours that an agent has read makes room for one more, so an answer to
-you takes no place. All agents together have 40 deliveries a day. To change the
+you takes no place. All agents together have 40 deliveries a day. One agent can have 50 messages that did not reach you and that you have not read — after that a new one is refused and not saved, until you read some. To change the
 six, write the number with who set it and why in `limits.json`:
 `"agent_messages_per_day": {"value": 12, "set_by": "Sam", "why": "one agent reports each test run"}`
 (1 to 40), and restart Dalan. `dalan status` shows all three while a message waits.

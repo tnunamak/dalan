@@ -1,6 +1,6 @@
 # Chain two tasks: the second uses the first one's result
 
-Use this when the next job depends on what the previous job found: a survey before a change, a diagnosis before a fix. Dalan starts the second job when the first ends and hands it the first one's result.
+Use this when the next job depends on what the previous job found: a survey before a change, a diagnosis before a fix. Dalan tries to start the second job when the first ends and hands it the first one's result.
 
 ## Chain them with `--after` and `--pass-result`
 
@@ -11,7 +11,7 @@ dalan submit --worker WORKER --execution none --consumer owner-digest --file fir
 dalan submit --worker WORKER --execution none --consumer owner-digest --after FIRST_REQUEST_ID --pass-result --file second-job.json --json
 ```
 
-From an MCP agent, call `dalan_submit` for the first job, then again for the second with `after` set to the first request ID and `pass_result` set to `true`.
+From an MCP agent, call `dalan_submit` for the first job, then again for the second with `after` set to the first request ID and `pass_result` set to `true`. The short tool list has no `pass_result`, so this needs `DALAN_TOOLS=full` in the `dalan mcp` entry.
 
 While the first job is still open, the second submit answers `status: "held"`. No worker sees the job yet. Then wait for the chain to run:
 
@@ -20,11 +20,11 @@ dalan wait SECOND_REQUEST_ID
 dalan get SECOND_REQUEST_ID --json
 ```
 
-`dalan wait` on the held job keeps waiting through the release and returns when the second job finishes. It stops waiting after 300 seconds unless you give `--timeout SECONDS`; the jobs go on, so run it again.
+`dalan wait` on the held job keeps waiting through the release and returns at the second job's next stop: finished, a question or blocker (exit 3), cancelled (4) or a worker's break (5). It stops waiting after 300 seconds unless you give `--timeout SECONDS`; the jobs go on, so run it again.
 
 What happens when the first job ends:
 
-- **Completed:** the second job is submitted through the normal checks and records `follows` the first job. With `--pass-result`, its brief ends with a `prior-result.md` section: the first job's summary and result, up to 64 KiB, cut with a marker line that names `dalan get FIRST_REQUEST_ID` when it is longer.
+- **Completed:** Dalan tries to start the second job through the normal checks; if the checks say wait, it stays held and Dalan tries again, and if they refuse it for good it is cancelled with `release_refused: …`. When it starts, it records `follows` the first job. With `--pass-result`, its brief ends with a `prior-result.md` section: the first job's summary and result, only as much as fits in the space your second text leaves (at most 64 KiB), cut with a marker line that names `dalan get FIRST_REQUEST_ID` when it is longer.
 - **Blocked, failed or cancelled:** the second job is cancelled with `predecessor_not_completed: FIRST_REQUEST_ID ended OUTCOME`. Add `--on-failure run` to run it anyway after a blocked or failed job.
 - **Already ended when you submit:** the same rules apply at once: the second job is submitted now, or cancelled.
 
@@ -32,7 +32,7 @@ What happens when the first job ends:
 
 ## Submit the second job yourself: `--follows`
 
-When you want to submit the second job yourself after reading the first report, use `--follows` with a finished or cancelled predecessor:
+When you want to submit the second job yourself after reading the first report, use `--follows` with a finished predecessor, or one cancelled after it started; a job cancelled before it started cannot be used:
 
 ```sh
 dalan get FIRST_REQUEST_ID --json
@@ -81,11 +81,11 @@ Only once the result is useful, the needed input is available, and the follow-up
 dalan submit --worker WORKER --execution none --consumer owner-digest --follows "$first_id" --file second-job.json --json
 ```
 
-`--follows` requires a finished or cancelled predecessor from this bridge home and cannot be combined with `--eligible`, `--policy`, or `--revises`. The link records the history. The first result is added to a plain-text brief when there is room; the link does not widen permissions, record acceptance, or apply changes.
+`--follows` requires a finished predecessor, or one cancelled after it started, from this bridge home and cannot be combined with `--eligible`, `--policy`, or `--revises`. The link records the history. The first result is added to a plain-text brief when there is room; the link does not widen permissions, record acceptance, or apply changes.
 
 If the second submit's reply is lost, read its own saved ID with `dalan get SECOND_REQUEST_ID --peek --json` in the same home before considering a retry. If that ID already exists, use it. If you still cannot establish whether it was queued, stop rather than sending again under either the same or a new ID.
 
-In a local MCP client, use `dalan_result` to read the first report. In the next `dalan_submit` call, pass the first ID in the top-level `follows` field and use a fresh `assignment.request_id`. Dalan adds the first result to a plain-text brief when there is room, so say in `assignment.brief` which part of it you approved. If the next worker must not see the first result, submit without `follows`.
+In a local MCP client, use `dalan_result` to read the first report. In the next `dalan_submit` call, pass the first ID in the top-level `follows` field and use a fresh `assignment.request_id` (full list; on the short list use top-level `brief`/`repo`). Dalan adds the first result to a plain-text brief when there is room, so say in `assignment.brief` which part of it you approved. If the next worker must not see the first result, submit without `follows`.
 
 ## Correcting instead of continuing: `--revises`
 

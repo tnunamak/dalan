@@ -1,6 +1,6 @@
 # Host check readiness before submit
 
-An implementation submission can report `check_readiness.host_check_observation` for its exact repository, base commit and repository-wide scope. Look under `checks` for the registered check ID or the job's `named/1` through `named/8` selectors.
+To see it without sending a job, add `--dry-run --json` to the `dalan submit` command you would send; nothing is stored. It can report `check_readiness.host_check_observation` for its exact repository, base commit and repository-wide scope. Look under `checks` for the registered check ID or the job's `named/1` through `named/8` selectors. The list stops at 64 checks, so a check past the first 64 is left out.
 
 | Status | What was observed |
 | --- | --- |

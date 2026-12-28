@@ -4,9 +4,9 @@ Most work is more than one job: investigate, then fix, then review. Dalan has fo
 
 | You want | Use | Worker |
 |---|---|---|
-| The next job to start by itself when the first one ends, with the first one's result in its brief | `dalan submit --after PRIOR_ID --pass-result`, or `dalan_submit` with `after` and `pass_result` | Any worker |
+| The next job to start by itself when the first one ends, with the first one's result in its brief | `dalan submit --after PRIOR_ID --pass-result`, or `dalan_submit` with `after` and `pass_result` (the short tool list has no `pass_result`, so this needs `DALAN_TOOLS=full`) | Any worker |
 | The next step from the same worker, which keeps its context where the client allows | `dalan offer` then `dalan follow`, or `dalan_work_offer` then `dalan_work_follow` | The same worker |
-| A new job that records which finished or cancelled job it builds on, submitted when you choose | `dalan submit --follows PRIOR_ID`, or `dalan_submit` with `follows` | Any worker |
+| A new job that records which finished job, or job cancelled after it started, it builds on, submitted when you choose | `dalan submit --follows PRIOR_ID`, or `dalan_submit` with `follows` | Any worker |
 | To replace a job's brief because it was wrong | `dalan correct PRIOR_ID`, or `dalan_correct` | Any worker; the old result can no longer be accepted |
 
 `dalan_work_offer`, `dalan_work_follow` and `dalan_correct` are not in [the short list](../local-agent-mcp.md#the-short-list) of `dalan mcp`: an agent needs `DALAN_TOOLS=full` in its settings to see them.
@@ -20,13 +20,13 @@ dalan submit --worker investigator --consumer owner-digest --file investigate.js
 dalan submit --worker fixer --consumer owner-digest --after investigate-login-1 --pass-result --file fix.json --json
 ```
 
-From an MCP agent, call `dalan_submit` twice. The second call carries `after` set to the first request ID and `pass_result` set to `true`.
+From an MCP agent, call `dalan_submit` twice. The second call carries `after` set to the first request ID and `pass_result` set to `true`. The short tool list has no `pass_result`, so this needs `DALAN_TOOLS=full` in the `dalan mcp` entry.
 
 The second submit answers `status: "held"`. Dalan keeps the job on the bridge, and no worker sees it. `dalan get`, `dalan wait` and `dalan cancel` work on it as on any job, and the request ID stays the same when the job starts.
 
 When the first job ends:
 
-- **It completed.** Dalan submits the held job through the normal checks, under the repository and worker policy of that moment. The new job records the `follows` link. With `--pass-result`, its brief ends with a `prior-result.md` section holding the first job's summary and result, up to 64 KiB (less when the brief and instruction limits leave less room). A longer result is cut, and the last line says how to read all of it: `dalan get PRIOR_ID`.
+- **It completed.** Dalan tries to start the held job through the normal checks, under the repository and worker policy of that moment; if the checks say wait, it stays held and Dalan tries again, and if they refuse it for good it is cancelled with `release_refused: …`. The new job records the `follows` link. With `--pass-result`, its brief ends with a `prior-result.md` section holding the first job's summary and result, up to 64 KiB (less when the brief and instruction limits leave less room). A longer result is cut, and the last line says how to read all of it: `dalan get PRIOR_ID`.
 - **It did not complete** (blocked, failed or cancelled). Dalan cancels the held job with the reason `predecessor_not_completed: PRIOR_ID ended OUTCOME`. Add `--on-failure run` (`on_failure: "run"`) to start it anyway after a blocked or failed job. A cancelled job never starts a follow-up, because a follow-up must link to a finished job.
 - **It already ended** when you submit. The same rules apply at once: after a completed job the new one starts, otherwise it does not.
 
@@ -66,7 +66,7 @@ dalan offer --file investigate.json --context-file notes.md --worker assistant -
 dalan follow SUBAGENT_ID FIRST_REQUEST_ID --file fix-job.json --json
 ```
 
-The predecessor must be a finished or cancelled job from this bridge home. A cancelled job has no result to add, and cancelling does not prove that its worker has stopped: check what it left before the next job changes the same files. A job that its worker refused cannot be continued this way. When the new job has a plain-text brief and there is room, Dalan adds the first job's summary and result to it (up to 64 KiB), marked as reference. Otherwise only the link is recorded, so put what the next job needs in its brief. `dalan get` on the new job shows the link under `follows`.
+The predecessor must be a finished job, or one cancelled after it started, from this bridge home; a job cancelled before it started cannot be used. A cancelled job has no result to add, and cancelling does not prove that its worker has stopped: check what it left before the next job changes the same files. A job that its worker refused cannot be continued this way. When the new job has a plain-text brief and there is room, Dalan adds the first job's summary and result to it (up to 64 KiB), marked as reference. Otherwise only the link is recorded, so put what the next job needs in its brief. `dalan get` on the new job shows the link under `follows`.
 
 
 

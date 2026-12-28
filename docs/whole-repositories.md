@@ -65,7 +65,7 @@ This works with the installed version. Leave out `--change` to ask for an answer
 dalan submit --worker muse --repo you/shop --change --brief "Fix the failing cart test"
 ```
 
-Then tell Muse to take the next Dalan job. `dalan inbox` lists what came back, `dalan get ID` shows it, and `dalan apply ID` puts the patch into your copy of the repository.
+Then tell Muse to take the next Dalan job. `dalan inbox` lists what came back in the last 72 hours (older ones: `dalan inbox --all --since all`), `dalan get ID` shows it, and `dalan apply ID --dir /path/to/your-copy` puts the patch into your copy of the repository.
 
 [Codex CLI, Cursor, Gemini CLI, VS Code, Zed and others](clients/README.md) work as well. To take a trial out of Codex CLI again, run `codex mcp remove dalan`.
 
@@ -83,4 +83,4 @@ Then tell Muse to take the next Dalan job. `dalan inbox` lists what came back, `
 
 Treat a result like a pull request from someone you don't know: once it is applied, its code runs with your rights when the tests run. And every program that runs as you can use your Dalan as you.
 
-**On a Mac,** patches arrive untested, so run your tests after you apply one. On Linux, Dalan can [run them first](features/tested-results.md). The install and the first steps are tested on Macs with a stand-in for the agent; a run with a real signed-in agent on a Mac is still to be done.
+**On a Mac,** Dalan does not run its own checks on a patch, though the worker may have run tests, so run your tests after you apply one. On Linux, Dalan can [run them first](features/tested-results.md). The install and the first steps are tested on Macs with a stand-in for the agent; a run with a real signed-in agent on a Mac is still to be done.

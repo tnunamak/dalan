@@ -79,7 +79,8 @@ Add this entry to `~/.codex/config.toml`. Replace the path with the absolute pat
 ```toml
 [mcp_servers.dalan]
 command = "/absolute/path/to/dalan"
-args = ["mcp"]
+args = ["mcp", "--client", "codex-cli"]
+tool_timeout_sec = 340
 env = { DALAN_TOOLS = "short" }
 ```
 

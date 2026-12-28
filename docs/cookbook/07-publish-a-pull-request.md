@@ -26,7 +26,7 @@ Dalan commits at the pinned base in a temporary worktree, pushes a new `dalan/v1
 
 ## From an agent with no terminal
 
-An agent that reaches Dalan only through MCP can call `dalan_publish` with `request_id` and `dir` (the absolute path of the local clone). It runs the same code as `dalan materialize`. `dry_run` defaults to `true`, so a first call only previews. Set `dry_run` to `false` to publish. The tool publishes only when the standing grant in `materialize.json` covers the repository, and it returns the draft's URL. It never passes `--approve`. With a `per_pr` policy nothing is published in this version, because Dalan cannot prove an approval of one job yet.
+An agent that reaches Dalan only through MCP can call `dalan_publish` with `request_id` and `dir` (the absolute path of the local clone). It runs the same code as `dalan materialize`. `dry_run` defaults to `true`, so a first call only previews. Set `dry_run` to `false` to publish. The call gives up after 90 seconds; a draft may still have been opened, so look for the `dalan/v1/…` branch or draft on GitHub before calling again. The tool publishes only when the standing grant in `materialize.json` covers the repository, and it returns the draft's URL. It never passes `--approve`. With a `per_pr` policy nothing is published in this version, because Dalan cannot prove an approval of one job yet.
 
 ## If publishing fails
 

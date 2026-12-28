@@ -1,10 +1,12 @@
 # Upgrade to Dalan
 
-A service made by `dalan service install` updates itself and through `dalan service update`; see [service updates](service-setup.md#service-updates). This guide covers services and checkouts that earlier releases set up, and the ordered steps for a manual upgrade.
+A service made by `dalan service install` can be updated with `dalan service update`; daily updates by itself are off until you turn them on; see [service updates](service-setup.md#service-updates). This guide covers services and checkouts that earlier releases set up, and the ordered steps for a manual upgrade.
 
-`dalan` is the main command. The package also installs `dalan-worker`, `dalan-acp-agent`, `dalan-alert`, `dalan-deadman` and `dalan-heartbeat`. `dalan-pr-reviewer` stays for one release as a stub that exits 2 and says the reviewer was retired. It does not install the commands of the `dot-bridge` package; change scripts, units and timers that run `dot-worker`, `dot-deadman`, `dot-heartbeat`, `dot-alert`, `dot-acp-agent` or `dot-pr-reviewer` to the `dalan` or `dalan-*` command. `DALAN_X` takes precedence over `DOT_BRIDGE_X`, including an explicitly empty value except `AUTH_MODE`; an empty `DALAN_AUTH_MODE` falls back to a non-empty legacy auth mode, or stays unset if neither supplies one; an actual legacy fallback emits at most one warning from the main thread in each process. The `DOT_ACP_*` and `DOT_DRAINED_*` adapter settings keep their existing names.
+`dalan` is the main command. The package also installs `dalan-worker`, `dalan-acp-agent`, `dalan-alert`, `dalan-deadman` and `dalan-heartbeat`. `dalan-pr-reviewer` stays for one release as a stub that exits 2 and says the reviewer was retired; switch off timers and scripts that run `dot-pr-reviewer` — it has no successor. It does not install the commands of the `dot-bridge` package; change scripts, units and timers that run `dot-worker`, `dot-deadman`, `dot-heartbeat`, `dot-alert`, `dot-acp-agent` to the `dalan` or `dalan-*` command. `DALAN_X` takes precedence over `DOT_BRIDGE_X`, including an explicitly empty value except `AUTH_MODE`; an empty `DALAN_AUTH_MODE` falls back to a non-empty legacy auth mode, or stays unset if neither supplies one; an actual legacy fallback emits at most one warning from the main thread in each process. The `DOT_ACP_*` and `DOT_DRAINED_*` adapter settings keep their existing names.
 
 ## Pre-upgrade checklist
+
+Check that the Node named in the service is version 24 or newer: pointing the service at new code does not change it, and `dalan --version` still prints on an older Node.
 
 Run these checks under each service's HOME and environment, using the new build. The operator remains responsible for service, proxy and connector changes.
 
@@ -43,7 +45,7 @@ Before checklist item 2 or the first start of the new version, stop every writer
 
 ### Confirm the schema
 
-After the first start, verify which exact package or Git checkout the **service** launched. `dalan --version` identifies a CLI package, not the running service or its database schema. Use the official notes or `SUPPORTED_SCHEMA_VERSION` in `src/store.mjs` from that exact candidate. The [0.9.77 build documented here](../CHANGELOG.md#0977) targets schema `82`, matching [its Store constant](../src/store.mjs). Schema `66` is a historical target, not a check for a current upgrade or for the old 0.2.0 backup.
+After the first start, verify which exact package or Git checkout the **service** launched. `dalan --version` identifies a CLI package, not the running service or its database schema. Use the official notes or `SUPPORTED_SCHEMA_VERSION` in `src/store.mjs` from that exact candidate. Schema `66` is a historical target, not a check for a current upgrade or for the old 0.2.0 backup.
 
 Run the matching build's `dalan paths --json` with the service's effective environment. Verify that `data_dir` is the active store for that service, not a trial, backup or another bridge's directory. Set `BRIDGE_DB` to the verified absolute path to its existing `bridge.db`. If you cannot confirm the build or file, or if the SQLite read fails, stop the post-upgrade check and investigate; do not open a guessed path.
 

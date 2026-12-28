@@ -6,7 +6,9 @@
         "type": "local",
         "command": [
           "dalan",
-          "mcp"
+          "mcp",
+          "--client",
+          "opencode"
         ],
         "environment": {
           "DALAN_TOOLS": "full"

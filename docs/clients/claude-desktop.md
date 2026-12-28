@@ -14,7 +14,7 @@ The `claude-desktop` row in `src/requester-client-profile.mjs` sets the local st
 | Elicitation (server asks mid-call) | no | questions arrive as job state; `dalan_questions` and `dalan_answer` |
 | Host shell or file tools | no | the agent's only tools are the MCP servers you configure; terminal steps are yours (see Limits) |
 | Subagents / chaining | no | one conversation delegates one job at a time; a follow-up is a new job |
-| Agent-to-agent messaging | no | there is no agent inbox; `dalan_note`, `dalan_tell` and `dalan_untell` still send a note to a job or a message to a worker |
+| Agent-to-agent messaging | no | `dalan_inbox` lists finished results you have not read; `dalan_note`, `dalan_tell` and `dalan_untell` still send a note to a job or a message to a worker |
 
 With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, `dalan_note` and `dalan_tell` are reached through `dalan_more` (a message then needs a `request_id`), and to take a message back you run `dalan untell`.
 
@@ -75,7 +75,7 @@ Use these steps on the supported local bridge host. On Linux, go on only if
 your Desktop build documents that it reads the matching settings file.
 
 1. Install Node 24 or newer and Dalan, and finish a bridge setup so a hosted worker is connected: the [README](../../README.md) first-job path or [Install a persistent connection](../service-setup.md). Note your worker's name.
-2. Run `dalan setup --client claude-desktop`. It prints the exact `dalan` entry as JSON, and nothing else, on standard output; the file locations are in the table above. For a `dalan try` bridge, add `--home /absolute/path/to/the-trial-home` (or run it with `DALAN_HOME` set) so the entry carries `env`. To have it written for you, run `dalan setup --client claude-desktop --write`: it merges only the `dalan` entry into your `claude_desktop_config.json`, leaves your other servers and settings untouched, changes nothing if the entry is already there, and refuses, without overwriting, a config file that is not valid JSON. `--path FILE` picks another file. You can also merge the entry by hand following the steps above.
+2. Run `dalan setup --client claude-desktop`. It prints the exact `dalan` entry as JSON, and nothing else, on standard output; the file locations are in the table above. For a `dalan try` bridge, add `--home /absolute/path/to/the-trial-home` (or run it with `DALAN_HOME` set) so the entry carries `env`. To have it written for you, run `dalan setup --client claude-desktop --write`: it merges only the `dalan` entry into your `claude_desktop_config.json`, leaves your other servers and settings untouched, changes nothing if the entry is already the same, stops without writing if a different `dalan` entry is there (add `--replace-existing` to replace it), and refuses, without overwriting, a config file that is not valid JSON. `--path FILE` picks another file. You can also merge the entry by hand following the steps above.
 3. Fully quit Claude Desktop and start it again. In a conversation, ask it to call `dalan_status`. Check that the returned status belongs to your running bridge before submitting a job. If the call cannot connect, check the exact executable paths first, then run `dalan status --json` in your own terminal on the bridge host. Compare the selected `DALAN_HOME` with the running bridge; don't submit a job until they match.
 
 The agent inside Claude Desktop has no shell. Installing Dalan, checking `dalan status` and choosing a bridge home happen in your terminal; the agent will tell you which steps need one.
@@ -92,7 +92,7 @@ To withdraw a queued job, the agent calls `dalan_cancel` with the request ID. To
 
 ### When the worker asks a question
 
-If `dalan_wait` reports a waiting question, the agent calls `dalan_questions`, shows you the question and sends your reply with `dalan_answer`, then waits again on the same request ID. A question marked human-only needs your operator action; owner authority alone cannot answer it. Keep the same bridge home and request ID; do not submit a replacement job.
+If `dalan_wait` reports a waiting question, the agent calls `dalan_questions`, shows you the question and sends your reply with `dalan_answer`, giving the job's `id`, the returned `question_id` and your reply as `text`, then waits again on the same request ID. A question marked human-only needs your operator action; owner authority alone cannot answer it. Keep the same bridge home and request ID; do not submit a replacement job.
 
 ## Limits to know
 

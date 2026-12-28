@@ -4,7 +4,7 @@ Use Codex CLI to give a separate Dalan worker a job, then see its result in Code
 
 ## 1. Get a bridge and a worker running
 
-Install [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) and Node.js 24 or newer on the bridge computer. Install Dalan with `npm install -g @tnunamak/dalan`. Then use the [hosted trial](../../README.md#quickstart) or [service setup](../service-setup.md) and connect one worker. Write down that worker's exact name. A working Codex requester connection does not mean the other worker is online.
+Install [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) and Node.js 24 or newer on the bridge computer. Install Dalan with `npm install -g @tnunamak/dalan`. Then use the [trial](../getting-started.md#quickstart) or [service setup](../service-setup.md) and connect one worker. Write down that worker's exact name. A working Codex requester connection does not mean the other worker is online.
 
 ## 2. Add only the Dalan entry
 

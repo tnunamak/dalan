@@ -1,6 +1,6 @@
 # OpenCode
 
-[OpenCode](https://opencode.ai/) runs Dalan's local MCP server, so an OpenCode session can hand a whole job to your hosted worker and read the result back as tool calls. OpenCode configures MCP servers in the `"mcp"` block of its `opencode.json` (global: `$XDG_CONFIG_HOME/opencode/opencode.json`, usually `~/.config/opencode/opencode.json`; or a project `opencode.json`). Dalan registers there as an ordinary `type: "local"` stdio server. OpenCode v2.5 reads servers from `mcp.servers.<name>` and ignores the older `mcp.<name>` shape; `dalan setup --client opencode` writes and prints the v2.5 shape and removes a stale `mcp.dalan` it finds. On an older OpenCode that still reads `mcp.<name>`, move the `dalan` object up one level.
+[OpenCode](https://opencode.ai/) runs Dalan's local MCP server, so an OpenCode session can hand a whole job to your hosted worker and read the result back as tool calls. OpenCode configures MCP servers in the `"mcp"` block of its `opencode.json` (global: `$XDG_CONFIG_HOME/opencode/opencode.json`, usually `~/.config/opencode/opencode.json`; or a project `opencode.json`). Dalan registers there as an ordinary `type: "local"` stdio server. OpenCode v2.5 reads servers from `mcp.servers.<name>` and ignores the older `mcp.<name>` shape; `dalan setup --client opencode` writes and prints the v2.5 shape and removes a stale `mcp.dalan` that matches. On an older OpenCode that still reads `mcp.<name>`, move the `dalan` object up one level.
 
 OpenCode has no native MCP Tasks and no push channel, and it does not surface MCP elicitation. Dalan degrades cleanly: the delegation task tool stays off, the plain tools do the work, and you learn a job finished by calling `dalan_wait`, which holds for up to 295 seconds and can be called again. OpenCode has a shell, so every command-line feature works from inside it.
 
@@ -28,7 +28,7 @@ Limits: no background push, so a finished job waits until the agent calls `dalan
    dalan setup --client opencode --write
    ```
 
-   which merges only the `mcp.servers.dalan` key into your global `opencode.json` and keeps every server and setting already there, or run `dalan setup --client opencode` to print the entry and merge it into the `"mcp"` block by hand, without replacing the block (the `"servers"` level is OpenCode v2.5's):
+   which merges only the `mcp.servers.dalan` key into your global `opencode.json` and keeps every server and setting already there; a different `dalan` entry already there stops the write — add `--replace-existing` to replace it, or run `dalan setup --client opencode` to print the entry and merge it into the `"mcp"` block by hand, without replacing the block (the `"servers"` level is OpenCode v2.5's):
 
    ```json
    {
@@ -62,7 +62,7 @@ The agent should do what you would:
 
 1. Call `dalan_submit` with the worker name and the brief. Keep the returned `request_id`.
 2. Call `dalan_wait` with that ID. It returns when the job finishes, times out (call it again), or reports a question or blocker.
-3. On a question, call `dalan_questions` with the job's `id`, show you the question, send your reply with `dalan_answer`, and call `dalan_wait` again. A human-only question needs you at the bridge operator console instead.
+3. On a question, call `dalan_questions` with the job's `id`, show you the question, send your reply with `dalan_answer`, giving the job's `id`, the returned `question_id` and your reply as `text`, and call `dalan_wait` again. A human-only question needs you at the bridge operator console instead.
 4. Call `dalan_result` and show you the report. Then optionally record your verdict yourself with `dalan accept REQUEST_ID` (or `dalan reject REQUEST_ID`): with the short list, `dalan_accept` is not shown and `dalan_more` does not run it.
 
 Closing the OpenCode session does not lose the job: the bridge owns it, and `dalan_jobs` or `dalan get REQUEST_ID` in any shell with the same bridge home recovers the report.

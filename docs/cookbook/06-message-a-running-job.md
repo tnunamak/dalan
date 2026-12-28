@@ -42,4 +42,4 @@ With MCP, `dalan_correct` does the same: pass `revises` (the earlier `request_id
 
 ## What you see
 
-`note` and `tell` print an acknowledgment and an ID; `untell` confirms the withdrawal. The worker's next `get` or `list_pending` shows the note or message. `correct` prints a new request ID, and `dalan status --request REQUEST_ID` shows both jobs and their states. To stop the old job entirely, `dalan cancel REQUEST_ID --reason "replaced"`.
+`note` and `tell` print an acknowledgment and an ID; `untell` confirms the withdrawal. The worker's next `get` or `list_pending` shows the note or message. `correct` prints a new request ID, and `dalan status --request REQUEST_ID` shows that one job; run it again with the correction's ID to see the new job. To withdraw the old job, `dalan cancel REQUEST_ID --reason "replaced"` — its result will not be accepted, but a worker already on it may keep computing.
