@@ -5,10 +5,10 @@ Dalan needs Node.js 24 or later. This page shows what works on each operating sy
 | | Linux | macOS | Windows (inside WSL) |
 |---|---|---|---|
 | Install and the local trial (`dalan try`) | Yes | Yes | Yes. Run every command inside the WSL distribution, not in PowerShell. |
-| The agent of a trial is [kept in its job's folder](worker-run.md#in-a-trial-the-agent-is-kept-in-its-jobs-folder) | Yes, with bubblewrap at `/usr/bin/bwrap`. Ubuntu 24.04 and newer may also need one AppArmor rule for it. Otherwise Dalan asks first. | Yes. macOS brings along what it needs. A program that the agent started can go on after the job, still shut in. | As for Linux. Not tested separately. |
+| The agent of a trial is [kept in its job's folder](worker-run.md#in-a-trial-the-agent-is-kept-in-its-jobs-folder) | Yes, with bubblewrap at `/usr/bin/bwrap`. Ubuntu 24.04 and newer may also need one AppArmor rule for it. Otherwise Dalan asks first. | Yes. macOS brings along what it needs. A program that the agent started can go on after the job, still shut in. | As for Linux. |
 | Background service (`dalan service install`) | Yes. Uses the systemd user manager. | Yes. Uses a per-user LaunchAgent that starts when you log in. | Only if systemd and its user manager run in that distribution. The bridge stops when the distribution stops. |
-| Host checks (a worker runs a test command on your computer) | Yes, if the host has the four things listed below. | No. Dalan reports no host executor on macOS. | Not tested separately. WSL counts as Linux, so it needs the same four things. |
-| Host tools (a worker calls one command you attach to a job) | Yes. Each run is its own `systemd-run --user` unit. | No. The feature needs systemd user services. | Only where systemd user services run, as for Linux. Not tested separately. |
+| Host checks (a worker runs a test command on your computer) | Yes, if the host has the four things listed below. | No. Dalan reports no host executor on macOS. | As for Linux: the same four things. |
+| Host tools (a worker calls one command you attach to a job) | Yes. Each run is its own `systemd-run --user` unit. | No. The feature needs systemd user services. | Only where systemd user services run, as for Linux. |
 | Upgrade with your data kept (`dalan service update`) | Yes | Yes | As for the service. |
 | Public address for hosted workers | Yes | Yes | Yes. Gozar supports Linux, and WSL is a Linux environment. |
 

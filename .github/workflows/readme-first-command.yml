@@ -1,8 +1,8 @@
 name: README first command
-# What a visitor copies first from README.md must work on a machine that has never had Dalan.
+# The example that README.md links to must work on a machine that has never had Dalan.
 on:
   pull_request:
-    paths: [README.md, .github/readme/step1.py, .github/workflows/readme-first-command.yml, src/agent-confinement.mjs, src/confined-reading.mjs, src/confined-reading-child.mjs, src/plain-git-folder.mjs, src/worker-folder.mjs, src/worker-run.mjs]
+    paths: [docs/getting-started.md, .github/readme/step1.py, .github/workflows/readme-first-command.yml, src/agent-confinement.mjs, src/confined-reading.mjs, src/confined-reading-child.mjs, src/plain-git-folder.mjs, src/worker-folder.mjs, src/worker-run.mjs]
   schedule:
     - cron: '17 9 * * 1'
   workflow_dispatch:
@@ -23,8 +23,8 @@ jobs:
           node-version: 24
       - name: Run it as written, outside the checkout
         run: |
-          first=$(awk '/^```sh/{f=1;next} /^```/{if(f)exit} f' README.md)
-          echo "README says: $first"
+          first=$(awk '/id="try-the-example"/{s=1} s&&/^```sh/{f=1;next} /^```/{if(f)exit} f' docs/getting-started.md)
+          echo "The guide says: $first"
           cd "$(mktemp -d)"
           set -o pipefail # a command that fails after its good news must fail here
           npm_config_yes=true bash -c "$first" < /dev/null 2>&1 | tee out.txt

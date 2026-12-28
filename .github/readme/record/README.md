@@ -14,20 +14,25 @@ A take is refused if a GIF lost pictures, if the tests do not pass at the end, i
 
 It writes `demo.gif`, `demo-phone.gif` and the facts in [docs/demo.md](../../../docs/demo.md). Before you publish, look through the numbered pictures in the folder it names, for private names and for a last screen that shows the result.
 
-## The recording with Muse
+## The recording with local and remote subagents
 
-`muse.sh` records the same request with Muse, on a Dalan that Muse is already connected to, so it does use your own Dalan and sends one small job through it:
+`feature.sh` records one normal request that Claude Code splits between local and remote subagents. It needs a Dalan with a remote worker that takes jobs by itself and may use the public repository you name:
 
 ```sh
-DALAN_HOME="$HOME/.local/share/dalan-service" .github/readme/record/muse.sh
+DALAN_HOME="$HOME/.local/share/dalan-service" REPO=OWNER/NAME SHOW=WORKER .github/readme/record/feature.sh "Add a dark theme and CSV export, with tests."
 ```
 
-It writes `muse.gif` and `muse-phone.gif`. The facts in `docs/demo.md` are written by hand.
+Then draw it: `feature-draw.sh ~/.tmp/feature-film`. It writes `feature.gif`, `feature-phone.gif`, their dark versions, and a still picture of each for readers who asked for less motion. The facts in `docs/demo.md` are written by hand.
+
+Use up the results of earlier runs first (`dalan accept REQUEST_ID`), or Claude Code may take one of them instead of doing the work. The request must not name Dalan or an agent. A take is refused if nothing changed, if the tests fail, or if a private name or another worker was on a screen.
 
 | File | What it does |
 |---|---|
 | `demo.sh` | everything for the recording with opencode, in order |
-| `muse.sh`, `muse-view.sh`, `muse-draw.sh` | the recording with Muse: the run, its right window, its pictures |
+| `feature.sh`, `feature-draw.sh` | the recording with local and remote subagents: the run, its pictures |
+| `feature.html`, `feature.mjs` | draw its pictures |
 | `stamp.py` | writes what a terminal prints, with the time |
 | `cuts.py` | decides which waits play faster, and writes the facts |
-| `render.html`, `render.mjs` | draw the pictures |
+| `render.html`, `render.mjs` | draw the pictures with opencode |
+
+`muse.gif` and `muse-phone.gif` are from an older front page. The npm page of release 0.9.133 still loads them from the main branch, so delete them only after a newer release is out.
