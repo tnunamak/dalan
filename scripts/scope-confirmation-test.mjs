@@ -267,6 +267,19 @@ try {
   const no=await askAt('req_always_decline',short=>'always '+short,'--decline');
   assert.notEqual(no.code,0);assert.doesNotMatch(no.screen,/later jobs/);assert.deepEqual(listed(),['acme/project']);
 
+  // A correction by --brief stays with the repository of the job it corrects, and never takes over the right to change files.
+  const sent=(name,scope)=>{const file=path.join(home,name+'.json');fs.writeFileSync(file,JSON.stringify({...repoJob('req_correct_'+name,'acme/project'),execution_scope:scope}));
+    const run=cli('submit','--file',file,'--worker','alpha','--consumer','owner-digest','--execution','none');assert.equal(run.status,0,run.stderr);return 'req_correct_'+name;};
+  const correct=(id,...more)=>spawnSync(process.execPath,['bin/dalan.mjs','correct',id,'--brief','Same task, but look at the staging part only.','--worker','alpha','--consumer','owner-digest','--execution','none',...more,'--json'],{cwd:repo,env,encoding:'utf8'});
+  const payload=run=>JSON.parse(db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(JSON.parse(run.stdout).request_id).payload);
+  const readFirst=sent('read','read-only'), corrected=correct(readFirst);
+  assert.equal(corrected.status,0,corrected.stderr);assert.match(corrected.stderr,/taken over from req_correct_read: acme\/project at [0-9a-f]{40}, limited to README\.md/);
+  assert.deepEqual([payload(corrected).inputs.map(i=>[i.github_repo,i.base_sha]),payload(corrected).scope_paths,payload(corrected).execution_scope],[[['acme/project',sha]],['README.md'],'read-only']);
+  const changeFirst=sent('change','implementation'), jobs=()=>db.prepare('SELECT count(*) n FROM assignments').get().n, before=jobs(), refused=correct(changeFirst);
+  assert.notEqual(refused.status,0);assert.match(refused.stderr+refused.stdout,/could change files in acme\/project.*nothing was sent/);assert.equal(jobs(),before,'nothing was sent');
+  const again=correct(changeFirst,'--change');
+  assert.equal(again.status,0,again.stderr);assert.equal(payload(again).execution_scope,'implementation');assert.equal(payload(again).inputs[0].base_sha,sha);
+
   // Decline settles with no job, and the same job is not offered again.
   const declined=repoJob('req_scope_declined','acme/other','CANARY decline me.');
   const dh=await submit(declined);assert.equal(dh.status,409);

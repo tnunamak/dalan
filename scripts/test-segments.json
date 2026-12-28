@@ -980,6 +980,7 @@
   "node --test scripts/t3-result-live-proof.test.mjs",
   "node --test scripts/w2-wake-shim-test.mjs",
   "node --test src/config-migrations.test.mjs",
+  "node --test src/correction-repository.test.mjs",
   "node --test src/db-backup-retention.test.mjs",
   "node --test src/inbox-session-notice.test.mjs",
   "node --test src/large-withheld-manifest.test.mjs",

@@ -61,6 +61,7 @@ import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
 import { connectCommand, dalanCommand, ownCommands } from '../src/connect-cli.mjs';
 import { workerAllowNotice } from '../src/client-approval.mjs';
+import { repositoryOfCorrected } from '../src/correction-repository.mjs';
 import { renderScopeConfirmation, scopeConfirmationProof } from '../src/scope-confirmation.mjs';
 import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
@@ -1201,14 +1202,23 @@ async function main() {
       // A dry run leaves this to the bridge, which answers it with a typed verdict.
       if(!Array.isArray(body.inputs)&&!parsedArgs.has('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
       // --brief with --repo: the fields of the agent's submit tool, filled in by the same code. --change asks for a code change.
-      const repoGiven=parsedArgs.has('--repo');
+      let repoGiven=parsedArgs.has('--repo'), carried=null;
+      // A correction by --brief is about the repository of the job it corrects, unless it names one itself.
+      const corrected=briefGiven&&!repoGiven?option('--revises'):undefined;
+      if(corrected&&!parsedArgs.has('--base')) {
+        const earlier=await submitBridgeRequest('/get?id='+encodeURIComponent(corrected)+'&peek=1','GET',null,{'x-owner-capability':receipt(corrected).token});
+        const again=(repo,commit)=>`${cli} correct ${corrected} --brief "..." --repo ${repo} --base ${commit}`;
+        carried=repositoryOfCorrected(corrected,earlier,parsedArgs.has('--change')?'implementation':undefined,
+          {repository:again,change:`${cli} correct ${corrected} --brief "..." --change`,readOnly:again});
+        if(carried) { repoGiven=true; if(carried.scope_paths) body={...body,scope_paths:carried.scope_paths}; }
+      }
       let excludeSensitive=false, filledIn=[];
       // What leaves this computer with the job is said once the bridge has taken it.
       const shared=[], sharing=line=>line.includes('carries your changes');
-      if((repoGiven||parsedArgs.has('--change'))&&!briefGiven) throw jobFix('--repo and --change go with --brief: a job file names its repository in inputs', `${cli} submit --brief "what to do" --repo OWNER/REPO`);
+      if((parsedArgs.has('--repo')||parsedArgs.has('--change'))&&!briefGiven) throw jobFix('--repo and --change go with --brief: a job file names its repository in inputs', `${cli} submit --brief "what to do" --repo OWNER/REPO`);
       if(parsedArgs.has('--change')&&!repoGiven) throw jobFix('--change asks for a code change, so it needs a repository', `${cli} submit --brief "what to change" --repo OWNER/REPO --change`);
       if(repoGiven) {
-        const repo=option('--repo'), revision=parsedArgs.has('--base')?option('--base'):undefined;
+        const repo=carried?.repo??option('--repo'), revision=carried?.base??(parsedArgs.has('--base')?option('--base'):undefined);
         if(!repo||SUBMIT_OPTIONS.includes(repo)) throw jobFix('--repo needs OWNER/REPO', `${cli} submit --brief "what to do" --repo OWNER/REPO`);
         if(parsedArgs.values('--base').length>1) throw jobFix('--base was given more than once','keep one --base, then run the same command again');
         let completed;
@@ -1218,6 +1228,7 @@ async function main() {
         const {assignment,...plain}=completed.args;
         body=plain.repo===undefined?assignment:{...assignment,inputs:[repositoryInput(plain)]};
         excludeSensitive=completed.excludeSensitive===true; filledIn=completed.filled;
+        if(carried) process.stderr.write(`dalan: taken over from ${corrected}: ${carried.repo} at ${carried.base}${carried.scope_paths?`, limited to ${carried.scope_paths.join(', ')}`:''}\n`);
       }
       // --brief makes up the ID. When the reply to an equal earlier send of this session was lost, that send's ID is used again.
       let repeated=false;

@@ -434,3 +434,30 @@ test('a long report keeps its beginning, in valid JSON, and says where it is cut
     assert.match(got.output_truncated.next,/dalan get req_cap_fixture --json/);
   }
 });
+
+test('a correction by an agent stays with the repository of the job it corrects',async t=>{
+  const sha='a'.repeat(40), sent=[], spawn=childProcess.spawn;
+  let scope='read-only';
+  const earlier=()=>({request_id:'req_first_fixture',status:'claimed',assignment:{execution_scope:scope,scope_paths:['src'],inputs:[{github_repo:'acme/project',base_sha:sha,head_sha:sha}]}});
+  childProcess.spawn=(_file,args)=>{
+    const child=new EventEmitter(), verb=args[1];
+    child.stdin=new EventEmitter(); child.stdout=new EventEmitter(); child.stderr=new EventEmitter(); child.kill=()=>true;
+    child.stdin.end=input=>queueMicrotask(()=>{
+      if(verb==='submit')sent.push(JSON.parse(input));
+      child.stdout.emit('data',JSON.stringify(verb==='submit'?{request_id:JSON.parse(input).request_id,status:'queued'}:earlier())+'\n');child.emit('close',0,null);
+    });
+    return child;
+  };
+  syncBuiltinESMExports();
+  t.after(()=>{childProcess.spawn=spawn;syncBuiltinESMExports();});
+  const correct=async args=>(await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'dalan_correct',arguments:{revises:'req_first_fixture',brief:'Only the staging part.',...args}}})).result;
+  await correct({});
+  assert.deepEqual([sent[0].inputs.map(input=>[input.github_repo,input.base_sha]),sent[0].scope_paths,sent[0].execution_scope],[[['acme/project',sha]],['src'],'read-only']);
+  scope='implementation';
+  const refused=await correct({});
+  assert.equal(refused.isError,true);assert.match(refused.structuredContent.error,/could change files in acme\/project.*nothing was sent/);assert.equal(sent.length,1);
+  await correct({execution_scope:'implementation'});
+  assert.deepEqual([sent[1].execution_scope,sent[1].inputs[0].base_sha],['implementation',sha]);
+  await correct({assignment:{inputs:[]}});
+  assert.deepEqual(sent[2].inputs,[],'inputs that the agent names itself win');
+});

@@ -1,3 +1,4 @@
+import { repositoryOfCorrected } from './correction-repository.mjs';
 import { boundedReadResult } from "./requester-read-cap.mjs";
 import {INVALID_SUBMIT_CONTROLS,SUBMIT_SCOPES,SUBMIT_EXECUTIONS,SUBMIT_PRIORITIES,SUBMIT_PUBLICATIONS,validateMcpSubmitControls} from './submit-controls.mjs';
 import { MAX_STATED_MINUTES } from './stated-minutes.mjs';
@@ -670,6 +671,19 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   catch (e) { return { isError: true, value: { error: e.message, code: e.code, fix: e.fix, request_certainty: 'not_sent' } }; }
   let args = rawArgs, filled = [], excludeSensitive = false;
   const shorthand = expandShorthand(rawArgs);
+  // A correction is about the repository of the job it corrects, unless it names inputs itself.
+  if (extraFlags[0] === '--revises' && rawArgs.repo === undefined && rawArgs.assignment?.inputs === undefined) {
+    const earlier = await readJob(rawArgs.revises, { peek: true });
+    if (earlier.isError) return earlier;
+    try {
+      const carried = repositoryOfCorrected(rawArgs.revises, earlier.value, rawArgs.execution_scope ?? rawArgs.assignment?.execution_scope,
+        { repository: () => 'pass repo and base', change: 'pass execution_scope "implementation"', readOnly: () => 'pass execution_scope "read-only"' });
+      if (carried) {
+        shorthand.args = { ...shorthand.args, repo: carried.repo, base: carried.base, assignment: { ...shorthand.args.assignment, ...(carried.scope_paths ? { scope_paths: rawArgs.assignment?.scope_paths ?? carried.scope_paths } : {}) } };
+        shorthand.defaulted = [...shorthand.defaulted, `repo: taken over from ${rawArgs.revises}, ${carried.repo} at ${carried.base}`];
+      }
+    } catch (e) { return { isError: true, value: { error: e.message, code: e.code, fix: e.fix, request_certainty: 'not_sent' } }; }
+  }
   // A job that the sender names may be a repeat of one the bridge has; then what the folder holds now does not stop it.
   const named = rawArgs.assignment?.request_id;
   try { ({ args, filled, excludeSensitive = false } = await completeRequest(shorthand.args, { preview: forecast || rawArgs.dry_run === true,
