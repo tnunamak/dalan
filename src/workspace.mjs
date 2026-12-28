@@ -3016,9 +3016,10 @@ export class Workspace {
       if(change.patches&&this.holdsUploadedChange(dir,input.base_sha,change.patches,a.assignment,current)) return {adopted:true,artifact_id:change.names[0],already:true};
       throw patchEvidenceMismatch('the workspace already has changes and finish names a sealed patch; retry with only the intended workspace change or provide one patch from a clean workspace');
     }
-    // A finish that is sent again says the same again: one note is enough.
+    // A finish that is sent again says the same again: one note is enough. Another turn of the job gets its own.
     const note=text=>{
-      if(this.store.db.prepare('SELECT 1 FROM progress WHERE request_id=? AND note=?').get(requestId,text)) return;
+      if(this.store.db.prepare(`SELECT 1 FROM progress WHERE request_id=? AND worker=? AND note=? AND created_at>=
+        (SELECT min(at) FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed')`).get(requestId,worker,text,requestId,claimId)) return;
       this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(requestId,text,this.store.stamp(),worker);
     };
     const notAdopted=(reason,detail)=>{

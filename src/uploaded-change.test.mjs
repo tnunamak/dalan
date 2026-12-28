@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'uploaded-change-'));
@@ -27,13 +28,16 @@ function fixture(assignment={}) {
   const git=at(dir);git('init','-q');git('add','-A');git('commit','-qm','base');
   const base=String(git('rev-parse','HEAD')).trim();
   spawnSync('git',['clone','-q',dir,far],{env});
-  const work=at(far),notes=[],rows=new Map();
+  const work=at(far),notes=[],rows=new Map(),db=new DatabaseSync(':memory:');
+  db.exec("CREATE TABLE progress(request_id,note,created_at,worker);CREATE TABLE lifecycle_events(request_id,claim_id,type,at)");
+  const claimed=(claim,time)=>db.prepare("INSERT INTO lifecycle_events VALUES(?,?,'claimed',?)").run(`req_${count}`,claim,time);
+  let now='2001-02-03T04:05:06.000Z';claimed('claim',now);
   const put=(name,body)=>{fs.mkdirSync(path.dirname(path.join(far,name)),{recursive:true});fs.writeFileSync(path.join(far,name),body);};
   const commit=(message,change)=>{change?.();work('add','-A');work('commit','-q','--allow-empty','-m',message);};
   const ws=Object.create(Workspace.prototype);
   const status={status:'claimed',assignment:{execution_scope:'implementation',...assignment}};
-  Object.assign(ws,{activeChecks:new Set(),store:{assignmentMetadata:()=>status,stamp:()=>'2001-02-03T04:05:06.000Z',assertClaim:()=>({}),transaction:fn=>fn(),
-    db:{prepare:sql=>({get:(...args)=>/FROM artifacts/.test(sql)?rows.get(args[0]):/FROM progress/.test(sql)?notes.includes(args[1])?{}:undefined:undefined,run:(...args)=>{assert.match(sql,/INSERT INTO progress/);notes.push(args[1]);}})}},
+  Object.assign(ws,{activeChecks:new Set(),store:{assignmentMetadata:()=>status,stamp:()=>now,assertClaim:()=>({}),transaction:fn=>fn(),
+    db:{prepare:sql=>/FROM artifacts/.test(sql)?{get:id=>rows.get(id)}:{get:(...args)=>/FROM progress/.test(sql)?db.prepare(sql).get(...args):undefined,run:(...args)=>{assert.match(sql,/INSERT INTO progress/);notes.push(args[1]);return db.prepare(sql).run(...args);}}}},
     ensure:()=>({dir,input:{base_sha:base},a:status})});
   const names=[];
   const send=(...bodies)=>{
@@ -44,10 +48,11 @@ function fixture(assignment={}) {
     }
     return again();
   };
-  const again=()=>ws.adoptUploadedPatch(`req_${count}`,'claim','s','dot',names);
+  const again=(claim='claim')=>ws.adoptUploadedPatch(`req_${count}`,claim,'s','dot',names);
+  const turn=(claim,time)=>{now=time;claimed(claim,time);};
   const treeOf=where=>{const index=path.join(root,`index-${Math.random()}`),e={...env,GIT_INDEX_FILE:index};
     spawnSync('git',['-C',where,'read-tree','HEAD'],{env:e});spawnSync('git',['-C',where,'add','-A'],{env:e});return String(spawnSync('git',['-C',where,'write-tree'],{env:e}).stdout).trim();};
-  return {root,dir,far,git,work,base,put,commit,ws,send,again,notes,
+  return {root,dir,far,git,work,base,put,commit,ws,send,again,turn,notes,
     series:(...args)=>work('format-patch','--stdout',...args,base),
     files:(...args)=>{const out=path.join(root,`out${Math.random()}`);work('format-patch','-q','-o',out,...args,base);return fs.readdirSync(out).sort().map(name=>fs.readFileSync(path.join(out,name)));},
     same:()=>assert.equal(treeOf(dir),treeOf(far),'the job has the files of the worker'),
@@ -198,6 +203,8 @@ test('an error on the way leaves the folder as it was, with files that git ignor
   fs.writeFileSync(path.join(f.dir,'mine.log'),'mine\n');
   for(let i=0;i<2;i++) assert.match(f.send(f.series()).detail,/mine\.log is already in the job's folder, and git does not track it/);
   assert.equal(f.notes.length,1);
+  f.turn('later claim','2001-02-04T04:05:06.000Z');f.again('later claim');f.again('later claim');
+  assert.equal(f.notes.length,2,'another turn of the job says it for itself');
   assert.equal(f.file('mine.log'),'mine\n');
   fs.rmSync(path.join(f.dir,'mine.log'));f.clean();
   // The write is done, and a later step fails.
