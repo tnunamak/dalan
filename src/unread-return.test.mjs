@@ -22,11 +22,11 @@ function world(t,{on=true,wake=[A]}={}) {
   const root=mkdtempSync(join(tmpdir(),'unread-return-')); cpSync(blankRoot,root,{recursive:true});
   let now=Date.parse('2026-01-05T12:00:00Z'), jobs=0;
   const store=new Store(join(root,'state.db'),{now:()=>now}); t.after(()=>{store.db.close();rmSync(root,{recursive:true,force:true});});
-  const threads=new Map([[A,{gone:false,texts:[]}],[B,{gone:false,texts:[]}]]), person=[], states=new Map(), route={ready:()=>true,fails:null};
+  const threads=new Map([[A,{gone:false,texts:[]}],[B,{gone:false,texts:[]}]]), person=[], states=new Map(), route={ready:()=>true,fails:null}, wire={cut:false};
   const visit=async(id,work)=>{ const row=threads.get(id);
     return work({view:row&&!row.gone?{state:'open',reason:null,account:'account-one',model:null,parent:null}:{state:'gone',reason:'not_found'},has:()=>false,turn:()=>'started',
-      send:async({allowed,text})=>{ if(!allowed()) throw Object.assign(new Error('closed'),{notSent:true}); row.texts.push(text); return 'started'; }}); };
-  const w={store,threads,person,route,at:ms=>{now+=ms;},
+      send:async({allowed,text})=>{ if(!allowed()) throw Object.assign(new Error('closed'),{notSent:true}); if(wire.cut) throw new Error('no answer'); row.texts.push(text); return 'started'; }}); };
+  const w={store,threads,person,route,wire,at:ms=>{now+=ms;},
     start() {
       w.messages=createThreadMessages({store,visit,list:async()=>[...threads].map(([id,row])=>({id,account:'account-one',model:null,parent:null,settled:row.gone}))});
       w.owner=store.workOwner=createWorkOwner({store,visit});
@@ -110,4 +110,13 @@ test('10,000 unread results refuse and slow down nothing: a new job is stored as
     db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,'completed','s','r',?,?)").run(id,`claim_${n}`,`report_00000000-0000-0000-0000-${String(n).padStart(12,'0')}`,at); } });
   w.start(); await w.pass(2*HOUR); assert.ok(w.owner.forPerson().unread_results.count>=10_000); assert.equal(w.person.length,1); assert.ok(w.person[0].length<4000,'the message stays short');
   const full=time(); assert.ok(full<empty*3+250,`20 jobs: ${empty.toFixed(0)} ms without, ${full.toFixed(0)} ms with 10,000 unread results`);
+});
+
+test('a message with only results that come back is sent again when it never arrived, but not once they are read',async t=>{
+  const w=world(t), id=w.finish({thread:A}), {texts}=w.threads.get(A);
+  await w.pass(23*HOUR); assert.equal(count(texts,id),1);
+  w.wire.cut=true; await w.pass(2*HOUR); assert.equal(count(texts,id),1,'the second message was lost on its way');
+  w.wire.cut=false; await w.pass(2*HOUR); assert.equal(count(texts,id),2,'and goes again'); await w.pass(6*HOUR); assert.equal(count(texts,id),2,'once');
+  const other=w.finish({thread:A}); await w.pass(23*HOUR); w.wire.cut=true; await w.pass(2*HOUR); w.read(other); w.wire.cut=false;
+  await w.pass(3*HOUR); assert.equal(count(texts,other),1,'it was read meanwhile');
 });

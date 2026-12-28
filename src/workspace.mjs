@@ -2975,14 +2975,16 @@ export class Workspace {
         if(bytes.length!==row.size||sha(bytes)!==row.sha256) continue;
       }
       const decoded=decodeUploadedPatch(bytes);
-      if(decoded.patch) candidates.push({id,text:decoded.text});
+      if(decoded.patch) candidates.push({id,text:decoded.text,series:decoded.series});
     }
+    // Commit by commit (`git format-patch`) is the change only when no plain diff is named: a worker may attach both forms.
+    const whole=candidates.filter(c=>!c.series);
     // The reported workspace diff and a named sealed upload are independent
     // evidence. Without proving they describe the same tree, do not let a dirty
     // workspace silently win and reserve a check on the other change.
     const current=this.diff(dir,input.base_sha);
     if(current.paths.length||current.omissions?.length) {
-      if(candidates.length) throw patchEvidenceMismatch('the workspace already has changes and finish names a sealed patch; retry with only the intended workspace change or provide one patch from a clean workspace');
+      if(whole.length) throw patchEvidenceMismatch('the workspace already has changes and finish names a sealed patch; retry with only the intended workspace change or provide one patch from a clean workspace');
       return null;
     }
     const note=text=>this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
@@ -2992,8 +2994,9 @@ export class Workspace {
       return {adopted:false,reason,detail};
     };
     if(!candidates.length) return notAdopted('no_unified_diff',`an uploaded patch: no sealed upload named at finish (${named.join(', ')}) is a usable unified diff`);
-    if(candidates.length>1) return notAdopted('more_than_one_patch',`an uploaded patch: more than one upload named at finish is a unified diff (${candidates.map(c=>c.id).join(', ')})`);
-    const [{id,text}]=candidates;
+    const patches=whole.length?whole:candidates;
+    if(patches.length>1) return notAdopted('more_than_one_patch',`an uploaded patch: more than one upload named at finish is a unified diff (${patches.map(c=>c.id).join(', ')})`);
+    const [{id,text,series}]=patches;
     if(attachments) this.verifyFinishAttachments(attachments,{bytes:false});
     try {
       const applied=this.apply(requestId,claimId,subject,text,worker);
@@ -3002,7 +3005,7 @@ export class Workspace {
     catch(error) { return notAdopted('apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`); }
     note(`[bridge] applied the uploaded patch ${id} to the workspace before checks`);
     const adoption={adopted:true,artifact_id:id};
-    adoptedPatches.set(adoption,{requestId,dir,text});
+    adoptedPatches.set(adoption,{requestId,dir,text,series});
     return adoption;
   }
   // The hand-in that applied this patch was not taken. The workspace was clean before it, and the same call comes again with the same
@@ -3011,7 +3014,9 @@ export class Workspace {
     const applied=adoption&&adoptedPatches.get(adoption);
     if(!applied||this.activeChecks.has(applied.requestId)) return false;
     adoptedPatches.delete(adoption);
-    return spawnSync('git',['-C',applied.dir,'apply','--reverse','--whitespace=nowarn','-'],{input:applied.text,encoding:'utf8',timeout:10000,env:gitEnv()}).status===0;
+    // Commits in one file can create a file and then change it. One reverse call leaves such a file behind, so go back part by part.
+    const parts=applied.series?applied.text.split(/^(?=diff --git )/m).reverse():[applied.text];
+    return parts.every(input=>spawnSync('git',['-C',applied.dir,'apply','--reverse','--whitespace=nowarn','-'],{input,encoding:'utf8',timeout:10000,env:gitEnv()}).status===0);
   }
   // The automatic check runs the job's own tests: an owner-configured test-file
   // check whose globs match a test file the change adds or edits, else 'default'.

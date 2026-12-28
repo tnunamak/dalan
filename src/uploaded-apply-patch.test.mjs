@@ -90,7 +90,7 @@ test('the shared decoder holds the 8 MiB bound for a plain diff and a gzip uploa
 });
 
 // adoptUploadedPatch against a stub of the Workspace state it reads, so each refusal reason is checked without a bridge.
-const adoptFixture=async(uploads,{applies=true}={})=>{
+const adoptFixture=async(uploads,{applies=true,dirty=false,dir:workDir,then}={})=>{
   const fs=(await import('node:fs')).default, os=(await import('node:os')).default, path=(await import('node:path')).default;
   const { Workspace } = await import('./workspace.mjs');
   const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','adopt-')), rows=new Map(), progress=[], applied=[];
@@ -104,13 +104,14 @@ const adoptFixture=async(uploads,{applies=true}={})=>{
       stamp:()=>'2001-02-03T04:05:06.000Z',
       db:{prepare:sql=>({get:id=>rows.get(id),run:(...args)=>{assert.match(sql,/INSERT INTO progress/);progress.push(args);}})},
     },
-    ensure:()=>({dir,input:{base_sha:'a'.repeat(40)}}),
-    diff:()=>({paths:[]}),
+    ensure:()=>({dir:workDir??dir,input:{base_sha:'a'.repeat(40)}}),
+    diff:()=>({paths:dirty?['docs/other.txt']:[]}),
     apply:(requestId,claimId,subject,text)=>{ if(!applies) throw new Error('git apply --check failed: missing.txt: No such file'); applied.push(text); },
   };
   const result=Workspace.prototype.adoptUploadedPatch.call(self,requestId,claimId,'dot','dot',uploads.map(([id])=>id));
+  const after=then?.(self,result);
   fs.rmSync(dir,{recursive:true,force:true});
-  return {result,progress,applied};
+  return {result,progress,applied,after};
 };
 
 test('adoption names why an upload was not applied, records it as progress, and stamps notes with the Store clock', async()=>{
@@ -151,4 +152,69 @@ test('R-098 a completed finish is refused when the uploaded patch did not apply 
   assert.equal(uploadedPatchRefusal('completed',{adopted:false,reason:'no_unified_diff',detail:'none'}),null,'an upload that is no diff is not a patch to adopt');
   assert.equal(uploadedPatchRefusal('completed',{adopted:true,artifact_id:'a'}),null);
   assert.equal(uploadedPatchRefusal('completed',null),null);
+});
+
+// Three real commits in one `git format-patch` file. Two of them change the same file, one message quotes mail-like words, and one
+// removed line reads "- ", which a diff shows as "-- ", the same as a mail signature.
+const seriesFixture=async()=>{
+  const fs=(await import('node:fs')).default, os=(await import('node:os')).default, path=(await import('node:path')).default;
+  const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','series-'));
+  const git=(...args)=>{const r=spawnSync('git',['-C',dir,'-c','user.name=Fixture','-c','user.email=fixture@example.test',...args],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout;};
+  const write=(name,text)=>{fs.mkdirSync(path.join(dir,'docs'),{recursive:true});fs.writeFileSync(path.join(dir,name),text);};
+  git('init','-q');write('docs/a.txt','one\n- \nthree\n');git('add','.');git('commit','-qm','base');
+  const base=git('rev-parse','HEAD').trim();
+  write('docs/a.txt','one\nthree\n');write('docs/new.txt','new\n');git('add','.');git('commit','-qm','First\n\nFrom here on:\n-- \n@@ -1 +1 @@ is not a change');
+  write('docs/a.txt','one\nthree\nfour\n');git('add','.');git('commit','-qm','Second');
+  write('docs/new.txt','new\nnewer');git('add','.');git('commit','-qm','Third');
+  const series=Buffer.from(git('format-patch','--stdout',base)), tree=git('rev-parse','HEAD^{tree}').trim();
+  git('checkout','-q',base);
+  return {dir,git,series,tree,remove:()=>fs.rmSync(dir,{recursive:true,force:true})};
+};
+
+test('a git format-patch series is read as its diffs in order, and applying them gives the same files as the commits', async()=>{
+  const { decodeUploadedPatch } = await import('./uploaded-apply-patch.mjs');
+  const { gzipSync } = await import('node:zlib');
+  const {dir,git,series,tree,remove}=await seriesFixture();
+  try {
+    const decoded=decodeUploadedPatch(series);
+    assert.equal(decoded.series,true);
+    assert.doesNotMatch(decoded.text,/^(?:From|Subject|Date):? /m);
+    assert.equal(decoded.text.match(/^diff --git /gm).length,4);
+    const run=(...args)=>spawnSync('git',['-C',dir,'apply',...args,'-'],{input:decoded.patch,encoding:'utf8'});
+    assert.equal(run('--index').stderr,'');
+    assert.equal(git('write-tree').trim(),tree,'the same files as after the three commits');
+    git('reset','-q','--hard');
+    assert.deepEqual(decodeUploadedPatch(gzipSync(series)).patch,decoded.patch);
+    assert.match(decodeUploadedPatch(Buffer.from('From '+'a'.repeat(40)+' Mon Sep 17 00:00:00 2001\nSubject: no change here\n')).reason,/not a unified diff/);
+
+    const adopted=await adoptFixture([[first,series]]);
+    assert.deepEqual(adopted.result,{adopted:true,artifact_id:first});
+    assert.equal(adopted.applied[0],decoded.text);
+    // A hand-in that is not taken takes the series back out, also a file that one commit made and a later one changed.
+    const { Workspace } = await import('./workspace.mjs');
+    const undone=await adoptFixture([[first,series]],{dir,then:(self,result)=>{
+      assert.equal(run().status,0);
+      assert.notEqual(git('status','--porcelain'),'');
+      return Workspace.prototype.undoAdoptedPatch.call({...self,activeChecks:new Set()},result);
+    }});
+    assert.equal(undone.after,true);
+    assert.equal(git('status','--porcelain'),'');
+    const both=await adoptFixture([[first,series],[second,patch]]);
+    assert.deepEqual(both.result,{adopted:true,artifact_id:second},'one whole diff beside the series is the patch');
+    assert.equal((await adoptFixture([[first,series],[second,series]])).result.reason,'more_than_one_patch');
+
+    const selected=await selectUploadedPatch(got([first],[mockRow(first,series)]),opts({[first]:series}));
+    assert.deepEqual(selected.patch,decoded.patch);
+    assert.equal(selected.artifact.sha256,createHash('sha256').update(decoded.patch).digest('hex'));
+    const whole=await selectUploadedPatch(got([first,second],[mockRow(first,series),mockRow(second,patch)]),opts({[first]:series,[second]:patch}));
+    assert.deepEqual(whole.patch,patch);
+  } finally {remove();}
+});
+
+test('a series beside a change that is already in the workspace is an attachment, as before; a whole diff there is still refused', async()=>{
+  const {series,remove}=await seriesFixture();
+  try {
+    assert.equal((await adoptFixture([[first,series]],{dirty:true})).result,null);
+    await assert.rejects(adoptFixture([[first,patch]],{dirty:true}),/patch_artifact_mismatch/);
+  } finally {remove();}
 });

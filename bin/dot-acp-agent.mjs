@@ -11,8 +11,6 @@ import path from 'node:path';
 import { answerThroughJournal, journalPath, readJournal } from '../src/answer-journal.mjs';
 import { randomUUID } from 'node:crypto';
 import * as acp from '@agentclientprotocol/sdk';
-import { setTimeout as delay } from 'node:timers/promises';
-import { sendThroughDownload } from '../src/first-download.mjs';
 import { sessionPath, readJsonPrivate, writeJsonPrivate } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import { acquireLock, LockBusyError } from '../integrations/t3/acp-kit/src/lock.mjs';
 import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations/t3/acp-kit/src/errors.mjs';
@@ -272,16 +270,7 @@ function unconfirmedSubmit(info=requesterErrorFields(null,{mutationSent:true})) 
     requester_advice:info.requester_advice,failure_type_source:'dot_acp_transport'});
 }
 
-async function acquire(s, parsed, ctl, say) {
-  // A first download of the repository can take long: the same request is sent again meanwhile, as long as this turn is the current one.
-  const waiting = (until, dryRun) => ({
-    dryRun, limitMs: Math.max(0, until - Date.now()),
-    pause: async ms => {
-      await delay(ms, undefined, { signal: ctl.abort.signal });
-      if (!currentTurn(s, ctl) || Date.now() >= until) throw new Error('The admission window ended.');
-    },
-    tell: text => { void say('agent_message_chunk', text + '\n').catch(() => {}); },
-  });
+async function acquire(s, parsed, ctl) {
   const readIntent=explicitReadIntent(parsed.brief);
   // Reuse work admitted before worker-scoped anonymous identities were introduced.
   // A legacy row belongs to this retry only when its authenticated worker matches.
@@ -404,7 +393,7 @@ async function acquire(s, parsed, ctl, say) {
     const {body,validUntil,continuing,subagentOwner}=prepared;
     try {
       let preview;
-      try { preview=await sendThroughDownload(()=>call('/submit-preview',null,{method:'POST',payload:body,subagentOwner,timeoutMs:SUBMIT_DEADLINE_MS}),waiting(Date.parse(validUntil),true)); }
+      try { preview=await call('/submit-preview',null,{method:'POST',payload:body,subagentOwner,timeoutMs:SUBMIT_DEADLINE_MS}); }
       catch(error) {
         if(error.http_status===404) throw new Refusal('bridge does not support safe /submit-preview; no assignment was submitted','adapter_error',{failure_type_source:'bridge_compatibility'});
         throw error;
@@ -435,11 +424,7 @@ async function acquire(s, parsed, ctl, say) {
     publishPending(s, ctl);
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
     try {
-      const admitted=await sendThroughDownload(()=>call('/submit',null,{method:'POST',payload:body,subagentOwner,timeoutMs:SUBMIT_DEADLINE_MS}),{...waiting(body.facade_submit_until,false),onRetry:e=>{
-        // Preserve uncertainty across a lost reply during the download.
-        if(e.request_certainty==='unconfirmed'||(transient(e)&&e.request_certainty!=='not_sent'&&e.code!=='send_not_stored'))
-          priorSubmitUncertain=true;
-      }});
+      const admitted=await call('/submit',null,{method:'POST',payload:body,subagentOwner,timeoutMs:SUBMIT_DEADLINE_MS});
       if(continuing) {
         if(admitted.subagent_id!==continuing.id||admitted.request_id!==rid)
           throw new Refusal('The bridge did not confirm the work binding. Recover the original work before retrying.');
@@ -736,7 +721,7 @@ async function runTurn(s, ctl, text, say, client) {
       if (!correctionRetry && steerText && !isContinuation(steerText) && sha256(follow?follow.brief:incoming.brief) !== ctl.pending.briefHash && !ctl.pending.notes.includes(steerText.slice(0, 200))) ctl.pending.notes.push(steerText.slice(0, 200));
     } else {
       // An explicit withdrawal may still have landed despite a failed submit reply; clean up only that scoped request.
-      try { ctl.pending = await acquire(s, parsed, ctl, say); }
+      try { ctl.pending = await acquire(s, parsed, ctl); }
       catch (e) {
         if(!ctl.pending&&ctl.correction) { ctl.pending=ctl.correction.prior; publishPending(s,ctl); }
         if (ctl.cancelled && ctl.withdrawWork && ctl.pending) await cancelPending(s, ctl);

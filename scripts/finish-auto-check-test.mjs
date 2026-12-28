@@ -403,6 +403,20 @@ try {
   assert(rows("SELECT 1 FROM progress WHERE request_id=? AND note LIKE '[bridge] applied the uploaded patch%'",up).length===1);
   console.log('PASS an uploaded patch is applied before the automatic check and kept as the stored patch');
 
+  // 14 (series). The same for commits sent as one `git format-patch` file: they become one stored patch, and no note says that none came.
+  const sent=path.join(home,'series'); git('worktree','add','-q','--detach',sent,base);
+  const inSent=(...args)=>{const r=spawnSync('git',['-C',sent,...args],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout;};
+  for(const text of ['one\n','one\ntwo\n']) {fs.writeFileSync(path.join(sent,'series.txt'),text);inSent('add','.');inSent('commit','-qm','step '+text.length);}
+  const mails=inSent('format-patch','--stdout',base); git('worktree','remove','--force',sent);
+  const seriesJob=submit('host'),seriesClaim=await claimJob(seriesJob);
+  await upload(seriesJob,seriesClaim,'art_uploaded_series_01',mails);
+  await call('finish',{request_id:seriesJob,claim_id:seriesClaim,outcome:'completed',summary:'done',result:'Two commits in one file.',artifact_ids:['art_uploaded_series_01']});
+  const seriesEvidence=JSON.parse(rows('SELECT workspace_evidence FROM reports WHERE request_id=?',seriesJob)[0].workspace_evidence);
+  assert(seriesEvidence.patch_artifact?.size>0,'the series becomes the stored patch: '+JSON.stringify(seriesEvidence).slice(0,300));
+  assert.match(seriesEvidence.diff_preview,/\+one\n\+two/);
+  assert.equal(seriesEvidence.implementation_completion_warning,undefined);
+  console.log('PASS commits sent as one format-patch file become the stored patch');
+
   // 14a. An uploaded patch that does not apply refuses a completed finish, so no report claims a change no check saw;
   // the reason is a progress note, and the worker can still finish blocked.
   const callRaw=async(name,args)=>{

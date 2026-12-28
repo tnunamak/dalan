@@ -386,9 +386,9 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   const unseen = status?.owner_attention?.unseen, counts = unseen?.counts ?? {};
   const list = status?.waiting_for_person, notRead = notReadWords(list?.unread_results, now);
   const forYou = [
-    ...(notRead ? [notRead] : []),
     ...[['open_questions', 'question from a worker', 'questions from workers'], ['blocked_notes', 'note that a worker is blocked', 'notes that a worker is blocked'],
       ['failed_commands', 'job whose command failed at once', 'jobs whose command failed at once'], ['agent_messages', 'unread message from an agent that did not reach your chat thread', 'unread messages from agents that did not reach your chat thread'], ['refused_notes', 'refused note', 'refused notes'], ['held', 'job on hold', 'jobs on hold'], ['unresolved_alerts', 'alert that could not be sent', 'alerts that could not be sent'], ['parked_effects', 'automatic step that could not start', 'automatic steps that could not start']].filter(([kind]) => counts[kind] > 0).map(([kind, one, many]) => plural(counts[kind], one, many)),
+    ...(notRead ? [notRead] : []),
     ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),
     ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' not sent yet, because the agent that asked is stopped or could not be started'] : []),
   ];

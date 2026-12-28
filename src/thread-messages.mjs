@@ -298,8 +298,10 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     return reason;
   }
 
-  const unread=messageId=>db.prepare(`SELECT i.request_id,i.question_id,NOT ${SETTLED_RESULT} open FROM thread_message_items i JOIN assignments a USING(request_id) WHERE i.message_id=?`)
-    .all(messageId).some(row=>row.question_id===''?row.open===1&&!store.workOwner?.taken(row.request_id):waits(row.request_id,row.question_id));
+  // Results that come back (src/unread-return.mjs) are named by the message without a line in thread_message_items.
+  const unread=messageId=>db.prepare(`SELECT i.request_id,i.question_id,NOT ${SETTLED_RESULT} open FROM
+      (SELECT request_id,question_id FROM thread_message_items WHERE message_id=? UNION ALL SELECT value,'' FROM json_each(?)) i JOIN assignments a USING(request_id)`)
+    .all(messageId,JSON.stringify(store.unreadReturn?.namedIn(messageId)??[])).some(row=>row.question_id===''?row.open===1&&!store.workOwner?.taken(row.request_id):waits(row.request_id,row.question_id));
   /** A thread that is told in a helper's place is not the reader that the job names, so its read leaves no receipt. The status then goes by
    *  the first read of the result by anybody. */
   const readInPlace=messageId=>!db.prepare(`SELECT 1 FROM thread_message_items i JOIN thread_messages m USING(message_id) JOIN thread_returns t USING(request_id)

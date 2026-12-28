@@ -29,11 +29,16 @@ export function createUnreadReturn({store,workOwner,may,reaches,route=null,rules
   /** What goes back to the thread that sent it. src/thread-messages.mjs sends it, behind the same limits and exclusions as every message. */
   function forSender(threadId=null) {
     const at=now();
-    return waiting().filter(row=>row.sender?.thread&&(threadId===null||row.sender.thread===threadId)&&may(row.sender.thread)&&!key(row.request_id)?.sender_message&&!(at-namedAt(row.request_id)<rules.restMs))
+    // First what costs nothing: a pile can be large, and this is asked for each thread.
+    const allowed=new Map(), ask=thread=>{ if(!allowed.has(thread)) allowed.set(thread,may(thread)); return allowed.get(thread); };
+    return workOwner.unread().filter(row=>row.age>=rules.senderMs&&row.sender?.thread&&(threadId===null||row.sender.thread===threadId)&&ask(row.sender.thread))
+      .filter(row=>{ const said=key(row.request_id); return !said?.person_event&&!said?.sender_message&&!(at-namedAt(row.request_id)<rules.restMs); })
       .map(row=>({thread_id:row.sender.thread,request_id:row.request_id,outcome:row.outcome,since:row.at,delivery:db.prepare('SELECT delivery FROM assignments WHERE request_id=?').get(row.request_id).delivery,question_id:'',question:false,human:false,again:true}));
   }
   /** In the transaction that stores the message, before it is sent: a crash never names a result twice. */
   const said=(requestId,messageId)=>{ db.prepare('INSERT INTO unread_returns(request_id,sender_message) VALUES(?,?) ON CONFLICT(request_id) DO UPDATE SET sender_message=excluded.sender_message').run(requestId,messageId); };
+  /** The results that a stored message to the sender names. */
+  const namedIn=messageId=>db.prepare('SELECT request_id FROM unread_returns WHERE sender_message=?').all(messageId).map(row=>row.request_id);
   const forget=messageId=>{ db.prepare('UPDATE unread_returns SET sender_message=NULL WHERE sender_message=?').run(messageId); };
 
   const forPerson=()=>waiting().filter(row=>row.age>=rules.personMs||!row.sender?.thread||!reaches(row.sender.thread));
@@ -78,7 +83,7 @@ export function createUnreadReturn({store,workOwner,may,reaches,route=null,rules
     const at=now(); if(busy||at>=last&&at-last<rules.lookMs) return; busy=true; last=at;
     try { count(); await tellPerson(); } catch(error) { log({kind:'unread_results_error',reason:String(error?.message??error).slice(0,200)}); } finally { busy=false; }
   }
-  return {forSender,said,forget,tick};
+  return {forSender,said,namedIn,forget,tick};
 }
 /** Compared with the count of a day ago; null while Dalan has none. */
 export function moreThanYesterday(db,n,now) {

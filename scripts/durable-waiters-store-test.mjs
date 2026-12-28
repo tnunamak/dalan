@@ -207,6 +207,7 @@ if (!process.argv.includes('--store-only')) {
     setTimeout(fn){timers.push(fn);return {unref(){}};},clearTimeout(){},
   });
   const req=new EventEmitter(), res=new EventEmitter();
+  waiters.set('storage-fault',{}); // somebody waits already
   attachTerminalWaiter(req,res,'storage-fault',1000,true);
   assert.equal(timers.length,1);
   status='finished';failRecord=true;
@@ -215,6 +216,7 @@ if (!process.argv.includes('--store-only')) {
   // A storage fault in that mark neither changes the reply nor consumes the result: it is logged and a later wait retries.
   assert.deepEqual(replies.shift(),[200,'finished','one final summary']);
   assert.equal(req.listenerCount('aborted'),0);
+  waiters.clear();
   assert.deepEqual(logged,[]);
   res.emit('finish');
   assert.deepEqual(JSON.stringify(logged),JSON.stringify([{kind:'wait_read_mark_failed',request_id:'storage-fault'}]));
@@ -232,6 +234,7 @@ if (!process.argv.includes('--store-only')) {
 
   status='claimed';activeBreak={id:'fixture-break'};
   const breakReq=new EventEmitter(),breakRes=new EventEmitter();
+  waiters.set('break-at-deadline',{}); // somebody waits already
   attachTerminalWaiter(breakReq,breakRes,'break-at-deadline',1000,true);
   assert.equal(timers.length,1);
   now=1001;timers.shift()();
@@ -240,6 +243,7 @@ if (!process.argv.includes('--store-only')) {
 
   failBreakRead=true;
   const faultReq=new EventEmitter(),faultRes=new EventEmitter();
+  waiters.set('break-read-fault',{}); // somebody waits already
   attachTerminalWaiter(faultReq,faultRes,'break-read-fault',1000,true);
   assert.equal(timers.length,1);
   now=2002;assert.doesNotThrow(()=>timers.shift()());
@@ -290,7 +294,9 @@ if (!process.argv.includes('--store-only')) {
       status='finished';resolveDestination({});
       await assert.rejects(attached,/fixture summary read failed/);
     } else if(path==='secondary') {
+      waiters.set('fixture',{});
       attachTerminalWaiter(request(),response(),'fixture',1000,true);
+      waiters.delete('fixture');
       status='finished';timers.shift()();
     } else {
       await attachWaiter(request(),response(),'fixture',1000);
