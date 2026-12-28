@@ -1,5 +1,5 @@
 import {createReadyLookWatch,formatReadyLook} from './ready-look-watch.mjs';
-import { keptFromCorrected, keptPathsNote } from './correction-repository.mjs';
+import { keptFromCorrected, keptPathsNote, namesPaths } from './correction-repository.mjs';
 import { unknownJobHelp } from './unknown-job-help.mjs';
 import { questionReminderInterval } from './w2-question-park.mjs';
 import { unreadInRepository } from './unread-in-repository.mjs';
@@ -3988,6 +3988,19 @@ const adminServer=http.createServer(async(req,res)=>{
       let priorResultCarried=false;
       if(follows!==null) ({assignment:body.assignment,carried:priorResultCarried}=followCarry(store,body.assignment,follows,
         retry?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(body.assignment.request_id).payload):undefined));
+      // Decided here for every way of sending: a correction that names no paths has those of its first job, without the files kept out of
+      // it. Only for the sender of that job; checkRetry below refuses anybody else.
+      let kept=null, keptNote=null;
+      const ownsPrior=()=>{ try { store.owner(revises.prior_id,revises.prior_token); return store.hasAssignment(revises.prior_id); } catch { return false; } };
+      if(revises&&ownsPrior()) {
+        const prior=store.get(revises.prior_id).assignment;
+        kept=keptFromCorrected(prior,readAdmissionRecord(store.db,revises.prior_id).scope_diff,body.assignment);
+        if(kept?.scope_paths&&!(revises.require_active_prior===true&&prior.paged_read_scope===true)) {
+          body.assignment={...body.assignment,scope_paths:kept.scope_paths};
+          keptNote=keptPathsNote(revises.prior_id,kept.scope_paths);
+        } else if(kept===null&&revises.require_active_prior===true&&body.assignment?.execution_scope==='implementation'&&!namesPaths(body.assignment)&&
+          body.assignment.inputs?.some?.(input=>input?.github_repo)) body.assignment={...body.assignment,scope_paths:['.']}; // another repository is new work, and a change job gets it whole
+      }
       let payload=renderAssignment(body.assignment);
       if(!payload||!payload.brief||!Array.isArray(payload.inputs)||typeof payload.expected_output!=='string'||typeof payload.execution_scope!=='string') {
         const wrong=payload?[!payload.brief&&'brief',!Array.isArray(payload.inputs)&&'inputs (an array)',typeof payload.expected_output!=='string'&&'expected_output (a string)',typeof payload.execution_scope!=='string'&&'execution_scope (a string)'].filter(Boolean):[];
@@ -4257,18 +4270,12 @@ const adminServer=http.createServer(async(req,res)=>{
       // Before the checks of the job, which use the queue waits, and again after them: they can take longer than a figure is kept.
       const refreshForecast=()=>store.refreshForecasts(()=>[assignedWorker],meta.task_kind??(body.review===true?'review':payload.execution_scope??'unknown'));
       await refreshForecast();
-      let order=null, keptNote=null;
+      let order=null;
       const preparedCheckDefinitions=new Map();
       if(isNew) {
         // checkRetry has already verified the prior owner's capability and the active worker.
         const priorAssignment=revises?.require_active_prior===true?store.get(revises.prior_id).assignment:null;
-        // Decided here for every way of sending: a correction that names no paths has those of its first job, without the files kept out of it.
-        const kept=revises?keptFromCorrected(store.get(revises.prior_id).assignment,readAdmissionRecord(store.db,revises.prior_id).scope_diff,payload):null;
         const inheritedExclusions=priorAssignment?priorAssignment.scope_excluded:kept?.left_out;
-        if(kept?.scope_paths&&priorAssignment?.paged_read_scope!==true) {
-          payload={...payload,scope_paths:kept.scope_paths};
-          keptNote=keptPathsNote(revises.prior_id,kept.scope_paths);
-        }
         order=await compileWorkOrder({assignment:payload,privateOwnerProse,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
           render:renderAssignment,
@@ -4277,7 +4284,7 @@ const adminServer=http.createServer(async(req,res)=>{
             // No usable executor, or a required capability the backend does not declare verified: never degraded to a run without it.
             if(r.jobExecution==='host'&&(p.execution_scope==='implementation'||r.requiredCapabilities)) admitHostExecution(r.requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)&&name!==PINNED_CHECKOUT_PREPARED_DEPENDENCIES));
           },
-          validate:(p,{warnings,onPolicy})=>validateSubmissionAsync(p,{onPolicy,sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
+          validate:(p,{warnings,onPolicy})=>validateSubmissionAsync(p,{onPolicy,sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,pagedCorrected:priorAssignment?null:kept?.paged??null,
             privateOwnerProse,
             filteredHostRead:privateOwnerProse&&jobExecution==='host'&&body.exclude_sensitive===true,
             admittedNonRepoNames,

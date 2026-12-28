@@ -75,3 +75,27 @@ test('paged read list uses its exact UTF-8 JSON byte boundary and round-trips sa
   assert.equal(correction.paged_read_scope,true);
   for (const field of ['scope_paths','read_paths','read_list']) assert.deepEqual(correction[field],named);
 });
+
+test('a correction of a job in a large project never gets what that job did not get', t => {
+  const home = mkdtempSync(join(tmpdir(),'dalan-paged-corrected-'));
+  const before = { HOME: process.env.HOME, DALAN_HOME: process.env.DALAN_HOME };
+  Object.assign(process.env,{ HOME: home, DALAN_HOME: home });
+  t.after(() => { for (const [key,value] of Object.entries(before)) if (value === undefined) delete process.env[key]; else process.env[key] = value; rmSync(home,{ recursive: true, force: true }); });
+  const first = { github_repo: 'example/fixture', base_sha: 'a'.repeat(40) }, next = { ...first, base_sha: 'b'.repeat(40) };
+  const tree = [...Array.from({ length: 260 },(_,i) => [`packages/m${i}/a.mjs`,`packages/m${i}/.env`]).flat(),'private/p.md','docs/config.md'];
+  const scanInput = input => { const files = input.base_sha === first.base_sha ? tree : [...tree,'packages/new.mjs']; return { files, regularFiles: files, diffFiles: [], diff: '', symlinks: [], read: () => 'plain text' }; };
+  const got = tree.filter(file => file.endsWith('a.mjs') || file === 'docs/config.md');
+  const pagedCorrected = { input: first, files: got, asked: ['.'] };
+  const job = scope => ({ schema_version: 1, request_id: 'req_paged_corrected', brief: 'Look again.', expected_output: 'A summary.', execution_scope: scope, inputs: [next], scope_paths: ['.'] });
+  const read = validateSubmission(job('read-only'),{ worker: 'dot', allowPagedReadScope: true, scanInput, pagedCorrected });
+  assert.equal(read.paged_read_scope,true);
+  assert.deepEqual([...read.scope_paths].sort(),[...got,'packages/new.mjs'].sort(),'the same files and the new one, not private/p.md');
+  const change = validateSubmission(job('implementation'),{ worker: 'dot', scanInput, pagedCorrected });
+  assert.deepEqual(change.scope_paths,['.']);
+  assert.ok(change.scope_excluded.some(entry => entry.path === 'private/p.md') && !change.scope_excluded.some(entry => entry.path === 'docs/config.md'));
+  // A file left out for a secret in its change comes back when the secret is gone, and only then.
+  const inheritedExclusions = [{ path: 'docs/config.md', reason: 'secret content in this change (line 1)' },{ path: 'private/p.md', reason: 'listed' }];
+  const small = text => validateSubmission(job('implementation'),{ worker: 'dot', inheritedExclusions, scanInput: () => ({ files: ['docs/config.md','private/p.md','a.mjs'], regularFiles: [], diffFiles: [], diff: '', symlinks: [], ...(text === null ? {} : { read: () => text }) }) }).scope_excluded.map(entry => entry.path).sort();
+  assert.deepEqual(small('key: from the environment\n'),['private/p.md']);
+  for (const text of [null,'key: ' + 'sk_' + 'live_' + '4eC39HqLyjWDarjtT1zdp7dcAbCdEf\n']) assert.deepEqual(small(text),['docs/config.md','private/p.md']);
+});

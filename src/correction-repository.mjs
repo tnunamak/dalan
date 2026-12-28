@@ -24,9 +24,11 @@ const repositories=assignment=>Array.isArray(assignment?.inputs)?assignment.inpu
 /** Is the correction about the repository of the job it corrects? Any spelling of one repository counts. */
 export const sameRepository=(prior,assignment)=>{const known=repositories(prior);return repositories(assignment).some(name=>known.includes(name));};
 const listed=value=>Array.isArray(value)&&value.length>0;
-/** The sender's own words about paths. None of them means "as in the first job". */
-export const namesPaths=assignment=>listed(assignment?.scope_paths)||['read_paths','read_list','scope_text'].some(field=>assignment?.[field]!==undefined);
+/** Does the sender name paths? If not, the correction has those of the first job. `scope_text` is prose and gives no access. */
+export const namesPaths=assignment=>listed(assignment?.scope_paths)||['read_paths','read_list'].some(field=>assignment?.[field]!==undefined);
 
+// "./src/" and "src" are one path, as they are for the check of a job.
+const plainPath=value=>typeof value==='string'?path.posix.normalize(value).replace(/(.)\/$/,'$1'):value;
 // The paths that the first job asked for. The stored list is only what was left of them at that commit: a folder with one private file is
 // stored as the list of its other files, and a file that is pushed later is not on it. `diff`: scope_diff of that job's admission record.
 function askedPaths(prior,diff) {
@@ -36,21 +38,22 @@ function askedPaths(prior,diff) {
   const asked=diff.requested?.scope_paths;
   if(!listed(asked)) return diff.rewritten?.some(change=>change.rule==='scope_defaulted_to_repository')?['.']:stored;
   // Files that its text named beside those paths belong to it too.
-  const covered=file=>asked.some(entry=>entry==='.'||file===entry||file.startsWith(`${entry}/`));
+  const folders=asked.map(plainPath), covered=file=>folders.some(entry=>entry==='.'||file===entry||file.startsWith(`${entry}/`));
   return [...asked,...stored.filter(file=>!covered(file))];
 }
-// "./src/" and "src" are one path, as they are for the check of a job.
-const plainPath=value=>typeof value==='string'?path.posix.normalize(value).replace(/(.)\/$/,'$1'):value;
 const same=(a,b)=>{ if(!listed(a)||!listed(b)) return false; const left=new Set(a.map(plainPath)),right=new Set(b.map(plainPath)); return left.size===right.size&&[...left].every(value=>right.has(value)); };
 
-/** What the first job leaves to its correction: `scope_paths` when the correction names no paths, and `left_out`, the files that were kept
- *  out of the first job. Those stay out also after the owner's list of private paths became shorter: they go out with a new job, or with
- *  paths that the sender names. Null when the correction is about something else, or a new choice of paths. */
+/** What the first job leaves to its correction: `scope_paths` when the correction names no paths, and the files that were kept out of the
+ *  first job. Those stay out also after the owner's list of private paths became shorter: they go out with a new job, or with paths that the
+ *  sender names. They are in `left_out`, or, when that job was stored with the list of the files it got, `paged` says how to find them.
+ *  Null when the correction is about something else, or a new choice of paths. */
 export function keptFromCorrected(prior,diff,assignment) {
   if(!listed(prior?.scope_paths)||!sameRepository(prior,assignment)) return null;
-  const asked=askedPaths(prior,diff), left_out=Array.isArray(prior.scope_excluded)?prior.scope_excluded:[];
-  if(!namesPaths(assignment)) return {scope_paths:[...asked],left_out};
-  return same(assignment.scope_paths,asked)||same(assignment.scope_paths,prior.scope_paths)?{left_out}:null;
+  const asked=askedPaths(prior,diff);
+  if(namesPaths(assignment)&&!same(assignment.scope_paths,asked)&&!same(assignment.scope_paths,prior.scope_paths)) return null;
+  return {...(namesPaths(assignment)?{}:{scope_paths:[...asked]}),
+    left_out:Array.isArray(prior.scope_excluded)?prior.scope_excluded:[],
+    paged:prior.paged_read_scope===true?{input:prior.inputs[0],files:prior.scope_paths,asked}:null};
 }
 /** The sentence for the sender, when the correction reads less than the whole repository. */
 export const keptPathsNote=(id,paths)=>paths.length===1&&paths[0]==='.'?null

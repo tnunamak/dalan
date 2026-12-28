@@ -326,11 +326,16 @@ try {
     'job file':byFile('all','req_correct_wide',{inputs:at(pushed)}), 'other spelling':byFile('spelling','req_correct_wide',{inputs:at(pushed,'Acme/Project')}),
     'tool, own inputs':byTool('req_correct_wide',{brief:'Look again.',assignment:{inputs:at(pushed),execution_scope:'implementation'}}),
     'reading job, new commit':correct('req_correct_read_all','--base',pushed), 'reading job, tool':byTool('req_correct_read_all',{brief:'Look once more.',assignment:{inputs:at(pushed)}}),
+    'tool, structured change':byTool('req_correct_wide',{assignment:{inputs:at(pushed),execution_scope:'implementation',objective:'Change the readme.',stop_rule:'Stop after one pass.',scope_text:'Only the readme matters.'}}),
     'correction of a correction':byFile('chain-2',JSON.parse(chain.stdout).request_id,{inputs:at(pushed)}),
   })) assert.deepEqual(readable(run),['README.md','NEW.md','docs/page.md','docs/next.md'],name);
   for(const [name,run] of Object.entries({'job file':byFile('folder-all','req_correct_folder',{inputs:at(pushed)}),
     'tool, own inputs':byTool('req_correct_folder',{brief:'Only the folder.',assignment:{inputs:at(pushed),execution_scope:'implementation'}}), 'command, read only':correct('req_correct_folder','--repo','acme/project','--base',pushed)}))
     assert.deepEqual(readable(run),['docs/page.md','docs/next.md'],'one folder: '+name);
+  // Sent twice, it is one job; with a wrong token it is refused, and the refusal tells no paths of the first job.
+  const twice=dalan(['correct','req_correct_wide','--file',path.join(home,'all.json'),...route]);assert.equal(twice.status,0,twice.stderr);assert.equal(JSON.parse(twice.stdout).duplicate,true);
+  const foreign=await submit({...wideJob('req_foreign_token'),scope_paths:undefined},{revises:{prior_id:'req_correct_folder',prior_token:'owner-of-something-else'}});
+  assert.notEqual(foreign.status,200);assert.doesNotMatch(JSON.stringify(foreign.body),/docs/);
   sensitive(['docs']);
   fs.writeFileSync(wideFile,JSON.stringify(wideJob('req_correct_own_paths',{scope_paths:['private'],brief:'Only the private folder.'})));
   const own=spawnSync(process.execPath,['bin/dalan.mjs','correct','req_correct_wide','--file',wideFile,'--worker','alpha','--consumer','owner-digest','--execution','none','--json'],{cwd:repo,env,encoding:'utf8'});

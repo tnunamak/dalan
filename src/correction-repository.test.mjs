@@ -37,17 +37,21 @@ test('one repository in any spelling is the same one',()=>{
 test('a correction that names no paths has the paths the first job asked for, without what was kept out',()=>{
   const {assignment:prior}=job({scope_paths:['README.md','src/a.mjs'],scope_excluded:[{path:'src/.env'}]}), named=more=>({inputs:prior.inputs,...more}), left_out=prior.scope_excluded;
   const asked=(scope_paths,more={})=>({requested:{scope_paths},omitted:{requested:0},...more});
-  assert.deepEqual(keptFromCorrected(prior,asked(['.']),named()),{scope_paths:['.'],left_out},'not the list that was left at that commit');
-  assert.deepEqual(keptFromCorrected(prior,asked(['src']),named({scope_paths:[]})),{scope_paths:['src','README.md'],left_out},'with the file that its text named');
-  assert.deepEqual(keptFromCorrected(prior,asked([],{rewritten:[{rule:'scope_defaulted_to_repository'}]}),named()),{scope_paths:['.'],left_out});
+  assert.deepEqual(keptFromCorrected(prior,asked(['.']),named()),{scope_paths:['.'],left_out,paged:null},'not the list that was left at that commit');
+  assert.deepEqual(keptFromCorrected(prior,asked(['src']),named({scope_paths:[]})),{scope_paths:['src','README.md'],left_out,paged:null},'with the file that its text named');
+  assert.deepEqual(keptFromCorrected(prior,asked([],{rewritten:[{rule:'scope_defaulted_to_repository'}]}),named()),{scope_paths:['.'],left_out,paged:null});
   // Nothing certain is known about what it asked for: only what it had.
   for(const diff of [null,undefined,{},asked([]),{...asked(['.']),omitted:{requested:1}}]) assert.deepEqual(keptFromCorrected(prior,diff,named()).scope_paths,prior.scope_paths);
-  assert.deepEqual(keptFromCorrected({...prior,scope_paths:['src'],scope_excluded:undefined},asked(['.']),named()),{scope_paths:['src'],left_out:[]},'nothing was left out: the stored paths are the asked ones');
+  assert.deepEqual(keptFromCorrected({...prior,scope_paths:['src'],scope_excluded:undefined},asked(['.']),named()),{scope_paths:['src'],left_out:[],paged:null},'nothing was left out: the stored paths are the asked ones');
+  assert.deepEqual(keptFromCorrected({...prior,scope_paths:['src/a.mjs']},asked(['src/']),named({scope_text:'Only a.'})).scope_paths,['src/'],'a folder with a slash; prose is no path');
   // Its own paths: the same ones keep out the same files, others are a new choice.
-  assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['.']})),{left_out});
-  assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['./.']})),{left_out});
-  assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['src/a.mjs','README.md']})),{left_out});
+  assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['.']})),{left_out,paged:null});
+  assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['./.']})),{left_out,paged:null});
+  assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['src/a.mjs','README.md']})),{left_out,paged:null});
   assert.equal(keptFromCorrected(prior,asked(['.']),named({scope_paths:['src']})),null);
   assert.equal(keptFromCorrected(prior,asked(['.']),{inputs:[{github_repo:'acme/other'}]}),null);
   assert.equal(keptFromCorrected(null,null,named()),null);
+  // Very many left-out files: only the files it got are stored, so the bridge has to look for the others.
+  const paged={...prior,scope_excluded:undefined,paged_read_scope:true};
+  assert.deepEqual(keptFromCorrected(paged,asked(['.']),named()),{scope_paths:['.'],left_out:[],paged:{input:prior.inputs[0],files:prior.scope_paths,asked:['.']}});
 });

@@ -394,6 +394,8 @@ export function scanGit(mirror,args,spawn=spawnSync) {
   return r.stdout;
 }
 const git=scanGit;
+const secretInChange='secret content in this change';
+const leftOutForSecret=entry=>typeof entry.reason==='string'&&entry.reason.startsWith(secretInChange);
 // Said of every name that is only a name in the text: true for each kind of job and each worker.
 const namingGivesNoAccess='Naming it gives no access; scope_paths and output_paths decide.';
 const namingChangesNothing='naming it in the text changes nothing.';
@@ -737,7 +739,25 @@ function validateSubmissionChecked(assignment,options) {
   }
   return validateSubmissionBase(assignment,options,false);
 }
-function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null,admittedNonRepoNames=[],onPolicy}={},inertOwnerProse=false,requesterSnapshot=null) {
+// The files of a pinned input and its change, from the bridge's own copy of the repository.
+function scanRepository(input,worker) {
+  let mirror;
+  try { mirror=prepareGithubRepo(input,{worker}); } catch(error) { if(error.code==='DOT_BRIDGE_INVALID_INPUT'||error.repositoryDownload) throw error;throw infrastructureError(error.message); }
+  const revision=input.head_sha||input.base_sha;
+  const tree=git(mirror,['ls-tree','-r','-z',revision]).split('\0').filter(Boolean).map(entry=>{const tab=entry.indexOf('\t');if(tab<0) throw infrastructureError('submission scope scanner failed');return {mode:entry.slice(0,6),path:entry.slice(tab+1)};});
+  const files=tree.map(entry=>entry.path),symlinks=tree.filter(entry=>entry.mode==='120000').map(entry=>entry.path);
+  const diff=input.head_sha?git(mirror,['diff','--no-ext-diff','--no-textconv','--binary',input.base_sha,input.head_sha]):'';
+  const diffFiles=input.head_sha?git(mirror,['diff','--no-ext-diff','--name-only','-z',input.base_sha,input.head_sha]).split('\0').filter(Boolean):[];
+  const regularFiles=tree.filter(entry=>entry.mode==='100644'||entry.mode==='100755').map(entry=>entry.path);
+  return {files,diff,diffFiles,symlinks,regularFiles,read:file=>git(mirror,['cat-file','blob',`${revision}:${file}`])};
+}
+// A job with very many left-out files is stored with the exact list of the files it got (paged_read_scope), without the others. What it
+// did not get is read from its own commit again: every ordinary file inside the paths it asked for that is not on that list.
+function leftOutOfPagedJob({input,files,asked},scan) {
+  const seen=scan(input),got=new Set(files),secret=new Set(diffSecretLocations(seen.diff,seen.diffFiles).map(hit=>hit.path));
+  return seen.regularFiles.filter(file=>within(file,asked)&&!got.has(file)).map(file=>({path:file,reason:secret.has(file)?secretInChange:'kept out of the corrected job'}));
+}
+function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],pagedCorrected=null,allowPagedReadScope=false,pagedReadPrior=null,admittedNonRepoNames=[],onPolicy}={},inertOwnerProse=false,requesterSnapshot=null) {
   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
   if(assignment&&Object.hasOwn(assignment,'filtered_host_read')) throw new Error('only the bridge can authorize a filtered host check');
   if(assignment&&Object.hasOwn(assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
@@ -797,22 +817,16 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const policyEntry=file=>p.sensitive_paths.find(x=>file===x||file.startsWith(`${x}/`));
   const sensitiveReason=file=>hardSensitiveRepoPath(file)?'hard sensitive path (credential, key or signing material)':'listed in the submission policy sensitive_paths';
   const sensitiveRefusal=file=>sensitivePathError(`sensitive scope path: ${file}; owner sensitive_paths entry ${policyEntry(file)}; leave it out of scope_paths`,file);
+  if(pagedCorrected) inheritedExclusions=leftOutOfPagedJob(pagedCorrected,scanInput??(wanted=>scanRepository(wanted,worker)));
+  // A file that was left out for a secret in its change is judged by what it holds now, below. All others stay out by their name.
+  const onceSecret=inheritedExclusions.filter(leftOutForSecret).map(entry=>entry.path);
+  inheritedExclusions=inheritedExclusions.filter(entry=>!leftOutForSecret(entry));
   const priorOmittedPaths=new Set(inheritedExclusions.map(entry=>entry.path));
   const priorExcluded=new Set([...priorOmittedPaths].map(outputPathKeys[3]));
   // The tree at the pinned revision is read once, and only when a configured name term hits a path that might be tracked.
   let loadedScan,trackedAtBase;
   const loadScan=()=>{
-    loadedScan??=scanInput?scanInput(input):(()=>{
-      let mirror;
-      try { mirror=prepareGithubRepo(input,{worker}); } catch(error) { if(error.code==='DOT_BRIDGE_INVALID_INPUT'||error.repositoryDownload) throw error;throw infrastructureError(error.message); }
-      const revision=input.head_sha||input.base_sha;
-      const tree=git(mirror,['ls-tree','-r','-z',revision]).split('\0').filter(Boolean).map(entry=>{const tab=entry.indexOf('\t');if(tab<0) throw infrastructureError('submission scope scanner failed');return {mode:entry.slice(0,6),path:entry.slice(tab+1)};});
-      const files=tree.map(entry=>entry.path),symlinks=tree.filter(entry=>entry.mode==='120000').map(entry=>entry.path);
-      const diff=input.head_sha?git(mirror,['diff','--no-ext-diff','--no-textconv','--binary',input.base_sha,input.head_sha]):'';
-      const diffFiles=input.head_sha?git(mirror,['diff','--no-ext-diff','--name-only','-z',input.base_sha,input.head_sha]).split('\0').filter(Boolean):[];
-      const regularFiles=tree.filter(entry=>entry.mode==='100644'||entry.mode==='100755').map(entry=>entry.path);
-      return {files,diff,diffFiles,symlinks,regularFiles};
-    })();
+    loadedScan??=(scanInput??(wanted=>scanRepository(wanted,worker)))(input);
     return loadedScan;
   };
   // Name terms never withhold a file tracked at the pinned revision, nor a directory that holds one (v3 sensitive-path rule).
@@ -1111,9 +1125,15 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       for(const hit of diffSecrets) {
         if(hit.path===null||(!excludeSensitive&&scope.includes(hit.path)&&!added.includes(hit.path))) throw secretPatchRefusal(hit);
         secretDropped.add(hit.path);
-        if(!dropped.some(d=>d.path===hit.path)) dropped.push({path:hit.path,reason:`secret content in this change (${describeSecretHit(hit)})`});
+        if(!dropped.some(d=>d.path===hit.path)) dropped.push({path:hit.path,reason:`${secretInChange} (${describeSecretHit(hit)})`});
       }
       if(scan.diffFiles.every(file=>secretDropped.has(file))) throw secretPatchRefusal(diffSecrets[0]);
+    }
+    for(const file of onceSecret) {
+      if(!treeFiles.has(file)||!within(file,scope)||secretDropped.has(file)) continue;
+      let still=true;
+      try { still=hasSecretContent(scan.read(file)); } catch {} // a file that cannot be read stays out
+      if(still) { secretDropped.add(file); dropped.push({path:file,reason:`${secretInChange} of the corrected job, and still in the file`}); }
     }
     // Implementation scopes keep their directory grants and physically withhold unnamed
     // sensitive files. Read-only directory scopes are narrowed to exclude them.

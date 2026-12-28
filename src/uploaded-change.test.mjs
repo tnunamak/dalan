@@ -287,6 +287,6 @@ test('a text that is no change stays an attachment',()=>{
 
 test('the size of a packed file counts in every form that Git reads',async()=>{
   const {unpackedSize}=await import('./patch-files.mjs');
-  for(const size of ['literal 100','literal  100','literal\t+100','delta 100 x','literal 100\r']) assert.equal(unpackedSize(Buffer.from(`GIT binary patch\n${size}\n`)),100,JSON.stringify(size));
+  for(const size of ['literal 100','literal  100','literal\t+100','literal\r 100','delta 100 x','literal 100\r']) assert.equal(unpackedSize(Buffer.from(`GIT binary patch\n${size}\n`)),100,JSON.stringify(size));
   assert.equal(unpackedSize(Buffer.from('GIT binary patch\nliteral -1\n')),Infinity);
 });
