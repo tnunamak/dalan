@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { copyAhead, finishCopy } from '../src/saved-copy.mjs';
+import { copyAhead, copyBack, finishCopy } from '../src/saved-copy.mjs';
 import { snapshotMarker, replaceTree } from '../src/service-update.mjs';
 import { syncNamedDirectory, syncRollbackTree } from '../src/restore-start-fence.mjs';
 import { flushDisk } from '../src/disk-flush.mjs';
@@ -75,7 +75,7 @@ function practiceHome(home, files, dbMiB) {
   return fs.statSync(db).size;
 }
 
-export function runMeasurement({ files = 1000, dbMiB = 8, settleMs = 2100 } = {}) {
+export function runMeasurement({ files = 1000, dbMiB = 8, settleMs = 2100, copyAll = false } = {}) {
   assert.ok(Number.isSafeInteger(files) && files > 0 && files <= 180000, 'files must be 1 to 180000');
   assert.ok(Number.isSafeInteger(dbMiB) && dbMiB >= 0 && dbMiB <= 2400, 'database MiB must be 0 to 2400');
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-way-back-'));
@@ -94,7 +94,7 @@ export function runMeasurement({ files = 1000, dbMiB = 8, settleMs = 2100 } = {}
     put(path.join(data, 'changed'), 'changed while running');
     fs.rmSync(path.join(data, 'removed'));
     put(path.join(data, 'added'), 'added while running');
-    const inventory = measure(rows, 'finishCopy', 'stopped', whole => finishCopy(home, saved, ROOTS, { ahead, whole }));
+    const seen = new Map(), inventory = measure(rows, 'finishCopy', 'stopped', whole => finishCopy(home, saved, ROOTS, { ahead, whole, seen }));
     measure(rows, 'write and promote saved marker', 'stopped', () => {
       writeAtomic(path.join(saved, '.snapshot-complete.json'), JSON.stringify({ complete: true, version: 1, roots, entries: inventory }));
       syncNamedDirectory(saved, fs);
@@ -113,7 +113,7 @@ export function runMeasurement({ files = 1000, dbMiB = 8, settleMs = 2100 } = {}
       assert.deepEqual(snapshotMarker(saved, roots).entries, inventory);
     });
     for (const root of ROOTS) measure(rows, 'replaceTree ' + root, 'stopped on rollback', () => {
-      replaceTree(path.join(saved, root), path.join(home, root));
+      replaceTree(path.join(saved, root), path.join(home, root), root === '.local' && !copyAll ? { copy: (_from, staging) => copyBack(saved, home, root, staging, seen) } : {});
     });
     measure(rows, 'verify restored inventory (measurement only)', 'not part of update', () => {
       assert.deepEqual(snapshotMarker(home, roots).entries, inventory);
@@ -127,9 +127,9 @@ export function runMeasurement({ files = 1000, dbMiB = 8, settleMs = 2100 } = {}
 }
 
 if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
-  const [files = '1000', dbMiB = '8', ...extra] = process.argv.slice(2);
-  assert.equal(extra.length, 0, 'usage: node scripts/way-back-measure.mjs [files] [database-MiB]');
-  const report = runMeasurement({ files: Number(files), dbMiB: Number(dbMiB) });
+  const copyAll = process.argv.includes('--copy-all'), [files = '1000', dbMiB = '8', ...extra] = process.argv.slice(2).filter(arg => arg !== '--copy-all');
+  assert.equal(extra.length, 0, 'usage: node scripts/way-back-measure.mjs [files] [database-MiB] [--copy-all]');
+  const report = runMeasurement({ files: Number(files), dbMiB: Number(dbMiB), copyAll });
   console.log(JSON.stringify(report, null, 2));
   console.log('replaceTree includes its copy, flush and activation; its internal whole-disk call is not counted in diskFlushAsked.');
   console.log('Only the file operations are timed, not the service switch, transaction journal, migration, or recovery checks.');

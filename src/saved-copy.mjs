@@ -58,8 +58,9 @@ export function copyAhead(home, target, roots, { leaveOut = () => false, skip = 
 /**
  * After the service has stopped: make `target` an exact copy of the roots. Returns its entries, in the order and form of the updater's own
  * inventory. A file that is the same one as in the earlier copy (its identity, size, mode and times) is not read or written again.
+ * `seen` gets what `copyBack` needs to know again each file that nobody changed since.
  */
-export function finishCopy(home, target, roots, { leaveOut = () => false, ahead = null, whole = flushDisk } = {}) {
+export function finishCopy(home, target, roots, { leaveOut = () => false, ahead = null, whole = flushDisk, seen = null } = {}) {
   const entries = [], written = [];
   const clear = to => fs.rmSync(to, { recursive: true, force: true });
   const visit = rel => {
@@ -85,11 +86,43 @@ export function finishCopy(home, target, roots, { leaveOut = () => false, ahead 
     const known = ahead?.files.get(rel), mode = permissions(stat);
     const made = known && same(known.stat, stat) && there?.isFile() && Number(there.size) === known.bytes && permissions(there) === mode ? known : null;
     if (!made && there) clear(to);
-    const { bytes, sha256 } = made ?? copyFile(from, to, mode);
+    const started = BigInt(Date.now()) * 1_000_000n, { bytes, sha256 } = made ?? copyFile(from, to, mode);
     if (!made) written.push(to);
+    // SQLite writes its -shm through memory: the times of that file prove nothing.
+    if (stat.ctimeNs < started - SETTLED_NS && Number(stat.size) === bytes && !rel.endsWith('-shm')) seen?.set(rel, stat);
     entries.push({ path: rel, type: 'file', mode, bytes, sha256 }); return true;
   };
   for (const root of roots) visit(root);
   flushAll(target, written, whole);
   return entries;
+}
+
+/**
+ * Going back: build `staging` as a copy of the saved folder `root`. An update changes few files, so a file of the live folder that is still the
+ * one that was saved (its identity, size, mode and times, as `finishCopy` saw them) becomes part of it by a second name for the same file, and
+ * only the rest is copied. The caller has checked the saved copy, swaps the two folders and removes the old one, which takes the first name away.
+ */
+export function copyBack(saved, home, root, staging, seen) {
+  const count = { kept: 0, copied: 0 };
+  const visit = (rel, to) => {
+    const from = path.join(saved, rel), stat = look(from);
+    if (stat.isSymbolicLink()) { fs.symlinkSync(fs.readlinkSync(from), to); return; }
+    if (stat.isDirectory()) {
+      fs.mkdirSync(to, { recursive: true, mode: 0o700 });
+      for (const name of fs.readdirSync(from)) visit(path.join(rel, name), path.join(to, name));
+      fs.chmodSync(to, permissions(stat)); return;
+    }
+    const known = seen.get(rel), live = path.join(home, rel);
+    if (known && known.size === stat.size && permissions(known) === permissions(stat) && unchanged(live, known)) {
+      try { fs.linkSync(live, to); count.kept++; return; }
+      catch (error) { if (!['EXDEV', 'EPERM', 'EMLINK', 'ENOENT', 'ENOTSUP', 'EOPNOTSUPP'].includes(error.code)) throw error; }
+    }
+    fs.copyFileSync(from, to); fs.chmodSync(to, permissions(stat)); count.copied++;
+  };
+  visit(root, staging);
+  return count;
+}
+function unchanged(file, known) {
+  // A folder on the way that is now a file or gone: then this file is not there either.
+  try { const now = look(file); return !!now && same(now, known); } catch (error) { if (error.code === 'ENOTDIR') return false; throw error; }
 }
