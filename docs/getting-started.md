@@ -17,7 +17,7 @@ Two words used here: the **requester** is the agent (or you, at a terminal) that
 - **macOS or Linux:** Open a terminal. Install [Node.js](https://nodejs.org) 24 or later, with npm.
 - **Windows:** Dalan does not run natively on Windows. Open a Linux distribution under WSL (Windows Subsystem for Linux), install Node.js 24 or later and npm **inside that distribution**, and run the commands below there. Do not use Windows Node.js, PowerShell or Command Prompt for these steps.
 
-For jobs on repositories, Git and Python 3.8 or newer must be available as `git` and `python3` on Dalan’s PATH. On macOS, its background service sees the Node executable’s directory, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`, rather than your shell’s PATH. The text-only self-check works without Git or Python.
+For jobs on repositories, Git and Python 3.8 or newer must be available as `git` and `python3` on Dalan’s PATH. On macOS, its background service sees the Node executable’s directory, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`, rather than your shell’s PATH. On Linux the service sees the Node executable’s directory, `/usr/local/bin`, `/usr/bin` and `/bin`, so `git`, `python3`, and `gh` for private repositories must be in one of those. The text-only self-check works without Git or Python.
 
 ```sh
 node --version
@@ -45,15 +45,18 @@ dalan --version
 
 #### Verify the install with a local first job
 
+If a trial from the README is still running, stop it with Ctrl-C first.
+
 ```sh
+unset DALAN_HOME
 dalan try --local </dev/null
 ```
 
-Look for `Self-check passed` and then `Stopped.` Dalan starts a private loopback bridge, submits a text job to its built-in demo worker, reads the finished report and stops. The check needs no agent account or public route. If Git and Python are available, it also checks a temporary synthetic repository; neither is needed for the text job. To keep the local bridge open for your own worker, omit `</dev/null` and stop it later with Ctrl-C.
+Look for `✔ Self-check passed`, then `Stopped. Trial home kept at ~/.local/share/dalan-trial`. The bridge stops and the demo grant and files are removed, but that trial home and its job history stay. Dalan starts a private loopback bridge, submits a text job to its built-in demo worker, reads the finished report and stops. The check needs no agent account or public route. If Git and Python are available, it also checks a temporary synthetic repository; neither is needed for the text job. To keep the local bridge open for your own worker, omit `</dev/null` and stop it later with Ctrl-C.
 
 ### 2. Try it in one command
 
-To try Dalan with a hosted agent such as ChatGPT, Claude, or Muse, use an interactive terminal and an agent account that allows custom MCP connectors:
+Step 2 is optional. Skip to step 3 for the lasting setup. To try Dalan with a hosted agent such as ChatGPT, Claude, or Muse, use an interactive terminal and an agent account that allows custom MCP connectors:
 
 ```sh
 dalan try --public
@@ -65,7 +68,7 @@ To try it with an agent on this computer (Claude Code, Codex CLI, or opencode), 
 dalan try --local
 ```
 
-Follow the terminal: add the connector it prints to your agent, approve only the sign-in code that matches, and paste the prompt it gives you into the agent's chat. Success is a report that comes back to your terminal.
+With `--local`, leave that terminal running. Open a second terminal and run the `dalan worker run local -- ...` line it prints; for another agent, put that agent's command after the `--`. With `--public`, follow the terminal: add the connector it prints to your agent, approve only the sign-in code that matches, and paste the prompt it gives you into the agent's chat. Success is a report that comes back to your terminal.
 
 A trial is temporary. It grants no access to your repositories, and the public trial ends after three hours at most. Keep private code and secrets out of it. Ctrl-C stops it. If you used `--home DIR`, rerun with the same `--home DIR` to clean up a route that did not close.
 
@@ -81,11 +84,20 @@ If you tried the trial first, [save any reports you want to keep](service-setup.
 unset DALAN_HOME
 ```
 
-On Linux, including WSL, the service requires a running systemd user manager. If that is not available, use the [foreground trial](#2-try-it-in-one-command) instead. See [service prerequisites](service-setup.md#owner-setup).
+On Linux, including WSL, the service requires a running systemd user manager. See [service prerequisites](service-setup.md#owner-setup).
+
+**Without a systemd user manager,** skip both `dalan service install` commands and use the trial with a local agent for the steps below instead:
+
+- Terminal 1: run `dalan try --local` and leave it open.
+- Terminal 2: run the `dalan worker run local -- ...` line it prints, and leave that open too.
+- Every other terminal: run `export DALAN_HOME="$HOME/.local/share/dalan-trial"` first, before any `dalan` command.
+- Use worker `local` wherever a step below says `assistant` (for example `dalan worker allow local OWNER/REPO`), and skip `dalan service workspace on`: repository tools are already on in the trial.
+
+This lasts only while both trial terminals stay open.
 
 The install first says that programs running under your own account on this computer can use Dalan as you, and asks you to accept that: answer `y` to go on.
 
-**If your agent runs on this computer** (Claude Code, opencode), it needs no public address and no account. Two commands are enough. The first installs Dalan:
+**If your agent runs on this computer** (Claude Code, opencode), it needs no public address and no account. Install Claude Code or opencode first; the [README](../README.md#quickstart) shows the opencode install. Run `opencode --version` to see which version you have. Two commands are enough. The first installs Dalan:
 
 ```sh
 dalan service install --worker assistant --local
@@ -170,7 +182,7 @@ Send a first job that needs no repository:
 dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief "Explain what a database index does. Do not read files, run commands or call external services."
 ```
 
-`--execution none` means that Dalan runs nothing on your computer for this job. It does not stop the worker from running commands on a computer of its own; the brief above does. `--consumer owner-digest` says you read the result yourself. In a terminal that is the default. Inside a Claude Code or Codex session, leave it out and that session takes the result. `--wait` keeps the command running and prints the result here when the worker finishes. Dalan first prints a request ID.
+`--execution none` means that Dalan runs nothing on your computer for this job. It does not stop the worker from running commands on a computer of its own; the brief above does. `--consumer owner-digest` says you read the result yourself. In a terminal that is the default. Inside a Claude Code or Codex session, leave it out and that session takes the result. `--wait` keeps the command running and prints the result here when the worker finishes. It waits up to 300 seconds by default; add `--timeout 3600` to wait up to an hour. A timeout does not cancel the job: run `dalan wait REQUEST_ID` to wait again. Dalan first prints a request ID.
 
 If `dalan worker run` is running, it takes the job by itself. Otherwise paste the line that starts with `Send your worker:` into the worker's chat. This is the one thing you tell the worker: a hosted chat agent acts only when someone messages it, so Dalan cannot start it from outside. You can ask Muse to look for jobs by itself; that worked on one account and is not proved for every plan ([Muse](workers/muse.md#let-muse-check-by-itself)). If your worker runs on a schedule, skip it; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](pull-workers.md).
 
@@ -201,9 +213,9 @@ After the first report, try [answering a worker's question](cookbook/03-answer-a
 
 ## Repository jobs and pull requests
 
-The text-only job shows that the connection works. Repository access is a separate grant. Use the same installed service and connected worker. You need Git and Python 3.8 or newer on the bridge computer. A private repository also needs the GitHub CLI, signed in on the bridge computer with an account that can read it (`gh auth login`). An SSH key alone is not enough.
+The text-only job shows that the connection works. Repository access is a separate grant. Use the same installed service (or trial) and connected worker. This section needs the repository on GitHub: create it there and push the branch first. A repository that exists only on this computer cannot be used here. You need Git and Python 3.8 or newer on the bridge computer. A private repository also needs the GitHub CLI, signed in on the bridge computer with an account that can read it (`gh auth login`). An SSH key alone is not enough.
 
-Turn repository tools on once. This restarts the service and keeps your workers and jobs. Then refresh the connector in a hosted worker so it sees the new tools:
+Turn repository tools on once. This restarts the service and keeps your workers and jobs. Leave `dalan worker run` running in its terminal; it reconnects by itself. In a hosted worker, refresh or reconnect the Dalan connector so it reloads its tool list before you submit:
 
 ```sh
 dalan service workspace on
@@ -220,7 +232,7 @@ Replace `assistant` if you used a different worker name. Confirm the repository 
 
 - `request_id`: a name you make up for this one job, 8 to 128 letters, digits, `_` or `-`. Every job needs a new one: sending the same file again returns the earlier job and starts nothing.
 - `github_repo`: your repository.
-- `base_sha`: the commit the worker starts from. It must be on GitHub. In your clone, `git fetch && git rev-parse origin/HEAD` prints the newest one of the default branch.
+- `base_sha`: the commit the worker starts from. It must be on GitHub. In your clone, `git fetch && git rev-parse origin/main` prints the newest commit on the pushed `main` branch; use your pushed branch's name if it is not `main`.
 
 `scope_paths` names a file that exists at that commit. The job reads only that file and returns a report, not a patch.
 
@@ -238,7 +250,7 @@ Replace `assistant` if you used a different worker name. Confirm the repository 
 }
 ```
 
-Preview admission without queuing, then submit if Dalan admits the job:
+Preview admission without queuing, then submit if Dalan admits the job. The first job for a repository downloads it first, which can take up to about two minutes with no output; that is not a hang. If you interrupt it, submit the same file again: the same `request_id` does not make a second job.
 
 ```sh
 dalan submit --worker assistant --execution none --consumer owner-digest --file repository-job.json --dry-run
@@ -269,11 +281,11 @@ The same grant lets a job return a patch. Save this as `change-job.json`, with y
 dalan submit --worker assistant --consumer owner-digest --file change-job.json --wait
 ```
 
-The worker changes files, may run tests on its own machine, and hands in a patch. Leave `--execution` out: when you have approved a check for this repository, Dalan then runs it on your computer. `--execution none` only means that Dalan runs nothing there; it forbids the worker nothing on its own machine. If no command may run at all, say so in the brief. To get changes back tested by Dalan, [turn on tested results](features/tested-results.md).
+The worker changes files, may run tests on its own machine, and hands in a patch. Leave `--execution` out. On Linux, an approved check for this repository then runs on your computer only when the job's scope lets the check read the whole repository (for example `scope_paths: ["."]`), or when you have widened that repository's check read scope. With `scope_paths: ["README.md"]` as above, Dalan instead warns that the patch is untested. `--execution none` only means that Dalan runs nothing there; it forbids the worker nothing on its own machine. If no command may run at all, say so in the brief. To get changes back tested by Dalan, [turn on tested results](features/tested-results.md).
 
 ### Apply or publish a patch
 
-The patch stays with Dalan until you apply it. `PATH` is your clone of that repository, without uncommitted changes in the files the patch touches. Apply the patch, then look at it with `git diff`:
+The patch stays with Dalan until you apply it. `PATH` is your clone of that repository, without uncommitted changes in the files the patch touches. Its HEAD must contain the job's `base_sha`: be on the pushed branch the job started from, or a later commit on it. Apply the patch, then look at it with `git diff`:
 
 ```sh
 dalan apply REQUEST_ID --dir PATH
@@ -286,6 +298,10 @@ Remove access when the worker no longer needs it:
 ```sh
 dalan worker deny assistant OWNER/REPO
 ```
+
+## Stop everything
+
+Press Ctrl-C in the `dalan worker run` terminal to stop the runner. In the trial, Ctrl-C in both trial terminals stops everything. Dalan has no `service stop` command. To stop the installed service for good, run `dalan service uninstall`: it stops and removes the service and its update timer, and moves your data to a folder beside the old one whose name ends in `.removed-` and the date. To stop it only for now, see [restart a service and check its state](operations.md#restart-a-service-and-check-its-state).
 
 ## What else you can do
 
