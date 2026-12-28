@@ -1,3 +1,4 @@
+import { boundedReadResult } from "./requester-read-cap.mjs";
 import {INVALID_SUBMIT_CONTROLS,SUBMIT_SCOPES,SUBMIT_EXECUTIONS,SUBMIT_PRIORITIES,SUBMIT_PUBLICATIONS,validateMcpSubmitControls} from './submit-controls.mjs';
 import { MAX_STATED_MINUTES } from './stated-minutes.mjs';
 import {artifactProjectionRefusal,matchesArtifactProjection,requestsOnwardProjection,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
@@ -414,7 +415,7 @@ export function cliError(run, label, requestId) {
   return { isError: true, value:requesterTransportFields(context) };
 }
 
-function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=false) {
+function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=false,readCommand) {
   const rowHistory=ownerHistory&&allowOwnerExact&&Array.isArray(value?.work);
   const ownerExact=allowOwnerExact&&(value?.owner_report_exact===true||
     rowHistory&&value.work.some(row=>row?.owner_report_exact===true));
@@ -434,6 +435,11 @@ function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=fals
     const {brief,...assignment}=value.assignment;
     const short=encodeRequesterResult({...value,assignment:{...assignment,brief_left_out:`The brief has ${Buffer.byteLength(brief)} bytes and does not fit here. Read it with dalan get ${value.request_id??'REQUEST_ID'} --json.`}});
     if(Buffer.byteLength(short)<=cap) return {text:prefix+short,structured:JSON.parse(short)};
+  }
+  if(readCommand) {
+    const command=redactSinkText(readCommand);
+    const structured=boundedReadResult(JSON.parse(text),cap-Buffer.byteLength(prefix),command,{status:readCommand==='dalan status --json'});
+    return {text:prefix+JSON.stringify(structured),structured};
   }
   const cut = Buffer.from(text).subarray(0, RESULT_CAP_BYTES).toString('utf8').replace(/�$/, '');
   // The note is part of the frame the client sees, so it is redacted too.
@@ -462,7 +468,7 @@ function withOwnCommands(value, rows = true) {
 }
 
 // The one exit for tool results: every message and value is redacted, success or error.
-const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false, reportNotice=false }) => {
+const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false, reportNotice=false, readCommand }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
   // The one place typed requester refusals are serialized: each states whether the work could have been accepted.
   if (isError && typeof value?.code === 'string')
@@ -471,7 +477,7 @@ const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory
   const notice = reportNotice&&!isError&&repeatsReport(value);
   // Some clients show a model only the structured value, so it says the same beside the words.
   if (notice) value = { ...value, worker_text_is: REPORT_NOTICE };
-  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,notice);
+  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,notice,readCommand);
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 
@@ -482,7 +488,7 @@ const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory
 // that reads every item outside the MCP frame limit. Neither marks read.
 function inboxResult(value) {
   if (!Array.isArray(value?.items) ||
-      Buffer.byteLength(encodeRequesterResult(value)) <= RESULT_CAP_BYTES) return asResult({value});
+      Buffer.byteLength(encodeRequesterResult(value)) <= RESULT_CAP_BYTES) return asResult({value,readCommand:"dalan inbox --all --since all --json"});
   const rows = value.items;
   const header = {
     ...(value.scope === 'all' ? {scope:'all'} : {}),
@@ -509,7 +515,7 @@ function inboxResult(value) {
   }
   const bounded = {...header,omitted_items:rows.length-items.length,items};
   return asResult({value:Buffer.byteLength(encodeRequesterResult(bounded))<=RESULT_CAP_BYTES
-    ?bounded:{...header,items:[]}});
+    ?bounded:{...header,items:[]},readCommand:'dalan inbox --all --since all --json'});
 }
 
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
@@ -803,7 +809,7 @@ const unusableWait = id => `Dalan's reply was not usable. Call dalan_result with
 
 const handlers = {
   async dalan_submit(args) { return asResult(await submitJob(args)); },
-  async dalan_forecast(args) { return asResult(await submit(args, [], { forecast: true })); },
+  async dalan_forecast(args) { return asResult({...await submit(args, [], { forecast: true }),readCommand:"dalan submit --dry-run --stdin --json (give the same assignment as JSON on stdin)"}); },
   async dalan_correct(args) { return asResult(await submit(args, ['--revises', args.revises])); },
   async dalan_jobs(args) {
     const cli=['recent-jobs'];
@@ -811,14 +817,15 @@ const handlers = {
     if(args.filter!==undefined) cli.push('--filter',args.filter);
     const run=await runCli(cli);
     const value=run.code===0?parseJson(run.stdout):undefined;
-    return value!==undefined?asResult({value}):asResult(cliError(run,'recent-jobs'));
+    const readCommand=`dalan recent-jobs${args.limit!==undefined?` --limit ${args.limit}`:""}${args.filter!==undefined?` --filter ${shellWord(args.filter)}`:""} --json`;
+    return asResult({...value!==undefined?{value}:cliError(run,'recent-jobs'),readCommand});
   },
   // Every receipt in this bridge home, not just this session's: a new session must see what an earlier one asked for.
   // A partial read exits 1 with the inbox it could read on stdout.
   async dalan_inbox(args) {
     const run=await runCli(['inbox','--all','--since',args.since??'7d']);
     const value=run.code===0||run.code===1?parseJson(run.stdout):undefined;
-    return value!==undefined?inboxResult(value):asResult(cliError(run,'inbox'));
+    return value!==undefined?inboxResult(value):asResult({...cliError(run,'inbox'),readCommand:'dalan inbox --all --since all --json'});
   },
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
   dalan_tell: args => {
@@ -838,7 +845,7 @@ const handlers = {
       // The CLI writes diagnostics to stderr. Unparsed stdout is never a diagnostic.
       const diagnostic=cliError({...run,stdout:''}, 'wait', args.request_id);
       if(hasWaitReport(diagnostic.value)||diagnostic.value?.status==='finished') return invalidReply();
-      return asResult(diagnostic);
+      return asResult({...diagnostic,readCommand:`dalan get ${shellWord(args.request_id)} --json`});
     }
     if(!isRecord(value)||!Object.hasOwn(requesterWaitExitCodes,value.status)||requesterWaitExitCodes[value.status]!==run.code)
       return invalidReply();
@@ -851,7 +858,7 @@ const handlers = {
     const patch=finished&&value.delegated_result?.receipts?.candidate?.artifact_id;
     const first={...(patch?applyFields(args.request_id,value):{}),...(finished&&value.decision_open===true?{decide_next:decideNext(args.request_id)}:{})};
     return asResult({value:Object.keys(first).length?{status:value.status,request_id:value.request_id,...first,...value}:value,
-      reportNotice:true,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
+      reportNotice:true,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id,readCommand:`dalan get ${shellWord(args.request_id)} --json`});
   },
   async dalan_result(args) {
     const job=await readJob(args.request_id), id=job.value?.request_id;
@@ -859,7 +866,7 @@ const handlers = {
       job.value={...job.value,...applyFields(id,job.value)};
     // The command line has worked out that a decision is open; an agent with only these tools needs the call.
     if(typeof job.value?.decide_command==='string'&&id===args.request_id) job.value={...job.value,decide_next:decideNext(id)};
-    return asResult({...job,allowOwnerExact:true,reportNotice:true});
+    return asResult({...job,allowOwnerExact:true,reportNotice:true,readCommand:`dalan get ${shellWord(args.request_id)} --json`});
   },
   // The plain verb reads with the same owner authority as dalan_result: this home's saved receipt for the job, through
   // the CLI. `get` lists the artifact and indexes it for `artifact`; the bytes must match the listed size and sha256.
@@ -897,7 +904,7 @@ const handlers = {
         blob:bytes.toString('base64')}},FILE_NOTICE]};
     } finally { fs.rmSync(dir,{recursive:true,force:true}); }
   },
-  async dalan_questions(args) { return asResult({...await readQuestions(args.id),reportNotice:true}); },
+  async dalan_questions(args) { return asResult({...await readQuestions(args.id),reportNotice:true,readCommand:`dalan questions ${shellWord(args.id)} --json`}); },
   async dalan_answer(args) {
     if (!args.text.trim()) throw fail('answer text must not be blank');
     if (Buffer.byteLength(args.text) > MAX_ANSWER_BYTES) throw fail(`answer text exceeds ${MAX_ANSWER_BYTES} UTF-8 bytes; nothing was sent or saved`);
@@ -926,7 +933,7 @@ const handlers = {
   async dalan_tools() {
     const run = await runCli(['tool', 'saved']);
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
-    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'tool saved'));
+    return asResult({...value!==undefined?{value}:cliError(run,'tool saved'),readCommand:'dalan tool saved --json'});
   },
   async dalan_publish(args) {
     if (!path.isAbsolute(args.dir) || args.dir.includes('\u0000')) throw fail('dir must be an absolute path');
@@ -978,7 +985,7 @@ const handlers = {
     const run = await runCli(['status']);
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
     // The first field is a plain verdict; the telemetry follows it unchanged.
-    return value !== undefined ? asResult({ value: isRecord(value) ? { verdict: statusVerdict(value), ...value } : value }) : asResult(cliError(run, 'status'));
+    return asResult({...value!==undefined?{value:isRecord(value)?{verdict:statusVerdict(value),...value}:value}:cliError(run,'status'),readCommand:'dalan status --json'});
   }
 };
 

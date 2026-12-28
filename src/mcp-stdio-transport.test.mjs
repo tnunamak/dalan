@@ -9,7 +9,7 @@ import {recentJobCliOptions, recentOwnedJobs, recentReceiptProofs, recentJobsPar
 import {EventEmitter} from 'node:events';
 import {syncBuiltinESMExports} from 'node:module';
 import {test} from 'node:test';
-import {TOOLS,cliError,handleFrame} from './mcp-stdio.mjs';
+import {TOOLS,cliError,handleFrame,RESULT_CAP_BYTES} from './mcp-stdio.mjs';
 import {adminRequestContext,requesterTransportFields} from './requester-advice.mjs';
 
 function startWait(t,{seconds=1,signal}={}) {
@@ -321,4 +321,99 @@ test('dalan_submit pass_result needs a plain literal brief, refused before anyth
   const description=TOOLS.find(tool=>tool.name==='dalan_submit').inputSchema.properties.pass_result.description;
   assert.match(description,/plain literal brief/);
   assert.match(description,/assignment\.objective\/stop_rule/);
+});
+
+async function call(t,name,args,body,code=0) {
+  const spawn=childProcess.spawn;
+  childProcess.spawn=()=>{
+    const child=new EventEmitter();
+    child.stdin=new EventEmitter(); child.stdout=new EventEmitter(); child.stderr=new EventEmitter();
+    child.stdin.end=()=>queueMicrotask(()=>{child.stdout.emit('data',JSON.stringify(body)+'\n'); child.emit('close',code,null);});
+    return child;
+  };
+  syncBuiltinESMExports();
+  try { return (await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})).result; }
+  finally { childProcess.spawn=spawn; syncBuiltinESMExports(); }
+}
+function valid(result) {
+  const text=result.content[0].text;
+  assert.ok(Buffer.byteLength(text)<=RESULT_CAP_BYTES,'output cap');
+  assert.ok(result.structuredContent,'structured reply');
+  // For these synthetic reads no report notice is present.
+  assert.deepEqual(JSON.parse(text.split("\n").at(-1)),result.structuredContent);
+  return result.structuredContent;
+}
+const status=(count=1,extra='')=>({
+  by_worker:Object.fromEntries(Array.from({length:count},(_,i)=>[`worker-${i}`,{last_call_at:new Date().toISOString(),queued_waiting:i,active_claims:1,capacity:{free_lanes:7},details:extra}])),
+  paused:false,worker_break:null,default_worker:null,version:'0.9.142',supported_assignment_versions:[1,2],
+});
+
+test('170KiB status preserves compatibility facts and every worker in structured output',async t=>{
+  const value=status(200,'x'.repeat(800));
+  const got=valid(await call(t,'dalan_status',{},value));
+  assert.equal(got.version,'0.9.142');assert.deepEqual(got.supported_assignment_versions,[1,2]);
+  assert.equal(got.paused,false);assert.equal(got.worker_break,null);assert.equal(got.default_worker,null);
+  assert.equal(Object.keys(got.by_worker).length,200);assert.equal(got.by_worker['worker-199'].active_claims,1);
+  assert.equal(got.by_worker['worker-199'].queued_waiting,199);assert.equal(got.by_worker['worker-199'].capacity.free_lanes,7);
+  assert.ok(got.verdict);assert.match(got.output_truncated.next,/dalan status --json/);
+  assert.ok(got.output_truncated.shortened_fields.includes('by_worker'));
+});
+
+test('status below cap stays whole and large multi-byte source fields are omitted whole', async t=>{
+  const small=status(1,'small'); const got=valid(await call(t,'dalan_status',{},small));
+  const {verdict,...rest}=got; assert.deepEqual(rest,small);
+  const big={...small,extra:'🦑'.repeat(10000)}; const trimmed=valid(await call(t,'dalan_status',{},big));
+  assert.equal(trimmed.extra,undefined);assert.ok(trimmed.output_truncated.omitted_fields.includes('extra'));
+});
+
+test('large list read tools return whole rows and exact continuation',async t=>{
+  const rows=Array.from({length:50},(_,i)=>({id:`row-${i}`,description:'x'.repeat(1200)}));
+  for (const [tool,args,key,command] of [
+    ['dalan_jobs',{limit:50},'jobs','dalan recent-jobs'],
+    ['dalan_questions',{id:'req_cap_fixture'},'questions','dalan questions req_cap_fixture'],
+    ['dalan_tools',{},'tools','dalan tool saved'],
+  ]) {
+    const got=valid(await call(t,tool,args,{[key]:rows}));
+    assert.ok(got[key].length>0&&got[key].length<rows.length,tool);
+    assert.deepEqual(got[key],rows.slice(0,got[key].length));
+    assert.equal(got.output_truncated.omitted_rows[key],rows.length-got[key].length);
+    assert.ok(got.output_truncated.next.includes(command));
+  }
+});
+
+
+test('exact byte cap stays whole, one excess byte leaves a whole field out', async t=>{
+  const body={...status(),padding:''};
+  const baseline=await call(t,'dalan_status',{},body);
+  body.padding='a'.repeat(RESULT_CAP_BYTES-Buffer.byteLength(baseline.content[0].text));
+  const exact=await call(t,'dalan_status',{},body);
+  assert.equal(Buffer.byteLength(exact.content[0].text),RESULT_CAP_BYTES);
+  assert.equal(valid(exact).padding,body.padding);
+  body.padding+='a';
+  const over=valid(await call(t,'dalan_status',{},body));
+  assert.ok(over.output_truncated.omitted_fields.includes('padding'));
+  assert.equal(over.padding,undefined);
+});
+
+test('200 disconnected workers and unusually long fields disclose any missing rows',async t=>{
+  const value=status(200,'🦑'.repeat(300));
+  for(const worker of Object.values(value.by_worker)) worker.last_call_at='2020-01-01T00:00:00Z';
+  const got=valid(await call(t,'dalan_status',{},value));
+  assert.equal(got.version,'0.9.142');
+  assert.equal(Object.keys(got.by_worker).length+got.output_truncated.omitted_rows.by_worker,200);
+  assert.ok(got.output_truncated.shortened_fields.includes('by_worker'));
+});
+
+test('oversize forecast, wait, result and inbox have actionable complete continuations',async t=>{
+  const rows=Array.from({length:50},(_,i)=>({id:`row-${i}`,description:'z'.repeat(1200)}));
+  const forecast=valid(await call(t,'dalan_forecast',{assignment:{schema_version:1,request_id:'req_cap_fixture',brief:'fictional forecast',inputs:[]},execution:'none'},{verdict:'admissible',reasons:rows}));
+  assert.equal(forecast.verdict,'admissible');assert.match(forecast.output_truncated.next,/submit --dry-run --stdin --json/);
+  const waiting=valid(await call(t,'dalan_wait',{request_id:'req_cap_fixture',timeout_seconds:1},{status:'timeout',request_id:'req_cap_fixture',progress:rows},124));
+  assert.equal(waiting.status,'timeout');assert.equal(waiting.output_truncated.omitted_rows.progress,rows.length-waiting.progress.length);assert.match(waiting.output_truncated.next,/get req_cap_fixture --json/);
+  const result=valid(await call(t,'dalan_result',{request_id:'req_cap_fixture'},{status:'claimed',request_id:'req_cap_fixture',progress:rows}));
+  assert.equal(result.status,'claimed');assert.match(result.output_truncated.next,/get req_cap_fixture --json/);
+  const inbox=valid(await call(t,'dalan_inbox',{since:'all'},{scope:'all',items:rows,total:rows.length}));
+  assert.equal(inbox.omitted_items,rows.length-inbox.items.length);assert.match(inbox.inbox_continuation.next,/dalan inbox --all --since all --json/);
+  const artifact=valid(await call(t,'dalan_artifact',{request_id:'req_cap_fixture',artifact_id:'art_fixture_large'},{request_id:'req_cap_fixture',artifacts:[{id:'art_fixture_large',sha256:'a'.repeat(64),size:600000}]}));
+  assert.equal(artifact.code,'work_artifact_inline_limit');assert.match(artifact.next_step,/dalan artifact/);
 });
