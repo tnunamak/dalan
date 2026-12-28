@@ -94,7 +94,7 @@ test('an update copies no finished backup, and asks for less space by exactly th
   const copiedBy = async update => {
     const copied = [], copy = fs.copyFileSync, watch = t.mock.method(fs, 'copyFileSync', (from, to, ...rest) => { copied.push(path.basename(String(from))); return copy(from, to, ...rest); });
     try { assert.equal((await update()).outcome, 'updated'); } finally { watch.mock.restore(); }
-    return copied.filter(name => OLD.includes(name)).sort();
+    return [...new Set(copied)].filter(name => OLD.includes(name)).sort(); // one made in the last two seconds is copied again after the stop
   };
   const size = OLD.reduce((sum, name) => sum + fs.statSync(path.join(f.data, name)).size, 0);
   const now = await asks(); fs.rmSync(knows); const before = await asks(); write(knows, '');
@@ -329,4 +329,38 @@ for (const [way, { automatic = false, witness, stride = 1 }] of Object.entries(C
   }
   for (const mock of quiet) mock.mock.restore();
   t.diagnostic(`${whole.steps} steps, ${seen} second stops, ${helped} finished with the command`);
+});
+
+test('the long part of the saved copy is made while the service runs, and what changed until the stop is in it', async t => {
+  const f = fixture(t, { healthy: false }), pending = path.join(f.home, 'update-backup/snapshot.pending'), seen = [];
+  for (let i = 0; i < 20; i++) write(path.join(f.data, `receipts/${i}`), `receipt ${i}`);
+  await new Promise(done => setTimeout(done, 2100)); // a file changed in the last two seconds is always copied again
+  const control = f.seams.controlService;
+  f.seams.controlService = async (receipt, action) => {
+    if (action === 'stop' && !seen.length) {
+      const early = path.join(pending, DATA, 'receipts/7');
+      seen.push(fs.readFileSync(early, 'utf8'), fs.statSync(early).ino, fs.existsSync(path.join(pending, DATA, 'bridge.db')));
+      write(path.join(f.data, 'receipts/7'), 'written last'); write(path.join(f.data, 'receipts/new'), 'new'); fs.rmSync(path.join(f.data, 'receipts/8'));
+    }
+    if (action === 'restart' && seen.length === 3) { // the new release writes, then fails its health check
+      const saved = path.join(f.home, 'update-backup/snapshot', DATA); seen.push(fs.readFileSync(path.join(saved, 'receipts/7'), 'utf8'), fs.existsSync(path.join(saved, 'receipts/8')));
+      write(path.join(f.data, 'receipts/9'), 'by the new release');
+    }
+    return control(receipt, action);
+  };
+  await assert.rejects(f.update(), /health/);
+  assert.deepEqual([seen[0], seen[2], seen[3], seen[4]], ['receipt 7', true, 'written last', false]);
+  assert.deepEqual(['7', 'new', '9'].map(name => fs.readFileSync(path.join(f.data, 'receipts', name), 'utf8')), ['written last', 'new', 'receipt 9'], 'going back restores the last state of the old release');
+  assert.equal(fs.existsSync(path.join(f.data, 'receipts/8')), false); keptAll(f, 'went back');
+});
+
+test('an update that could not go back in time ends before the service is stopped, and leaves no copy behind', async t => {
+  const f = fixture(t), calls = []; let clock = Date.now();
+  for (let i = 0; i < 12; i++) write(path.join(f.data, `receipts/${i}`), `receipt ${i}`);
+  f.seams.now = () => clock; const real = fs.copyFileSync;
+  f.seams.controlService = async (_receipt, action) => { calls.push(action); };
+  t.mock.method(fs, 'copyFileSync', (...args) => { if (String(args[1]).includes('snapshot.pending')) clock += 60_000; return real(...args); });
+  await assert.rejects(f.update(), error => error.updateOutcome === 'update_deadline_reached' && /the service kept running/.test(error.message));
+  assert.deepEqual(calls, []); assert.equal(f.journal(), null);
+  assert.equal(fs.existsSync(path.join(f.home, 'update-backup/snapshot.pending')), false);
 });

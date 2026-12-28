@@ -3,6 +3,7 @@ import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {pathToFileURL} from 'node:url';
 import {acquirePrivateLock} from './service-update-lock.mjs';
+import {flushDisk,MANY_FILES} from './disk-flush.mjs';
 
 const tails=['','-wal','-shm','-journal'];
 const completionPath=aside=>path.join(path.dirname(aside),'.restore-complete-'+path.basename(aside));
@@ -222,12 +223,20 @@ function syncNamed(file,before,io) {
       throw restoreRecoveryRequired();
   } finally {io.closeSync(fd);}
 }
-export function syncRollbackTree(file,io=fs) {
-  const before=statNamed(file,io);
-  if(before.isSymbolicLink())return; // The containing directory persists the entry; never open the target.
-  if(before.isDirectory())for(const name of io.readdirSync(file))syncRollbackTree(path.join(file,name),io);
-  else if(!before.isFile())throw restoreRecoveryRequired();
-  syncNamed(file,before,io);
+export function syncRollbackTree(file,io=fs,{whole=flushDisk}={}) {
+  const found=[]; // [name, its state], a folder after what it holds
+  const visit=name=>{
+    const before=statNamed(name,io);
+    if(before.isSymbolicLink())return; // The containing directory persists the entry; never open the target.
+    if(before.isDirectory())for(const child of io.readdirSync(name))visit(path.join(name,child));
+    else if(!before.isFile())throw restoreRecoveryRequired();
+    found.push([name,before]);
+  };
+  visit(file);
+  // A flush of the whole disk proves the same for each name whose state is the same before and after it.
+  if(found.length>=MANY_FILES&&found.every(([,before])=>before.dev===found[0][1].dev)&&whole(file)) {
+    for(const [name,before] of found)if(!stableSnapshot(before,statNamed(name,io)))throw restoreRecoveryRequired();
+  } else for(const [name,before] of found)syncNamed(name,before,io);
 }
 export const syncNamedDirectory=(file,io)=>{
   const st=statNamed(file,io);

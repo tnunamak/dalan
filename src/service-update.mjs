@@ -1,4 +1,4 @@
-import {assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,retainUpdateFallback,restoreRecoveryRequired,restoreTreeResidue,syncRollbackTree,UPDATE_CLEANUP_UNCONFIRMED,withRestoreTreeNamespace} from './restore-start-fence.mjs';
+import {assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,retainUpdateFallback,restoreRecoveryRequired,restoreTreeResidue,syncNamedDirectory,UPDATE_CLEANUP_UNCONFIRMED,withRestoreTreeNamespace} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import { retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
 import path from 'node:path';
@@ -20,6 +20,7 @@ import { requireUpgradeCustody } from './service-recovery-custody.mjs';
 import { planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages, CONFIG_MIGRATIONS, compareVersions } from './config-migrations.mjs';
 import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, rebindRestoredServiceHome, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
+import { copyAhead, finishCopy } from './saved-copy.mjs';
 import { COMPLETE_BUT_BACKUPS, backupsParked, bytesOf, finishedBackups, leavesBackupsInPlace, notInSavedCopy, parkBackups, putBackupsBack, validLeftOut } from './finished-backups.mjs';
 import { compareRetainedEffects, historyState, issuerGeneration, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, servicePid as defaultPid, sealServiceRestart } from './service-update-runtime.mjs';
@@ -220,30 +221,41 @@ function snapshotInventory(root, roots, paths, {rootNames=SNAPSHOT_ROOTS,exclude
   return entries;
 }
 // `backups` (finishedBackups, looked up after the service stopped) stay beside the database; without them the copy is full.
-function snapshot(home, txn, backups = null) {
-  const stays = file => !!backups && path.dirname(file) === path.join(home, backups.dir) && backups.files.has(path.basename(file));
-  const target = path.join(txn, 'snapshot.pending'); fs.rmSync(target, { recursive: true, force: true }); privateDir(target);
-  const roots = {};
-  for (const item of SNAPSHOT_ROOTS) {
-    const src = path.join(home, item);
-    if (fs.existsSync(src)) {
-      const st = fs.lstatSync(src);
-      if (!st.isDirectory() || st.isSymbolicLink()) fail(`cannot snapshot non-directory service state: ${src}`);
-      roots[item] = true; copyTree(src, path.join(target, item), stays);
-    } else roots[item] = false;
-  }
-  atomic(path.join(target, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(target, roots, backups)));
-  const ready = path.join(txn, 'snapshot'); fs.rmSync(ready, { recursive: true, force: true }); fs.renameSync(target, ready); return ready;
+const staysInPlace = (home, backups) => file => !!backups && path.dirname(file) === path.join(home, backups.dir) && backups.files.has(path.basename(file));
+function snapshotRoots(home) {
+  return Object.fromEntries(SNAPSHOT_ROOTS.map(item => {
+    const src = path.join(home, item), st = fs.statSync(src, { throwIfNoEntry: false }) && fs.lstatSync(src);
+    if (st && (!st.isDirectory() || st.isSymbolicLink())) fail(`cannot snapshot non-directory service state: ${src}`);
+    return [item, !!st];
+  }));
 }
+const pendingSnapshot = txn => path.join(txn, 'snapshot.pending');
+const copiedRoots = roots => SNAPSHOT_ROOTS.filter(item => roots[item]);
+/** Most of the work of `snapshot`, done while the service still runs. What changes until it stops is copied again then. The open database is
+ *  such a file; it is copied here all the same, so that the time this takes tells how long going back would take. */
+function snapshotAhead(home, txn, backups) {
+  const target = pendingSnapshot(txn); fs.rmSync(target, { recursive: true, force: true }); privateDir(target);
+  const memory = `${defaultPath(home, '.local/share/dot-bridge', 'bridge.db')}-shm`; // written through memory, so its times say nothing
+  return copyAhead(home, target, copiedRoots(snapshotRoots(home)), { leaveOut: staysInPlace(home, backups), skip: file => file === memory });
+}
+// On disk when it returns, not only in memory: a power cut after the switch must not leave a half-written way back.
+function snapshot(home, txn, backups = null, ahead = null) {
+  const target = pendingSnapshot(txn), roots = snapshotRoots(home);
+  if (!ahead) { fs.rmSync(target, { recursive: true, force: true }); privateDir(target); }
+  for (const item of SNAPSHOT_ROOTS) if (!roots[item]) fs.rmSync(path.join(target, item), { recursive: true, force: true });
+  const entries = finishCopy(home, target, copiedRoots(roots), { leaveOut: staysInPlace(home, backups), ahead });
+  atomic(path.join(target, '.snapshot-complete.json'), JSON.stringify(markerOf(roots, entries, backups)));
+  syncNamedDirectory(target, fs);
+  const ready = path.join(txn, 'snapshot'); fs.rmSync(ready, { recursive: true, force: true }); fs.renameSync(target, ready);
+  syncNamedDirectory(txn, fs); return ready;
+}
+const markerOf = (roots, entries, backups) => ({ ...(backups ? { complete: COMPLETE_BUT_BACKUPS, version: 2, backups: { dir: backups.dir, left_out: [...backups.files.keys()].sort() } } : { complete: true, version: 1 }), roots, entries });
 /** The integrity marker of a finished snapshot: every entry under the copied roots, read now. Tests build interrupted updates with it. */
-export const snapshotMarker = (root, roots, backups = null) => ({ ...(backups ? { complete: COMPLETE_BUT_BACKUPS, version: 2, backups: { dir: backups.dir, left_out: [...backups.files.keys()].sort() } } : { complete: true, version: 1 }),
-  roots, entries: snapshotInventory(root, roots) });
+export const snapshotMarker = (root, roots, backups = null) => markerOf(roots, snapshotInventory(root, roots), backups);
 // Before a change of the data format: read the stopped service's folders again and require the saved copy to hold exactly those files.
 function requireExactSavedCopy(home, tx) {
   const marker = validateSnapshot(tx);
   if (canonical(snapshotInventory(home, marker.roots, undefined, { special: false, ...(marker.backups ? { leaveOut: notInSavedCopy(marker) } : {}) })) !== canonical(marker.entries)) fail('the saved copy does not match the stopped service; nothing was switched');
-  // On disk, not only in memory, before the new release may change the data: a power cut must not leave a half-written way back.
-  syncRollbackTree(path.dirname(tx.snapshot));
 }
 function treeBytes(dir) {
   const st = fs.lstatSync(dir, { throwIfNoEntry: false });
@@ -258,10 +270,10 @@ const gigabytes = bytes => (bytes / 1e9).toFixed(1) + ' GB';
 // database adds that release's own safety copy and its work file. The last part covers the package and small files. Finished backups that stay
 // where they are need no space.
 const freeBytesOn = dir => { const s = fs.statfsSync(dir); return s.bavail * s.bsize; };
-function requireUpdateDiskSpace(home, freeBytes, backups) {
+function requireUpdateDiskSpace(home, freeBytes, backups, written = 0) {
   const saved = Math.max(0, SNAPSHOT_ROOTS.reduce((sum, item) => sum + treeBytes(path.join(home, item)), 0) - bytesOf(backups));
   const database = treeBytes(defaultPath(home, '.local/share/dot-bridge/bridge.db'));
-  requireFreeSpace(home, 2 * saved + 2 * database + 256e6, freeBytes, `It saves your settings and data (${gigabytes(saved)}) before it switches, and needs the same space again if it has to go back.`);
+  requireFreeSpace(home, Math.max(0, 2 * saved - written) + 2 * database + 256e6, freeBytes, `It saves your settings and data (${gigabytes(saved)}) before it switches, and needs the same space again if it has to go back.`);
 }
 function requireFreeSpace(home, needed, freeBytes = freeBytesOn, why = '') {
   const free = freeBytes(home);
@@ -1430,6 +1442,14 @@ export async function updateService({ home, check = false, yes = false, retry = 
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
     const txDir = path.join(home, 'update-backup'); privateDir(txDir);
+    // The long part of the saved copy, while the service still runs. Going back writes all of it once more, so an update that has no time
+    // for that ends here, and the service was never stopped.
+    const aheadStarted = now();
+    let ahead, aheadMs;
+    try {
+      ahead = snapshotAhead(home, txDir, backups); aheadMs = now() - aheadStarted;
+      if (deadline - now() < beforeDrain + aheadMs) throw outOfTime(deadline - now(), beforeDrain + aheadMs, 'Nothing was changed, and the service kept running.');
+    } catch (error) { fs.rmSync(pendingSnapshot(txDir), { recursive: true, force: true }); throw error; }
     const plan={update_id:randomUUID().replaceAll('-',''),schema_from:rehearsal?.schema_from,schema_to:rehearsal?.schema_to};
     const backupMigration=rehearsal?.ok===true&&validBackupMigration(plan)&&
       (!Number.isSafeInteger(liveAgain.schema_version)||liveAgain.schema_version===plan.schema_from)?plan:null;
@@ -1457,14 +1477,13 @@ export async function updateService({ home, check = false, yes = false, retry = 
         const planned = bytesOf(backups);
         backups = finishedBackups(home, backups);
         // One that cannot be told as finished any more goes into the copy, so it needs space that nobody asked for yet.
-        if (bytesOf(backups) < planned) requireUpdateDiskSpace(home, seams.freeBytes, backups);
+        if (bytesOf(backups) < planned) requireUpdateDiskSpace(home, seams.freeBytes, backups, ahead.bytes);
       }
-      snapshot(home, txDir, backups);
+      snapshot(home, txDir, backups, ahead);
       if (formatChange) requireExactSavedCopy(home, tx);
-      else syncRollbackTree(path.dirname(tx.snapshot));
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
-      // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.
-      snapshotMs = now() - snapshotStarted;
+      // The copy has no bound. Switch only if the switch, its health window and a rollback that copies everything back still fit.
+      snapshotMs = aheadMs + now() - snapshotStarted;
       const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, snapshotMs);
       if (deadline - now() < afterSnapshot) throw outOfTime(deadline - now(), afterSnapshot, `Release ${oldVersion} is started again; nothing was switched.`);
       tx.phase = 'switched'; tx.fence_release = r.version;
