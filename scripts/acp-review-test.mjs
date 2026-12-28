@@ -165,14 +165,9 @@ registerCase(1, async () => fixture(async f => {
 registerCase(2, async () => fixture(async f => {
   const shim = join(f.home, 'slowgit'), marker = join(f.home, 'git-started');
   const release = join(f.home, 'release-git');
-  const lateSubmit = deferred(), previewEntered = deferred(), releasePreview = deferred(), previewSent = deferred();
-  f.hook(async ({ res, url }) => {
-    if (url.pathname === '/submit-preview') {
-      res.once('finish', previewSent.resolve);
-      previewEntered.resolve();
-      await releasePreview.promise;
-    }
-    if (url.pathname === '/submit') lateSubmit.resolve(true);
+  const late = deferred();
+  f.hook(async ({ url }) => {
+    if (url.pathname === '/submit-preview' || url.pathname === '/submit') late.resolve(url.pathname);
     return false;
   });
   await mkdir(shim);
@@ -185,18 +180,14 @@ registerCase(2, async () => fixture(async f => {
     const start = performance.now(); a.cancel(sid);
     assert.equal((await bounded(prompt, 10000)).result?.stopReason, 'cancelled');
     assert.ok(performance.now() - start < 10000, 'cancel response must arrive while git is still held');
-    // Keep git blocked until the cancellation response, then wait for the post-Git preview boundary.
+    // Keep git blocked until the cancellation response. Then the cancelled turn goes on, and stops before it asks Dalan anything.
     await writeFile(release, 'release');
-    await bounded(previewEntered.promise, 5000);
-    releasePreview.resolve();
-    await bounded(previewSent.promise);
-    const submitted = await Promise.race([lateSubmit.promise, sleep(500).then(() => false)]);
-    assert.equal(submitted, false, 'the cancelled turn must not submit after preview responds');
+    const sent = await Promise.race([late.promise, sleep(2000).then(() => false)]);
+    assert.equal(sent, false, 'the cancelled turn must send neither a preview nor a job');
     assert.equal(f.rows.has('review_slow_git'), false, 'a turn cancelled before its submit leaves no job');
   } finally {
     // Do not leave the held shim behind if an assertion fails before the normal release.
     await writeFile(release, 'release').catch(() => {});
-    releasePreview.resolve();
   }
 }));
 registerCase(3, async () => fixture(async f => {

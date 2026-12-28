@@ -34,6 +34,13 @@ test('T3 role implementation asks for a build; other roles and explicit lines ke
   assert.equal(parsePrompt(`Quote: ${ROLE('implementation')}x`).brief, `Quote: ${ROLE('implementation')}x`);
 });
 
+test('a marked task in a T3 envelope of an unknown order is refused, never sent as a question', () => {
+  const unknown = task => `<t3_code_rules_instructions>\nrules\n</t3_code_rules_instructions>\n<user_request>\n${task}\n</user_request>`;
+  for (const task of [`${ROLE('implementation')}fix`, '[dot-build]\nfix', `[dalan-read] acme/x@${'a'.repeat(40)} a.js\nread`, '[dot-decision:dec_role1234]\nread'])
+    assert.throws(() => parsePrompt(unknown(task)), /form that this version of Dalan does not know.*Nothing was sent/);
+  assert.equal(parsePrompt(unknown('a question')).brief, unknown('a question'));
+});
+
 test('whole-repository links are counted; links into a repository are not', () => {
   assert.deepEqual(mentionedRepos('Repository: github.com/tnunamak/dalan, base current origin/main.'), ['tnunamak/dalan']);
   assert.deepEqual(mentionedRepos('See https://github.com/acme/app. Also https://github.com/acme/app.git and github.com/ACME/app'), ['acme/app']);

@@ -13,8 +13,10 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { runInNewContext } from 'node:vm';
 import { startAdapter } from './acp-client.mjs';
-import { explicitReadIntent, parseNativeFollow } from '../src/acp-bridge.mjs';
-import { safeRequesterAdvice } from '../src/requester-advice.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { explicitReadIntent, parseNativeFollow, Refusal, transient } from '../src/acp-bridge.mjs';
+import { sendThroughDownload } from '../src/first-download.mjs';
+import { safeRequesterAdvice, requesterErrorFields, nativeSelectionDisposition } from '../src/requester-advice.mjs';
 import { isRequesterResultChecking } from '../src/requester-result-view.mjs';
 
 // Simulate an uncertain submit without sockets or a live worker. A fresh
@@ -25,7 +27,7 @@ import { isRequesterResultChecking } from '../src/requester-result-view.mjs';
   // Use the entire runTurn block, ending at its next top-level declaration.
   const turnStart = source.indexOf('function currentTurn(');
   const next = source.indexOf('\nasync function ', source.indexOf('\n}', source.indexOf('async function runTurn(')) + 2);
-  const exact = slice('async function flushPatchObservations(', '\n// ---------------------------------------------------------------- the turn') +
+  const exact = slice('const abortable =', '\n});') + '\n});\n' + slice('async function flushPatchObservations(', '\n// ---------------------------------------------------------------- the turn') +
     slice('function storedRepositoryContext(', '\nfunction admissionText(') + slice('const attachedAdmission =', '\nasync function resultText(') + source.slice(turnStart, next);
   const parsed = { brief: 'fixture brief', requestRoot: 'fixture_req', priority: 'normal', requirements: [] };
   const row = { status: 'queued', execution: 'none', assignment: { brief: parsed.brief, acp_brief_hash: 'fixture hash' } };
@@ -37,6 +39,7 @@ import { isRequesterResultChecking } from '../src/requester-result-view.mjs';
   const runTurn = runInNewContext(exact + '\nrunTurn', {
     Date, Buffer, MAX_ATTEMPTS: 2, MAX_EXPIRIES: 2, VALID_MS: 60000, SUBMIT_RETRIES: 0, SUBMIT_DEADLINE_MS: 100,
     IN_FLIGHT_CAP: 2, WORKER: 'fixture', CONFIGURED_WORKER: 'fixture', CONTINUE_PROMPT: 'continue', isContinuation: text => text.trim().replace(/\s+/g, ' ') === 'continue', parsePrompt: () => parsed,
+    AbortSignal, Refusal, transient, sendThroughDownload, delay, sentByHeader: () => ({}), requesterErrorFields, nativeSelectionDisposition,
     explicitReadIntent, parseNativeFollow, sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
     readRow: async () => committed ? row : null, readRowOrThrow: async () => row,
     bridgeRefusal: () => null, withExpectedWait: ack => ack,
@@ -56,7 +59,7 @@ import { isRequesterResultChecking } from '../src/requester-result-view.mjs';
   await dispatched;
   ctl.cancelled = true; ctl.abort.abort(); s.ctl = null; // bounded cancel returned
   committed = true; returnSubmit({ status: 'queued' });
-  await oldTurn;
+  await assert.rejects(oldTurn, error => error.requester_advice?.[0]?.code === 'owner_result_unconfirmed' || JSON.stringify(error).includes('owner_result_unconfirmed'), 'a send that the cancel cut off is never taken for a send that did not happen');
   assert.equal(saved?.rid, 'fixture_req', 'pending identity survives without the late response writer');
   assert.equal(saved.repositoryContext, repositoryContext, 'requester context survives the interrupted submit');
   const nextCtl = { generation: 2, abort: new AbortController(), pending: saved, observations: [], promptRequestId: 'new', cancelled: false };

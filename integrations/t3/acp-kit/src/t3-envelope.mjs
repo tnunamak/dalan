@@ -26,7 +26,25 @@ function withoutFeedbackLine(text) {
 }
 const isTrailingT3 = text => TRAILING_T3_BLOCKS.test(withoutFeedbackLine(text));
 const CLOSE = '</user_request>';
+// Since its nightly of 2026-12-27 T3 puts the request first and its instructions after it, signed with a checksum on their last
+// line. The last border counts, so a copy of this envelope inside the request stays part of the request.
+const REQUEST_OPEN = '<user_request>\n';
+const REQUEST_FIRST_BORDER = '\n</user_request>\n\n<t3_code_instructions>\n';
+const SIGNED_END = /\n\n\[T3 Code [0-9a-f]{16}\]\n<\/t3_code_instructions>/g;
+function requestFirst(prompt) {
+  if (!prompt.startsWith(REQUEST_OPEN)) return null;
+  const border = prompt.lastIndexOf(REQUEST_FIRST_BORDER);
+  if (border < REQUEST_OPEN.length - 1) return null;
+  const after = prompt.slice(border + REQUEST_FIRST_BORDER.length), end = [...after.matchAll(SIGNED_END)].at(-1);
+  if (!end) return null;
+  const tail = after.slice(end.index + end[0].length).trim();
+  return tail === '' || isT3RuntimeBlock(tail) ? prompt.slice(REQUEST_OPEN.length, Math.max(border, REQUEST_OPEN.length)) : null;
+}
+/** T3's envelope in an order this version does not know: what the request says first cannot be found in it. */
+export const unknownEnvelope = text => /^<(?:user_request|t3_code_\w*instructions)>\n/.test(text) && /<\/user_request>/.test(text) && /<t3_code_\w*instructions>/.test(text);
 export function unwrapUserRequest(prompt) {
+  const first = requestFirst(prompt);
+  if (first !== null) return first;
   const head = INSTRUCTIONS.exec(prompt);
   if (!head) return prompt;
   const rest = prompt.slice(head[0].length);
@@ -49,31 +67,18 @@ function stripTrailingT3Blocks(text) {
   return text;
 }
 
-// runtimeInstructions.ts supplies this as a separate final text block, not part of the user's text. Check its generated
-// shape and recognizable copy before dropping it; never cut at an embedded tag.
-const RUNTIME_INFO = /^<runtime_info>In case you're asked: you are running in T3 Code through the [^<>\n]+ harness[^<>\n]*\. No need to mention this otherwise\. You can embed (images and videos|images, video, and audio) in your response using Markdown with absolute file paths\.<\/runtime_info>$/;
-const PR_LINKING = /^<pull_request_linking>\nWhen the t3-code MCP server exposes link_pull_request, you must use it to register every pull request [\s\S]+call unwatch_pull_request first so the thread returns to their inbox\.\n<\/pull_request_linking>$/;
-const CURRENT_RUNTIME_INFO = /^<runtime_info>In case you're asked: you are running in T3 Code through the [^<>\r\n]+ harness(?:(?:, as | with )[^<>\r\n]+)?\. No need to mention this otherwise\. You can embed images, video, and audio(?: in your response)? using Markdown image syntax with absolute file paths\. (?:Link any other file you produce using its absolute path|Link every other file you cite or produce by its absolute path, as in \[http\.ts:42\]\(\/abs\/path\/http\.ts:42\),) so the user can open it in T3 Code's files viewer\.<\/runtime_info>$/;
-// The newer footer uses literal placeholders in its example and adds a second line.
-const CURRENT_PR_LINKING = /^<pull_request_linking>\n?Link each PR you create, take over, or push to:(?:[^<>\r\n]|<full URL>|<SHA>|<state>)* Before handback, call unwatch_pull_request on any PR you watch\.(?: When pull_request_\* tools are listed,[^<>\r\n]* pull_request_create links for you\.\nIf available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read\.)?\n?<\/pull_request_linking>$/;
-export function isT3RuntimeBlock(block) {
-  const text = withoutFeedbackLine(block);
-  const split = text.indexOf('\n\n');
-  const finalInfo = split < 0 ? text : text.slice(0, split);
-  const info = RUNTIME_INFO.exec(finalInfo);
-  if (CURRENT_RUNTIME_INFO.test(finalInfo)) {
-    return split < 0 || CURRENT_PR_LINKING.test(text.slice(split + 2));
-  }
-  if (!info) return false;
-  if (split >= 0) return PR_LINKING.test(text.slice(split + 2));
-  // Newer T3 delegation can send runtime_info as its own full final block.
-  return info[1] === 'images, video, and audio';
-}
+// T3 adds this as a separate final text block, not part of the user's text. It is known by its opening sentence and by its sections,
+// not by its whole wording: T3 changes the wording often, and each change once put its text into the task. Never cut at an embedded tag.
+const RUNTIME_LINE = String.raw`<runtime_info>In case you're asked: you are running in T3 Code [^\r\n]*?<\/runtime_info>`;
+const LINKING = String.raw`<pull_request_linking>\n(?:(?!<\/?(?:user_request|runtime_info|pull_request_linking|t3_code\w*)>)[\s\S])*\n<\/pull_request_linking>`;
+const RUNTIME_ONLY = new RegExp(`^${RUNTIME_LINE}$`), LINKING_ONLY = new RegExp(`^${LINKING}$`);
+const RUNTIME_BLOCK = new RegExp(`^${RUNTIME_LINE}(?:\\n\\n${LINKING})?$`);
+export const isT3RuntimeBlock = block => RUNTIME_BLOCK.test(withoutFeedbackLine(block).trim());
 
 // The user's text from a prompt's content blocks. One user block is never discarded, even if it looks like the runtime block.
 export function promptText(blocks) {
   const texts = blocks.filter(b => b.type === 'text').map(b => b.text);
-  if (texts.length > 2 && CURRENT_RUNTIME_INFO.test(texts.at(-2)) && CURRENT_PR_LINKING.test(texts.at(-1))) {
+  if (texts.length > 2 && RUNTIME_ONLY.test(texts.at(-2).trim()) && LINKING_ONLY.test(withoutFeedbackLine(texts.at(-1)).trim())) {
     texts.splice(-2);
   } else if (texts.length > 1 && isT3RuntimeBlock(texts.at(-1))) {
     texts.pop();
@@ -88,7 +93,7 @@ export const stripRolePreamble = text => text.replace(rolePreamble, '');
 export const delegatedRole = input => rolePreamble.exec(stripAgentAttribution(input.replace(/^\s*\n/, '')))?.[1] ?? null;
 // When an agent (not the user) sends the task, T3 first adds one attribution line naming the sending thread.
 // Only a leading copy is removed; the same words later in a brief are the requester's own text.
-const agentAttribution = /^\[T3 Code: the agent in T3 thread "[^"\n]{1,300}" sent this message, not the user\.\][ \t]*\r?\n(?:[ \t]*\r?\n)*/;
+const agentAttribution = /^\[T3 Code: (?:the agent in T3 thread "[^"\n]{1,300}"(?: on linked environment "[^"\n]{1,300}")? sent this message, not the user|this message came through T3 Code's tools, not from the user typing in this chat|scheduled task "[^"\n]{1,300}" sent this prompt, not the user typing in this chat)\.\][ \t]*\r?\n(?:[ \t]*\r?\n)*/;
 export const stripAgentAttribution = text => text.replace(agentAttribution, '');
 
 // Identity from a first line `[<prefix>:<id>]`. `prefix` is the adapter's tag (`dot-decision`, `example-request`); `idPattern`
