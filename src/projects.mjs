@@ -198,6 +198,14 @@ export function verifyFetchedCommit(mirror, sha, label, remainingMs = null) {
   // -z preserves paths with whitespace; -t includes tree OIDs for diagnostics. Gitlinks belong to another repository;
   // symlinks are ordinary blob objects, never filesystem targets to follow.
   const listing = spawnSync('git', ['-C', mirror, 'ls-tree', '-r', '-t', '-z', sha], probe());
+  // Half a million files make a list that is too long to hold here. Git then answers alone, without a list; only the name of what is
+  // missing cannot be told in that case.
+  if (listing.error?.code === 'ENOBUFS') {
+    const whole = spawnSync('git', ['-C', mirror, 'rev-list', '--objects', '--no-walk', '--quiet', sha], probe());
+    if (!whole.error && whole.status === 0) return;
+    const [, type, oid] = /missing (blob|tree) object '([a-f0-9]{40})'|bad (tree) object ([a-f0-9]{40})/.exec(whole.stderr || '')?.filter(Boolean) ?? [];
+    throw oid ? missing(type, oid, 'a file or folder') : unavailable(whole.error);
+  }
   if (listing.error) throw unavailable(listing.error);
   const entries = (listing.stdout || '').split('\0').filter(Boolean).map(entry => {
     const match = /^(\d{6}) (blob|tree|commit) ([a-f0-9]{40})\t([\s\S]*)$/.exec(entry);
