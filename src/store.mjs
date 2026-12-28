@@ -8259,7 +8259,11 @@ export class Store {
       // then commits only the scan cursor.
       const rotate=()=>this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs,runCap);
       this.db.exec('SAVEPOINT w1_rotation');
-      try { rotate(); } finally { this.db.exec('ROLLBACK TO w1_rotation; RELEASE w1_rotation'); }
+      let tried;
+      try { tried=rotate(); } finally { this.db.exec('ROLLBACK TO w1_rotation; RELEASE w1_rotation'); }
+      // It would give no claim: its destination is refused, or the job ends after too many dropped claims. That is the answer, for real
+      // this time, and the queue is not asked, so nobody's turn is used up.
+      if(!tried.claim_id) return rotate();
       const w1Rotation=this.w1TakeoverGateInTransaction(a,worker,w1Route);
       if(w1Rotation?.w1_scan) return {w1_scan_in_progress:{request_id:id,...w1Rotation.w1_scan}};
       const rotated=rotate();
@@ -8924,10 +8928,12 @@ export class Store {
     free+=Number(reserved);
     if(hint!==null) free=Math.min(free,Math.max(Number(reserved),hint-this.recentClaimCount(worker)));
     if(free<=0||!all.length) return {};
-    const next=all.slice(0,free).map(x=>Object.fromEntries(['request_id','title',...TRIAGE_KEYS].filter(k=>x[k]!==undefined).map(k=>[k,x[k]])));
+    // An interrupted job of this worker says so, with the note that list_pending gives it: it is not new work.
+    const next=all.slice(0,free).map(x=>Object.fromEntries(['request_id','title',...TRIAGE_KEYS,...(x.resume?['resume','previous_epoch','idle_seconds','note']:[])].filter(k=>x[k]!==undefined).map(k=>[k,x[k]])));
+    const interrupted=all.filter(x=>x.resume).length, waiting=[all.length>interrupted?`${all.length-interrupted} queued`:'',interrupted?`${interrupted} interrupted`:''].filter(Boolean).join(', ');
     const lanes=reserved?`1 reserved lane and ${lanesFree} free`:
       free<lanesFree?`${lanesFree} ${lanesFree===1?'lane':'lanes'} free, ${next.length} suggested`:`${free} ${free===1?'lane':'lanes'} free`;
-    return {next_queued:next,next_action:`${all.length} queued and ${lanes}: claim ${next.map(x=>x.request_id).join(', ')} now (oldest first)`};
+    return {next_queued:next,next_action:`${waiting} and ${lanes}: claim ${next.map(x=>x.resume?`${x.request_id} (your interrupted job: read its progress and notes with get first)`:x.request_id).join(', ')} now (oldest first)`};
   }
   // Advisory preparation and authoritative admission use the same worker/filler limits.
   workerClaimSlotRefusal(worker,id) {
