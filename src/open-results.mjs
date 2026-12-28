@@ -15,6 +15,7 @@ const TOLD_DAYS=30;
 const MINE=`SELECT a.request_id,r.created_at FROM assignments a CROSS JOIN reports r ON r.request_id=a.request_id
   WHERE a.status='finished' AND a.cancelled_at IS NULL AND a.consumer=? AND a.created_at>=? AND r.created_at<?
     AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND NOT (d.decision='stale' AND d.via='sweep')) AND NOT ${correctedSql('a.request_id')}
+    AND NOT (EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id) AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND +e.type='consumed')) -- filed, and read
   ORDER BY r.created_at,a.request_id`;
 
 /** What to tell this sender with the reply to its new job, or null. */

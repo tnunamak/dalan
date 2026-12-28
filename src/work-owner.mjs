@@ -33,7 +33,10 @@ export function migrateWorkOwner(db,nowMs) {
     -- Nothing older than this was open at the last look, so the first look after a start begins here. Without it that look begins at work_owner_since.
     CREATE TABLE IF NOT EXISTS work_owner_scan(one INTEGER PRIMARY KEY CHECK(one=1), at TEXT NOT NULL)`);
   migrateUnreadReturn(db);
-  db.prepare('INSERT OR IGNORE INTO work_owner_since VALUES(1,?)').run(new Date(nowMs-BACK_MS).toISOString());
+  const now=new Date(nowMs).toISOString(), from=new Date(nowMs-BACK_MS).toISOString();
+  db.prepare('INSERT OR IGNORE INTO work_owner_since VALUES(1,?)').run(from);
+  // The clock was ahead at the first start: look from where it should have been. Not while the clock is behind what is stored.
+  db.prepare('UPDATE work_owner_since SET at=? WHERE at>? AND NOT EXISTS(SELECT 1 FROM reports WHERE created_at>?)').run(from,from,now);
 }
 
 /** Called before each job is stored, also without a sender, so a job never gets the one of an earlier send of its ID that was refused.

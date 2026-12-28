@@ -46,6 +46,14 @@ test('a result that an older version filed as stale still waits, but not one tha
   assert.deepEqual([w.note().waiting, w.note().oldest], [2, id(3)], 'after 30 days a job is not named here any more');
 });
 
+test('a result that an older version filed and somebody read is not said to wait', t => {
+  const w = world(t);
+  w.add(1, 8); w.add(2, 9);
+  assert.equal(fileAsStale(w.store).length, 2);
+  w.store.recordConsumed(id(1), 'get', ['agent:mine']);
+  assert.deepEqual([w.note().waiting, w.note().oldest], [1, id(2)]);
+});
+
 test('names that stand for no one in particular are told nothing', t => {
   const w = world(t);
   w.add(1, 2, 'owner-digest'); w.add(2, 2, 'unnamed-legacy');

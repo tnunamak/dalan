@@ -1334,6 +1334,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
     removeStaleRehearsals(home);
     removeStaleSavedReads(home);
     recoveryWarning = await recover(home, control, probe, healthTimeoutMs, crashRecovery);
+    // An update that was killed while it copied leaves a whole copy behind, whose space this one may need.
+    fs.rmSync(pendingSnapshot(path.join(home, 'update-backup')), { recursive: true, force: true });
     phase = 'read_install';
     const { value: storedReceipt, file: receiptFile } = readReceipt(home);
     const receipt = adoptInstall(storedReceipt, home);

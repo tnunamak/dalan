@@ -110,7 +110,7 @@ const NOT_FACTS = new Set([
   ...LATER_CACHES,
   'schema_migrations', 'subscription_storage_meta', 'tool_registry_meta', // schema and storage bookkeeping
   'settlement_service', 'settlement_clock', // the Store incarnation and clock anchors; a restore carries the live ones (w4-restore.mjs)
-  'w1_service_counter', 'w1_scan', 'alert_cursors', 'w2_inbox_positions', // counters and read cursors
+  'w1_service_counter', 'w1_scan', 'alert_cursors', 'w2_inbox_positions', 'unread_counts', 'unread_turns', // counters and read cursors
   'worker_calls', 'worker_response_meters', 'worker_activity', 'worker_modes', 'worker_sessions', 'transport_sessions', 'worker_starvation_intervals', // observed worker calls and connections
   'ordinary_rewake_capacity', 'w2_owner_presence', 'learned_limits', 'lifecycle_daily', // observed capacity and presence, learned limits, daily counts
 ]);

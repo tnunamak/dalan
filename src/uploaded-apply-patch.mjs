@@ -44,7 +44,7 @@ function diffsOfSeries(text) {
   const kept=[];let inDiff=false,oldLeft=0,newLeft=0;
   for(const line of text.split('\n')) {
     if(oldLeft>0||newLeft>0) {
-      kept.push(line);
+      kept.push(line||' '); // an empty line of the file, whose space was lost on the way
       if(line[0]==='-') oldLeft--;
       else if(line[0]==='+') newLeft--;
       else if(line[0]!=='\\') {oldLeft--;newLeft--;}

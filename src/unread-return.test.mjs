@@ -68,7 +68,7 @@ test('all that a thread did not read comes back in one message; what was read do
 test('when no message can reach the sender, the person hears after one day',async t=>{
   const w=world(t), notListed=w.finish({thread:B}), session=w.finish(), gone=w.finish({thread:A}); w.threads.get(A).gone=true;
   await w.pass(23*HOUR); assert.equal(w.person.length,0); await w.pass(2*HOUR);
-  assert.deepEqual([notListed,session,gone].map(id=>count(w.person,id)),[1,1,1]); assert.equal(w.person.length,1); assert.equal(w.threads.get(B).texts.length,0,'a thread that is not on the list gets nothing');
+  assert.deepEqual([notListed,session,gone].map(id=>count(w.person,id)),[1,1,1]); assert.match(w.person[0],/sent by claude:0{8}-/); assert.equal(w.person.length,1); assert.equal(w.threads.get(B).texts.length,0,'a thread that is not on the list gets nothing');
 });
 
 test('one message a day at most, and none when nothing is new',async t=>{

@@ -201,7 +201,12 @@ test('a git format-patch series is read as its diffs in order, and applying them
     assert.equal(git('status','--porcelain'),'');
     const both=await adoptFixture([[first,series],[second,patch]]);
     assert.deepEqual(both.result,{adopted:true,artifact_id:second},'one whole diff beside the series is the patch');
-    assert.equal((await adoptFixture([[first,series],[second,series]])).result.reason,'more_than_one_patch');
+    // One file for each commit, or commits for another base: the worker's finish is stored as before, and nothing is applied.
+    for(const kept of [await adoptFixture([[first,series],[second,series]]),await adoptFixture([[first,series]],{applies:false})]) {
+      assert.equal(kept.result.reason,'no_unified_diff');
+      assert.equal(kept.applied.length,0);
+      assert.equal(uploadedPatchRefusal('completed',kept.result),null);
+    }
 
     const selected=await selectUploadedPatch(got([first],[mockRow(first,series)]),opts({[first]:series}));
     assert.deepEqual(selected.patch,decoded.patch);

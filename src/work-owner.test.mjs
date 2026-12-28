@@ -263,3 +263,10 @@ test('a few are named, many are one line, and what only a person may decide keep
   assert.equal(line,'Only you may decide: dalan questions fixture_question. No agent took these: 7 finished results not read, the oldest 1 h. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
   assert.equal(noAgentTookLine({count:0,items:[]}),null);
 });
+
+test('a clock that was weeks ahead at the very first start hides nothing after a restart, and one that is behind opens nothing old',t=>{
+  const w=world(t), {db}=w.store, since=()=>db.prepare('SELECT at FROM work_owner_since WHERE one=1').get().at, right=since();
+  const id=w.finish({session:S});
+  db.prepare("UPDATE work_owner_since SET at='2027-01-05T12:00:00.000Z'").run(); w.restart(); assert.equal(since(),right); assert.equal(w.hears(session(S),id),true);
+  w.at(-300*DAY); w.restart(); assert.equal(since(),right);
+});

@@ -364,3 +364,10 @@ test('an update that could not go back in time ends before the service is stoppe
   assert.deepEqual(calls, []); assert.equal(f.journal(), null);
   assert.equal(fs.existsSync(path.join(f.home, 'update-backup/snapshot.pending')), false);
 });
+
+test('what a killed update had copied is gone before the next one looks for room', async t => {
+  const f = fixture(t), left = path.join(f.home, 'update-backup/snapshot.pending/data/file'); let there = null;
+  write(left, 'left by a killed update');
+  f.seams.freeBytes = () => { there ??= fs.existsSync(left); return 1e12; };
+  await f.update(); assert.equal(there, false);
+});

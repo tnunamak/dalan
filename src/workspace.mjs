@@ -2995,14 +2995,16 @@ export class Workspace {
     };
     if(!candidates.length) return notAdopted('no_unified_diff',`an uploaded patch: no sealed upload named at finish (${named.join(', ')}) is a usable unified diff`);
     const patches=whole.length?whole:candidates;
-    if(patches.length>1) return notAdopted('more_than_one_patch',`an uploaded patch: more than one upload named at finish is a unified diff (${patches.map(c=>c.id).join(', ')})`);
+    // Commits that cannot be taken stay attachments, as they always were: the report is stored and names them. Only a plain diff that
+    // cannot be taken refuses the finish.
+    if(patches.length>1) return notAdopted(whole.length?'more_than_one_patch':'no_unified_diff',`an uploaded patch: more than one upload named at finish is a unified diff (${patches.map(c=>c.id).join(', ')})`);
     const [{id,text,series}]=patches;
     if(attachments) this.verifyFinishAttachments(attachments,{bytes:false});
     try {
       const applied=this.apply(requestId,claimId,subject,text,worker);
       if(applied?.ok===false) throw new Error(applied.error);
     }
-    catch(error) { return notAdopted('apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`); }
+    catch(error) { return notAdopted(series?'no_unified_diff':'apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`); }
     note(`[bridge] applied the uploaded patch ${id} to the workspace before checks`);
     const adoption={adopted:true,artifact_id:id};
     adoptedPatches.set(adoption,{requestId,dir,text,series});
