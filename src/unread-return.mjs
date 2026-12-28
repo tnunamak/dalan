@@ -1,8 +1,9 @@
 // A finished result that nobody has read comes back: after a day once more to the thread that sent it, and a day later (or at once then, when no
 // message can reach that thread) to the thread that gets the notes of workers, in at most one message a day. Each result is named once in each.
+// A person who heard first (no message could reach the thread) does not take the thread's one message away, until the result is a week old.
 // It is never filed away: src/work-owner.mjs counts and lists it until somebody reads or decides it. In every order of steps: spec/tla/UnreadReturn.tla.
 const HOUR=3_600_000, DAY=24*HOUR, LISTED=20;
-const RETURN_RULES=Object.freeze({senderMs:DAY,personMs:2*DAY,everyMs:DAY,againMs:HOUR,lookMs:60_000,restMs:12*HOUR});
+const RETURN_RULES=Object.freeze({senderMs:DAY,personMs:2*DAY,lateMs:7*DAY,everyMs:DAY,againMs:HOUR,lookMs:60_000,restMs:12*HOUR});
 
 /** Called by createWorkOwner, which opens these tables with its own. */
 export function migrateUnreadReturn(db) {
@@ -32,7 +33,7 @@ export function createUnreadReturn({store,workOwner,may,reaches,route=null,rules
     // First what costs nothing: a pile can be large, and this is asked for each thread.
     const allowed=new Map(), ask=thread=>{ if(!allowed.has(thread)) allowed.set(thread,may(thread)); return allowed.get(thread); };
     return workOwner.unread().filter(row=>row.age>=rules.senderMs&&row.sender?.thread&&(threadId===null||row.sender.thread===threadId)&&ask(row.sender.thread))
-      .filter(row=>{ const said=key(row.request_id); return !said?.person_event&&!said?.sender_message&&!(at-namedAt(row.request_id)<rules.restMs); })
+      .filter(row=>{ const said=key(row.request_id); return !(said?.person_event&&row.age>=rules.lateMs)&&!said?.sender_message&&!(at-namedAt(row.request_id)<rules.restMs); })
       .map(row=>({thread_id:row.sender.thread,request_id:row.request_id,outcome:row.outcome,since:row.at,delivery:db.prepare('SELECT delivery FROM assignments WHERE request_id=?').get(row.request_id).delivery,question_id:'',question:false,human:false,again:true}));
   }
   /** In the transaction that stores the message, before it is sent: a crash never names a result twice. */
