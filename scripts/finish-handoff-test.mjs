@@ -1250,7 +1250,7 @@ try {
     await b.submit('req_guidance_next');
     const capped=await b.finish(first);
     assert.ok(capped.receipt_id);
-    assert.match(capped.guidance,/finish one in-flight assignment before claiming more/i);
+    assert.match(capped.guidance,/took its suggested number of jobs \(1\).*If you hold one, finish it first/);
     assert.equal(capped.next_queued,undefined);
     const ready=await b.finish(second);
     assert.equal(ready.next_queued?.[0]?.request_id,'req_guidance_oldest');

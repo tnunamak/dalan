@@ -1176,12 +1176,18 @@ exec "$FIXTURE_REAL_GIT" "$@"
     assert.notEqual(operator('get',facadeId,'--json').status,0,'invalid operator key cannot read the work');
   } finally {await writeFile(operatorFile,operatorBytes,{mode:0o600});}
   await assert.rejects(adminRequest(socket,'/get?id='+facadeId),err=>err.owner_access_unavailable===true);
+  // The operator key reads for the service, not for the job's owner: also a read that is no peek leaves the result unread.
+  await rpc('finish',{request_id:facadeId,claim_id:await claim(facadeId),outcome:'completed',summary:'done',result:'The facade result.'});
+  const byOperator=await adminRequest(socket,'/get?id='+facadeId,{headers:{'x-operator-key':operatorBytes.toString('utf8').trim()}});
+  assert.equal(byOperator.status,'finished');
+  assert.deepEqual(lifecycle(facadeId),[],'the operator key records nothing as read');
+  await adminRequest(socket,'/get?id='+facadeId,{token:facadeOwner});
+  assert.equal(lifecycle(facadeId).length,1,'the owner does');
   const localReceipt=join(home,'.local/share/dot-bridge/receipts',sha256(facadeId)+'.json');
   await mkdir(join(localReceipt,'..'),{recursive:true});
   await writeFile(localReceipt,JSON.stringify({request_id:facadeId,token:'wrong-owner-capability',body:'{}'}),{mode:0o600});
   assert.notEqual(operator('get',facadeId,'--json').status,0,'a wrong existing receipt does not fall back to operator authority');
   await rm(localReceipt);
-  await adminRequest(socket,'/cancel',{method:'POST',token:facadeOwner,payload:{id:facadeId}});
   console.log('PASS facade handle get uses the local operator read capability; invalid keys and existing wrong receipts stay denied');
 
 } finally {

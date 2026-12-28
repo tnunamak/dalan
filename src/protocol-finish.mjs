@@ -105,6 +105,9 @@ export function assertRetainedNativeFinishPatch(store,id,report,evidence) {
   assertNamedFinishPatch(evidence,digests);
 }
 
+// Takes back what a refused finish had already written. A step that fails does not stop the others, and the worker reads why its finish
+// was refused, not this error; what stays behind goes with the ordinary sweep.
+export function cleanUpAfter(steps) { for(const step of steps) try { step(); } catch {} }
 export class ProtocolFinishTurnBack extends Error {
   constructor(reply){super('protocol_finish_deferred');this.reply=reply;}
 }
@@ -249,5 +252,5 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
         return bound;
       },connectionId);
     return {...receipt.value,revision:receipt.revision};
-  });} catch(error) {for(const cleanup of rollback)cleanup();throw error;}
+  });} catch(error) {cleanUpAfter(rollback);throw error;}
 }

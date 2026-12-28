@@ -2374,7 +2374,9 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
   const hintRoom = hint===null ? Infinity : Math.max(0,hint-store.recentClaimCount(principal.worker));
   if (free_lanes<=0 || hintRoom===0) {
     const {next_queued,next_action,...rest}=reply;
-    const guidance='Finish one in-flight assignment before claiming more.';
+    // A free place, but this worker took its suggested number of jobs in the last minutes; it may hold none of them any more.
+    const guidance=free_lanes<=0?'Finish one in-flight assignment before claiming more.'
+      :`This worker took its suggested number of jobs (${hint}) in the last minutes, perhaps in another run. If you hold one, finish it first; if not, ask again with list_pending in a few minutes.`;
     return {...rest,next_action:guidance,guidance};
   }
   if (!reply.next_queued?.length) return reply;
@@ -4633,7 +4635,8 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       const readers=readersOf(url.searchParams.get('reader')),receiveVia=url.searchParams.get('receive');
       // A peek is a status read and records nothing, unless the caller says it is taking the result in (an offer recovery or a steward pass).
-      const received=url.searchParams.get('peek')!=='1'?(store.recordConsumed(requestId,'get',readers),true)
+      // The operator key reads for the service, not for the job's owner, so it records nothing at all.
+      const received=operatorPeek?false:url.searchParams.get('peek')!=='1'?(store.recordConsumed(requestId,'get',readers),true)
         :['recover','steward-pass'].includes(receiveVia)&&store.receiveResult(requestId,readers,receiveVia);
       if(received) { got.consumption=store.consumptionFor(requestId); { const latest=store.latestDecision(requestId); got.decision=latest&&{...latest,decision:shownDecision(latest)}; } }
       else if(got.decision) got.decision={...got.decision,decision:shownDecision(got.decision)};

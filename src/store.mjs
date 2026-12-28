@@ -107,7 +107,7 @@ import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.m
 import {createReturningPoll,migrateReturningPoll,claimGeneration,commitGeneration,grantedCredentialGeneration,requirePollGeneration} from './w4-returning-poll.mjs';
 import {backfillObligationKindsInTransaction,migrateObligationKinds,noticeReasonForKind,openNoticeReconcile,terminalizeUncertainNotice,wireObligationKinds} from './w4-obligation-kinds.mjs';
 import {admitWholeRoute,admitInputKinds} from './w4-route.mjs';
-import {assertRetainedNativeFinishPatch,finishProtocol,ProtocolFinishTurnBack} from './protocol-finish.mjs';
+import {assertRetainedNativeFinishPatch,cleanUpAfter,finishProtocol,ProtocolFinishTurnBack} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {migrateJobDeletion,migrateDeletedCandidateCleanup,jobDeletion,deletedError,removeJobBytesInTransaction,unlinkTombstonedFiles} from './job-delete.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -323,6 +323,8 @@ function repositoryRetryIdentities(intent,storedInputs,wrapped) {
   };
   return [intent,variant('omitted'),variant('explicit'),variant('stored')];
 }
+// The typed word for why a message is held. A parent whose latest run ended has stopped; any other reason stands in its own words.
+const heldFor=reason=>/^thread held: latest run /.test(reason)?'parent_stopped':reason;
 // Only successful live claim/progress receipts may use this guidance. request_action is about this
 // request; next_action stays the queued-work hint from nextQueued.
 export function nonterminalOutcome(id,receipt) {
@@ -9588,7 +9590,7 @@ export class Store {
       if(protocol) return finishProtocol(this,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence,connectionId,noteAcks,failureType);
       done=this.transaction(()=>writeReport(captureEvidence?()=>captureEvidence(cleanup=>rollback.push(cleanup)):null));
     } catch(error) {
-      for(const cleanup of rollback)cleanup();
+      cleanUpAfter(rollback);
       if(error instanceof FinishMovesJob) {
         let moved=null;
         sameJobAttempts.copyForMove(this,id);
@@ -10399,7 +10401,7 @@ export class Store {
       const held=this.db.prepare("UPDATE notifications SET held_kind=kind WHERE id=? AND kind IN ('t3','blocker','watch','break') AND state IN ('pending','failed','sending')").run(id).changes===1;
       this.quietDelivery(id,reason);
       const request=held&&this.db.prepare('SELECT request_id FROM notifications WHERE id=?').get(id)?.request_id;
-      if(request) this.lifecycle(request,'wake_held','system','parent_stopped',undefined,{scope:`wake:${id}`,outcome:'unknown'});
+      if(request) this.lifecycle(request,'wake_held','system',heldFor(reason),undefined,{scope:`wake:${id}`,outcome:'unknown'});
     });
   }
   // Oldest first. `after` is the {created_at,id} of the last row a caller saw, so a caller can page past rows it has already
@@ -10755,7 +10757,7 @@ export class Store {
     const row=this.db.prepare("SELECT id,held_kind,last_error FROM notifications WHERE request_id=? AND held_kind IS NOT NULL AND state IN ('pending','quiet') ORDER BY created_at,id LIMIT 1").get(id);
     if(!row) return null;
     const event=this.db.prepare("SELECT at,reason FROM lifecycle_events WHERE request_id=? AND type='wake_held' AND scope=? ORDER BY id DESC LIMIT 1").get(id,`wake:${row.id}`);
-    return {kind:row.held_kind,reason:event?.reason??'parent_stopped',detail:row.last_error||null,since:event?.at??null,notification_id:row.id};
+    return {kind:row.held_kind,reason:row.last_error?heldFor(row.last_error):event?.reason??'parent_stopped',detail:row.last_error||null,since:event?.at??null,notification_id:row.id};
   }
   // A wake that was held and then given up on: retireHeld kept its wait row, with the reason in
   // last_error, so the result stays unread and a waiter can still take it. The wake_held event is
@@ -11627,7 +11629,9 @@ export class Store {
     // Queued counts are live: rows past valid_until are reported as queued_expired, and protocol jobs past retention are
     // left out, never counted as queue, cap or throttle room.
     const queuedExpired=this.queuedExpired(), queuedExpiredRequeued=this.queuedExpiredRequeued();
-    const counts=readStatusAssignmentCounts(this.db,`${live(this.nowMs())} AND ${claimable('assignments')}`);
+    // One rule for every count of queued jobs here: only those that a worker can still take. status names the others in stranded_legacy.
+    const canBeTaken=`${live(this.nowMs())} AND ${claimable('assignments')}${this.legacyClosedSql('assignments')}`;
+    const counts=readStatusAssignmentCounts(this.db,canBeTaken);
     const sub=this.db.prepare("SELECT * FROM subscriptions WHERE worker='dot' ORDER BY verified_at DESC LIMIT 1").get();
     const allActive=this.activeSubscriptions();
     const active=allActive.filter(sub=>sub.worker==='dot');
@@ -11644,7 +11648,7 @@ export class Store {
       SELECT worker,n,oldest,request_id FROM live_queue WHERE rank=1`).all().map(r=>[r.worker,r]));
     const dotQueuedWithoutSubscription=active.length===0&&!!this.db.prepare(`SELECT 1 FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${claimable('assignments')}${this.legacyClosedSql('assignments')} LIMIT 1`).get();
     const subscription={state:!sub?'absent':sub.state==='revoked'?'revoked':sub.rotation_blocked?'rotation_blocked':sub.auth_failures>=3?'callback_blocked':sub.expires_at<=this.stamp()?'expired':'active',expires_at:sub?.expires_at||null,last_verified_at:sub?.verified_at||null,last_event_2xx_at:sub?.last_event_2xx_at||null,last_claim_at:lastClaim,principal:sub?.principal||null,auth_failures:sub?.auth_failures||0};
-    const priority_counts=Object.fromEntries(['normal','background'].map(priority=>[priority,Object.fromEntries(['queued','claimed'].map(status=>[status,this.db.prepare(`SELECT count(*) n FROM assignments WHERE priority=? AND status=? AND (status<>'queued' OR (${live(this.nowMs())} AND ${claimable('assignments')}${this.legacyClosedSql('assignments')}))`).get(priority,status).n]))]));
+    const priority_counts=Object.fromEntries(['normal','background'].map(priority=>[priority,Object.fromEntries(['queued','claimed'].map(status=>[status,this.db.prepare(`SELECT count(*) n FROM assignments WHERE priority=? AND status=? AND (status<>'queued' OR (${canBeTaken}))`).get(priority,status).n]))]));
     const throttle=this.rollingUsage(limits);
     const budget={window:'rolling_24h',calls_used:throttle.tool_calls_last_24h,calls_cap:throttle.max_tool_calls_per_24h,
       bytes_used:throttle.response_bytes_last_24h,bytes_cap:throttle.max_response_bytes_per_24h};
@@ -11700,7 +11704,7 @@ export class Store {
       const workerSubscriptions=allActive.filter(row=>row.worker===worker);
       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
       const requeued=this.queuedExpiredRequeued(worker);
-      const workerCounts=readStatusAssignmentCounts(this.db,`${live(this.nowMs())} AND ${claimable('assignments')}`,worker);
+      const workerCounts=readStatusAssignmentCounts(this.db,canBeTaken,worker);
       const liveQueued=liveQueuedRows.filter(row=>row.target_worker===worker);
       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
       const hold=this.holdingBreak(worker);
