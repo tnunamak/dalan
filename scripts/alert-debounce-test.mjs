@@ -467,6 +467,25 @@ await test('unread worker warning uses the owner alert route once, even across r
   assert.equal(matching.length,1);assert.match(matching[0],/worker-a has not read a message since.*sanitized first words/);
 }));
 
+await test('a worker that has not read a hundred messages is one alert, a second worker its own, and falling behind again is news',()=>fixture(async h=>{
+  const sent=[]; let waiting=[];
+  const unread=(worker,n)=>Array.from({length:n},(_,i)=>({message_id:`${worker}-${i}`,worker,created_at:new Date(origin+i*1000).toISOString(),preview:`words ${i}`}));
+  const pass=async()=>{
+    const {store}=h; store.ownerUnreadMessageWarnings=()=>waiting;
+    store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,'owner-thread'));
+    const attention=ownerAttention({db:store.db,threadId:'owner-thread',log:()=>{},stamp:()=>new Date(h.now).toISOString(),effects:store.w2Effects,transact:fn=>store.inTransaction(fn),sanitize:(title,message)=>({title,message}),send:async({message})=>{sent.push(message);return {accepted:true};}});
+    await checkAlerts(store,()=>{},attention);h.advance(60*MIN);
+  };
+  const said=worker=>sent.join('\n').split(`worker_unread_message: ${worker} `).length-1;
+  waiting=unread('worker-a',40);await pass();waiting=unread('worker-a',100);await pass();h.reopen();await pass();
+  assert.equal(said('worker-a'),1,sent.join('\n'));
+  assert.match(sent.join('\n'),new RegExp(`worker-a has not read 40 messages, the oldest from ${new Date(origin).toISOString()}. List them: dalan status --all`));
+  waiting=[...waiting,...unread('worker-b',1)];await pass();await pass();
+  assert.deepEqual([said('worker-a'),said('worker-b')],[1,1],sent.join('\n'));
+  waiting=unread('worker-b',1);await pass();waiting=[...waiting,...unread('worker-a',2)];await pass();await pass();
+  assert.deepEqual([said('worker-a'),said('worker-b')],[2,1],sent.join('\n'));
+}));
+
 await test('ten delivery blocked jobs are collected durably across Store close and reopen',()=>fixture(async h=>{
   const sent=[];
   for(let i=0;i<10;i++){

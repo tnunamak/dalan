@@ -575,10 +575,28 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddre
     log({kind:'alert',alert_class:'denial_mentioned',matched_count:denials.matches.length});
   }
   store.ackDenialNotes(denials);
-  // The status already provides a sanitized bounded preview; only that same owner-alert route receives it.
-  for(const warning of store.ownerUnreadMessageWarnings?.()??[]) {
-    await send('Dalan attention',`worker_unread_message: ${warning.worker} has not read a message since ${warning.created_at}: ${warning.preview}`,
-      `alert:worker_unread_message:${warning.message_id}`,{groupKind:'worker_unread_message',routine:true});
-  }
+  await unreadMessageAlerts(store,send);
   await ownerAttention?.flushGroups?.();
+}
+
+const UNREAD_MESSAGES='worker_unread_messages:';
+// One alert for a worker that has fallen behind, however many messages wait. It holds until the worker has read all of them; only then can
+// the next one be news. The status already gives a sanitized, bounded preview, and only the same owner route receives it.
+async function unreadMessageAlerts(store,send) {
+  const behind=new Map();
+  for(const warning of store.ownerUnreadMessageWarnings?.()??[]) behind.set(warning.worker,[...behind.get(warning.worker)??[],warning]);
+  const open=openEpisodes(store,UNREAD_MESSAGES), now=store.stamp();
+  for(const condition of open.keys()) if(!behind.has(condition.slice(UNREAD_MESSAGES.length)))
+    store.db.prepare('UPDATE alert_episodes SET active=0,last_change_at=?,attention_sent_at=NULL WHERE condition=?').run(now,condition);
+  for(const [worker,rows] of behind) {
+    const condition=UNREAD_MESSAGES+worker, old=open.get(condition), started=old?.started_at??now;
+    if(old?.attention_sent_at) continue;
+    if(!old) store.db.prepare(`INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,1,?,?,NULL)
+      ON CONFLICT(condition) DO UPDATE SET active=1,started_at=excluded.started_at,last_change_at=excluded.last_change_at,attention_sent_at=NULL`).run(condition,started,now);
+    // The store gives them oldest first.
+    const words=rows.length===1?`${worker} has not read a message since ${rows[0].created_at}: ${rows[0].preview}`
+      :`${worker} has not read ${rows.length} messages, the oldest from ${rows[0].created_at}. List them: dalan status --all`;
+    if(await send('Dalan attention',`worker_unread_message: ${words}`,`alert:${condition}:${started}`,{groupKind:'worker_unread_message',routine:true}))
+      store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND active=1').run(store.stamp(),condition);
+  }
 }
