@@ -2,9 +2,11 @@
 // reference clones and live worktrees never depend on disposable attempt files.
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { gitEnv } from './git-env.mjs';
+import { downloadInSteps, readStatus, stillRuns } from './first-download.mjs';
 
 const file = fileURLToPath(import.meta.url);
 const guardianFile = fileURLToPath(new URL('./mirror-fetch-lock.py', import.meta.url));
@@ -28,6 +30,48 @@ export function fetchMirror(mirror, url, env, timeoutMs = 900000, revisions = nu
   }
 }
 
+const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+/**
+ * The first download of a repository. It runs in a process of its own, for as long as it moves, and keeps every finished step
+ * (src/first-download.mjs). This waits for it for `waitMs`. Returns null when the pins are in the mirror, or else how far it is; the
+ * next call finds the same download, also after a restart. One download runs for all that ask for the same mirror. It ends with the
+ * process that started it.
+ */
+export function firstDownload(mirror, url, env, pins, waitMs) {
+  const until = performance.now() + waitMs;
+  for (let start = 0; ; ) {
+    let status = readStatus(mirror);
+    if (!stillRuns(status)) {
+      const asked = Date.now(), said = `${mirror}.first-download-${process.pid}-${randomUUID()}.log`;
+      if (start++ >= 3) throw new Error('git failed: the download ended without a word');
+      const launch = spawnSync(process.execPath, [file, '--first-download'], { env: gitEnv(env), encoding: 'utf8', timeout: 30000,
+        input: JSON.stringify({ mirror, url, timeoutMs: 120000, revisions: [...new Set(pins)], first: true, owner: process.pid, said }) });
+      if (launch.error || launch.status !== 0) throw new Error(`git failed: ${String(launch.stderr || launch.error?.message).slice(0, 1000)}`);
+      // It speaks through its status; before that, only its supervisor can say why there is none.
+      try { for (const patience = performance.now() + 10000; ; sleep(25)) {
+        status = readStatus(mirror);
+        if (hasPins(mirror, pins) || stillRuns(status) || status?.at >= asked) break;
+        let words = ''; try { words = fs.readFileSync(said, 'utf8').split('\n').filter(line => line && !line.startsWith('mirror repair: ')).join('\n'); } catch {}
+        // Another one was quicker: its status comes, or it is an ordinary fetch, and then the caller waits its turn.
+        if (words || performance.now() > patience) throw new Error(`git failed: ${words.slice(0, 1000) || 'the download did not start'}`);
+      } } finally { fs.rmSync(said, { force: true }); }
+      if (status?.state === 'failed' && status.at >= asked) throw new Error(`git failed: ${status.error}`);
+    }
+    for (let ms = 25; stillRuns(status = readStatus(mirror)); ms = Math.min(500, ms * 2)) {
+      if (performance.now() >= until) return status;
+      sleep(ms);
+    }
+    if (status?.state === 'failed') throw new Error(`git failed: ${status.error}`);
+    if (!status || status.state === 'done') return null;
+    if (performance.now() >= until) return status;
+  }
+}
+/** Each pin has its name in the mirror and its commit is there. */
+export const hasPins = (mirror, pins) => {
+  const result = spawnSync('git', ['-C', mirror, 'cat-file', '--batch-check'], { env: gitEnv(), encoding: 'utf8', timeout: 30000, input: pins.map(sha => `refs/dot-bridge/pins/${sha}\n`).join('') });
+  return result.status === 0 && result.stdout.trim().split('\n').every((line, i) => line.startsWith(`${pins[i]} commit `));
+};
+
 function git(args, input, timeout = 30000, onTimeout = null) {
   const result = spawnSync('git', [...retention, ...args], { input, stdio: ['pipe', 'pipe', 'pipe', ...inheritedLock()], encoding: 'utf8', timeout, maxBuffer: 12 * 1024 * 1024 });
   if (result.error?.code === 'ETIMEDOUT' && onTimeout) throw new Error(onTimeout);
@@ -35,8 +79,7 @@ function git(args, input, timeout = 30000, onTimeout = null) {
   return result.stdout;
 }
 
-async function fetch(args, timeoutMs, state) {
-  const mirror = path.dirname(args[1]).slice(0, -'.fetch-lock'.length);
+async function fetch(mirror, args, timeoutMs, state) {
   const child = spawn('python3', [guardianFile, '--anchor', mirror, String(timeoutMs), String(lockFd), 'git', ...retention, ...args], {
     detached: true, stdio: ['pipe', 'pipe', 'pipe', ...inheritedLock()],
   });
@@ -109,14 +152,15 @@ function requireGuardian(guardian) {
   }
 }
 
-async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = false }, guardian) {
+async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = false, first = false, owner = null }, guardian) {
   requireGuardian(guardian);
   if(revisions!==null&&(!Array.isArray(revisions)||!revisions.length||revisions.some(sha=>typeof sha!=='string'||!/^[a-f0-9]{40}$/.test(sha)))) throw new Error('full pinned revisions required');
-  const deadline=performance.now()+timeoutMs;
+  let deadline=performance.now()+timeoutMs;
   const remaining=()=>{const ms=Math.floor(deadline-performance.now());if(ms<=0)throw new Error('mirror fetch timed out');return ms;};
   const lock = mirror + '.fetch-lock';
   fs.mkdirSync(lock, { mode: 0o700 });
   const state = { settled: true };
+  let steps = null;
   try {
     requireGuardian(guardian);
     // Record the original guard, never a subsequently adopted parent.
@@ -133,6 +177,12 @@ async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = fal
     }
     if (git(['-C', mirror, 'remote']).trim().split('\n').includes('origin')) git(['-C', mirror, 'remote', 'remove', 'origin']);
     for (const [key, value] of [['gc.auto', '0'], ['maintenance.auto', 'false'], ['gc.autoDetach', 'false']]) git(['-C', mirror, 'config', '--local', key, value]);
+    if (first) {
+      steps = await downloadInSteps({ mirror, url, pins: [...new Set(revisions)], owner, lock, git, fetch: (args, ms) => fetch(mirror, args, ms, state), stdio: input => [input, 'pipe', 'pipe', ...inheritedLock()] });
+      deadline = performance.now() + timeoutMs;
+      // The ordinary fetch below then finds every object here, asks the server once more and publishes the names.
+      publishObjects(path.join(steps.repo, 'objects'), path.join(mirror, 'objects'), remaining);
+    }
     const stage = path.join(lock, 'repo.git');
     git(['init', '--bare', stage]);
     // Carry bridge-owned settings (notably fetch.unpackLimit) into the attempt.
@@ -150,10 +200,10 @@ async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = fal
     const selection=revisions===null?['--prune',url,'+refs/heads/*:refs/heads/*','+refs/tags/*:refs/tags/*','+refs/pull/*/head:refs/pull/*/head']:['--no-tags',url,...[...new Set(revisions)].map(sha=>`+${sha}:refs/dot-bridge/pins/${sha}`)];
     // refetch: the caller proved the mirror lacks objects under a pin; ignore what it claims to have.
     const args = ['-C', stage, 'fetch', '--no-auto-maintenance', ...(refetch === true ? ['--refetch'] : []), ...selection];
-    try { await fetch(args, remaining(), state); }
+    try { await fetch(mirror, args, remaining(), state); }
     catch (error) {
       if (!state.settled || refetch === true || !corrupt.test(error.message)) throw error;
-      await fetch([...args.slice(0, 3), '--refetch', ...args.slice(3)], remaining(), state);
+      await fetch(mirror, [...args.slice(0, 3), '--refetch', ...args.slice(3)], remaining(), state);
     }
     publishObjects(path.join(stage, 'objects'), path.join(mirror, 'objects'), remaining);
     const after = git(['-C', stage, 'for-each-ref', '--format=%(objectname) %(refname)'], undefined,
@@ -168,6 +218,11 @@ async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = fal
     commands.push('prepare', 'commit', '');
     git(['-C', mirror, 'update-ref', '--stdin'], commands.join('\n'),
       Math.min(30000, remaining()), 'mirror fetch timed out while publishing refs; publication is uncertain');
+    steps?.done();
+    steps?.remove();
+  } catch (error) {
+    steps?.failed(error);
+    throw error;
   } finally {
     if (state.settled) fs.rmSync(lock, { recursive: true, force: true });
   }
@@ -184,6 +239,20 @@ if (process.argv[1] === file && process.argv[2] === '--fetch') {
   });
   if (result.error) console.error(result.error.message);
   process.exitCode = result.status ?? 1;
+}
+// Starts the first download and ends: the download then belongs to no caller that would have to wait for it.
+if (process.argv[1] === file && process.argv[2] === '--first-download') {
+  const check = spawnSync('python3', [guardianFile, '--check'], { encoding: 'utf8' });
+  if (check.error || check.status !== 0) {
+    console.error('Mirror fetch requires Python 3.8+ on Linux or macOS. Install Python 3 and put python3 on the bridge service PATH, then retry. ' + (check.stderr || check.error?.message || ''));
+    process.exit(1);
+  }
+  const request = fs.readFileSync(0, 'utf8'), { said } = JSON.parse(request);
+  const log = fs.openSync(said, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600);
+  const child = spawn('python3', [guardianFile, process.execPath, file], { detached: true, stdio: ['pipe', log, log] });
+  child.once('error', error => { console.error(error.message); process.exitCode = 1; });
+  child.stdin.on('error', () => {}); // it ended already, and its words are in the log
+  child.stdin.end(request, () => { child.unref(); child.stdin.unref?.(); });
 }
 if (process.argv[1] === file && process.argv[2] === '--owned-fetch') {
   lockFd = Number(process.argv[3]);

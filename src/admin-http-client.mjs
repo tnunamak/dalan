@@ -1,3 +1,4 @@
+import { safeDownload } from './first-download.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import {ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
 import http from 'node:http';
@@ -157,6 +158,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             // commit. Keep the existing request-certainty rules unchanged.
             url.pathname==='/submit'&&res.statusCode===503&&value.code==='confined_workspace_unavailable'
               ?{diagnostic_code:value.code}:{},
+            // The repository of this job is still on its way (src/first-download.mjs).
+            admission&&res.statusCode===503&&safeDownload(value.repository_download)?{repository_download:safeDownload(value.repository_download)}:{},
             // The owner's own file that Dalan does not hand out: where and why.
             url.pathname==='/artifact'&&res.statusCode===422&&value.code==='artifact_secret_content'&&safeHeldPlace(value.held)?{code:value.code,held:safeHeldPlace(value.held)}:{},
             // A send held because its repository is not allowed yet: the two names that the command to allow it needs.

@@ -87,6 +87,7 @@ import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; impor
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, lenderNames, ownWorkers } from '../src/workers.mjs';
 import { forgetWakeAddress, keepWakeAddress } from '../src/signal.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
+import { safeDownload, sendThroughDownload } from '../src/first-download.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { submissionLimits } from '../src/submission-policy.mjs';
 import { admissionAction, consumerCandidates, sentBy, sentByHeader, readerNames, resultReaderQuery, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -334,6 +335,9 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
         let value;
         try { value=JSON.parse(out); }
         catch { return transportFailure(new Error('invalid admin response')); }
+        const download=res.statusCode===503?safeDownload(value?.repository_download):null;
+        if(download) return reject(Object.assign(new Error(value.error),{kind:'http',http_status:503,repository_download:download,
+          ...(['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{})}));
         const successorRefusal=res.statusCode===409&&value?.code===SUCCESSOR_CAPACITY_FULL&&value.request_certainty==='declined'?
           safeSuccessorCapacityRefusal(value.successor_refusal):null;
         const ownerAction=method==='POST'&&['/answer','/continuing/decline','/confirmation'].includes(route)&&!ownerAccessConcealed(value)
@@ -1422,10 +1426,12 @@ async function main() {
       // No clear answer to a send: ask the bridge whether the job is there. When it is, the same request again returns the reply
       // that was lost; a request ID never makes a second job.
       const send=async()=>{
-        if(dryRun) return sendOnce();
-        try { return await sendAfterClockStop(()=>sendOnce(),{tell:line=>console.error(`dalan: ${line}`)}); }
+        const tell=line=>console.error(`dalan: ${line}`), fromMcp=process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'; // an MCP call has a time limit of its own
+        const waiting={tell,...(fromMcp?{limitMs:60_000}:{})};
+        if(dryRun) return sendThroughDownload(()=>sendOnce(),waiting);
+        try { return await sendThroughDownload(()=>sendAfterClockStop(()=>sendOnce(),{tell}),waiting); }
         catch(error) {
-          if(activeW2||error.request_certainty!=='unconfirmed') throw error;
+          if(activeW2||error.repository_download||error.request_certainty!=='unconfirmed') throw error;
           error.arrived=await sendArrived(id);
           if(error.arrived!==true) throw error;
           // The stored job can be another one under the same ID; then that refusal is the answer.
@@ -1461,6 +1467,7 @@ async function main() {
           result=await send();
         }
       } catch(error) {
+        if(error.repository_download) error.fix=['run the same command again; the download goes on meanwhile and keeps what it has'];
         if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
         if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
         if(!dryRun&&!activeW2&&error.refusal_code==='send_not_stored') { error.local_code='send_not_stored';error.fix=['wait a minute, then run the same dalan submit command again; if it fails three times, look with dalan doctor']; }

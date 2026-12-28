@@ -5357,6 +5357,14 @@ const adminServer=http.createServer(async(req,res)=>{
     } catch { /* the original response is authoritative */ }
     if(e.code==='confined_workspace_unavailable')return json(res,503,{code:e.code,error:e.message});
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
+    // The first download of the repository still runs: nothing failed, and the sender asks again (src/first-download.mjs).
+    if(e.repositoryDownload) {
+      let notStored=false;
+      if(sentId!==null&&!mutationMayHaveCommitted&&preparing?.only())
+        try { notStored=!store.hasAssignment(sentId)&&!store.pullQueue.row(sentId)&&!hasHeldFollowup(store.db,sentId); } catch { /* unreadable store: stay unconfirmed */ }
+      if(rejected) log({kind:'submit_waits_for_repository',...rejected,...e.repositoryDownload,attempt_latency_ms:Date.now()-requestStartedAt});
+      return json(res,503,{code:e.code,error:e.message,reason:e.message,repository_download:e.repositoryDownload,...(notStored?{stored:false}:{}),request_certainty:notStored?'declined':'unconfirmed'});
+    }
     if(e.code===RECOVERY_POINT_REQUIRED)return json(res,503,recoveryPoint.problem());
     if(e.destinationMetadataTimeout===true) {
       if(rejected) log({kind:'submit_rejected',...rejected,status:503,reason:'t3_metadata_timeout',reason_codes:['t3_metadata_timeout'],attempt_latency_ms:Date.now()-requestStartedAt});
