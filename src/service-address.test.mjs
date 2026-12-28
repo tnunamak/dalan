@@ -222,8 +222,8 @@ test('an address that needs a new approval says so instead of asking for patienc
 });
 
 test('a command that is needed to help is the end of the text, so that it can be copied', () => {
-  for (const state of ['renamed', 'elsewhere', 'blocked', 'terms', 'removing']) assert.match(addressText({ state, origin: 'https://a.invalid', stop: 'STOP' }, '/h'), / STOP$/, state);
-  for (const state of ['taken', 'unfinished', 'pausing', 'unconfirmed', 'closed']) assert.match(addressText({ state, origin: 'https://a.invalid' }, '/h'), / service open-address --home '?\/h'?$/, state);
+  for (const state of ['renamed', 'elsewhere', 'blocked', 'terms', 'removing', 'refused_approved']) assert.match(addressText({ state, origin: 'https://a.invalid', stop: 'STOP' }, '/h'), / STOP$/, state);
+  for (const state of ['taken', 'unfinished', 'pausing', 'unconfirmed', 'terms_while_asking', 'closed']) assert.match(addressText({ state, origin: 'https://a.invalid' }, '/h'), / service open-address --home '?\/h'?$/, state);
 });
 
 test('a pause that the provider did not finish is told, and the command opens the address without a question', async t => {
@@ -341,4 +341,38 @@ test('another entry at the address is left alone and is not called closed', asyn
   await assert.rejects(again.run(), /cannot say whether/);
   again.closeOutside();
   assert.equal((await again.run()).published, true);
+});
+
+// The rest is the real Gozar; `ensure` stands in for its answer to the command.
+const withEnsure = (w, ensure) => new Proxy(w.api(), { get: (api, name) => name === 'ensureRoute' ? query => ensure(query, api) : typeof api[name] === 'function' ? api[name].bind(api) : api[name] });
+
+test('an address that Gozar refuses also with a fresh approval ends with the command that removes it', async t => {
+  const w = await world(t, { old: false });
+  w.closeOutside(); await w.status();
+  const gozar = withEnsure(w, () => { throw Object.assign(new Error('the entry differs'), { code: 'route_conflict' }); });
+  await assert.rejects(openServiceAddress({ home: w.home }, { env: {}, gozar, human: w.human(), out: () => {} }), error => {
+    assert.equal(error.code, 'route_conflict');
+    assert.doesNotMatch(error.message, /[Aa]nother owner/);
+    assert.match(error.message, /stays closed[^]*Remove the address[^]* stop --route \S+$/);
+    return true;
+  });
+  assert.equal(w.asked.length, 1);
+});
+
+test('terms that change while the question is on the screen ask for the same command again', async t => {
+  const w = await world(t, { old: false });
+  w.closeOutside(); await w.status();
+  const change = w.human();
+  const typed = change.typed; change.typed = async (...a) => { await w.newTerms(); return typed(...a); };
+  const gozar = withEnsure(w, query => w.api().ensureRoute(query));
+  await assert.rejects(openServiceAddress({ home: w.home }, { env: {}, gozar, human: change, out: () => {} }), error => {
+    assert.equal(error.code, 'consent_mismatch');
+    assert.ok(error.message.endsWith(openAddressCommand(w.home)), error.message);
+    assert.doesNotMatch(error.message, /Remove the address/);
+    return true;
+  });
+  assert.deepEqual(w.rules(), [], 'nothing was opened');
+  // The advice is enough: the same command shows the new terms and opens the address.
+  assert.equal((await w.run()).opened, true);
+  assert.equal(w.asked.length, 2);
 });

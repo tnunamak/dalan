@@ -33,6 +33,8 @@ export function addressText({ state, origin, stop }, home) {
   if (state === 'pausing') return `The public address ${origin} was being closed and that was cut off, so it is not sure whether agents outside this computer reach Dalan. ${running} A person can open it again, in their own terminal: ${open}`;
   if (state === 'blocked') return `The last change to the public address ${origin} was cut off, and Gozar cannot finish it from here. ${running} ${remove}`;
   if (state === 'terms') return `The public address ${origin} needs a new approval, because something about it changed since the last one, for example the terms of its provider. Until then it is not sure whether agents outside this computer reach Dalan. ${running} ${remove}`;
+  if (state === 'refused_approved') return `Gozar did not open the public address ${origin} again, although a person approved it, because its record of the address no longer fits what the provider offers now. The address stays closed. ${running} ${remove}`;
+  if (state === 'terms_while_asking') return `What the provider of the public address ${origin} does with it changed while the question was on the screen, so the approval does not count and the address was not opened. ${running} Run the same command again and read what it shows now: ${open}`;
   if (state === 'unconfirmed') return `The public address ${origin} has not answered a check for several minutes, so agents outside this computer may not reach Dalan. ${running} Dalan goes on checking. If this computer is online and the message stays, a person can open the address again, in their own terminal: ${open}`;
   if (state === 'removing') return `The public address ${origin} is being removed and that is not finished, so agents outside this computer may not reach Dalan. ${running} Run the command below again until it says that the address is stopped. After that, dalan status names the command that opens it again. To remove it: ${stop}`;
   return `The public address ${origin} is closed, so agents outside this computer cannot reach Dalan. ${running} Somebody may have closed the address with another program, or its provider dropped it. Only a person can open it again, in their own terminal: ${open}`;
@@ -124,6 +126,7 @@ export async function openServiceAddress({ home }, { env = process.env, gozar, h
   }
   const query = buildQuery({ home: saved.home, target, usage: { kind: 'durable', routeId: saved.handle.id }, origin, address: 'stable' });
   const before = JSON.stringify(view?.handle);
+  let approvalSent = false;
   try {
     // Gozar first notes that the address was ended. Where its record says that nobody ended it, the approval still counts and this opens it.
     try { view = await gozar.ensureRoute(query); }
@@ -135,6 +138,7 @@ export async function openServiceAddress({ home }, { env = process.env, gozar, h
       const digest = createHash('sha256').update(JSON.stringify(['open-address', origin, target, candidate.providerId, approval])).digest('hex');
       await requireHuman({ digest, what: `open ${origin} again`, human,
         preview: [`Public address: ${origin}`, 'If you go on, this computer can be reached from the internet at this address again.', ...describeCandidate(candidate), ...describeDisclosure(candidate), `Digest: ${digest}`].join('\n') });
+      approvalSent = true;
       view = await gozar.ensureRoute({ ...query, approval, reconsent: true });
     }
   } catch (error) {
@@ -142,7 +146,10 @@ export async function openServiceAddress({ home }, { env = process.env, gozar, h
     const now = await readAddress(gozar, saved).then(found => addressProblem(found, saved.target), failed => isRemovedAddress(failed, saved.handle) ? 'closed' : null);
     const fail = message => { throw Object.assign(new Error(message, { cause: error }), { code: error.code }); };
     // The provider changed what it does since the approval, and Gozar takes no new approval for the old record: only removing it helps.
-    if (error.code === 'consent_mismatch') fail(addressText({ state: 'terms', origin, stop }, home));
+    // With an approval just given it is that approval which no longer fits, and the next question shows the new terms.
+    if (error.code === 'consent_mismatch') fail(addressText({ state: approvalSent ? 'terms_while_asking' : 'terms', origin, stop }, home));
+    // Asking once more would end the same way: Gozar compares its old record with an entry that its provider now describes differently.
+    if (error.code === 'route_conflict' && approvalSent && now === 'closed') fail(addressText({ state: 'refused_approved', origin, stop }, home));
     if (now === 'closed' || !now) throw refused(error, now ? 'Dalan did not open the public address.' : `Dalan cannot tell whether the public address ${origin} is open now. dalan status shows it when Dalan can look again.`);
     if (!OPENS.includes(now)) { if (String(error.code).startsWith('human_')) throw error; fail(addressText({ state: now, origin, stop }, home)); }
     if (error.code === 'cleanup_debt') fail(addressText({ state: 'blocked', origin, stop }, home));
