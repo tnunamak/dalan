@@ -47,7 +47,8 @@ export function readOrdinaryRetention(store,id) {
 // Idempotent: a job with a policy row, and every protocol job, is left as it is. Returns how many rows were added.
 export function backfillOrdinaryRetention(store) {
   return store.transaction(()=>{
-    const rows=store.db.prepare(`SELECT a.request_id id, max(r.created_at) stored_at FROM assignments a JOIN reports r ON r.request_id=a.request_id
+    const rows=store.db.prepare(`SELECT a.request_id id, max(r.created_at) stored_at FROM assignments a INDEXED BY assignments_status_consumer
+      JOIN reports r INDEXED BY reports_when ON r.request_id=a.request_id
       WHERE a.status='finished'
         AND NOT EXISTS (SELECT 1 FROM job_retention_policy p WHERE p.job=a.request_id)
         AND NOT EXISTS (SELECT 1 FROM protocol_jobs j WHERE j.request_id=a.request_id)

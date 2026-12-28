@@ -1105,6 +1105,7 @@
   "node --test src/desktop-result-notice.test.mjs",
   "node --test scripts/history-growth.test.mjs",
   "node --test scripts/owner-use-window.test.mjs",
+  "node --test scripts/start-reads.test.mjs",
   "node --test src/restore-witness-blocks.test.mjs",
   "node --test src/reused-statements.test.mjs"
 ]
