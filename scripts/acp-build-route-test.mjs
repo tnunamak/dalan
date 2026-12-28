@@ -34,11 +34,15 @@ test('T3 role implementation asks for a build; other roles and explicit lines ke
   assert.equal(parsePrompt(`Quote: ${ROLE('implementation')}x`).brief, `Quote: ${ROLE('implementation')}x`);
 });
 
-test('a marked task in a T3 envelope of an unknown order is refused, never sent as a question', () => {
-  const unknown = task => `<t3_code_rules_instructions>\nrules\n</t3_code_rules_instructions>\n<user_request>\n${task}\n</user_request>`;
-  for (const task of [`${ROLE('implementation')}fix`, '[dot-build]\nfix', `[dalan-read] acme/x@${'a'.repeat(40)} a.js\nread`, '[dot-decision:dec_role1234]\nread'])
-    assert.throws(() => parsePrompt(unknown(task)), /form that this version of Dalan does not know.*Nothing was sent/);
-  assert.equal(parsePrompt(unknown('a question')).brief, unknown('a question'));
+test('a task in a T3 envelope of an unknown order is refused, never sent as another kind of work', () => {
+  const rules = '<t3_code_rules>\n## T3 Code interaction mode: Default\nrules\n</t3_code_rules>';
+  const orders = [task => `${rules}\n<user_request>\n${task}\n</user_request>`, task => `<user_request>\n${task}\n</user_request>\n${rules}`,
+    task => `<user_request>\n${task}\n</user_request>\n## T3 Code interaction mode: Default\nrules`, task => `${task}\n\n${rules}`, task => `${rules}\n\n${task}`,
+    task => `${task}\n\nrules\n\n[T3 Code 0123456789abcdef]`];
+  for (const order of orders) for (const task of [`${ROLE('implementation')}fix`, '[dot-build]\nfix', `[dalan-read] acme/x@${'a'.repeat(40)} a.js\nread`, 'a question'])
+    assert.throws(() => parsePrompt(promptText([{ type: 'text', text: order(task) }])), /cannot tell the task from T3 Code's own rules\. Nothing was sent/, order(task));
+  const quoted = `Explain:\n${rules}\nWhat is it for?`;
+  assert.equal(parsePrompt(quoted).brief, quoted, 'a question about the rules is a question');
 });
 
 test('whole-repository links are counted; links into a repository are not', () => {

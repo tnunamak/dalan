@@ -266,5 +266,6 @@ test('t3 envelope: an identity token and a role are found in the request-first e
 test('t3 envelope: an order this version does not know is told from a request', () => {
   const swapped = `<t3_code_rules_instructions>\nx\n</t3_code_rules_instructions>\n<user_request>\ny\n</user_request>`;
   assert.ok(unknownEnvelope(swapped));
-  for (const text of ['the task', '<user_request>\nonly this\n</user_request>', `Explain:\n${swapped}`]) assert.ok(!unknownEnvelope(text));
+  assert.ok(unknownEnvelope(`${requestFirst('the task')}\nMore from T3.`));
+  for (const text of ['the task', '', '<user_request>\nonly this\n</user_request>', `Explain:\n${swapped}`]) assert.ok(!unknownEnvelope(text));
 });

@@ -107,9 +107,8 @@ export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, wallC
 // T3's delegate_task puts `Act as the <role> sub-agent for this task.\n\n` before the task for every role except general
 // (and none); parseIdentity strips it, because otherwise the token line and a [dot-build] line are no longer first.
 export function parsePrompt(prompt, { worker = null } = {}) {
-  // A marker counts only on the first line. In an envelope of an unknown order it would be passed over, and a build sent as a question.
-  if (unknownEnvelope(prompt) && /^(?:\[(?:dot-build\]|dalan-read\]|(?:dot|muse)-decision:)|Act as the implementation sub-agent )/m.test(prompt)) {
-    throw new Refusal('T3 Code wraps this task in a form that this version of Dalan does not know, so it cannot tell what kind of work it is. Nothing was sent. Update Dalan, or send the job with dalan submit.');
+  if (unknownEnvelope(prompt)) {
+    throw new Refusal("T3 Code sent this task in a form that this version of Dalan does not know, so Dalan cannot tell the task from T3 Code's own rules. Nothing was sent. Update Dalan, or send the job with dalan submit.");
   }
   const legacy = parseIdentity(prompt, { prefix: 'dot-decision', idPattern });
   const { id: root, text, brief } = worker === 'muse' && legacy.text.startsWith('[muse-decision:')

@@ -40,8 +40,15 @@ function requestFirst(prompt) {
   const tail = after.slice(end.index + end[0].length).trim();
   return tail === '' || isT3RuntimeBlock(tail) ? prompt.slice(REQUEST_OPEN.length, Math.max(border, REQUEST_OPEN.length)) : null;
 }
-/** T3's envelope in an order this version does not know: what the request says first cannot be found in it. */
-export const unknownEnvelope = text => /^<(?:user_request|t3_code_\w*instructions)>\n/.test(text) && /<\/user_request>/.test(text) && /<t3_code_\w*instructions>/.test(text);
+/**
+ * T3's rules stand at the start or at the end of a text that unwrapUserRequest gave back whole: the task cannot be told from them.
+ * A request that quotes them in its middle is a request.
+ */
+export function unknownEnvelope(text) {
+  const t = text.trim();
+  return /^<t3_code_\w*>/.test(t) || /<\/t3_code_\w*>$/.test(t) || /\[T3 Code [0-9a-f]{16}\]$/.test(t) ||
+    /^<user_request>/.test(t) && /<\/?t3_code_\w*>|^## T3 Code /m.test(t);
+}
 export function unwrapUserRequest(prompt) {
   const first = requestFirst(prompt);
   if (first !== null) return first;
