@@ -55,7 +55,7 @@ for (const shell of ['bash', 'zsh']) {
 }
 
 test('each trial says once how to remove it from Claude Code, and the pages that connect Codex how to remove it there', () => {
-  const pages = { 'README.md': [1, 0], 'docs/connect-muse-or-chatgpt.md': [1, 0], 'docs/whole-repositories.md': [0, 1], 'docs/getting-started.md': [1, 1], 'docs/service-setup.md': [1, 1] };
+  const pages = { 'README.md': [0, 0], 'docs/connect-muse-or-chatgpt.md': [1, 0], 'docs/whole-repositories.md': [0, 1], 'docs/getting-started.md': [2, 1], 'docs/service-setup.md': [1, 1] };
   for (const [page, [claude, codex]] of Object.entries(pages)) {
     const text = fs.readFileSync(new URL(`../${page}`, import.meta.url), 'utf8');
     assert.equal(text.split('claude mcp remove dalan --scope local').length - 1, claude, `${page}: remove from Claude Code`);

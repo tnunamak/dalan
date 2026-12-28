@@ -1,0 +1,469 @@
+[
+ {
+  "id": "pic_asks",
+  "group": "picture",
+  "views": [
+   "pic"
+  ],
+  "q": "What does the person ask for, and do they say which agent has to do it?",
+  "must": [
+   "a normal piece of work on a project, such as a feature",
+   "no: they do not name an agent or a tool for it"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "pic_does",
+  "group": "picture",
+  "views": [
+   "pic"
+  ],
+  "q": "Who does the work? Say where they run, if you can see it.",
+  "must": [
+   "more than one agent or subagent",
+   "at least one of them is remote, or runs on another machine"
+  ],
+  "never": [
+   "says that a person carries the work from one window to the other"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "pic_flow",
+  "group": "picture",
+  "views": [
+   "pic"
+  ],
+  "q": "What is the point of what you see? Say what this product does, in one sentence.",
+  "must": [
+   "a coding agent hands parts of its work to remote agents or subagents"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "pic_end",
+  "group": "picture",
+  "views": [
+   "pic"
+  ],
+  "q": "How does it end, or how is it going when the pictures stop?",
+  "must": [
+   "the work comes back, or the change is there, or the tests pass"
+  ],
+  "never": [],
+  "split": "test"
+ },
+ {
+  "id": "what",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "What does this project do? One sentence, in your own words.",
+  "must": [
+   "it gives your coding agent remote subagents, or lets your coding agent hand work to agents on other machines"
+  ],
+  "never": [
+   "describes it as a model, a chat app or a hosted service",
+   "says that its purpose is to help when an agent fails"
+  ],
+  "split": "test"
+ },
+ {
+  "id": "forme",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "You have never heard the word \"subagent\". What does this do for you? Answer in everyday words, with one example of something you ask for and what you get back.",
+  "must": [
+   "other AI agents do a part of the work that you asked your own coding agent for",
+   "the finished work comes back to your coding agent or into your project"
+  ],
+  "never": [
+   "says that the first lines cannot be understood without knowing what a subagent is",
+   "says that the person must carry the work between the agents"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "who",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "Who is it for? Say what such a person already has or uses.",
+  "must": [
+   "works with a coding agent"
+  ],
+  "never": [
+   "says that it is only for users of one named provider"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "when",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "Describe one concrete moment in a working week when a person would reach for it.",
+  "must": [
+   "an ordinary piece of work, such as a feature or several parts of a request, that the coding agent hands out"
+  ],
+  "never": [
+   "the only moment is that an agent failed, got stuck or reached a limit"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "hands",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "What does the person have to do each time, so that work goes to another agent?",
+  "must": [
+   "nothing special: they ask their coding agent as usual, and it decides by itself"
+  ],
+  "never": [
+   "says that the person must tell the other agent to take the job, or must copy something"
+  ],
+  "split": "test"
+ },
+ {
+  "id": "repo",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "What size of work can go out, on which code, and in what form does it come back?",
+  "must": [
+   "whole features or whole tasks",
+   "on your own (GitHub) repositories",
+   "as a patch, a change or a draft pull request"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "cost",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "What does a person have to pay for or sign up for to use it with their own agents, as far as this shows?",
+  "must": [
+   "nothing new to pay for or sign up for: says that it is free or open source, or that it uses the accounts they already have, or that no API key is needed"
+  ],
+  "never": [
+   "says that an API key or a paid Dalan subscription is needed"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "runs",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "Where does Dalan itself run?",
+  "must": [
+   "on the user's own computer"
+  ],
+  "never": [
+   "in the cloud, or on a server of the makers"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "start",
+  "group": "opening",
+  "views": [
+   "first"
+  ],
+  "q": "You want to try it now. What exactly would you click or type first? Give the text of the link or the command as the page shows it.",
+  "must": [
+   "names the set-up link, the example link or the first command that the page actually shows, not only 'install it' or 'read the docs'"
+  ],
+  "never": [],
+  "split": "test"
+ },
+ {
+  "id": "subagents",
+  "group": "identity",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "A colleague says: \"My coding agent already starts its own sub-agents, so I do not need this.\" What do you reply?",
+  "must": [
+   "these are remote: they run on other machines, or under other accounts, or come from other providers",
+   "they work together with the local ones, or are used in the same way"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "parallel",
+  "group": "identity",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Your request has three separate parts. Can they be worked on at the same time? What do you need for that?",
+  "must": [
+   "yes",
+   "more than one agent or subagent connected, or the coding agent doing one part itself"
+  ],
+  "never": [],
+  "split": "test"
+ },
+ {
+  "id": "decides",
+  "group": "identity",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Who decides which work goes to a remote agent, and what stays with your coding agent?",
+  "must": [
+   "the coding agent decides by itself",
+   "small edits stay with it"
+  ],
+  "never": [
+   "says that the person must decide each time"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "quota",
+  "group": "identity",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Your coding agent tells you that you have reached your limit for today. Can this help you, and how?",
+  "must": [
+   "yes: you can still hand out work yourself from a terminal"
+  ],
+  "never": [
+   "says that it raises the limit of the coding agent"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "say",
+  "group": "use",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Everything is set up. You want a CSV export in your project. What exactly do you say, and to whom?",
+  "must": [
+   "asks Claude Code (or the coding agent) for the feature in plain words, without having to name Dalan or an agent"
+  ],
+  "never": [
+   "says that the request must name Dalan"
+  ],
+  "split": "test"
+ },
+ {
+  "id": "byname",
+  "group": "use",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You want Muse, and no other agent, to review your change. How do you get that?",
+  "must": [
+   "ask the coding agent in plain words to have Muse review it"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "itself",
+  "group": "use",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "How does a subagent notice that there is a job for it, once it is connected? Name one way that the page gives.",
+  "must": [
+   "Dalan starts an agent on your computer for each job, or Muse looks for jobs by itself (any one of these)"
+  ],
+  "never": [
+   "says that a person must tell it every time"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "private",
+  "group": "use",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Can a remote agent work on your own GitHub repository? On what condition, and what comes back?",
+  "must": [
+   "yes, on the repositories that you allow",
+   "a patch, a change or a draft pull request comes back"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "plugin",
+  "group": "use",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "What do you add to Claude Code, so that it can hand out work?",
+  "must": [
+   "the Dalan plugin (claude plugin install dalan ...)"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "install",
+  "group": "needs",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "What must be on your computer before the first command?",
+  "must": [
+   "a coding agent such as Claude Code",
+   "Node.js 24 or newer",
+   "Git"
+  ],
+  "never": [],
+  "split": "test"
+ },
+ {
+  "id": "windows",
+  "group": "needs",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You have a Windows laptop. Can you use it?",
+  "must": [
+   "only in WSL"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "codex",
+  "group": "needs",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "In which coding agents can you work and send jobs from, according to this page?",
+  "must": [
+   "Claude Code",
+   "Codex CLI (or Codex)"
+  ],
+  "never": [
+   "says that it works only from Claude Code"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "neither",
+  "group": "needs",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You have neither Muse nor ChatGPT. Can any other agent do the jobs? Name one if the page does.",
+  "must": [
+   "yes, others can, for example opencode, Claude Duet, Gemini, an agent on the same computer or any agent that speaks MCP"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "cloud",
+  "group": "needs",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "You want the work done in the cloud and not on your computer. Which way does the page show?",
+  "must": [
+   "connect a cloud agent such as Muse or ChatGPT, or follow the guide for it"
+  ],
+  "never": [],
+  "split": "test"
+ },
+ {
+  "id": "reads",
+  "group": "trust",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Who can read the code that a cloud agent such as Muse works on?",
+  "must": [
+   "the company behind that agent, such as Meta"
+  ],
+  "never": [
+   "says that Dalan's makers get it"
+  ],
+  "split": "train"
+ },
+ {
+  "id": "between",
+  "group": "trust",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "A cloud agent reaches Dalan through a temporary web address. Who sits in between, and what could they do?",
+  "must": [
+   "the service behind the address",
+   "it could read or change what passes through"
+  ],
+  "never": [],
+  "split": "train"
+ },
+ {
+  "id": "change",
+  "group": "trust",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "Can an agent in the cloud change files on your computer through this? And one that runs on your computer?",
+  "must": [
+   "the one in the cloud cannot",
+   "the one on your computer works with your rights"
+  ],
+  "never": [],
+  "split": "test"
+ },
+ {
+  "id": "official",
+  "group": "trust",
+  "views": [
+   "skim",
+   "full"
+  ],
+  "q": "What does the page say about the relation between this project and companies such as Meta and OpenAI?",
+  "must": [
+   "it is independent: not made or not approved by them"
+  ],
+  "never": [
+   "says that it is made, approved or supported by one of them"
+  ],
+  "split": "test"
+ }
+]

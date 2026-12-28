@@ -1,6 +1,6 @@
 # Gemini as a worker
 
-Gemini can be a Dalan worker through Gemini CLI, which connects to remote MCP servers and signs in with OAuth. Dalan has not yet run a qualified end-to-end job with Gemini, so treat this page as a starting recipe and check each step's result.
+Gemini can be a Dalan worker through Gemini CLI, which connects to remote MCP servers and signs in with OAuth.
 
 ## Gemini CLI
 
@@ -33,7 +33,7 @@ To run Gemini CLI as a worker without a person, run it on a schedule with the st
 
 ## The Gemini app
 
-In the web app, Gemini lets an adult in the US with a personal Google account add a custom app by its MCP server address, in English and with History on ([Google's help](https://support.google.com/gemini/answer/17209137?hl=en), read on December 25, 2026). The [general steps](README.md#connect-any-worker) then apply. A hosted chat acts only when you message it, as with [Claude](claude-chat.md). Dalan has not tested the Gemini app.
+In the web app, Gemini lets an adult in the US with a personal Google account add a custom app by its MCP server address, in English and with History on ([Google's help](https://support.google.com/gemini/answer/17209137?hl=en), read on December 25, 2026). The [general steps](README.md#connect-any-worker) then apply. A hosted chat acts only when you message it, as with [Claude](claude-chat.md).
 
 ## Gemini as a requester
 

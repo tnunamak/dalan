@@ -14,6 +14,8 @@ if sys.argv[1] == '--text':
     take = pathlib.Path(sys.argv[2])
     start = float((take / 'start').read_text())
     for name, since in (('left.jsonl', start), ('right.jsonl', 0)):
+        if not (take / name).exists():
+            continue
         pieces = [json.loads(line) for line in (take / name).read_text().splitlines()]
         text = ''.join(piece for at, piece in pieces if at >= since).encode('latin-1').decode('utf-8', 'replace')
         print(re.sub(r'\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-9;?<>=]*[A-Za-z]|\x1b.', '', text))

@@ -1,6 +1,6 @@
-"""Follow steps 1 and 2 of README.md on a machine that has never had Dalan: step1.py [PACKAGE.tgz]
+"""Follow steps 1 and 2 of the example in docs/getting-started.md on a machine that has never had Dalan: step1.py [PACKAGE.tgz]
 
-It runs the README's first command and the worker command of step 2, each in a terminal of its own, and answers y as the README
+It runs the example's first command and the worker command of step 2, each in a terminal of its own, and answers y as the guide
 says. Only the agent is replaced, by one that prints the answer to the trial's first job, so no account is needed.
 Exit 0: the first job came back and was accepted, and with PACKAGE.tgz also: the worker was kept in its job's folder.
 """
@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-page = (pathlib.Path(__file__).resolve().parents[2] / 'README.md').read_text()
+page = (pathlib.Path(__file__).resolve().parents[2] / 'docs/getting-started.md').read_text().split('<a id="try-the-example"></a>')[1]
 lines = [line for block in re.findall(r'^```sh\n(.*?)^```', page, re.S | re.M) for line in block.splitlines()]
 first = lines[0]
 second = next(line for line in lines if ' worker run ' in line)
@@ -86,4 +86,4 @@ for terminal in reversed(terminals):
 print(re.sub(r'https?://\S+', 'URL', terminals[1].text).strip()[-600:])
 if len(sys.argv) > 1 and "is kept in its job's folder" not in terminals[1].text:
     raise SystemExit("the worker was not kept in its job's folder")
-print('README steps 1 and 2 work')
+print('steps 1 and 2 of the example work')
