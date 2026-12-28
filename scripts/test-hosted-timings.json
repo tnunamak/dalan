@@ -528,6 +528,8 @@
   "node --test src/w1-retirement.test.mjs": 17.2,
   "node --test src/w1-routes.test.mjs": 4.1,
   "node --test src/w1-seats.test.mjs": 5.4,
+  "node --test scripts/whole-receipt.test.mjs": 4.0,
+  "node --test src/queue-turns.test.mjs": 5.0,
   "node --test src/w1-single-job-order.test.mjs": 3.3,
   "node --test src/w1-store-witness.test.mjs": 6.1,
   "node --test src/w1-tenants.test.mjs": 2.9,
