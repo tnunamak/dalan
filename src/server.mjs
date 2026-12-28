@@ -72,6 +72,7 @@ import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
 import { createW2Wake } from './w2-wake-service.mjs';
 import { createThreadMessages, THREAD_MESSAGE_RULES } from './thread-messages.mjs';
+import { createUnreadReturn } from './unread-return.mjs';
 import {createWorkOwner,recordSender} from './work-owner.mjs';
 const visitThread=async(...args)=>(await import('./t3-thread-messages.mjs')).visitThread(...args); // a bridge without T3 never loads its T3 code
 import { isThreadId } from './requester-thread.mjs';
@@ -1690,6 +1691,10 @@ const threadMessages=createThreadMessages({store,log,stopping:()=>sealing()||t3D
 // Who hears of a result that its sender does not take.
 const workOwner=createWorkOwner({store,visit:visitThread});
 store.workOwner=workOwner;
+// What nobody has read for a day goes back to its sender once, and then to the person's thread.
+const unreadReturn=createUnreadReturn({store,workOwner,may:threadMessages.may,reaches:threadMessages.reaches,log,
+  route:{...ownerNotices.unreadRoute,ready:()=>!sealing()&&!updateWindowOpen()&&ownerNotices.unreadRoute.ready()}});
+store.unreadReturn=unreadReturn;
 const w2Wake=createW2Wake({store,threadTold:threadMessages.owns,
   inspectSession:async sessionId=>inspectClaudeSession({dataDir,sessionId}),
   checkHarnessAccount:args=>guardStockHarnessLaunch({dataDir,...args}),
@@ -1775,6 +1780,8 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
       return json(res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId,...store.continuingAttribution(requestId)});
     }
     const left=deadline-performance.now();
+    // Whoever waited first has left: take that place, which hears of a question at once.
+    if(left>0&&!waiters.has(requestId)&&row) { detach(); attachWaiter(req,res,requestId,left,consume).catch(()=>{ if(!res.headersSent&&!res.destroyed) waitDeadlineReply(res,requestId); }); return; }
     if(left<=0) {
       detach();
       let blocker=null;
@@ -4459,7 +4466,7 @@ const adminServer=http.createServer(async(req,res)=>{
         consumer:stamped?.consumer??consumer,named:body.worker!==undefined,payload:stored});
       let openResults=null, handOver=null;
       // The job is stored by now: a note that cannot be made must not fail the send.
-      if(!result.duplicate) try { openResults=openResultsNote(store,stamped?.consumer??consumer,store.decisionStaleDays); }
+      if(!result.duplicate) try { openResults=openResultsNote(store,stamped?.consumer??consumer); }
       catch(error) { log({kind:'open_results_note_failed',error:String(error?.message).slice(0,200)}); }
       if(!result.duplicate) try { handOver=handOverNote(store,payload.request_id); }
       catch(error) { log({kind:'hand_over_note_failed',error:String(error?.message).slice(0,200)}); }
@@ -4703,6 +4710,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const who={consumer:url.searchParams.get('consumer'),thread:url.searchParams.get('thread')};
       return json(res,200,{line:url.searchParams.get('reply')==='1'?workOwner.replyLine(who):workOwner.turnLine(who,{all:url.searchParams.get('all')==='1'})});
     }
+    if(url.pathname==='/owner-inbox/not-read'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); return json(res,200,workOwner.forPerson().unread_results); }
     if(url.pathname==='/owner-inbox/unread'&&req.method==='GET') {
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       return json(res,200,unreadInRepository(store.db,{repository:url.searchParams.get('repository'),nowMs:store.nowMs()}));
@@ -5797,7 +5805,7 @@ const releaseHeldWakes=createHeldWakeRelease({store,destinations,
   canCheck:()=>!t3DeliveryDryRun()&&!quiescing()&&!updateWindowOpen()&&!store.paused(),
   trackRestartEffect,runDrain,log});
 setInterval(releaseHeldWakes,Number(readEnv('DALAN_T3_HELD_RECHECK_MS'))||15000).unref();
-setInterval(()=>{ if(!sealing()) void trackRestartEffect(async()=>{ await threadMessages.tick(); try { await workOwner.learnParents(); } catch(error) { log({kind:'thread_parents_error',reason:String(error?.message??error).slice(0,200)}); } }); },Number(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_LOOK_MS'))||15000).unref();
+setInterval(()=>{ if(!sealing()) void trackRestartEffect(async()=>{ await threadMessages.tick(); await unreadReturn.tick(); try { await workOwner.learnParents(); } catch(error) { log({kind:'thread_parents_error',reason:String(error?.message??error).slice(0,200)}); } }); },Number(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_LOOK_MS'))||15000).unref();
 const reconcile=()=>{if(!sealing())void trackRestartEffect(reconcileTick).catch(e=>log({kind:'reconciliation_error',reason:e.message}));};
 reconcile();
 setInterval(reconcile,60000).unref();
@@ -5807,8 +5815,6 @@ setInterval(()=>{
 },starvationSampleMs).unref();
 const retain=()=>{if(sealing())return;try{store.db.prepare('DELETE FROM worker_starvation_intervals WHERE end_ms<?').run(store.nowMs()-90*86400000);const r=retainLifecycle(store);if(r.rolled_up)log({kind:'lifecycle_rollup',...r});}catch(error){log({kind:'lifecycle_rollup_error',reason:error.message});}};
 retain(); setInterval(retain,3600000).unref();
-const sweepStale=()=>{if(sealing())return;try{const ids=store.sweepStaleDecisions(store.decisionStaleDays);if(ids.length)log({kind:'decisions_stale',count:ids.length,request_ids:ids.slice(0,20)});}catch(error){log({kind:'decisions_stale_error',reason:error.message});}};
-sweepStale(); setInterval(sweepStale,3600000).unref();
 const sweepW2Notices=()=>{if(sealing())return;try{const n=store.sweepW2ExpiryNotices();if(n)log({kind:'w2_expiry_notices',count:n});}catch(error){log({kind:'w2_expiry_notices_error',reason:error.message});}};
 sweepW2Notices(); setInterval(sweepW2Notices,3600000).unref();
 // A crash between a delete's commit and its unlinks leaves tombstoned files; retry at start and hourly, inside the artifact directory only.

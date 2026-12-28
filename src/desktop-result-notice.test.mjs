@@ -13,7 +13,7 @@ function fixture(t) {
   db.exec(`CREATE TABLE reports(request_id TEXT,receipt_id TEXT,created_at TEXT);
     CREATE TABLE assignments(request_id TEXT,status TEXT,consumer TEXT,target_worker TEXT);
     CREATE TABLE job_deletions(request_id TEXT);
-    CREATE TABLE decisions(request_id TEXT);
+    CREATE TABLE decisions(request_id TEXT,decision TEXT,via TEXT);
     CREATE TABLE consumption_receipts(request_id TEXT,consumer TEXT);
     CREATE TABLE job_revisions(request_id TEXT,prior_id TEXT);
     CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT);

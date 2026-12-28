@@ -51,13 +51,13 @@ def of_the_bridge():
      ("jobs-on-hold",BOTH,unseen(held=5),["5 job","on hold","inbox"]),
      ("alerts-not-sent",BOTH,unseen(unresolved_alerts=6),["6 alert","inbox"]),
      ("steps-not-started",BOTH,unseen(parked_effects=7),["7 automatic step","inbox"]),
-     ("results-without-decision",BOTH,{"result_decisions":{"undecided":8,"unread":2,"fresh_unread":0}},["8 result","2 of them unread"]),
+     ("unread-results",BOTH,{"waiting_for_person":{"count":8,"items":[],"unread_results":{"count":8,"oldest_at":ago(6*DAY),"more_than_yesterday":3}}},["8 finished results not read","6 days","3 more than yesterday"]),
      ("message-to-a-stopped-agent",BOTH,{"held_wakes":9},["9 message","not sent","inbox"]),
      ("only-you-may-decide",BOTH,{"waiting_for_person":{"count":1,"items":[{"request_id":"planted-job-0001","question_id":"q1","only_a_person":True,"since":ago(DAY)}]}},["planted-job-0001","only you","questions"]),
-     ("results-that-no-agent-took",BOTH,{"waiting_for_person":{"count":11,"items":[{"request_id":f"planted-job-{n:04d}","outcome":"completed","since":ago(DAY)} for n in range(11)]}},["11 results"]),
+     ("results-that-no-agent-took",BOTH,{"waiting_for_person":{"count":11,"items":[{"request_id":f"planted-job-{n:04d}","outcome":"completed","since":ago(DAY)} for n in range(11)],"unread_results":{"count":11,"oldest_at":ago(DAY),"more_than_yesterday":None}}},["11 finished results"]),
      ("cancelled-job-keeps-its-place",BOTH,{"lease_recovery":{"by_worker":{"local":{"cancelled_places":[place]}}}},["1 place","cancelled","local"]),
      ("old-plugin",BOTH,{"requester_plugins":{"claude_code":{"state":None,"installed_version":"0.1.2","marketplace_version":None,"matches_bridge":False,"installed_older_than_bridge":True}}},["0.1.2","Claude Code"]),
-     ("unread-results-by-reader",(FULL,),{"unconsumed_by_reader":{"readers":[{"consumer":"planted-reader","kind":"agent","count":4,"oldest_age_seconds":2*DAY}]}},["planted-reader 4"]),
+     ("old-results-without-a-reader",(FULL,),{"unread_without_reader":673},["673 old results"]),
     ]
 
 

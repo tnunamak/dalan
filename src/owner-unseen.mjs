@@ -1,7 +1,7 @@
 // What the owner would be alerted about and has not seen (v3 W2.1: the inbox stays complete when nothing is sent).
 // Read-only aggregation over rows the Store already keeps. It sends nothing and never changes the attention opt-in default.
 import { waitIsOverSql } from './destinations/preparation-wait.mjs';
-import { decidedSql } from './consumption.mjs';
+import { decidedSql, settledSql } from './consumption.mjs';
 import { correctedSql } from './open-results.mjs';
 import { FAILED_COMMANDS_SQL } from './same-job-attempts.mjs';
 import { progressType } from './lifecycle.mjs';
@@ -48,11 +48,11 @@ export const UNSEEN_SQL=Object.freeze({
       AND NOT EXISTS(SELECT 1 FROM owner_notes o WHERE o.request_id=p.request_id AND o.at>=p.created_at)
       AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.request_id=p.request_id AND n.kind IN ('blocker','t3') AND n.state='delivered' AND n.created_at>=p.created_at)`,
   // Finished with outcome blocked that the asker has not taken in (the unreceiptedResults pattern). Starts from the blocked
-  // reports, which are a fraction of the finished jobs. One that was filed as stale has a count of its own.
+  // reports, which are a fraction of the finished jobs.
   blocked_results:`SELECT count(*) n,min(r.created_at) oldest FROM reports r CROSS JOIN assignments a ON a.request_id=r.request_id
     WHERE r.outcome='blocked' AND a.status='finished'
       AND NOT EXISTS(SELECT 1 FROM job_deletions j WHERE j.request_id=a.request_id)
-      AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id)
+      AND NOT ${settledSql('a')}
       AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)
       AND NOT ${correctedSql('a.request_id')}`,
   open_questions:`SELECT count(*) n,min(q.asked_at) oldest FROM job_questions q JOIN assignments a USING(request_id)
@@ -71,7 +71,7 @@ export const UNSEEN_SQL=Object.freeze({
   // one about a message or follow-up that could not go out, when that no longer waits. Every other alert stays; none leaves by age.
   unresolved_alerts:`WITH alert AS MATERIALIZED (SELECT e.reserved_ms,e.event_id,CASE WHEN instr(e.event_id,':growth:')>0 THEN substr(e.event_id,1,instr(e.event_id,':growth:')-1) ELSE e.event_id END key
       FROM w2_effects e WHERE e.owner_ref='owner' AND e.action_kind='attention' AND e.state IN ('held','rejected_before_accept','uncertain') AND ${PARKED_EFFECT_IS_LATEST}
-        AND e.event_id NOT GLOB 'notify:*:batch-*' /* counted as agent_messages */),
+        AND e.event_id NOT GLOB 'notify:*:batch-*' /* counted as agent_messages */ AND e.event_id NOT GLOB 'unread:*' /* the results have a number of their own */),
     episode AS (SELECT reserved_ms,event_id,substr(key,-24) started,CASE WHEN julianday(substr(key,-24)) IS NULL THEN NULL
       WHEN key GLOB 'alert:attention:*' THEN substr(key,17,length(key)-41) WHEN key GLOB 'alert:dispatch_deadline:*' THEN substr(key,7,length(key)-31) END condition FROM alert)
     SELECT count(*) n,min(reserved_ms) oldest FROM episode p WHERE NOT EXISTS(SELECT 1 FROM alert_episodes a WHERE a.condition=p.condition AND (a.active=0 OR a.started_at>p.started))

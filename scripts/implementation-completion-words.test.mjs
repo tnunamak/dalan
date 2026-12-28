@@ -36,6 +36,11 @@ test('completed patch return wording is an ordinary fact for worker and owner',(
     const notice=t3ResultMessage({kind:'t3',id:'fixture-result',request_id:row.request_id},row,{});
     assert.equal(notice.includes(patchFact),warning===noPatch,'already stored result notices keep their original bytes');
   }
+  const files=[1,2,3,4].map(n=>({id:`art_attached_file_${n}`,inherited:n===4}));
+  const withFiles=list=>({workspace_evidence:{implementation_completion_warning:noPatch,artifacts:list}});
+  assert.match(implementationPatchNote(withFiles(files)),/Attached: art_attached_file_1, art_attached_file_2, art_attached_file_3\. Look there first: dalan artifact ID/);
+  assert.match(implementationPatchNote(withFiles([...files,{id:'art_attached_file_5'}])),/art_attached_file_3 and 1 more\. /);
+  assert.equal(implementationPatchNote(withFiles(files),{stableNotice:true}),implementationPatchNote(withFiles([])),'a sent message is built again word for word');
   const digest='a'.repeat(64),evidence={diff_bytes:4,diff_sha256:digest,patch_artifact:{kind:'patch',size:4,sha256:digest}};
   assert.equal(implementationCompletionWarning('implementation','completed',evidence),null);
   assert.equal(implementationCompletionWarning('implementation','blocked',null),null);

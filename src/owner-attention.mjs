@@ -134,7 +134,7 @@ export const ALERT_ROWS_SQL=over=>`SELECT e.event_id,e.state,e.reason,e.updated_
   WHERE e.action_kind='attention' ORDER BY e.updated_ms DESC,e.effect_key LIMIT 20`;
 export const STUCK_ALERT_SQL=over=>`SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
   WHERE e.action_kind='attention' AND e.state IN ('reserved','sending','uncertain','rejected_before_accept')
-    AND NOT (e.state='rejected_before_accept' AND e.event_id GLOB 'notify:*:batch-*') AND NOT ${over}
+    AND NOT (e.state='rejected_before_accept' AND (e.event_id GLOB 'notify:*:batch-*' OR e.event_id GLOB 'unread:*')) AND NOT ${over}
   ORDER BY e.updated_ms DESC,e.effect_key LIMIT 1`;
 export function attentionStatus(db,threadId,available=true,effects=null,statusRead=exactRead) {
   // Without the tables of messages and follow-ups nothing can prove that a wait is over, and the alert stays.
@@ -143,8 +143,9 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
   const items=rows.map(itemOf);
   // An alert whose wait is over stays in the list, but asks for nothing any more.
   const open=items.filter((_,i)=>!rows[i].over);
-  // A group of agent messages that did not arrive is no refused alert: each message itself says that it still waits.
-  const waitingNote=row=>row.state==='rejected_before_accept'&&/^notify:.*:batch-/s.test(row.event_id);
+  // A group of agent messages that did not arrive is no refused alert: each message itself says that it still waits. The message about
+  // unread results is made anew at the next try, under another name.
+  const waitingNote=row=>row.state==='rejected_before_accept'&&/^(?:notify:.*:batch-|unread:)/s.test(row.event_id);
   const stuckRow=read(over=>db?.prepare(STUCK_ALERT_SQL(over)).get());
   const stuck=stuckRow&&itemOf(stuckRow);
   // Suppression is visible in items and counters; it never reads as a failed or delivered send.
@@ -518,6 +519,10 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     else if(row.state==='sending') await inFlight.get(row.delivery_event);
     return agentReceipt(messages.get(row.message_id));
   }
+  /** The daily message about unread results (src/unread-return.mjs), on the route of the workers' notes. */
+  const unreadRoute={ready:()=>!!notesThreadId&&available()&&!paused(),
+    state:event=>{ const state=ledgerState(event); return state==='held'?'stored':state; },
+    tell:async(event,text)=>{ const {message}=sanitize('Dalan message',text); await effect(event,message,workerNotesRoute(notesThreadId),'',false,false,null,notesThreadId); return unreadRoute.state(event); }};
   let started=false;
   /** Each minute: what waited goes out, once there is a route and room and its time has come. */
   async function flushNotes() {
@@ -527,5 +532,5 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     if(!started) { transact(()=>messages.tryAllNow()); started=true; }
     for(const worker of messages.dueWorkers(nowMs())) await deliverNotes(worker);
   }
-  return {status,alert,alertResult,notify,flushNotes,beginGroupPass,flushGroups};
+  return {status,alert,alertResult,notify,flushNotes,unreadRoute,beginGroupPass,flushGroups};
 }

@@ -124,7 +124,7 @@ function runSelfcheck(t, { resource, issuer = 'https://id.example.test/realms/ex
       ? JSON.stringify({ id: Number(scenario.repositoryId) })
       : JSON.stringify({ subscriptions_active: 1, subscription: { expires_at: new Date(Date.now() + 864e5 * 30).toISOString() } });
     tls.connect = (options, callback) => {
-      note({ tls: { host: options.host, servername: options.servername } });
+      note({ tls: { host: options.host, servername: options.servername, ...(options.port === 443 ? {} : { port: options.port }) } });
       const socket = new EventEmitter();
       socket.getPeerCertificate = () => ({ valid_to: new Date(Date.now() + 864e5 * 90).toUTCString() });
       socket.end = () => {}; socket.destroy = () => {};
@@ -156,6 +156,11 @@ test('daily self-check takes resource, issuer and TLS host from the bridge OAuth
   assert.match(result.stdout, /healthy/);
   assert.ok(result.contacted('metadata') && result.contacted('jwks'));
   assert.deepEqual(result.entries.find(entry => entry.tls).tls, { host: 'h.example.test', servername: 'h.example.test' }, 'TLS host and SNI come from the resource');
+});
+
+test('daily self-check looks at the certificate on the port that the resource names', t => {
+  const resource = 'https://h.example.test:8443/api', result = runSelfcheck(t, { resource, metadata: { resource }, fromBridgeFile: true });
+  assert.deepEqual(result.entries.find(entry => entry.tls).tls, { host: 'h.example.test', servername: 'h.example.test', port: 8443 });
 });
 
 test('daily self-check names the missing settings and alerts when neither the unit nor the OAuth file has them', t => {

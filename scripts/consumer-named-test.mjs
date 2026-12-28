@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
 import { unreceiptedByReader, UNREAD_BY_READER_LIMIT } from '../src/consumption.mjs';
-import { formatStatusSummary, unreadByReaderLine } from '../src/status-summary.mjs';
+import { formatStatusSummary } from '../src/status-summary.mjs';
 import { ACTION_MAX_CHARS, ACTION_REQUIRED, admissionConsumer, OFFER_ACTION, resultReaderQuery, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { workOfferFingerprint } from '../src/owner-capability.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
@@ -835,17 +835,13 @@ test('status also counts unread results per named reader, most first, and the re
   assert.deepEqual(all.other, { readers: 0, count: 0 });
   // The per-kind counts are unchanged by the per-reader view.
   assert.deepEqual(store.unreceiptedResults(now), { 'owner-digest': { count: 2, oldest_age_seconds: 120 }, steward: { count: 3, oldest_age_seconds: 60 }, t3: { count: 1, oldest_age_seconds: 60 }, session: { count: 1, oldest_age_seconds: 60 } });
-  const text = formatStatusSummary({ unconsumed_by_reader: unreceiptedByReader(store.db, now, 2) }, { home: '/h' });
-  assert.match(text, /^Unread results by reader: steward 3 \(oldest 1m\), owner-digest 2 \(oldest 2m\), 2 more readers 2$/m);
-  assert.equal(unreadByReaderLine({ readers: [], other: { readers: 0, count: 0 } }), null);
-  assert.doesNotMatch(formatStatusSummary({}, { home: '/h' }), /Unread results by reader/);
-  // A cached count says when it was taken, so a read made within the minute is not mistaken for a stale number.
-  const counted = formatStatusSummary({ unconsumed_by_reader: unreceiptedByReader(store.db, now, 2), unconsumed_results_computed_at: '2026-12-15T03:04:05.000Z',
+  // A count kept for a minute says when it was taken, so a read made within the minute is not mistaken for a stale number.
+  const counted = formatStatusSummary({ unread_without_reader: 673, unconsumed_results_computed_at: '2026-12-15T03:04:05.000Z',
     use_states: { window_days: 30, finished: 1, stale: 0, unread: 1, fetched: 0, verified: 0, landed: 0, used: 0, used_revision_unknown: 0, computed_at: '2026-12-15T03:04:06.000Z' } }, { home: '/h' });
-  assert.match(counted, /^Unread results by reader: .*2 more readers 2 \(counted 03:04:05 UTC\)$/m);
+  assert.match(counted, /^Apart from these: 673 old results from before jobs named a reader, never read \(counted 03:04:05 UTC\)$/m);
   assert.match(counted, /^Finished jobs, last 30 days \(1\): .* 0 used \(counted 03:04:06 UTC\)$/m);
   // /status takes both views from one scan; they match the separate calls.
-  assert.deepEqual(store.unreadStatus(now), { unconsumed_results: store.unreceiptedResults(now), unconsumed_by_reader: all });
+  assert.deepEqual(store.unreadStatus(now), { unconsumed_results: store.unreceiptedResults(now), unconsumed_by_reader: all, unread_without_reader: 0 });
   assert.throws(() => unreceiptedByReader(store.db, now, -1), TypeError);
 });
 
@@ -863,7 +859,6 @@ test('readers with equal counts sort by the older result, then by name; past ten
   assert.deepEqual(view.readers.slice(0, 4).map(r => r.consumer), ['steward', 'owner-digest', 'session:claude:a', 'session:claude:b']);
   assert.equal(view.readers.length, UNREAD_BY_READER_LIMIT);
   assert.deepEqual(view.other, { readers: 3, count: 3 });
-  assert.match(unreadByReaderLine(view), /, 3 more readers 3$/);
 });
 
 test('the bridge status carries the unread counts per reader', async () => {

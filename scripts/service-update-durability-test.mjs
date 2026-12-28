@@ -4,17 +4,18 @@ import test from 'node:test';
 
 const source = file => fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
 
-test('same-format snapshot sync precedes measured deadline and switched note', () => {
+test('the saved copy is synced before the switch is measured and noted', () => {
   const text = source('service-update.mjs');
   const from = text.indexOf('const snapshotStarted = now();');
   const to = text.indexOf("tx.phase = 'switched'", from);
   assert.ok(from >= 0 && to > from);
   const preparation = text.slice(from, to);
-  const snapshot = preparation.indexOf('snapshot(home, txDir, backups);');
-  const sync = preparation.indexOf('else syncRollbackTree(path.dirname(tx.snapshot));');
-  const measured = preparation.indexOf('snapshotMs = now() - snapshotStarted;');
-  assert.ok(snapshot >= 0 && snapshot < sync && sync < measured,
-    'unchanged-format saved copy must be synced before measuring and switching');
+  const snapshot = preparation.indexOf('snapshot(home, txDir, backups, ahead);');
+  const measured = preparation.indexOf('snapshotMs = aheadMs + now() - snapshotStarted;');
+  assert.ok(snapshot >= 0 && snapshot < measured, 'the copy, which is on disk when it returns (src/saved-copy.test.mjs), comes before measuring and switching');
+  const made = text.slice(text.indexOf('function snapshot(home, txn'), text.indexOf('const markerOf = '));
+  assert.ok(made.indexOf('syncNamedDirectory(target, fs)') < made.indexOf('fs.renameSync(target, ready)') && made.indexOf('fs.renameSync(target, ready)') < made.indexOf('syncNamedDirectory(txn, fs)'),
+    'the copy gets its final name only when it is on disk');
 });
 
 test('release installation calls the durable rename and re-syncs a reused release', () => {

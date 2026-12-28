@@ -91,7 +91,7 @@ function secondaryWaitFixture({ready=false,owner=true,ownerAtDeadline=owner,bloc
     return blocked?queue:null;
   };
   const attach=runInNewContext(text+'; attachTerminalWaiter', {
-    terminalWaiters,performance:{now:()=>time},setTimeout(callback,delay){timers.push({callback,delay});return {};},clearTimeout(){},
+    terminalWaiters,waiters:new Map([[id,{}]]),performance:{now:()=>time},setTimeout(callback,delay){timers.push({callback,delay});return {};},clearTimeout(){},
     requesterReadyLook:()=>({}),store:{requesterRelationshipEnded:()=>relationshipEnded, get:()=>row, continuingAttribution:()=>({}), ownerQuestionFields:()=>({})},
     sealing:()=>false, publicOwnerDenial:()=>({status:'denied'}),
     ownerWaitResponses:{check(){calls.push('owner');return time===0?owner:ownerAtDeadline;}},

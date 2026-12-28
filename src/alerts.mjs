@@ -30,6 +30,15 @@ const MASK='[redacted secret]';
 // A credential may be split across title and body ("Bearer" / value, "whsec_" / suffix).
 // If scanning the joined text masks more than the separate scans, mask the title's last token and the whole body:
 // whitespace before the value means no token boundary in the body can be trusted to end the credential.
+const SIX_HOURS=6*60*60*1000, refusedLeads=new Set();
+/** How long before the end of a subscription Dalan warns. A value that is no time in milliseconds is said once in the log, and six hours apply. */
+export function warningLead(value,log=()=>{}) {
+  if(value===undefined||value===null||value==='') return SIX_HOURS;
+  const lead=Number(value); if(Number.isFinite(lead)&&lead>=0) return lead;
+  if(!refusedLeads.has(value)) { refusedLeads.add(value); log({kind:'alert_setting_refused',setting:'ALERT_LEAD_MS',needs:'a number of milliseconds',used_ms:SIX_HOURS}); }
+  return SIX_HOURS;
+}
+
 export function sanitizeAlertFields(rawTitle,rawMessage) {
   let title=redactSinkText(String(rawTitle).replace(/[\r\n]+/g,' ')),message=redactSinkText(rawMessage);
   const separate=`${title} ${message}`;
@@ -504,7 +513,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddre
   // A lost wake-up channel has no alert of its own any more (adaptive-pickup-alert.mjs names it). An open one ends without a word.
   store.db.prepare("UPDATE alert_episodes SET active=0,started_at=NULL,last_change_at=?,attention_sent_at=NULL WHERE active=1 AND condition GLOB 'worker_push_missing:*'").run(store.stamp());
   await store.refreshStatusReads();
-  const status=store.status({limits}),lead=Number(settings.ALERT_LEAD_MS||21600000);
+  const status=store.status({limits}),lead=warningLead(settings.ALERT_LEAD_MS,log);
   await dispatchDeadlineAlerts(store,status,send);
   const live=status, classes=live.queue_classes, queued=status.counts.find(x=>x.status==='queued')?.count||0;
   const slots=`${live.claimed_outer_count} of ${live.max_claimed_outer_assignments} slots claimed`;

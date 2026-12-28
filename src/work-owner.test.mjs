@@ -8,6 +8,7 @@ import {cpSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from './store.mjs';
+import {fileAsStale} from './test-support/filed-as-stale.mjs';
 import {createThreadMessages} from './thread-messages.mjs';
 import {createWorkOwner,HAND_ON_MS as STEP,recordSender} from './work-owner.mjs';
 
@@ -227,9 +228,9 @@ test('a read leaves a record, also when the report names no patch although the j
   w.read(id,S); assert.equal(w.store.consumptionFor(id).length,1);
 });
 
-test('what Dalan files by itself closes nothing',t=>{
-  const w=world(t), id=w.finish({session:S}); w.at(8*DAY); w.store.sweepStaleDecisions(7,{now:w.store.nowMs()});
-  assert.equal(w.store.latestDecision(id)?.decision,'stale','the filing itself still happens'); assert.equal(w.person(id),true,'the person sees it, without a limit in days');
+test('what an older version filed by itself closes nothing',t=>{
+  const w=world(t), id=w.finish({session:S}); w.at(8*DAY); fileAsStale(w.store);
+  assert.equal(w.store.latestDecision(id)?.decision,'stale','it is filed'); assert.equal(w.person(id),true,'the person sees it, without a limit in days');
 });
 
 test('the line of words is short, names no word of a worker, and says how to end it',t=>{
@@ -254,9 +255,18 @@ test('person status gives only useful action instructions',()=>{
 test('a few are named, many are one line, and what only a person may decide keeps its name',async t=>{
   const w=world(t), first=w.finish({session:S}); w.at(STEP); assert.match(noAgentTookLine(w.owner.forPerson()),new RegExp(`^No agent took: ${first} \\(completed\\)`));
   for(let n=0;n<6;n++) w.finish({session:S}); w.at(STEP); const many=w.owner.forPerson(); assert.equal(many.count,7);
-  assert.equal(noAgentTookLine(many),'No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
-  assert.equal(noAgentTookLine(many,'dalan',{steps:false}),'No agent took 7 results and questions, the oldest from 2026-01-05. The list and what to do: dalan status --all');
-  const mine={request_id:'fixture_question',question_id:'q',only_a_person:true,since:'2026-01-05T12:00:00.000Z'}, line=noAgentTookLine({count:8,items:[mine,...many.items]});
-  assert.equal(line,'Only you may decide: dalan questions fixture_question. No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
+  assert.deepEqual(many.unread_results,{count:7,oldest_at:'2026-01-05T12:00:00.000Z',more_than_yesterday:null});
+  const now=w.store.nowMs();
+  assert.equal(noAgentTookLine(many,'dalan',{now}),'No agent took these: 7 finished results not read, the oldest 1 h. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
+  assert.equal(noAgentTookLine(many,'dalan',{steps:false,now}),'The list and what to do: dalan status --all');
+  const mine={request_id:'fixture_question',question_id:'q',only_a_person:true,since:'2026-01-05T12:00:00.000Z'}, line=noAgentTookLine({...many,count:8,items:[mine,...many.items]},'dalan',{now});
+  assert.equal(line,'Only you may decide: dalan questions fixture_question. No agent took these: 7 finished results not read, the oldest 1 h. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
   assert.equal(noAgentTookLine({count:0,items:[]}),null);
+});
+
+test('a clock that was weeks ahead at the very first start hides nothing after a restart, and one that is behind opens nothing old',t=>{
+  const w=world(t), {db}=w.store, since=()=>db.prepare('SELECT at FROM work_owner_since WHERE one=1').get().at, right=since();
+  const id=w.finish({session:S});
+  db.prepare("UPDATE work_owner_since SET at='2027-01-05T12:00:00.000Z'").run(); w.restart(); assert.equal(since(),right); assert.equal(w.hears(session(S),id),true);
+  w.at(-300*DAY); w.restart(); assert.equal(since(),right);
 });

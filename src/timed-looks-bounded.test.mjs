@@ -18,14 +18,6 @@ function watched(t) {
   return {store,sent,plan,prepare};
 }
 
-test('the look for results that nobody decided on starts from the reports and opens a job last',t=>{
-  const {store,plan}=watched(t);
-  store.sweepStaleDecisions(7);
-  const steps=plan('SELECT r.request_id FROM reports r').filter(step=>/^(SCAN|SEARCH) [ra]\b/.test(step));
-  assert.match(steps[0],/^SEARCH r USING COVERING INDEX recent_owner_reports/);
-  assert.match(steps[1],/^SEARCH a .*request_id=\?/);
-});
-
 test('the counts of repeated wake-ups read only the wake-ups of the last day',t=>{
   const {store,plan}=watched(t);
   store.ordinaryRewakeStatus();

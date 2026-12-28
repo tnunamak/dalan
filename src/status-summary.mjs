@@ -5,6 +5,7 @@ import {screenWorkerRows, screenUnreadWorkerLines, fullUnreadWorkerLines} from '
 
 import { cannotRunWords } from './worker-commands.mjs';
 import path from 'node:path';
+import { notReadWords } from './unread-return.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { addressText } from './service-address.mjs';
@@ -126,19 +127,6 @@ export function ownerUnseenLine(unseen,{cli='dalan'}={}) {
   const oldest=Number.isFinite(age)?` (oldest ${age<3600?Math.max(1,Math.round(age/60))+'m':age<172800?Math.round(age/3600)+'h':Math.round(age/86400)+'d'})`:'';
   return `Owner alerts not seen: ${parts.join(', ')}${oldest}${UNSEEN_WHY[unseen.reason]?` - ${UNSEEN_WHY[unseen.reason]}`:''}; run \`${cli} inbox\``;
 }
-const shortAge=age=>age<3600?Math.max(1,Math.round(age/60))+'m':age<172800?Math.round(age/3600)+'h':Math.round(age/86400)+'d';
-// Results that nobody has decided, and apart from them those Dalan filed as stale because nobody did.
-// The all-age unread count is used only when no decision count is shown; mixed counts come from one read.
-const unreadTotal=status=>Object.entries(status?.unconsumed_results??{}).reduce((n,[reader,kind])=>n+(reader!=='unnamed-legacy'&&Number.isFinite(kind?.count)?kind.count:0),0);
-const undecidedWords=d=>`${d.undecided} result${d.undecided===1?'':'s'} without a decision${d.undecided>0&&d.unread>0?`, ${d.unread} of them unread`:''}${d.filed_as_stale>0?` (and ${d.filed_as_stale} filed as stale in ${d.window_days} days)`:''}${d.undecided>0&&d.fresh_unread>0?`; ${d.fresh_unread} other unread`:''}`;
-// One line naming whose finished results nobody has taken in yet, most first. Null when every result was taken in.
-export function unreadByReaderLine(byReader) {
-  const readers=byReader?.readers??[];
-  if(!readers.length) return null;
-  const parts=readers.map(r=>`${terminalSafeLine(r.consumer)} ${r.count} (oldest ${shortAge(r.oldest_age_seconds)})`);
-  if(byReader.other?.readers>0) parts.push(`${byReader.other.readers} more reader${byReader.other.readers===1?'':'s'} ${byReader.other.count}`);
-  return `Unread results by reader: ${parts.join(', ')}`;
-}
 // One plain line per delivery route: how far it is proven and what it can read back.
 export const routeLine=route=>`Route ${terminalSafeLine(route.name)}: ${route.qualification==='qualified'?'qualified route':'compatibility route'}, ${terminalSafeLine(route.summary)}`;
 
@@ -150,7 +138,7 @@ export const pauseEnds = status => Number.isNaN(Date.parse(status?.paused_until)
 const gb = bytes => bytes < 1e8 ? `${Math.ceil(bytes / 1e6)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
 /** What no agent took in its time, and the questions that only a person may decide (src/work-owner.mjs), or null. A few are named. Many are
  *  one number, and only what waits for this person alone keeps its name. */
-export function noAgentTookLine(list,cli='dalan',{steps=true}={}) {
+export function noAgentTookLine(list,cli='dalan',{steps=true,now=Date.now()}={}) {
   if(!(list?.count>0)) return null;
   const what=item=>item.question_id?item.only_a_person?'a question that only you may decide':'a question':item.outcome;
   const hasResult=list.items.some(item=>!item.question_id)||list.count>list.items.length;
@@ -162,8 +150,12 @@ export function noAgentTookLine(list,cli='dalan',{steps=true}={}) {
   if(list.count<=5) return terminalSafeLine(`No agent took: ${list.items.map(item=>`${item.request_id} (${what(item)})`).join(', ')}. ${advice(false)}`.trim());
   const mine=list.items.filter(item=>item.only_a_person), rest=list.count-mine.length, oldest=list.items.find(item=>!item.only_a_person)?.since;
   const allOfIt=steps?`The list: ${cli} status --json. ${advice(true,list.items.filter(item=>!item.only_a_person))}`.trim():`The list and what to do: ${cli} status --all`;
+  // The number of unread results is the one of the inbox and the agents' tools; questions are counted apart.
+  const unread=notReadWords(list.unread_results,now), questions=list.unread_results?rest-list.unread_results.count:0;
+  // The short screen has the number one line above.
+  const words=unread?steps?`No agent took these: ${unread}${questions>0?`; ${questions} question${questions===1?'':'s'}`:''}.`:'':`No agent took ${rest} ${rest===1?'result or question':'results and questions'}${oldest?`, the oldest from ${oldest.slice(0,10)}`:''}.`;
   return terminalSafeLine([mine.length?`Only you may decide: ${mine.slice(0,5).map(item=>`${cli} questions ${item.request_id}`).join(', ')}${mine.length>5?` and ${mine.length-5} more`:''}.`:'',
-    rest?`No agent took ${rest} ${rest===1?'result or question':'results and questions'}${oldest?`, the oldest from ${oldest.slice(0,10)}`:''}. ${allOfIt}`:''].filter(Boolean).join(' '));
+    rest?`${words} ${allOfIt}`.trim():''].filter(Boolean).join(' '));
 }
 
 export function folderSizeLine(size, { now = Date.now() } = {}) {
@@ -287,12 +279,11 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const look=emptyLookReason(offer,now);
     if(look) lines.push(terminalSafeLine(`${name} looked ${age(look.elapsed)} ago and got no job: ${look.reason} (${look.ready} eligible then, ${look.consecutive} such looks)`));
   }
-  const untaken=noAgentTookLine(status?.waiting_for_person,cli);
+  const untaken=noAgentTookLine(status?.waiting_for_person,cli,{now});
   if(untaken) lines.push(untaken);
-  const decisions=status?.result_decisions;
-  const unreadLine=decisions?.undecided>0 ? null : unreadByReaderLine(status?.unconsumed_by_reader);
-  if(unreadLine) lines.push(unreadLine+countedAt(status?.unconsumed_results_computed_at));
-  if(decisions?.undecided>0||decisions?.filed_as_stale>0) lines.push(undecidedWords(decisions));
+  const undecided=status?.waiting_for_person?.undecided;
+  if(undecided>0) lines.push(`${plural(undecided,'patch','patches')} read, but nobody said what became of ${undecided===1?'it':'them'}: ${cli} decide ID`);
+  if(status?.unread_without_reader>0) lines.push(`Apart from these: ${status.unread_without_reader} old results from before jobs named a reader, never read${countedAt(status?.unconsumed_results_computed_at)}`);
   const use = status?.use_states;
   if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}${countedAt(use.computed_at)}`);
   // A held wake is invisible in the queue counts: it left the send queue. Its agent stopped, or this bridge has no way to start it.
@@ -393,17 +384,12 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   }
 
   const unseen = status?.owner_attention?.unseen, counts = unseen?.counts ?? {};
-  // Results from before jobs named a reader have nobody to wait for, so they are not counted here.
-  const unread = unreadTotal(status);
-  const decisions = status?.result_decisions;
-  const untakenCount = status?.waiting_for_person?.count ?? 0;
+  const list = status?.waiting_for_person, notRead = notReadWords(list?.unread_results, now);
   const forYou = [
-    ...(untakenCount > 0 ? [plural(untakenCount, 'result or question', 'results and questions') + ' that no agent took'] : []),
     ...[['open_questions', 'question from a worker', 'questions from workers'], ['blocked_notes', 'note that a worker is blocked', 'notes that a worker is blocked'],
       ['failed_commands', 'job whose command failed at once', 'jobs whose command failed at once'], ['agent_messages', 'unread message from an agent that did not reach your chat thread', 'unread messages from agents that did not reach your chat thread'], ['refused_notes', 'refused note', 'refused notes'], ['held', 'job on hold', 'jobs on hold'], ['unresolved_alerts', 'alert that could not be sent', 'alerts that could not be sent'], ['parked_effects', 'automatic step that could not start', 'automatic steps that could not start']].filter(([kind]) => counts[kind] > 0).map(([kind, one, many]) => plural(counts[kind], one, many)),
+    ...(notRead ? [notRead] : []),
     ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),
-    ...(!(decisions?.undecided > 0) && unread > 0 ? [plural(unread, 'finished result') + ' nobody has read'] : []),
-    ...(decisions?.undecided > 0 ? [undecidedWords(decisions)] : []),
     ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' not sent yet, because the agent that asked is stopped or could not be started'] : []),
   ];
   if (state === 'Dalan is working.' && forYou.length) todo = `look at what waits for you: ${cli} inbox --all`;
@@ -423,7 +409,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
   const countedMs = Date.parse(status?.unconsumed_results_computed_at ?? ''), old = now - countedMs >= 90_000;
   lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}${old ? ` (finished results counted ${age(now - countedMs)} ago)` : ''}`, `Do now: ${todo}`);
-  const untaken = noAgentTookLine(status?.waiting_for_person, cli, { steps: false });
+  const untaken = noAgentTookLine(status?.waiting_for_person, cli, { steps: false, now });
   if (untaken) lines.splice(-1, 0, untaken);
   lines.push(...ownerLimitLines(status, now, { ordinary: false }));
   // An agent with an old plugin works with old instructions and may lack a tool. Nothing else would tell its owner.
@@ -459,5 +445,6 @@ export function statusVerdict(status, { now = Date.now(), cli = 'dalan' } = {}) 
   const next = paused ? `resume handing out jobs: ${cli} resume`
     : healthy ? 'submit a job with dalan_submit, then dalan_wait'
       : `connect a worker, then submit again (${CONNECT_URL})`;
-  return { summary, healthy, workers_connected: connected, next };
+  const notRead = notReadWords(status?.waiting_for_person?.unread_results, now);
+  return { summary: notRead ? `${summary} Waiting: ${notRead}.` : summary, healthy, workers_connected: connected, next };
 }

@@ -493,6 +493,7 @@ function inboxResult(value) {
       ? {older_unread_continuation:OLDER_UNREAD_CONTINUATION}
       : {inbox_continuation:{next:'dalan inbox --all --since all --json',
           note:'The full all-time inbox exceeds the MCP frame limit; run the next command to read every item. Nothing was marked read.'}}),
+    ...(isRecord(value.not_read) ? {not_read:value.not_read} : {}),
     ...(value.agent_messages?.total > 0 ? {agent_messages:{total:value.agent_messages.total,next:'dalan inbox --json'}} : {}),
     ...(value.partial_read || value.inbox_recent_more || value.inbox_more || value.inbox_stream_error
       ? {inbox_read_incomplete:true} : {}),

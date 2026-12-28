@@ -42,11 +42,11 @@ function dropUnfinished(repo) {
 }
 
 /** What a person reads about it. No path, no address. */
-export function downloadText(status) {
+export function downloadText(status, { dryRun = false } = {}) {
   const mb = `${((status?.bytes ?? 0) / 1e6).toFixed((status?.bytes ?? 0) < 1e7 ? 1 : 0)} MB`;
   const files = status?.files_total ? `, ${status.files_have} of ${status.files_total} file versions` : '';
   const waits = status?.waits_for_line ? '; the connection was cut and Dalan tries again' : '';
-  return `The first download of this repository is still running: ${mb} so far${files}${waits}. Nothing has failed, and the job is not stored yet.`;
+  return `The first download of this repository is still running: ${mb} so far${files}${waits}. Nothing has failed, and ${dryRun ? 'this is only a preview; no job is sent' : 'the job is not stored yet'}.`;
 }
 
 /** The figures of a reply, or null. */
@@ -56,31 +56,55 @@ export function safeDownload(value) {
     ? { bytes: value.bytes, files_have: value.files_have, files_total: value.files_total, waits_for_line: value.waits_for_line === true } : null;
 }
 const QUIET_MS = 600000, AWAY_MS = 180000;
+
+// Stream local Git output, with a deadline that advances only when Git speaks.
+export async function runLocalGit(args, stdio, line = () => {}, input = 'ignore', quietMs = QUIET_MS) {
+  const child = spawn('git', args, { stdio: stdio(input) });
+  let errors = '', rest = Buffer.alloc(0), timer, timedOut = false;
+  const arm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); child.stdout.destroy(); child.stderr.destroy(); }, quietMs);
+  };
+  arm();
+  child.stdout.on('data', data => {
+    arm();
+    const text = rest.length ? Buffer.concat([rest, data]) : data; let start = 0;
+    for (let end; (end = text.indexOf(10, start)) >= 0; start = end + 1) line(text.subarray(start, end));
+    rest = Buffer.from(text.subarray(start));
+  });
+  child.stderr.on('data', data => { arm(); if (errors.length < 1000) errors += data; });
+  try {
+    const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
+    if (timedOut) throw new Error(`git ${args[2]} printed nothing for ${quietMs / 1000} seconds`);
+    if (code !== 0) throw new Error(errors || 'git failed');
+  } finally { clearTimeout(timer); }
+}
 /**
  * Sends a job, and sends the same request again while the bridge answers that the repository is still on its way. Such an answer stored
  * nothing, and a request ID never makes a second job. It waits for as long as the download moves, or for `limitMs`, and says every half
  * minute how far it is. A bridge that is away meanwhile is waited for too: the next start goes on with the download.
  */
-export async function sendThroughDownload(send, { tell = () => {}, limitMs = Infinity, now = () => performance.now(), pause = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+export async function sendThroughDownload(send, { tell = () => {}, onRetry = () => {}, dryRun = false, limitMs = Infinity, now = () => performance.now(), pause = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
   const began = now();
-  let last = null, moved = 0, answered = 0, told = -Infinity, away = false;
+  let last = null, highBytes = -1, highFiles = -1, moved = began, answered = 0, told = -Infinity, away = false;
   for (;; await pause(2000)) {
     try { return await send(); }
     catch (error) {
       const at = now(), how = safeDownload(error?.repository_download);
       if (how) {
-        const mark = JSON.stringify([how.bytes, how.files_have]);
-        if (mark !== last?.mark) moved = at;
-        last = { mark, error }; answered = at; away = false;
+        if (how.bytes > highBytes || how.files_have > highFiles) moved = at;
+        highBytes = Math.max(highBytes, how.bytes); highFiles = Math.max(highFiles, how.files_have);
+        last = error; answered = at; away = false;
         if (at - moved >= QUIET_MS || at - began >= limitMs) throw error;
-        if (at - told >= 30000) { tell(`${downloadText(how)} The job is sent when it is complete.`); told = at; }
+        if (at - told >= 30000) { tell(`${downloadText(how, { dryRun })} ${dryRun ? 'The preview continues when it is complete.' : 'The job is sent when it is complete.'}`); told = at; }
+        onRetry(error);
         continue;
       }
       // The bridge went away, perhaps in the middle of an answer. The same request ID never makes a second job, so asking again is safe.
       if (!last || !(error?.kind === 'transport' || error?.code === 'bridge_quiescing')) throw error;
       if (at - answered >= AWAY_MS || at - began >= limitMs) throw error;
       if (!away) tell('Dalan is not running at the moment. The download goes on when it runs again; this command waits for it.');
-      away = true;
+      away = true; onRetry(error);
     }
   }
 }
@@ -89,7 +113,7 @@ export async function sendThroughDownload(send, { tell = () => {}, limitMs = Inf
 export async function downloadInSteps({ mirror, url, pins, owner, lock, git, fetch, stdio, pause = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   const home = path.join(mirror, FIRST_DOWNLOAD_FOLDER), repo = path.join(home, 'repo.git'), planFile = path.join(home, 'plan.json');
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-  const status = { state: 'running', pid: process.pid, started_at: Date.now(), bytes: storedBytes(repo), files_have: 0, files_total: 0, waits_for_line: false };
+  const status = { state: 'running', pid: process.pid, started_at: Date.now(), pins: [...pins], bytes: storedBytes(repo), files_have: 0, files_total: 0, waits_for_line: false };
   const tell = more => { Object.assign(status, more, { at: Date.now() }); writeJson(statusFile(mirror), status); };
   tell({});
   const failed = error => tell({ state: 'failed', error: String(error.message).replace(/https:\/\/[^/@\s]+@/g, 'https://<redacted>@').slice(-2000) });
@@ -147,17 +171,7 @@ export async function downloadInSteps({ mirror, url, pins, owner, lock, git, fet
     }
     // The contents. Asked for in the order of their paths, the versions of one file travel together and Git sends the differences only.
     // Each line goes to `line` as it comes: for a long history the whole answer would not fit into memory.
-    const run = async (args, line = () => {}, input = 'ignore') => {
-      const child = spawn('git', args, { stdio: stdio(input) }); let errors = '', rest = Buffer.alloc(0);
-      child.stdout.on('data', data => {
-        const text = rest.length ? Buffer.concat([rest, data]) : data; let start = 0;
-        for (let end; (end = text.indexOf(10, start)) >= 0; start = end + 1) line(text.subarray(start, end));
-        rest = Buffer.from(text.subarray(start));
-      });
-      child.stderr.on('data', data => { if (errors.length < 1000) errors += data; });
-      const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
-      if (code !== 0) throw new Error(errors || 'git failed');
-    };
+    const run = (args, line, input) => runLocalGit(args, stdio, line, input);
     const missing = async () => {
       const list = []; let total = 0;
       await run(['-C', repo, 'rev-list', '--objects', '--missing=print', ...pins], line => {

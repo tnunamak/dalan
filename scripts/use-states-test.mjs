@@ -2,6 +2,7 @@
 // Owner use: six separate facts about a finished result (stale, unread, fetched, verified, landed, used), and the
 // owner receipt that alone makes it "used". Real Store with a fake clock; each state is set on its own and the others
 // are checked to stay as they were.
+import { fileAsStale } from '../src/test-support/filed-as-stale.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -122,10 +123,10 @@ try {
     {window_days:30,finished:n,stale:0,unread:5,fetched:5,verified:1,landed:2,used:3,used_revision_unknown:2});
   pass('status counts finished jobs in each state separately');
 
-  // stale is its own fact: the sweep marks old jobs with no decision; the other states stay as they were
+  // stale is its own fact: an older version marked old jobs with no decision; the other states stay as they were
   const st=finished();
   const before=Object.fromEntries([a,w,v,failed,ob,f,old,u,st].map(id=>[id,states(id)]));
-  const swept=s.sweepStaleDecisions(1,{now:now+2*DAY});
+  now+=2*DAY; const swept=fileAsStale(s,1); now-=2*DAY;
   assert.ok(swept.includes(st)&&!swept.includes(l),'a job with an owner decision is not swept');
   assert.deepEqual(states(st),{stale:true,unread:true,fetched:false,verified:false,landed:false,used:false});
   assert.equal(s.get(st).use_states.stale.evidence.via,'sweep');

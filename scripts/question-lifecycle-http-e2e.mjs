@@ -5,6 +5,9 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
+import http from 'node:http';
+import { setInterval as ticks } from 'node:timers/promises';
+import { adminSocketPath } from '../src/admin-socket.mjs';
 import { Store } from '../src/store.mjs';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 
@@ -56,6 +59,18 @@ try {
   result=await tool('W2','finish',id,resumed,{outcome:'completed',summary:'done',result:'Option A'});assert.equal(typeof result.value?.receipt_id,'string');
   const finishedBefore=noMutation(id);result=await tool('W2','consume_answer',id,resumed,{question_id:'Q'});assert.match(result.error,/TERMINAL/);assert.equal(noMutation(id),finishedBefore);
   console.log('PASS actual HTTP question/answer/consume, owner capability, note separation, finish guard, foreign subject and restart');
+
+  // Two programs wait for one job and the first one leaves: the other hears of a question at once, not at the end of its time.
+  {
+    const shared=await job('question_second_waiter');
+    const wait=()=>{ const call={}; call.reply=new Promise(done=>{ call.request=http.get({socketPath:adminSocketPath(path.dirname(adapter.dbFile)),path:`/wait?id=${shared.id}&timeout=60`,headers:{'x-owner-capability':shared.cap}},res=>{ let body='';res.on('data',b=>{body+=b;});res.on('end',()=>done({status:res.statusCode,...JSON.parse(body)})); }); call.request.on('error',()=>done(null)); }); return call; };
+    const waiting=async n=>{ const end=Date.now()+20_000; for await(const _ of ticks(25)) { if((await adapter.admin('GET','/status')).value.owner_waiter_count===n) return; if(Date.now()>end) assert.fail(`never ${n} waits`); } };
+    const first=wait(); await waiting(1); const second=wait(); await waiting(2); first.request.destroy(); assert.equal(await first.reply,null); await waiting(1);
+    const asked=performance.now(); await tool('W1','ask_question',shared.id,shared.grant,{question_id:'Q',text:'Which one?'});
+    const heard=await second.reply; assert.equal(heard.waiting_on_answer?.question_id,'Q',JSON.stringify(heard)); assert.ok(performance.now()-asked<20_000,'long before its 60 seconds are over');
+    await adapter.admin('POST','/cancel',{id:shared.id},shared.cap);
+  }
+  console.log('PASS the program that waited second hears of a question at once when the first one has left');
 
   // A lease lapse alone keeps the parked answer valid; the old grant is fenced and only the new epoch consumes and finishes.
   const lapse=await job('question_lapse');await tool('W1','ask_question',lapse.id,lapse.grant,{question_id:'Q',text:'lapse question'});

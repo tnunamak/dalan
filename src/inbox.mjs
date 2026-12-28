@@ -1,6 +1,7 @@
 // `dalan inbox`: what of mine finished, is unread, or needs an answer. Pure classification of /owner-states rows;
 // bin/dot-worker.mjs does the reads. Nothing here, or in the batch read behind it, records an owner read.
 
+import {notReadWords} from './unread-return.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { verificationSummary } from './forge-verification.mjs';
@@ -17,7 +18,7 @@ export const decideWordList=decideWords.replaceAll('|',', ').replace(/, (\w+)$/,
 // The command Dalan shows for a decision. WORD is the reader's own choice, and the line run as it is records nothing:
 // a list such as a|b pasted into a shell is a pipe, which records the first word.
 export const decideLine=(id,cli='dalan')=>`${cli} decide ${id} WORD  # WORD: ${decideWordList}`;
-const firstLine=text=>{ const line=String(text).split('\n').find(l=>l.trim())?.trim()??''; return line.length>100?line.slice(0,97)+'...':line; };
+const firstLine=text=>{ const line=String(text??'').split('\n').find(l=>l.trim())?.trim()??''; return line.length>100?line.slice(0,97)+'...':line; };
 
 // One owner-states row to an inbox item, or null when the owner has nothing to do for it. A wake held because the parent
 // stopped is not owner work: it marks the item the request already has, and only a request with no other item gets its own
@@ -262,8 +263,8 @@ function agentMessageLines(found,own) {
 }
 
 export function formatInbox(inbox,own=text=>text) {
-  const hidden=inbox.hidden_older?`${inbox.hidden_older} older item${inbox.hidden_older===1?'':'s'} hidden (--since all to show)`:'';
-  const continuation=inbox.older_unread_continuation&&!inbox.hidden_older?
+  const hidden=inbox.hidden_older?`${inbox.older_unread_continuation?'at least ':''}${inbox.hidden_older} older item${inbox.hidden_older===1?'':'s'} hidden (--since all to show)`:'';
+  const continuation=inbox.older_unread_continuation?
     `older unread results outside this window, and jobs that this Dalan does not know, were not checked and may exist; run ${own(inbox.older_unread_continuation.next)} to list them (nothing was marked read)`:'';
   const partial=inbox.partial_read?`Inbox partially read: could not check ${inbox.partial_read.unresolved_receipts} receipt(s) on ${inbox.partial_read.failed_pages.length} page(s). Try again for the full inbox.`:'';
   const gaps=(inbox.inbox_gaps??[]).map(g=>terminalSafeLine(`gap  ${g.requestId??'-'}  ${g.reason}  (an item the bridge could not show; it is not lost)`));
@@ -276,6 +277,9 @@ export function formatInbox(inbox,own=text=>text) {
   gaps.push(...(inbox.inbox_parked_effects??[]).map(p=>terminalSafeLine(`parked  ${p.requestId??'-'}  ${p.state}  ${p.reason}  (a ${p.kind} the bridge did not send; the result is not lost)`)));
   if(Number.isSafeInteger(inbox.inbox_parked_more)&&inbox.inbox_parked_more>0) gaps.push(`and ${inbox.inbox_parked_more} more parked`);
   gaps.push(...agentMessageLines(inbox.agent_messages,own));
+  // The whole computer's number, the same as in `dalan status`; the list below may be a part of it.
+  const notRead=notReadWords(inbox.not_read);
+  if(notRead) gaps.push(`On this computer: ${notRead}`);
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
   const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
   const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';
@@ -312,7 +316,7 @@ export function formatInbox(inbox,own=text=>text) {
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text_is&&!i.waiting_on_answer?quoted(i.text):i.text}`:i.group==='dot_pickup_stall'?
       ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+patchNote+delivered+superseded+held+verification+moved;
     const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.status}  ${i.updated_at??''}`;
-    lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${state}  ${i.title}${why}  -> ${i.next.map(own).join(' | ')}`));
+    lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker?i.worker+'  ':''}${state}${i.title?'  '+i.title:''}${why}  -> ${i.next.map(own).join(' | ')}`));
   }
   lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${continuation?`; ${continuation}`:''}${unrecognised?`; ${unrecognised}`:''}`);
   return lines.join('\n');

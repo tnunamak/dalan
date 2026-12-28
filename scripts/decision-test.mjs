@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Decision loop: the decide vocabulary and its mapping onto the accept/reject events, latest-wins history, the inbox
 // 'undecided' group, the stale sweep.
+import { fileAsStale } from '../src/test-support/filed-as-stale.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -73,35 +74,33 @@ assert.deepEqual(box.counts, { finished_unread: 2, question: 0, undecided: 1, ca
 assert.match(formatInbox(box), /undecided  req_10_aaaaaaaa.*dalan decide req_10_aaaaaaaa WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful/);
 assert.ok(formatInbox(box).indexOf('finished_unread') < formatInbox(box).indexOf('undecided'));
 
-// ---- stale sweep: only old, undecided results; owner decisions override; system actor; no read recorded
+// ---- the filing as stale by an older version: owner decisions override it; system actor; no read recorded
 clock = t0 + 10 * 86400000;
 add(20, { finishedAt: new Date(t0 + 5 * 86400000).toISOString() });  // 5 days old at the sweep: kept
 add(21, { finishedAt: new Date(t0 + 1 * 86400000).toISOString() });  // 9 days old: stale
 add(22, { finishedAt: new Date(t0 + 2 * 86400000).toISOString() });  // 8 days old, but decided
 store.decide(rid(22), 'useful_no_change');
-const swept = store.sweepStaleDecisions(7, { now: clock });
+const swept = fileAsStale(store);
 assert.ok(swept.includes(rid(21)) && !swept.includes(rid(20)) && !swept.includes(rid(22)));
 for (const n of [1, 2, 3, 4, 5, 6, 7, 8, 9]) assert.ok(!swept.includes(rid(n)), `decided request ${n} is never swept`);
 assert.deepEqual(rowsOf(21), [{ decision: 'stale', actor: 'system', via: 'sweep' }]);
 assert.deepEqual(events(21, 'consumed'), [], 'the sweep does not mark a result read');
-assert.deepEqual(store.sweepStaleDecisions(7, { now: clock }), [], 'a second sweep finds nothing');
 assert.equal(inboxItem(state(21)).group, 'finished_unread', 'stale is not a read, and not undecided');
 assert.equal(store.decide(rid(21), 'stale', { actor: 'owner' }).duplicate, true); // only the sweep writes stale
 assert.equal(rowsOf(21).length, 1);
 store.decide(rid(21), 'applied'); assert.equal(store.latestDecision(rid(21)).decision, 'applied', 'an owner decision after stale wins');
 assert.deepEqual(rowsOf(21).map(r => r.decision), ['stale', 'applied']);
-add(23, { finishedAt: new Date(t0 + 1 * 86400000).toISOString() }); store.sweepStaleDecisions(7, { now: clock });
+add(23, { finishedAt: new Date(t0 + 1 * 86400000).toISOString() }); fileAsStale(store);
 
-// A corrected result that was read asks for no decision and is not filed as stale, until its correction is cancelled.
+// A corrected result that was read asks for no decision, until its correction is cancelled.
 add(24, { finishedAt: new Date(t0 + 1 * 86400000).toISOString() }); add(25);
 db.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor,source,reason) VALUES(?,'consumed','2026-10-02T00:00:00.000Z','owner','live','get')").run(rid(24));
 assert.equal(inboxItem(state(24)).group, 'undecided');
 db.prepare('INSERT INTO job_revisions(request_id,prior_id,input_revision,at) VALUES(?,?,1,?)').run(rid(25), rid(24), new Date(clock).toISOString());
 assert.equal(inboxItem(state(24)), null, 'a corrected result asks for no decision');
-assert.ok(!store.sweepStaleDecisions(7, { now: clock }).includes(rid(24)), 'nor is it filed as stale once its correction has finished');
 db.prepare("UPDATE assignments SET status='cancelled' WHERE request_id=?").run(rid(25));
 assert.equal(inboxItem(state(24)).group, 'undecided');
-assert.ok(store.sweepStaleDecisions(7, { now: clock }).includes(rid(24)));
+assert.ok(fileAsStale(store).includes(rid(24)));
 
 // A correction supersedes automatic acceptance, not an explicit owner judgment.
 for (const n of [31, 32, 33, 34]) add(n);

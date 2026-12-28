@@ -36,9 +36,34 @@ function reportedUploads(got) {
 
 export const UPLOADED_PATCH_MAX_BYTES=8*1024*1024;
 
+// `git format-patch` puts one mail before each commit's diff. Like `git am`, take from each mail what follows the first
+// `diff --git` line and leave out the header, the message, the list of files and the signature. A hunk is read by its own line
+// counts, so a line of the change that looks like a mail line stays in the change.
+const seriesStart=/^From [0-9a-f]{40}(?:[0-9a-f]{24})? /;
+function diffsOfSeries(text) {
+  const kept=[];let inDiff=false,oldLeft=0,newLeft=0;
+  for(const line of text.split('\n')) {
+    if(oldLeft>0||newLeft>0) {
+      kept.push(line||' '); // an empty line of the file, whose space was lost on the way
+      if(line[0]==='-') oldLeft--;
+      else if(line[0]==='+') newLeft--;
+      else if(line[0]!=='\\') {oldLeft--;newLeft--;}
+      continue;
+    }
+    if(line.startsWith('diff --git ')) inDiff=true;
+    else if(line==='-- '||seriesStart.test(line)) inDiff=false;
+    if(!inDiff) continue;
+    const hunk=/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if(hunk) {oldLeft=Number(hunk[1]??1);newLeft=Number(hunk[2]??1);}
+    kept.push(line);
+  }
+  return kept.length?kept.join('\n').replace(/\n*$/,'\n'):'';
+}
+
 // One decoder for an uploaded patch, shared by the bridge's adoption at finish and the owner's apply, so both accept the same
 // files: the upload is at most 8 MiB as sent, a gzip upload is unpacked (also capped at 8 MiB), then it must be UTF-8 text shaped like
-// a unified diff. Returns {patch,text} for a usable diff, else {reason}.
+// a unified diff, or a `git format-patch` series, which comes back as its diffs in order with series:true.
+// Returns {patch,text} for a usable diff, else {reason}.
 export function decodeUploadedPatch(bytes) {
   let patch=Buffer.isBuffer(bytes)?bytes:Buffer.from(bytes);
   if(patch.length>UPLOADED_PATCH_MAX_BYTES) return {reason:'upload is over 8 MiB'};
@@ -49,8 +74,10 @@ export function decodeUploadedPatch(bytes) {
   let text;
   try { text=new TextDecoder('utf-8',{fatal:true}).decode(patch); }
   catch { return {reason:'not UTF-8 text'}; }
+  const series=seriesStart.test(text);
+  if(series) {text=diffsOfSeries(text);patch=Buffer.from(text);}
   if(text.includes('\0')||!/^(?:diff --git |--- )/.test(text)||!/^@@ [-+]/m.test(text)) return {reason:'not a unified diff'};
-  return {patch,text};
+  return series?{patch,text,series}:{patch,text};
 }
 
 // Owner-initiated apply only. This never reserves, writes the checkout or publishes.
@@ -69,11 +96,14 @@ export async function selectUploadedPatch(got,{fetch,parseFiles,allowsPath}) {
     if(!Array.isArray(files)||!files.length) { whyNot.push(`${artifact.name}: it changes no files`); continue; }
     if(allowsPath&&files.some(file=>!allowsPath(file,text)))
       throw new Error(`upload ${artifact.name} touches paths outside the assignment; not applied`);
-    // A gzip upload is applied unpacked: sha256 and size name the bytes applied (applyPatch checks them together); upload_sha256 and
+    // A gzip upload is applied unpacked, a series as its diffs: sha256 and size name the bytes applied (applyPatch checks them together); upload_sha256 and
     // upload_size keep the sealed upload's own identity.
-    valid.push(decoded.patch===patch?{artifact,patch}:{artifact:{...artifact,sha256:sha(decoded.patch),size:decoded.patch.length,upload_sha256:artifact.sha256,upload_size:artifact.size},patch:decoded.patch});
+    valid.push(decoded.patch===patch?{artifact,patch}:{artifact:{...artifact,sha256:sha(decoded.patch),size:decoded.patch.length,upload_sha256:artifact.sha256,upload_size:artifact.size},patch:decoded.patch,series:decoded.series});
   }
+  // A worker may attach the same change both as one diff and commit by commit: the one diff is the patch.
+  const whole=valid.filter(entry=>!entry.series);
+  if(whole.length) valid.splice(0,valid.length,...whole);
   if(valid.length>1) throw new Error('more than one uploaded patch; not applied: '+valid.map(({artifact})=>artifact.name).join(', '));
   if(!valid.length&&candidates.length) throw new Error('no named sealed upload is a usable unified diff; inspect '+candidates.map(a=>a.name).join(', ')+' ('+whyNot.join('; ')+')');
-  return valid[0]??null;
+  return valid.length?{artifact:valid[0].artifact,patch:valid[0].patch}:null;
 }

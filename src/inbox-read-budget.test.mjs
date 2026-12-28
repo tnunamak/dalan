@@ -262,3 +262,21 @@ test('open questions are bounded too, and a cut says so (R-038)', () => {
     assert.equal(page.more_questions,true);
   } finally {db.close();}
 });
+
+
+test('a window with known hidden items still says the older results were not checked', () => {
+  const old='2030-01-01T00:00:00Z', cutoff=Date.parse('2030-02-01T00:00:00Z');
+  const row={request_id:'old-result',status:'finished',inbox:{target_worker:'dot',brief:'fixture',finished_at:old}};
+  const box=inbox.buildInbox([row],'owner',{cutoff});
+  assert.equal(box.hidden_older,1);
+  assert.match(inbox.formatInbox(box),/at least 1 older item hidden/);
+  assert.match(inbox.formatInbox(box),/older unread results outside this window, and jobs that this Dalan does not know, were not checked/);
+  assert.doesNotMatch(inbox.formatInbox(inbox.buildInbox([row],'owner')),/were not checked/);
+});
+
+test('a cancelled held row displays no missing worker or brief', () => {
+  const row={request_id:'held-fixture',status:'cancelled',inbox:{cancelled_reason:'predecessor ended',cancelled_by_owner:false}};
+  const text=inbox.formatInbox(inbox.buildInbox([row],'owner'));
+  assert.match(text,/cancelled_unread  held-fixture  cancelled/);
+  assert.doesNotMatch(text,/undefined/);
+});

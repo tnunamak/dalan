@@ -160,10 +160,10 @@ test('artifact sweep uses Store time and retains newly held or uncertain retirem
   const db=new DatabaseSync(':memory:');
   try {
     db.exec(`CREATE TABLE artifacts(id,path,request_id,kind,sealed,size,retention_until,claim_id,created_at);
-      CREATE TABLE decisions(request_id,at);
+      CREATE TABLE decisions(request_id,at,decision,via);CREATE TABLE consumption_receipts(request_id);CREATE TABLE lifecycle_events(request_id,type,reason);
       CREATE TABLE workspace_upload_stage_owners(artifact_id,principal);
       CREATE TABLE claims(request_id,claim_id,subject,state);
-      CREATE TABLE assignments(request_id,status);
+      CREATE TABLE assignments(request_id,status,consumer);
       CREATE TABLE w2_return_terminal(artifact_id,expires_ms);
       CREATE TABLE job_input_bindings(input_id,hold_until_ms);
       CREATE TABLE workspace_artifact_retirements(artifact_id,path,file_identity,PRIMARY KEY (artifact_id,path,file_identity));

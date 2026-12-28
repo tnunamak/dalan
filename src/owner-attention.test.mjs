@@ -209,3 +209,13 @@ test('an alert about a message asks for nothing any more once that message has a
   assert.equal(over.recovery.state,'unknown','there is no send left to look into');
   assert.equal(over.items.length,1,'the list still shows it');
 });
+
+test('a refused message about unread results is no alert that stays: the next try has another name',async t=>{
+  const h=fixture(t,'lead-thread');
+  for(const [name,state] of [['unread:1','rejected_before_accept'],['alert:fixture','rejected_before_accept']]) {
+    h.reply({written:true}); await h.route.alert('Attention','fixture',name);
+    h.db.prepare('UPDATE w2_effects SET state=? WHERE event_id=?').run(state,name);
+    if(name==='unread:1') assert.notEqual(h.route.status().state,'unresolved');
+  }
+  assert.equal(h.route.status().state,'unresolved','a refused alert still stays');
+});

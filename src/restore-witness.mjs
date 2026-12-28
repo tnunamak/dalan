@@ -104,8 +104,9 @@ const volatileBridgeState = key => typeof key === 'string' && (key === 'pickup_s
 // caches, counters, cursors, heartbeats and leases below, which the bridge rewrites while it runs or opens without anyone deciding anything. Changing
 // this list changes what version 2 means: add a new version instead.
 // Caches that came after version 4 was in use. A release from before them counts them as facts, so after a step back its checkpoints
-// hold a digest with them (`fact_digest_earlier`). It covers more, never less.
-const LATER_CACHES = ['worker_pauses', 'worker_watch'];
+// hold a digest with them (`fact_digest_earlier`: one for each group, with the tables of that group and of the later ones). It covers more, never less.
+const LATER_CACHE_GROUPS = [['worker_pauses', 'worker_watch'], ['unread_counts', 'unread_turns']]; // since 0.9.128, since 0.9.142
+const LATER_CACHES = LATER_CACHE_GROUPS.flat();
 const NOT_FACTS = new Set([
   ...LATER_CACHES,
   'schema_migrations', 'subscription_storage_meta', 'tool_registry_meta', // schema and storage bookkeeping
@@ -181,7 +182,7 @@ function rowOrder(db, table, columns, have) {
 // compared, because an upgrade adds tables and columns (see checkRestore).
 function factDigest(db, shape) {
   const present = new Set(db.prepare("PRAGMA table_list").all().filter(row => row.schema === 'main' && row.type === 'table').map(row => row.name));
-  const hash = createHash('sha256'), hashV2 = createHash('sha256'), hashV3 = createHash('sha256'), hashEarlier = createHash('sha256'), tables = {};
+  const hash = createHash('sha256'), hashV2 = createHash('sha256'), hashV3 = createHash('sha256'), hashesEarlier = LATER_CACHE_GROUPS.map(() => createHash('sha256')), tables = {};
   const later = LATER_CACHES.filter(table => present.has(table) && !Object.hasOwn(shape, table))
     .map(table => [table, db.prepare(`PRAGMA table_info(${quote(table)})`).all().map(column => column.name)]);
   for (const [table, columns] of [...Object.entries(shape), ...later].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
@@ -202,14 +203,15 @@ function factDigest(db, shape) {
     }
     const full = one.hex();
     const current = durable ? durable.hex() : full;
-    hashEarlier.update(`${table}:${current}\n`);
+    const group = LATER_CACHE_GROUPS.findIndex(names => names.includes(table));
+    hashesEarlier.forEach((earlier, since) => { if (group < 0 || group >= since) earlier.update(`${table}:${current}\n`); });
     if (later.some(([name]) => name === table)) continue;
     tables[table] = current;
     hash.update(`${table}:${tables[table]}\n`);
     hashV2.update(`${table}:${full}\n`);
     if (!NOT_FACTS_V3.has(table)) hashV3.update(`${table}:${full}\n`);
   }
-  return { digest: hash.digest('hex'), digestV2: hashV2.digest('hex'), digestV3: hashV3.digest('hex'), digestEarlier: hashEarlier.digest('hex'), tables };
+  return { digest: hash.digest('hex'), digestV2: hashV2.digest('hex'), digestV3: hashV3.digest('hex'), digestEarlier: hashesEarlier.map(earlier => earlier.digest('hex')), tables };
 }
 
 // Local ledgers that can hold the only durable observation of an external
@@ -490,8 +492,8 @@ export function latestBackupWitness(witnessRoot, homeId) {
   return null;
 }
 
-// Does a version 4 checkpoint name exactly the facts of this copy, by today's list or by the one from before LATER_CACHES?
-const sameFacts=(witness,candidate)=>typeof witness.fact_digest==='string'&&(witness.fact_digest===candidate.fact_digest||witness.fact_digest===candidate.fact_digest_earlier);
+// Does a version 4 checkpoint name exactly the facts of this copy, by today's list or by one from before a group of LATER_CACHES?
+const sameFacts=(witness,candidate)=>typeof witness.fact_digest==='string'&&(witness.fact_digest===candidate.fact_digest||candidate.fact_digest_earlier?.includes(witness.fact_digest));
 
 // Admission certifies a retained recovery point, never permission to replace
 // the live Store. Its authenticated checkpoint records the newer-work boundary.

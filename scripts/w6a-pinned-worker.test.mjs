@@ -302,7 +302,7 @@ test('a sender that sends its next job is told which of its earlier results stil
   await bridge.tool(alpha.access, 'finish', { request_id: 'req_open_first', claim_id: claim.claim_id, outcome: 'completed', result: 'The answer.', summary: 'answered' });
   bridge.advance(24 * 60); await bridge.tick();
   const next = submit('req_open_second');
-  assert.deepEqual([next.told.waiting, next.told.oldest, next.told.went_stale], [1, 'req_open_first', 0]);
+  assert.deepEqual([next.told.waiting, next.told.oldest], [1, 'req_open_first']);
   assert.match(next.stderr, /dalan: 1 earlier result of yours still waits for you to read it or to say what became of it; the oldest is req_open_first\./);
   assert.equal(submit('req_open_other', 'owner-digest').told, undefined, 'it is not that sender\'s');
 });

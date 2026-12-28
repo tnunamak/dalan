@@ -31,6 +31,14 @@ export function fetchMirror(mirror, url, env, timeoutMs = 900000, revisions = nu
 }
 
 const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+/** A failed download that asked for commits which GitHub does not have, none of them ours. */
+export function otherPinFailure(status, pins) {
+  if (status?.state !== 'failed' || !Array.isArray(status.pins)) return false;
+  const missing = status.pins.filter(sha => /^[a-f0-9]{40}$/.test(sha) && String(status.error).split(/\r?\n/)
+    .some(line => line.endsWith(`not our ref ${sha}`) || line.endsWith(`couldn't find remote ref ${sha}`)));
+  return missing.length > 0 && missing.every(sha => !pins.includes(sha));
+}
+
 /**
  * The first download of a repository. It runs in a process of its own, for as long as it moves, and keeps every finished step
  * (src/first-download.mjs). This waits for it for `waitMs`. Returns null when the pins are in the mirror, or else how far it is; the
@@ -39,6 +47,11 @@ const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0,
  */
 export function firstDownload(mirror, url, env, pins, waitMs) {
   const until = performance.now() + waitMs;
+  let retriedOther = false;
+  const retryOther = status => {
+    if (retriedOther || !otherPinFailure(status, pins)) return false;
+    retriedOther = true; return true;
+  };
   for (let start = 0; ; ) {
     let status = readStatus(mirror);
     if (!stillRuns(status)) {
@@ -55,13 +68,19 @@ export function firstDownload(mirror, url, env, pins, waitMs) {
         // Another one was quicker: its status comes, or it is an ordinary fetch, and then the caller waits its turn.
         if (words || performance.now() > patience) throw new Error(`git failed: ${words.slice(0, 1000) || 'the download did not start'}`);
       } } finally { fs.rmSync(said, { force: true }); }
-      if (status?.state === 'failed' && status.at >= asked) throw new Error(`git failed: ${status.error}`);
+      if (status?.state === 'failed' && status.at >= asked) {
+        if (retryOther(status)) continue;
+        throw new Error(`git failed: ${status.error}`);
+      }
     }
     for (let ms = 25; stillRuns(status = readStatus(mirror)); ms = Math.min(500, ms * 2)) {
       if (performance.now() >= until) return status;
       sleep(ms);
     }
-    if (status?.state === 'failed') throw new Error(`git failed: ${status.error}`);
+    if (status?.state === 'failed') {
+      if (retryOther(status)) continue;
+      throw new Error(`git failed: ${status.error}`);
+    }
     if (!status || status.state === 'done') return null;
     if (performance.now() >= until) return status;
   }

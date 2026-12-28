@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { correctedSql } from './open-results.mjs';
+import { settledSql } from './consumption.mjs';
 
 const PREFIX='desktop_result_notice:';
 const STATUS='desktop_result_notice_status';
@@ -34,7 +35,7 @@ export function desktopCommand({platform=process.platform,env=process.env,uid=pr
 }
 const pendingSql=`FROM reports r JOIN assignments a USING(request_id)
  WHERE a.status='finished' AND r.created_at>=? AND NOT EXISTS(SELECT 1 FROM job_deletions j WHERE j.request_id=a.request_id)
- AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id)
+ AND NOT ${settledSql('a')}
  AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)
  AND NOT ${correctedSql('a.request_id')}
  AND NOT EXISTS(SELECT 1 FROM bridge_state b WHERE b.key='${PREFIX}'||r.receipt_id)`;

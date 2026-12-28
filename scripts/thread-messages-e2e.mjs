@@ -6,6 +6,7 @@
 //   4. The thread reads as itself after a change of account; a caller without the job's owner key is refused.
 //   5. An account the owner excluded gets nothing; a held follow-up is told; `--deliver none` is a no.
 //   6. The owner's own limit holds messages; with `--helpers` the thread above a helper that is gone is told in its place.
+//   7. A result that nobody read comes back: after a day once more to its sender, after two days to the thread of the workers' notes; the number is the same everywhere.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -148,5 +149,19 @@ try {
   t3.threads.get(helper).fields.archivedAt = '2026-01-01T00:00:00Z'; const orphan = await finish(await child()); await waitFor(() => told(orphan), 'the thread above is told');
   assert.match(texts().at(-1), /A helper that this thread started sent these jobs/); assert.ok(!inHelper(orphan)); assert.equal(told(orphan), 1);
   console.log('PASS the owner\'s limit holds messages, and the thread above a helper that is gone is told');
+
+  // Days pass while Dalan is stopped: everything that it stored becomes older.
+  const pass = async hours => { await stop(); const db = new DatabaseSync(join(data, 'bridge.db')), older = at => new Date(Date.parse(at) - hours * 3_600_000).toISOString(); try {
+    db.function('older', older); db.exec(`UPDATE reports SET created_at=older(created_at); UPDATE work_owner_since SET at=older(at); DELETE FROM work_owner_scan;
+      UPDATE thread_messages SET created_ms=created_ms-${hours * 3_600_000}, start_ms=start_ms-${hours * 3_600_000}; UPDATE thread_message_settings SET value=value-${hours * 3_600_000} WHERE key='on'`); } finally { db.close(); } await start(); };
+  const person = 'another-thread-0001', personHeard = id => t3.threads.get(person).messages.filter(m => m.text.includes(id) && m.text.includes('not read')).length;
+  t3.threads.get(person).fields = lineage(null, null); writeFileSync(join(config, 'limits.json'), JSON.stringify({ worker_notes_thread_id: person }), { mode: 0o600 });
+  await dalan(['wake', 'threads', 'on', '--questions']); const unread = await finish(await submit()), taken = await finish(await submit()); await waitFor(() => told(unread) && told(taken), 'the first message'); await dalan(['get', taken], { as: session(1) });
+  await pass(25); await waitFor(() => told(unread) === 2, 'the message after a day'); assert.equal(told(taken), 1, 'what was read does not come back'); assert.equal(personHeard(unread), 0);
+  await pass(24); await waitFor(() => personHeard(unread), 'the message to the person after two days'); assert.equal(told(unread), 2); assert.equal(personHeard(taken), 0);
+  const inbox = (await dalan(['inbox', '--all'])).not_read, listed = (await dalan(['status'])).waiting_for_person; assert.equal(inbox.count, listed.unread_results.count); assert.ok(inbox.count >= 1);
+  await pass(1); await dalan(['status']); assert.deepEqual([told(unread), personHeard(unread)], [2, 1], 'each says it once, also after a restart');
+  await dalan(['get', unread], { as: session(1) }); assert.equal((await dalan(['status'])).waiting_for_person.unread_results.count, inbox.count - 1);
+  console.log('PASS a result that nobody read comes back once to its sender and once to the person, and one number counts it');
   assert.equal((await dalan(['wake', 'threads', 'off'])).on, false); assert.ok(existsSync(data));
 } finally { await stop(); t3.close(); rmSync(root, { recursive: true, force: true }); }

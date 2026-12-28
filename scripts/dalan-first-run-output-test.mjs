@@ -211,8 +211,8 @@ test('the status screen says whether Dalan works, what waits and what to do', ()
   assert.equal(first({ by_worker: { assistant: worker(ago(1), { queued: 2, claimed: 1 }) }, oldest_queue_age_ms: 20 * 60_000 }), 'Dalan is working.', 'a busy worker is not late');
 
   const waiting = { ...idle, held_wakes: 1, owner_attention: { unseen: { total: 3, counts: { open_questions: 1, held: 2, blocked_results: 9 } } },
-    unconsumed_results: { 'owner-digest': { count: 2 }, 'unnamed-legacy': { count: 500 } } };
-  assert.match(screen(waiting), /^Waiting for you: 1 question from a worker, 2 jobs on hold, 2 finished results nobody has read, 1 message not sent yet, because the agent that asked is stopped or could not be started$/m);
+    waiting_for_person: { count: 2, items: [], unread_results: { count: 2, oldest_at: ago(3 * 24 * 60), more_than_yesterday: 1 } } };
+  assert.match(screen(waiting), /^Waiting for you: 1 question from a worker, 2 jobs on hold, 2 finished results not read, the oldest 3 days, 1 more than yesterday, 1 message not sent yet, because the agent that asked is stopped or could not be started$/m);
   assert.match(doNow(waiting), /dalan inbox --all$/);
   assert.match(screen(idle, { trial: true }), /^In this shell, select this bridge home: export DALAN_HOME='\/h'$/m);
 });

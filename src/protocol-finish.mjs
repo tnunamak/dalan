@@ -58,7 +58,8 @@ function pinNativeArtifact(row,{identifyPatch=false}={}) {
     if(createHash('sha256').update(bytes).digest('hex')!==row.sha256||
       nativeArtifactIdentity(fstatSync(fd,{bigint:true}),row)!==identity||
       nativeArtifactIdentity(lstatSync(row.path,{bigint:true}),row)!==identity)throw finishAttachmentUnavailable();
-    const patch=identifyPatch?decodeUploadedPatch(bytes).patch:null;
+    // A `git format-patch` series never has the bytes of the captured patch, so it proves nothing for or against it.
+    const decoded=identifyPatch?decodeUploadedPatch(bytes):null, patch=decoded&&!decoded.series?decoded.patch:null;
     return {identity,binding:nativeArtifactBinding(row),patchDigest:patch?createHash('sha256').update(patch).digest('hex'):null,
       ref:{id:row.id,origin_claim:row.origin_claim_id,origin_epoch:row.origin_epoch,sha256:row.sha256,size:row.size}};
   } catch {throw finishAttachmentUnavailable();}

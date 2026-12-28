@@ -110,6 +110,22 @@ test('a progress note does not meet a start deadline; a read of the job\'s works
   assert.equal(started().started_at,at);
 }));
 
+test('two different notes meet the start deadline of a job that its worker does on its own machine; one note, or the same twice, does not',()=>withStore(store=>{
+  store.workspaceReads=()=>true;
+  const start=(id,execution,...notes)=>{
+    queue(store,id,[{github_repo:'o/r',base_sha:SHA}]);
+    store.db.prepare('UPDATE assignments SET execution=? WHERE request_id=?').run(execution,id);
+    const claimed=store.claim(id,'dot','fixture-subject',6,null,'dot'), claimId=claimed?.claim_id??claimed?.claim?.claim_id;
+    for(const [note,blocker=false] of notes) store.progress(id,claimId,note,'fixture-subject',blocker,'dot');
+    return store.db.prepare('SELECT started_at FROM start_deadlines WHERE request_id=?').get(id).started_at;
+  };
+  assert.equal(start('notes-two-01','worker',['taken'],['the repository is cloned']),at);
+  assert.equal(start('notes-one-01','worker',['taken']),null);
+  assert.equal(start('notes-same-01','worker',['taken'],['taken']),null);
+  assert.equal(start('notes-block-01','worker',['taken'],['BLOCKED: no access']),null);
+  assert.equal(start('notes-host-01','host',['taken'],['the repository is cloned']),null,'there Dalan sees the work itself');
+}));
+
 test('a checkpoint meets the start deadline of a job that its worker does on its own machine, and of no other',()=>withStore(store=>{
   store.workspaceReads=()=>true;
   const start=(id,execution)=>{

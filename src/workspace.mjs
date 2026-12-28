@@ -511,6 +511,15 @@ export function withGitHeaders(patch) {
 }
 // Git ends a ---/+++ line with a tab when the name has a space in it.
 const namesPath=(line,expected)=>line===expected||expected.indexOf(' ',4)>0&&line===`${expected}\t`;
+const isThere=file=>{try{fs.lstatSync(file);return true;}catch(error){if(error.code==='ENOENT'||error.code==='ENOTDIR') return false;throw error;}};
+// Take back what a failed apply wrote. Only a file that was not there before goes; one that was there gets its content from `base`, or
+// stays as it is when git cannot give it (an ignored file is in no commit).
+function putBack(dir,base,files,before) {
+  for(const file of files) {
+    if(before.has(file)) spawnSync('git',['--literal-pathspecs','-C',dir,'restore',`--source=${base}`,'--staged','--worktree','--',file],{timeout:10000,env:gitEnv()});
+    else fs.rmSync(path.join(dir,file),{force:true});
+  }
+}
 function patchPaths(patch) {
   const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false,hunkOld=0,hunkNew=0,counted=null;
   const lines=patch.split('\n');
@@ -2975,14 +2984,16 @@ export class Workspace {
         if(bytes.length!==row.size||sha(bytes)!==row.sha256) continue;
       }
       const decoded=decodeUploadedPatch(bytes);
-      if(decoded.patch) candidates.push({id,text:decoded.text});
+      if(decoded.patch) candidates.push({id,text:decoded.text,series:decoded.series});
     }
+    // Commit by commit (`git format-patch`) is the change only when no plain diff is named: a worker may attach both forms.
+    const whole=candidates.filter(c=>!c.series);
     // The reported workspace diff and a named sealed upload are independent
     // evidence. Without proving they describe the same tree, do not let a dirty
     // workspace silently win and reserve a check on the other change.
     const current=this.diff(dir,input.base_sha);
     if(current.paths.length||current.omissions?.length) {
-      if(candidates.length) throw patchEvidenceMismatch('the workspace already has changes and finish names a sealed patch; retry with only the intended workspace change or provide one patch from a clean workspace');
+      if(whole.length) throw patchEvidenceMismatch('the workspace already has changes and finish names a sealed patch; retry with only the intended workspace change or provide one patch from a clean workspace');
       return null;
     }
     const note=text=>this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
@@ -2992,17 +3003,30 @@ export class Workspace {
       return {adopted:false,reason,detail};
     };
     if(!candidates.length) return notAdopted('no_unified_diff',`an uploaded patch: no sealed upload named at finish (${named.join(', ')}) is a usable unified diff`);
-    if(candidates.length>1) return notAdopted('more_than_one_patch',`an uploaded patch: more than one upload named at finish is a unified diff (${candidates.map(c=>c.id).join(', ')})`);
-    const [{id,text}]=candidates;
+    const patches=whole.length?whole:candidates;
+    // Commits that cannot be taken stay attachments, as they always were: the report is stored and names them. Only a plain diff that
+    // cannot be taken refuses the finish.
+    if(patches.length>1) return notAdopted(whole.length?'more_than_one_patch':'no_unified_diff',`an uploaded patch: more than one upload named at finish is a unified diff (${patches.map(c=>c.id).join(', ')})`);
+    const [{id,text,series}]=patches;
     if(attachments) this.verifyFinishAttachments(attachments,{bytes:false});
+    let files=[],before=new Set();
     try {
+      if(series) { files=patchPaths(text); before=new Set(files.filter(file=>isThere(path.join(dir,file)))); }
       const applied=this.apply(requestId,claimId,subject,text,worker);
       if(applied?.ok===false) throw new Error(applied.error);
     }
-    catch(error) { return notAdopted('apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`); }
+    catch(error) {
+      // Commits that git refused left nothing behind and stay an attachment. A full disk or a stopped git can leave half of them: that is no finished change.
+      // The folder was clean before, so put the files of the series back; the same finish sent again then applies all of it.
+      const untouched=()=>{const after=this.diff(dir,input.base_sha);return !after.paths.length&&!after.omissions?.length;};
+      const whole=!series||untouched();
+      if(!whole) putBack(dir,this.deltaBase(dir,input.base_sha),files,before);
+      const left=!whole&&!untouched()?' Part of it is still in the workspace: undo that before you finish again.':'';
+      return notAdopted(series&&whole?'no_unified_diff':'apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}${left}`);
+    }
     note(`[bridge] applied the uploaded patch ${id} to the workspace before checks`);
     const adoption={adopted:true,artifact_id:id};
-    adoptedPatches.set(adoption,{requestId,dir,text});
+    adoptedPatches.set(adoption,{requestId,dir,text,series});
     return adoption;
   }
   // The hand-in that applied this patch was not taken. The workspace was clean before it, and the same call comes again with the same
@@ -3011,7 +3035,9 @@ export class Workspace {
     const applied=adoption&&adoptedPatches.get(adoption);
     if(!applied||this.activeChecks.has(applied.requestId)) return false;
     adoptedPatches.delete(adoption);
-    return spawnSync('git',['-C',applied.dir,'apply','--reverse','--whitespace=nowarn','-'],{input:applied.text,encoding:'utf8',timeout:10000,env:gitEnv()}).status===0;
+    // Commits in one file can create a file and then change it. One reverse call leaves such a file behind, so go back part by part.
+    const parts=applied.series?applied.text.split(/^(?=diff --git )/m).reverse():[applied.text];
+    return parts.every(input=>spawnSync('git',['-C',applied.dir,'apply','--reverse','--whitespace=nowarn','-'],{input,encoding:'utf8',timeout:10000,env:gitEnv()}).status===0);
   }
   // The automatic check runs the job's own tests: an owner-configured test-file
   // check whose globs match a test file the change adds or edits, else 'default'.
