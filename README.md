@@ -45,7 +45,7 @@ npm install -g @tnunamak/dalan
 
 **2. Connect a subagent.** Choose where it runs:
 
-- **In the cloud:** [connect Muse, ChatGPT or another cloud agent](docs/whole-repositories.md), then go on with step 3. Muse looks for jobs by itself, every 15 minutes, after you paste one text; ChatGPT takes one when you ask it to.
+- **In the cloud:** [connect Muse, ChatGPT or another cloud agent](docs/whole-repositories.md). Those steps include step 3, so go on with step 4 here. Muse looks for jobs by itself, every 15 minutes, after you paste one text; ChatGPT takes one when you ask it to.
 - **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files. With [opencode](https://opencode.ai) 2, once you have installed it:
 
   ```sh

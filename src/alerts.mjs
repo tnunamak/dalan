@@ -1,6 +1,7 @@
 import { localAlertEvent } from './diagnostic-events.mjs';
-import { beginDotLivenessAlert, skipDotLivenessAlert, settleDotLiveness } from './dot-liveness.mjs';
+import { beginDotLivenessAlert, leaveDotLivenessAlert, skipDotLivenessAlert, settleDotLiveness } from './dot-liveness.mjs';
 import { defaultPath } from './paths.mjs';
+import { addressText } from './service-address.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { readEnv } from './env.mjs';
 import fs from 'node:fs';
@@ -9,7 +10,8 @@ import os from 'node:os';
 import { loadRedeliveryLimits } from './store.mjs';
 import { stewardHealth } from './steward-health.mjs';
 import { redactSinkText, registerSecret } from './redaction.mjs';
-import { classifyDisposition, runPickupDigests } from './pickup-digest.mjs';
+import { classifyDisposition } from './pickup-digest.mjs';
+import { pickupAlertNamed, sendAdaptivePickupAlerts } from './adaptive-pickup-alert.mjs';
 import { cannotRunRepeatedly, fullDiskReports, ranCommandSince } from './worker-commands.mjs';
 import { lastSignMinute, watchTick, workerRhythm } from './worker-rhythm.mjs';
 import { workerResultsAlerts } from './worker-results.mjs';
@@ -110,6 +112,8 @@ export function ownerAlertChannel() {
 const minutes=ms=>Math.round(ms/60000);
 // Transient worker pauses are normal; page only after 30 minutes on the trusted OS clock.
 const ALERT_ATTENTION_DELAY_MS=30*60_000;
+// Nothing opens a closed address by itself. The wait only covers a provider that is just starting.
+const ADDRESS_ATTENTION_DELAY_MS=2*60_000;
 export function redactNote(text) {
   // Known values, strong formats and credential fields only: commit hashes and long identifiers stay readable.
   return terminalSafeLine(redactSinkText(String(text)).replace(/\s+/g,' ').trim());
@@ -148,10 +152,10 @@ async function dispatchDeadlineAlerts(store,status,send) {
     const condition='dispatch_deadline:'+worker;
     const growthKey=condition+':page_count';
     const writeGrowth=state=>store.db.prepare(`INSERT INTO bridge_state(key,value) VALUES(?,?)
-      ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(growthKey,JSON.stringify(state));
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(growthKey,JSON.stringify({...state,of:'start'}));
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(condition);
     const now=store.stamp();
-    const count=(view.pickup?.lapsed??0)+(view.start?.lapsed??0);
+    const count=view.start?.lapsed??0;
     if(!count) {
       if(old?.active)store.inTransaction(()=>{
         store.db.prepare('UPDATE alert_episodes SET active=0,last_change_at=? WHERE condition=?').run(now,condition);
@@ -166,29 +170,29 @@ async function dispatchDeadlineAlerts(store,status,send) {
     if(old?.active&&old.attention_sent_at) {
       let growth;
       try {growth=JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(growthKey)?.value??'null');} catch {}
-      // Existing episodes have no previous count. Learn it without re-paging.
-      if(growth?.started!==started||!Number.isSafeInteger(growth?.sent)||growth.sent<1) {
-        if(store.deadlines.lapsedJobs(worker).length)writeGrowth({started,sent:count});
+      // Existing episodes have no previous count, or one that held missed pickups too. Learn it without re-paging.
+      if(growth?.of!=='start'||growth.started!==started||!Number.isSafeInteger(growth.sent)||growth.sent<1) {
+        if(store.deadlines.lapsedStarts(worker).length)writeGrowth({started,sent:count});
         continue;
       }
       const increase=Math.max(1,Math.ceil(growth.sent*DISPATCH_LAPSE_GROWTH_FRACTION));
       if(count<growth.sent+increase)continue;
       // Keep the original false-page guard. Freeze the observed count for retries;
       // the episode can shrink and still qualify relative to the previous page.
-      if(!store.deadlines.lapsedJobs(worker).length)continue;
+      if(!store.deadlines.lapsedStarts(worker).length)continue;
       const pending=growth.pending??count;
       if(growth.pending===undefined)writeGrowth({...growth,pending});
-      if(await send('Dalan attention',`${worker}: this lapse reached ${pending} missed pickup or start deadlines, up from the previous alert at ${growth.sent}. Inspect with dalan status --json for the current count.`,
-        `alert:${condition}:${started}:growth:${growth.sent}`,{routine:true})) {
+      if(await send('Dalan attention',`${worker}: this lapse reached ${pending} missed start deadlines, up from the previous alert at ${growth.sent}. Inspect with dalan status --json for the current count.`,
+        `alert:${condition}:${started}:growth:${growth.sent}`,{routine:false,deadline:true})) {
         writeGrowth({started,sent:pending});
       }
       continue;
     }
-    const items=store.deadlines.lapsedJobs(worker);
+    const items=store.deadlines.lapsedStarts(worker);
     if(!items.length)continue;
-    const details=items.map(row=>`${row.request_id} (${row.deadline}, ${minutes(Date.parse(now)-Date.parse(row.opened_at))} min)`).join(', ');
-    if(await send('Dalan attention',`${worker}: ${count} missed pickup or start deadline(s): ${details}${count>items.length?` (+${count-items.length} more)`:''}.`,
-      `alert:${condition}:${started}`,{routine:true}))store.inTransaction(()=>{ // every late job opens a new one, so it leaves places for real faults
+    const details=items.map(row=>`${row.request_id} (${minutes(Date.parse(now)-Date.parse(row.opened_at))} min)`).join(', ');
+    if(await send('Dalan attention',`${worker}: ${count} missed start deadline(s): ${details}${count>items.length?` (+${count-items.length} more)`:''}.`,
+      `alert:${condition}:${started}`,{routine:false,deadline:true}))store.inTransaction(()=>{ // a fault, but never all of the places kept for faults
         const changed=store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND started_at=? AND active=1').run(store.stamp(),condition,started).changes;
         if(changed)writeGrowth({started,sent:count});
       });
@@ -218,26 +222,79 @@ async function stewardRefusedAlerts(store,steward,send) {
       store.inTransaction(()=>named.forEach(remember));
   }
 }
-// One spaced digest page per (worker, stage), naming every waiting job; src/pickup-digest.mjs owns spacing, keys and marking.
-function pickupNoticeAlerts(store,sendResult,log) { return runPickupDigests(store,sendResult,log); }
-// One episode per worker: eligible queued work and no verified live subscription.
-// A poll or a valid lease does not count as push, so only the subscription count decides.
-// Held, blocked, scheduled-later and break-held work is not eligible and never raises it.
-const WORKER_PUSH_MISSING='worker_push_missing:';
-function workerPushMissingConditions(store,status) {
-  const conditions={};
-  for(const [worker,view] of Object.entries(status.by_worker??{})) {
-    const push=view.event_subscription;
-    const queued=push?.eligible_queued??0;
-    conditions[WORKER_PUSH_MISSING+worker]={
-      active:queued>0&&push.verified_live_subscriptions===0,
-      message:()=>`worker_push_missing: worker ${worker} has ${queued} eligible queued assignment(s) and no verified live subscription (${push.state}). Polling still works; push wake is not established by a poll or a lease. Inspect with dalan status --json.`
-    };
+// A saved continuation is not a hand-back and must stay allowed. Three
+// consecutive saved turns without distinct sealed work warrant an owner
+// observation, not a new limit. A job that only reads hands in a report and
+// never a patch, so its notes are its progress: only implementation jobs count. Checkpoint text is private: report only
+// the existing job reference, the count, and when its last note was saved.
+const NOTES_ONLY_TURNS=3;
+const NOTES_ONLY_ALERT='notes_only_continuations:';
+const NOTES_ARTIFACT_EPOCH='notes_only_artifact_epoch:';
+
+function notesOnlyView(db,id) {
+  const completed=db.prepare("SELECT epoch,worker,checkpoint_seq,continued_with_checkpoint FROM finish_continuations WHERE request_id=? AND state='continued' ORDER BY epoch").all(id);
+  const checkpoints=db.prepare('SELECT seq,epoch,worker,accepted_at,artifact_refs FROM work_checkpoints WHERE request_id=? ORDER BY seq').all(id);
+  // Use the same content identity as the continuation checkpoint (digest and
+  // size). Merely sealing an identical artifact under a fresh id is not new
+  // work. Checkpoint references remain evidence after artifact retention.
+  // A row that does not say when or what (an origin from before that column
+  // existed) is no evidence of a turn; it must not silence the job for ever.
+  const firstSeen=new Map();
+  const noteArtifact=(epoch,sha256,size)=>{
+    if(!Number.isSafeInteger(epoch)||epoch<1||typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||!Number.isSafeInteger(size)||size<0) return;
+    const key=JSON.stringify([sha256,size]);
+    firstSeen.set(key,Math.min(epoch,firstSeen.get(key)??epoch));
+  };
+  for(const row of db.prepare("SELECT origin_epoch,sha256,size FROM artifacts WHERE request_id=? AND sealed=1 AND kind IN ('patch','upload','set-aside-patch')").all(id))
+    noteArtifact(row.origin_epoch,row.sha256,row.size);
+  for(const row of checkpoints) {
+    let refs;
+    try {refs=JSON.parse(row.artifact_refs);} catch{continue;}
+    if(Array.isArray(refs))for(const ref of refs)noteArtifact(row.epoch,ref?.sha256,ref?.size);
   }
-  // A worker removed from the status must not leave its episode open.
-  for(const {condition} of store.db.prepare("SELECT condition FROM alert_episodes WHERE active=1 AND substr(condition,1,?)=?").all(WORKER_PUSH_MISSING.length,WORKER_PUSH_MISSING))
-    if(!conditions[condition])conditions[condition]={active:false};
-  return conditions;
+  // This is alert bookkeeping, not an authorization or continuation fact.
+  // Remember observed sealed work so an expired artifact row cannot turn
+  // a previously productive run back into a notes-only turn.
+  const name=NOTES_ARTIFACT_EPOCH+id;
+  const prior=db.prepare('SELECT value FROM alert_cursors WHERE name=?').get(name)?.value??0;
+  if(!Number.isSafeInteger(prior)||prior<0)return null;
+  let productive=prior;
+  for(const epoch of firstSeen.values())productive=Math.max(productive,epoch);
+  if(productive>prior)db.prepare('INSERT INTO alert_cursors(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=max(value,excluded.value)').run(name,productive);
+  let count=0,last=null;
+  for(const row of completed) {
+    if(row.epoch<=productive||row.continued_with_checkpoint!==1) {count=0;last=null;continue;}
+    // A turn between these that lapsed or only asked saved nothing either.
+    count++;last=row;
+  }
+  if(count<NOTES_ONLY_TURNS||!last)return null;
+  const saved=checkpoints.findLast(row=>row.epoch===last.epoch&&row.worker===last.worker&&row.seq>last.checkpoint_seq);
+  if(!saved||!Number.isFinite(Date.parse(saved.accepted_at)))return null;
+  return {count,savedAt:new Date(Date.parse(saved.accepted_at)).toISOString()};
+}
+
+// The original job-bound alert route already enforces daily and per-chain
+// caps, pause, stable occurrence replay, and unknown-send handling. Use it,
+// not a second transport or a new grouping/delivery policy.
+export async function notesOnlyContinuationAlerts(store,send) {
+  const {db}=store;
+  const jobs=db.prepare(`SELECT a.request_id FROM assignments a
+    WHERE a.status IN ('queued','claimed') AND a.cancelled_at IS NULL AND (a.valid_until IS NULL OR a.valid_until>?)
+    AND json_extract(a.payload,'$.execution_scope')='implementation'
+    AND NOT EXISTS(SELECT 1 FROM job_deletions d WHERE d.request_id=a.request_id)
+    AND NOT EXISTS(SELECT 1 FROM alert_episodes e WHERE e.condition=?||a.request_id AND e.attention_sent_at IS NOT NULL)
+    AND (SELECT count(*) FROM finish_continuations f WHERE f.request_id=a.request_id AND f.state='continued' AND f.continued_with_checkpoint=1)>=?
+    ORDER BY a.request_id`).all(store.stamp(),NOTES_ONLY_ALERT,NOTES_ONLY_TURNS);
+  for(const {request_id:id} of jobs) {
+    if(!db.prepare(`SELECT 1 FROM assignments a WHERE request_id=? AND status IN ('queued','claimed') AND cancelled_at IS NULL
+      AND (valid_until IS NULL OR valid_until>?) AND NOT EXISTS(SELECT 1 FROM job_deletions d WHERE d.request_id=a.request_id)`).get(id,store.stamp()))continue;
+    const view=notesOnlyView(db,id);
+    if(!view)continue;
+    const shown=terminalSafeLine(id),condition=NOTES_ONLY_ALERT+id;
+    const text=`Job ${shown} has had ${view.count} continuations without saving a new patch or file. Last saved in those turns: a progress note at ${view.savedAt}. Dalan has not stopped the job for this. Inspect it with dalan get ${shown} and decide whether to let it continue or split the work.`;
+    if(await send('Dalan attention',text,`alert:${condition}`,{requestId:id}))
+      db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,0,NULL,?,?) ON CONFLICT(condition) DO UPDATE SET attention_sent_at=excluded.attention_sent_at').run(condition,store.stamp(),store.stamp());
+  }
 }
 // A worker that stops asking for jobs tells nobody, and a new job for it waits unseen. Two measures say that it stopped:
 // - it asks by itself all the time (a call for jobs in at least 20 of the 60 minutes before its last call) and is silent for 20 minutes;
@@ -343,6 +400,11 @@ export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log)
         skipDotLivenessAlert(store,liveness,reason);
         return false;
       }
+      // The alert for each worker ran first in this pass. One wait gets one alert.
+      if(pickupAlertNamed(store,'dot',liveness.request_id)){
+        leaveDotLivenessAlert(store.db,liveness);
+        return false;
+      }
       return beginDotLivenessAlert(store.db,liveness);
     });
   } catch {
@@ -366,23 +428,30 @@ export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log)
 
 const activeChecks=new WeakMap();
 /** `recoveryPoint` is the state of the automatic backup check (service-recovery-point.mjs), or null for a bridge without one. */
-export function checkAlerts(store,log,ownerAttention,{recoveryPoint=null}={}) {
+export function checkAlerts(store,log,ownerAttention,{recoveryPoint=null,publicAddress=null,home=null}={}) {
   if(activeChecks.has(store)) return activeChecks.get(store);
-  const run=checkAlertsNow(store,log,ownerAttention,recoveryPoint).finally(()=>activeChecks.delete(store));
+  const run=checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddress,home).finally(()=>activeChecks.delete(store));
   activeChecks.set(store,run);
   return run;
 }
-async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
+async function checkAlertsNow(store,log,ownerAttention,recoveryPoint,publicAddress,home) {
+  ownerAttention?.beginGroupPass?.();
   const limits=loadRedeliveryLimits();
   // Optional ntfy page settings cannot block recording deadlines or using the approved T3 route.
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
   const send=ownerAttention?.alert??((title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
-  const liveness=store.sweepDispatchDeadlines(limits.dotLivenessLadder??null);
-  // Pickup digests run first and isolate their own errors, so an earlier throwing alert cannot starve them.
+  // Each worker's part is undone alone: a fault here costs only this worker's clock, never the other alerts.
+  const pickupFault=(error_class,worker)=>log({kind:'pickup_alert_error',...(worker?{worker}:{}),error_class});
+  try {
+    for(const worker of store.workers.workers.keys()) try {store.openLostChannelDeadlines(worker);} catch {pickupFault('lost_channel_clock',worker);}
+  } catch {pickupFault('lost_channel_clock');}
+  let liveness=null;
+  try {liveness=store.sweepDispatchDeadlines(limits.dotLivenessLadder??null,worker=>pickupFault('deadline_sweep',worker));} catch {pickupFault('deadline_sweep');}
+  // Pickup alerts run first, so an earlier throwing alert cannot starve them, and their own fault stops no other alert.
   const sendResult=ownerAttention?.alertResult??(ownerAttention?.alert
     ?async(...args)=>{const ok=await ownerAttention.alert(...args);return {ok,disposition:ok?'host_accepted':'unconfirmed'};}
     :async(title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return {ok:false,disposition:'no_channel'};});
-  try { await pickupNoticeAlerts(store,sendResult,log); } catch(error) { log({kind:'pickup_digest_error',error_class:'attention_unconfirmed'}); }
+  try {await sendAdaptivePickupAlerts(store,limits,sendResult,log);} catch {log({kind:'pickup_alert_error',error_class:'attention_unconfirmed'});}
   if(liveness)await sendDotLivenessAlert(store,liveness,limits.dotLivenessLadder,sendResult,log);
   // W4: a settlement fault holds one job for repair; tell the operator once per fault (incident id, repair class, no job content).
   const faults=store.settlement.unalertedFaults();
@@ -399,8 +468,10 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
     const reason=String(h.reason??'');
     const why=[reason.startsWith('cancelled:')?'cancelled':reason,h.fence_refused].filter(Boolean).join(': ');
     const message=`held_stop_unproved: job ${h.request_id} (worker ${h.worker}, epoch ${h.epoch}) is held and keeps its lane: ${why}. It is freed when the host shows the run stopped, or when you retire the charge${h.review_id?` (review ${h.review_id}; dalan retire list, then dalan retire decide ${h.review_id} --generation N)`:' (dalan retire list)'}.`;
-    if(await send('Dalan attention',message,`alert:held_stop_unproved:${h.request_id}:${h.claim_id}:${h.epoch}:${h.held_at}`)) store.markStopUnprovedHoldsAlerted([h]);
-    else store.deferStopUnprovedHoldAlert(h);
+    const notice=await sendResult('Dalan attention',message,`alert:held_stop_unproved:${h.request_id}:${h.claim_id}:${h.epoch}:${h.held_at}`,
+      {groupKind:'held_stop_unproved'});
+    if(notice.ok)store.markStopUnprovedHoldsAlerted([h]);
+    else if(notice.disposition!=='collected')store.deferStopUnprovedHoldAlert(h);
   }
   // R-13b: a queued legacy job stranded by the cutover will never be granted; tell the owner once per job (ids only).
   // The alert_episodes row remembers delivery; a declined send defers the retry, as held_stop_unproved does.
@@ -413,10 +484,11 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
     const retryAfter=Number(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(retryKey)?.value??0);
     if(retryAfter>store.nowMs())continue;
     const message=`legacy_stranded: job ${job.request_id} was queued before the cutover with no named consumer, so it will never be granted. Cancel it, or resubmit it with a named consumer.`;
-    if(await send('Dalan attention',message,`alert:legacy_stranded:${job.request_id}`)) {
+    const notice=await sendResult('Dalan attention',message,`alert:legacy_stranded:${job.request_id}`,{groupKind:'legacy_stranded'});
+    if(notice.ok) {
       store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,0,NULL,?,?) ON CONFLICT(condition) DO UPDATE SET attention_sent_at=excluded.attention_sent_at').run(condition,store.stamp(),store.stamp());
       store.db.prepare('DELETE FROM bridge_state WHERE key=?').run(retryKey);
-    } else store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(retryKey,String(store.nowMs()+600000));
+    } else if(notice.disposition!=='collected')store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(retryKey,String(store.nowMs()+600000));
   }
   // W4: each open settlement incident's notice, acknowledgement reminder (5 min) and backup escalation (15 min) (src/w4-clock.mjs).
   for(const n of store.settlement.pendingIncidentNotices())
@@ -429,6 +501,8 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   await breakAlerts(store,send,limits);
   // Episodes opened under the old condition name continue under the current one.
   store.db.prepare("UPDATE OR IGNORE alert_episodes SET condition='skipped_by_worker' WHERE condition='skipped_by_dot'").run();
+  // A lost wake-up channel has no alert of its own any more (adaptive-pickup-alert.mjs names it). An open one ends without a word.
+  store.db.prepare("UPDATE alert_episodes SET active=0,started_at=NULL,last_change_at=?,attention_sent_at=NULL WHERE active=1 AND condition GLOB 'worker_push_missing:*'").run(store.stamp());
   await store.refreshStatusReads();
   const status=store.status({limits}),lead=Number(settings.ALERT_LEAD_MS||21600000);
   await dispatchDeadlineAlerts(store,status,send);
@@ -464,7 +538,10 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
     if(!recoveryPoint.interrupted) conditions.backup_unproved={active:recoveryPoint.state==='held',
       message:()=>`backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};
   }
-  Object.assign(conditions,workerPushMissingConditions(store,status),workerSilentConditions(store,status),workerCannotWorkConditions(store,status),deliveryBlocksJobConditions(store));
+  // Unknown (just started, or the provider cannot be asked) neither opens nor ends an episode.
+  if(publicAddress) conditions.public_address_closed={active:publicAddress.state!=='open',delayMs:ADDRESS_ATTENTION_DELAY_MS,
+    message:()=>`public_address_closed: ${addressText(publicAddress,home)}`};
+  Object.assign(conditions,workerSilentConditions(store,status),workerCannotWorkConditions(store,status),deliveryBlocksJobConditions(store));
   for(const [name,{active,message,delayMs=ALERT_ATTENTION_DELAY_MS,hold=false,unsaid=false,routine=false}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);
     const now=store.stamp();
@@ -474,7 +551,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
       if(store.nowMs()-Date.parse(started)>=delayMs&&!old?.attention_sent_at&&!hold) {
         // The episode start is stored before publishing; use it to reproduce the same key after any retry or restart.
         const idempotencyKey=`alert:attention:${name}:${started}`;
-        const published=await send('Dalan attention',message?message():`${name}: inspect dalan status --json`,idempotencyKey,{routine});
+        const published=await send('Dalan attention',message?message():`${name}: inspect dalan status --json`,idempotencyKey,{routine,...(name.includes(':')?{groupKind:name.split(':')[0]}:{})});
         if(published)store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND active=1 AND attention_sent_at IS NULL').run(store.stamp(),name);
       }
     } else if(old?.active) {
@@ -491,10 +568,17 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   }
   await stewardRefusedAlerts(store,steward,send);
   try { await workerResultsAlerts(store,send); } catch { log({kind:'worker_results_alert_error'}); }
+  try { await notesOnlyContinuationAlerts(store,send); } catch { log({kind:'notes_only_continuation_alert_error'}); }
   const denials=store.denialNotes();
   if(denials.matches.length) {
     // This diagnostic is journal-only; content remains on the original authenticated job read.
     log({kind:'alert',alert_class:'denial_mentioned',matched_count:denials.matches.length});
   }
   store.ackDenialNotes(denials);
+  // The status already provides a sanitized bounded preview; only that same owner-alert route receives it.
+  for(const warning of store.ownerUnreadMessageWarnings?.()??[]) {
+    await send('Dalan attention',`worker_unread_message: ${warning.worker} has not read a message since ${warning.created_at}: ${warning.preview}`,
+      `alert:worker_unread_message:${warning.message_id}`,{groupKind:'worker_unread_message',routine:true});
+  }
+  await ownerAttention?.flushGroups?.();
 }

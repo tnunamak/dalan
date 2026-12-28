@@ -3,11 +3,16 @@ import { refusalText } from './requester-advice.mjs';
 import { resolveRequesterRoute } from './requester-route.mjs';
 import { redactOutput } from './redaction.mjs';
 import { reserveProposal } from './w4-obligation-kinds.mjs';
+import { submissionLimits } from './submission-policy.mjs';
 
 // v3 W6.2 fallback: a requester's submit that exceeds the relationship's standing scope is held as `confirmation_required`
 // with an immutable preview, and runs only after the authenticated owner confirms that exact revision. The snapshot and
 // revision follow destination_approvals; the row exists before the job does, so it cannot live in that table.
 export const CONFIRMATION_TTL_MS = 15 * 60_000;
+
+// The submit route already caps a job's instructions in UTF-8 bytes. As JSON one such byte can take six (\u0000), so this
+// bound lets through every task that route admits, however it is written, and only stops one that came some other way.
+const taskPreviewBytes = () => 8 * submissionLimits.instructions;
 
 const canonical = value => Array.isArray(value) ? value.map(canonical)
   : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
@@ -33,9 +38,8 @@ export function scopeSnapshot({ payload, worker, delivery, disclosure, execution
       ({github_repo,...(base_sha?{base_sha}:{}),...(head_sha?{head_sha}:{})})),
   };
   const selectedBytes=JSON.stringify(selected);
-  // Do not persist or approve a truncated preview. The submit route's instruction
-  // budget is smaller than this defensive bound.
-  const task=Buffer.byteLength(selectedBytes)<=32*1024?redactOutput(selected):null;
+  // Do not persist or approve a truncated preview.
+  const task=Buffer.byteLength(selectedBytes)<=taskPreviewBytes()?redactOutput(selected):null;
   const reviewable=task!==null&&JSON.stringify(task)===selectedBytes;
   const identity = {
     schema_version: 3, operation: 'submit', operation_id: payload.request_id, relationship,

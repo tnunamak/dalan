@@ -11,7 +11,7 @@ export class LimitsPolicyError extends Error {
 const LIMITS_MAX_BYTES = 1024 * 1024;
 
 // The settings of limits.json where an empty value is a stated choice: no limit, no owner thread, no detached route.
-const mayBeEmpty=new Set(['max_claim_expiries_per_job','owner_thread_id','detached_question_route']);
+const mayBeEmpty=new Set(['max_claim_expiries_per_job','owner_thread_id','worker_notes_thread_id','detached_question_route']);
 // Taken as "not set", an empty value would give the default without a word, and so could undo a limit that the owner meant to set.
 export function refuseEmptyLimits(value) {
   const refuse=name=>{throw new LimitsPolicyError(`invalid ${name}: it is empty (null). Give it a value, or remove it from limits.json to use the default`);};
@@ -20,6 +20,18 @@ export function refuseEmptyLimits(value) {
     if(setting===null) refuse(key);
     if(typeof setting==='object'&&!Array.isArray(setting)) for(const [name,inner] of Object.entries(setting)) if(inner===null) refuse(`${key}.${name}`);
   }
+}
+
+/** Messages of one agent that reach the owner at once in 24 hours, when limits.json does not say another number. */
+export const AGENT_MESSAGES_PER_DAY=6;
+// A limit that somebody set stands with who set it and why, so nobody has to guess later whether it is still meant.
+export function agentMessagesPerDay(setting) {
+  if(setting===undefined) return {value:AGENT_MESSAGES_PER_DAY,set_by:null,why:null};
+  const words=(text,max)=>typeof text==='string'&&text.trim()!==''&&text.length<=max&&!/[\x00-\x1f\x7f]/.test(text);
+  if(!setting||typeof setting!=='object'||Array.isArray(setting)||Object.keys(setting).some(key=>!['value','set_by','why'].includes(key))||
+    !Number.isSafeInteger(setting.value)||setting.value<1||setting.value>40||!words(setting.set_by,100)||!words(setting.why,300))
+    throw new LimitsPolicyError('invalid agent_messages_per_day: write {"value": 1 to 40, "set_by": "NAME", "why": "REASON"}');
+  return {value:setting.value,set_by:setting.set_by,why:setting.why};
 }
 
 // Same owner-file checks as ownerChecks/readHostCheckAllowlist: lstat first,

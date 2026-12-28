@@ -70,15 +70,15 @@ function planPublisher(value) {
 // Every top-level key a release up to 0.9.90 reads from limits.json (src/store.mjs loadRedeliveryLimits, src/limits.mjs,
 // src/projects.mjs loadCapacity, src/requester-allowance.mjs).
 export const LIMITS_KEYS = Object.freeze([
-  'adaptive_lanes', 'assignment_reannounce_interval_ms', 'assignment_reannounce_max_count', 'claim_idle_warning_ms', 'claim_lease_ms',
+  'adaptive_lanes', 'agent_messages_per_day', 'assignment_reannounce_interval_ms', 'assignment_reannounce_max_count', 'claim_idle_warning_ms', 'claim_lease_ms',
   'dispatch_bound_ms', 'dot_break_probe_ms', 'dot_break_silence_ms', 'dot_lane_capacity', 'fair_requeue', 'held_run_retirement',
   'main_thread_ids', 'max_claim_expiries_per_job', 'max_claimed_outer_assignments', 'max_claims_per_hour', 'max_response_bytes_per_24h',
-  'max_response_bytes_per_hour', 'max_tool_calls_per_24h', 'max_tool_calls_per_hour', 'max_unstarted_claims', 'owner_thread_id',
+  'max_response_bytes_per_hour', 'max_tool_calls_per_24h', 'max_tool_calls_per_hour', 'max_unstarted_claims', 'owner_thread_id', 'worker_notes_thread_id',
   'pause_suspected_silence_ms', 'provider_physical_ceiling', 'queue_rewake_ms', 'queue_rewake_stale_ms', 'queue_rewake_window_ms',
   'recent_claim_work_ms', 'requester_allowance', 'settlement_capacity', 'settlement_horizon_ms', 'stale_claim_ms', 'start_bound_ms',
   't3_read_tools', 'worker_break_probe_ms', 'worker_break_silence_ms', 'worker_caller_reserve', 'worker_claim_hint',
   'worker_claim_lease_ms', 'worker_claim_min_gap_ms', 'worker_claim_silence_ms', 'worker_heartbeat_ms', 'worker_lane_capacity',
-  'worker_max_claims', 'worker_post_start_hold_ms', 'worker_run_cap_ms', 'worker_start_window_ms',
+  'worker_max_claims', 'worker_pickup_alert_ms', 'worker_post_start_hold_ms', 'worker_run_cap_ms', 'worker_start_window_ms',
 ]);
 const workerMap = (value, key) => {
   const map = value[key];

@@ -69,6 +69,8 @@ export function dropEmptyPost54FixtureState(db,{requireEmptyLeaseDeadlines=false
     if (existing.includes('policy_work_orders') && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='bridge_state'").get())
       db.prepare("DELETE FROM bridge_state WHERE key='pull_cursor_key'").run();
     if (hasLeaseDeadline) db.exec('ALTER TABLE claims DROP COLUMN lease_deadline_at');
+    // Synthetic old-schema fixtures predate the genuine-renewal clock too.
+    if(db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='lease_renewed_at'").get())db.exec('ALTER TABLE claims DROP COLUMN lease_renewed_at');
     if (hasMonotonicDeadline) { db.exec('ALTER TABLE claims DROP COLUMN lease_deadline_monotonic_ms'); db.exec('ALTER TABLE claims DROP COLUMN lease_boot_id'); }
     if (hasDestinationRevision) db.exec('ALTER TABLE claims DROP COLUMN destination_revision');
     // Schema 65 renamed the break table and the skip marker. A fixture older than that carries the original names.

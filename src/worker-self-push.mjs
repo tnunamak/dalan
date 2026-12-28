@@ -32,12 +32,14 @@ export function workerPushDecision({worker,assignment,epoch,target,setting,autho
 // The worker reads its job from `assignment`, so its own pull request stands there, near the top. This is a view for the holder: the
 // stored assignment, its digest and what the sender wrote do not change, and `added_by` says that these fields are not the sender's.
 export const WORKFLOWS_READABLE='If the repository is public, you may read .github/workflows in it on your own machine, to see which workflows a push starts. scope_paths limits what you change, not this.';
+// A hosted worker can lack a sign-in for `git push` and still write through a GitHub connector of its own.
+export const PUSH_WITHOUT_SIGN_IN='If git push has no sign-in on your machine, use your own GitHub connector: tree, commit, the same new branch, then the draft pull request. Compare the files on the branch with your patch before you report. If GitHub refuses the connector too, hand in the patch and start the report with No PR: <reason>.';
 export function withOwnPullRequest(assignment,pullRequest) {
   const {schema_version,request_id,...rest}=assignment;
   return {...(schema_version===undefined?{}:{schema_version}),request_id,publication:'draft',
-    pull_request:{...pullRequest,added_by:'Dalan',...(assignment.scope_paths?.length?{workflows:WORKFLOWS_READABLE}:{})},...rest};
+    pull_request:{...pullRequest,added_by:'Dalan',without_sign_in:PUSH_WITHOUT_SIGN_IN,...(assignment.scope_paths?.length?{workflows:WORKFLOWS_READABLE}:{})},...rest};
 }
-export const ownPullRequestReminder=({branch,target})=>`Next: push this to ${branch} and open the draft pull request against ${target}, then finish with its link.`;
+export const ownPullRequestReminder=({branch,target})=>`Next: push this to ${branch} and open the draft pull request against ${target}, then finish with its link. ${PUSH_WITHOUT_SIGN_IN}`;
 
 // What a worker reports it published, read from the top of its report: one line per item, `Branch: <name>` or
 // `PR: <url>`. Dalan records each as worker_published: the worker's own statement, outside W3's guarantees. A ref in the

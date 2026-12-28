@@ -7,6 +7,7 @@ import { noPullRequestLine, recordedWithoutPullRequest, stewardWord } from './no
 import { formatGetSummary, formatWaitLine } from './get-summary.mjs';
 import { parseWorkerPublished, workerNoPullRequestReason, workerPushBranch } from './worker-self-push.mjs';
 import { openRecord } from './steward-record.mjs';
+import { ownerPatchNoteReport, PATCH_RETURN_CODE, WORKER_PATCH_NOTE } from './implementation-completion-words.mjs';
 
 const id = 'job_without_pull', repo = 'example-owner/example-repo', sha256 = 'a'.repeat(64);
 const evidence = { diff_bytes: 9, diff_sha256: sha256, patch_artifact: { kind: 'patch', size: 9, sha256, artifact_id: 'art_1' } };
@@ -27,6 +28,21 @@ test('each finished change without a pull request says why, in one line', () => 
   assert.equal(says({ told: false, requirements: { publication: 'draft' } }, { word: null, publishes: false }), `No pull request: Dalan opens none by itself here; to open it, run dalan materialize ${id} --dir DIR.`);
   assert.match(says({ told: false, requirements: {} }, waits), /the job asked for none/);
   assert.match(says({}, { word: { state: 'terminal', reason: 'some_new_code' }, publishes: true }), /Dalan did not open it \(some_new_code; see `dalan steward status`\)/);
+});
+
+test('a job that was to hand in a patch and changed no file says so, whatever its outcome', () => {
+  const empty = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+  const none = { diff_bytes: 0, diff_sha256: empty, patch_artifact: { kind: 'patch', size: 0, sha256: empty, artifact_id: 'art_0' } };
+  const line = (outcome, workspace_evidence) => {
+    const row = job({ requirements: { publication: 'patch_only' } }); Object.assign(row.report, { outcome, workspace_evidence }); return noPullRequestLine(row);
+  };
+  for (const outcome of ['completed', 'failed', 'blocked']) assert.equal(line(outcome, none), 'No patch: the job ended without a changed file, so nothing is attached.');
+  assert.equal(line('completed', { ...none, implementation_completion_warning: { code: PATCH_RETURN_CODE, message: WORKER_PATCH_NOTE } }), null, 'the note of a completed job says it already');
+  assert.equal(line('completed', { implementation_completion_warning: { code: PATCH_RETURN_CODE, message: WORKER_PATCH_NOTE } }), null, 'also when the worker never touched a file');
+  const forSender = ownerPatchNoteReport({ workspace_evidence: { implementation_completion_warning: { code: PATCH_RETURN_CODE, message: WORKER_PATCH_NOTE } } }).workspace_evidence;
+  assert.equal(line('completed', forSender), null, 'dalan get reads the note in the words for the sender');
+  // A patch that the worker sent as a file of its own is a patch.
+  assert.equal(line('completed', { ...none, named_finish_patch_digests: [sha256] }), 'No pull request: patch only was asked for.');
 });
 
 test('no draft is promised for a change whose check failed or that touches .github, also before any pass', () => {
@@ -94,4 +110,48 @@ test('the steward status names each job of the week and its reason, from the rec
   assert.deepEqual(recordedWithoutPullRequest(record, record.all(), Date.now() + 8 * 86_400_000), []);
   assert.equal(stewardWord(record, 'job_opened').opened, true); assert.equal(stewardWord(record, 'job_unknown'), null);
   assert.deepEqual(record.stateCounts(), { retry: 1, done: 4 }, 'the kept facts are not counted as actions');
+});
+
+test('fix waiting displays only the latest recorded unconfirmed repair detail as bounded plain text', async t => {
+  const { stewardCommand } = await import('./steward-cli.mjs');
+  const { stewardDir } = await import('./steward-record.mjs');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'status-display-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  // Only synthetic recorded observations: no steward pass, CLI submit or external request.
+  let tick = 0;
+  const record = openRecord(stewardDir(home), { now: () => new Date(1760000000000 + tick++ * 1000) });
+  const note = (object, state) => record.note('pr_state:' + object, object, 'pr_state', state);
+  const repair = (object, suffix, reason, message, state = 'retry') => {
+    const key = 'fix:' + object + ':' + suffix;
+    record.begin({ key, object, action: 'fix_job', input: 'fixture' });
+    record.settle(key, state, JSON.stringify({ reason, message }));
+  };
+  const a = repo + '#10', b = repo + '#11', c = repo + '#12', d = repo + '#13';
+  repair(a, 'old', 'repair_readback_unverified', 'old detail');
+  repair(a, 'new', 'repair_readback_unverified', 'later initial detail');
+  repair(a, 'old', 'repair_readback_unverified', 'latest detail\n\x1b[31m' + 'x'.repeat(600));
+  note(a, 'fix_waiting');
+  repair(b, 'old', 'repair_readback_unverified', 'stale detail');
+  repair(b, 'new', 'other_reason', 'different detail');
+  note(b, 'fix_waiting');
+  repair(c, 'old', 'repair_readback_unverified', 'already finished detail', 'done');
+  note(c, 'fix_waiting');
+  repair(d, 'old', 'repair_readback_unverified', 'unrelated state detail');
+  note(d, 'fix_running');
+  // While the same repair is tried again its row is an intent and keeps the last known detail.
+  const e = repo + '#14';
+  repair(e, 'old', 'repair_readback_unverified', 'tried again', 'intent');
+  note(e, 'fix_waiting');
+  record.close();
+  const deps = { home };
+  const { result } = await stewardCommand(['status', '--json'], deps);
+  const got = new Map(result.pull_requests.map(pr => [pr.pull_request, pr]));
+  const reason = got.get(a).reason;
+  assert.match(reason, /^Repair status unconfirmed: latest detail\\x0a\\x1b\[31m/);
+  assert.ok(reason.length <= 300 && reason.endsWith('…'));
+  assert.ok(!/[\n\x1b]/.test(reason));
+  for (const object of [b, c, d]) assert.equal(got.get(object).reason, undefined);
+  assert.equal(got.get(e).reason, 'Repair status unconfirmed: tried again');
+  const plain = (await stewardCommand(['status'], deps)).result;
+  assert.ok(plain.split('\n').includes(a + '  fix waiting: ' + reason));
 });

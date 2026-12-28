@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -107,7 +108,7 @@ test('a prior result longer than the room is cut with a marker naming how to rea
     b.ok(b.submit('req_cut_next', ['--after', 'req_cut_prior', '--pass-result']));
     const read = b.get('req_cut_next');
     assert.equal(read.status, 'queued');
-    assert.ok(Buffer.byteLength(read.assignment.brief) <= 16384);
+    assert.ok(Buffer.byteLength(read.assignment.brief) <= 65536);
     assert.match(read.assignment.brief, /\[truncated; read the full text with: dalan get req_cut_prior\]/);
   } finally { await b.stop(); b.cleanup(); }
 });
@@ -238,4 +239,75 @@ test('the held-follow-up table is added to an older database on open', () => {
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM held_followups').get().n, 0);
     store.db.close();
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('held and ordinary same-ID resends agree on harmless options and changed intent', async () => {
+  const b=bridge();
+  try {
+    await b.start();
+    b.ok(b.submit('req_retry_prior'));
+    const cases=[
+      ['unchanged',[],null,true],
+      ['consumer-waits',['--consumer-waits'],null,true],
+      ['none',['--deliver','none'],null,true],
+      ['text',[],'Different fixture text.',false],
+      ['worker',['--worker','fixture-other-worker'],null,false],
+    ];
+    for (const [name,extra,text,duplicate] of cases) {
+      const ordinary='req_retry_o_'+name, held='req_retry_h_'+name;
+      b.ok(b.submit(ordinary));
+      b.ok(b.submit(held,['--after','req_retry_prior']));
+      const retry=(id,chain)=>b.cli(['submit','--stdin','--queue-anyway',...chain,...extra],
+        text ? JSON.stringify({...JSON.parse(job(id)),brief:text}) : job(id));
+      const answers=[retry(ordinary,[]),retry(held,['--after','req_retry_prior'])];
+      for (const answer of answers) {
+        if(duplicate) assert.equal(b.ok(answer).duplicate,true,name);
+        else assert.notEqual(answer.status,0,name+' should refuse changed intent');
+      }
+    }
+    for(const [name,flag] of [['pass',['--pass-result']],['failure',['--on-failure','run']]]) {
+      const id='req_retry_h_'+name;
+      b.ok(b.submit(id,['--after','req_retry_prior']));
+      assert.notEqual(b.submit(id,['--after','req_retry_prior',...flag]).status,0,'changed chain control');
+      assert.equal(b.get(id).status,'held');
+    }
+  } finally { if(b.server)await b.stop(); b.cleanup(); }
+});
+
+test('cancelling a routed predecessor before acquire cancels its held child, even on failure run',async()=>{
+  const b=bridge();
+  try {
+    await b.start();
+    const policy=path.join(b.home,'fixture-routing.json');
+    fs.writeFileSync(policy,JSON.stringify({routing:{version:1,allowed_workers:['dot'],deadline_at:new Date(Date.now()+600000).toISOString()}}));
+    b.ok(b.cli(['submit','--stdin','--execution','none','--policy',policy],job('req_routed_cancel_prior'))); // a routed job takes no --queue-anyway
+    b.ok(b.submit('req_routed_cancel_next',['--after','req_routed_cancel_prior','--on-failure','run']));
+    b.ok(b.cli(['cancel','req_routed_cancel_prior']));
+    const read=await b.settled('req_routed_cancel_next');
+    assert.equal(read.status,'cancelled');
+    assert.equal(read.cancelled_reason,'predecessor_not_completed: req_routed_cancel_prior ended cancelled');
+    assert.ok(!(await b.pending()).includes('req_routed_cancel_next'));
+  } finally { if(b.server)await b.stop(); b.cleanup(); }
+});
+
+test('a waiting job whose stored text cannot be opened keeps it, waits, and starts when it can', async () => {
+  const b = bridge();
+  try {
+    await b.start();
+    b.ok(b.submit('req_shut_prior'));
+    b.ok(b.submit('req_shut_next', ['--after', 'req_shut_prior']));
+    const change = (sql, ...values) => { const db = new DatabaseSync(b.dbFile()); try { db.exec('PRAGMA busy_timeout=5000'); return db.prepare(sql).run(...values); } finally { db.close(); } };
+    const read = () => { const db = new DatabaseSync(b.dbFile(), { readOnly: true }); try { return db.prepare("SELECT submit_body,state,reason FROM held_followups WHERE request_id='req_shut_next'").get(); } finally { db.close(); } };
+    const text = read().submit_body, shut = `not to be opened ${text.slice(0, 40)}`;
+    change("UPDATE held_followups SET submit_body=? WHERE request_id='req_shut_next'", shut);
+    await b.finish('req_shut_prior', 'completed');
+    let now; for (let i = 0; i < 100 && !(now = read()).reason; i++) await scheduler.wait(100);
+    assert.equal(now.state, 'held', now.reason);
+    assert.equal(now.submit_body, shut, 'the stored text is still there');
+    assert.equal(b.get('req_shut_next').start_refused.code, 'start_not_prepared');
+    change("UPDATE held_followups SET submit_body=?,reason=NULL WHERE request_id='req_shut_next'", text);
+    const started = await b.settled('req_shut_next');
+    assert.equal(started.status, 'queued');
+    assert.ok(started.assignment.brief.startsWith(brief));
+  } finally { await b.stop(); b.cleanup(); }
 });

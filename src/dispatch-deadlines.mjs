@@ -478,35 +478,66 @@ export class DispatchDeadlines {
     } else {
       const paused=this.db.prepare(`SELECT id,paused_since FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL AND paused_since IS NOT NULL`).all(worker);
       const resume=this.db.prepare('UPDATE pickup_deadlines SET paused_ms=paused_ms+?,paused_since=NULL WHERE id=?');
-      for(const row of paused) resume.run(Math.max(0,Date.parse(at)-Date.parse(row.paused_since)),row.id);
+      for(const row of paused) {
+        // A damaged time cannot say how long the pause was. It then counts as none: the job may be reported early, never not at all.
+        const ms=Date.parse(at)-Date.parse(row.paused_since);
+        resume.run(Number.isFinite(ms)?Math.max(0,ms):0,row.id);
+      }
     }
   }
-  sweep(at,{pickupClosure,claimStillActive,allLanesStarted}) {
+  // The writes of one worker stand or fall together, and stop no other worker's. `part` answers how many rows it closed.
+  #workerPart(worker,onFault,part) {
+    this.db.exec('SAVEPOINT worker_deadlines');
+    try {
+      const closed=part();
+      this.db.exec('RELEASE worker_deadlines');
+      return closed;
+    } catch(error) {
+      this.db.exec('ROLLBACK TO worker_deadlines');
+      this.db.exec('RELEASE worker_deadlines');
+      if(!onFault) throw error;
+      onFault(worker);
+      return null;
+    }
+  }
+  sweep(at,{pickupClosure,claimStillActive,allLanesStarted,onFault=null}) {
     if(this.observeSettlements&&!this.db.isTransaction) throw new Error('deadline observation must commit with the sweep');
     const now=Date.parse(at);
     let pickupClosed=0,startClosed=0;
-    const pickups=this.db.prepare('SELECT * FROM pickup_deadlines WHERE closed_at IS NULL').all();
-    for(const row of pickups) {
-      const reason=pickupClosure(row);
-      if(reason) pickupClosed+=this.closePickup(row.request_id,reason,at).changes;
-    }
+    const byWorker=table=>Map.groupBy(this.db.prepare(`SELECT * FROM ${table} WHERE closed_at IS NULL`).all(),row=>row.worker);
+    const open=this.db.prepare('SELECT * FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL AND lapsed_at IS NULL');
     const markPickup=this.db.prepare('UPDATE pickup_deadlines SET lapsed_at=? WHERE id=? AND lapsed_at IS NULL');
-    // Evaluate elapsed time with the last observed pause before starting a new one.
-    // A lane observed full late does not hide a deadline that had already lapsed.
-    for(const row of this.db.prepare('SELECT * FROM pickup_deadlines WHERE closed_at IS NULL AND lapsed_at IS NULL').all()) {
-      if(pickupAge(row,now)>=row.bound_ms) markPickup.run(at,row.id);
+    for(const [worker,rows] of byWorker('pickup_deadlines')) {
+      const closed=this.#workerPart(worker,onFault,()=>{
+        let n=0;
+        for(const row of rows) {
+          const reason=pickupClosure(row);
+          if(reason) n+=this.closePickup(row.request_id,reason,at).changes;
+        }
+        // Evaluate elapsed time with the last observed pause before starting a new one.
+        // A lane observed full late does not hide a deadline that had already lapsed.
+        for(const row of open.all(worker)) if(pickupAge(row,now)>=row.bound_ms) markPickup.run(at,row.id);
+        this.clock(worker,at,allLanesStarted(worker));
+        return n;
+      });
+      // Nobody knows now whether this worker could take a job, so its clock stands still until a pass succeeds.
+      if(closed===null) this.#workerPart(worker,()=>{},()=>{this.clock(worker,at,true);return 0;});
+      else pickupClosed+=closed;
     }
-    for(const worker of new Set(pickups.map(row=>row.worker))) this.clock(worker,at,allLanesStarted(worker));
     const closeStart=this.db.prepare('UPDATE start_deadlines SET closed_at=? WHERE claim_id=? AND closed_at IS NULL');
     const markStart=this.db.prepare('UPDATE start_deadlines SET lapsed_at=? WHERE claim_id=? AND lapsed_at IS NULL');
-    for(const row of this.db.prepare('SELECT * FROM start_deadlines WHERE closed_at IS NULL').all()) {
-      if(!claimStillActive(row)) {
-        const {changes}=closeStart.run(at,row.claim_id);
-        if(!row.started_at) startClosed+=changes;
+    for(const [worker,rows] of byWorker('start_deadlines')) startClosed+=this.#workerPart(worker,onFault,()=>{
+      let n=0;
+      for(const row of rows) {
+        if(!claimStillActive(row)) {
+          const {changes}=closeStart.run(at,row.claim_id);
+          if(!row.started_at) n+=changes;
+        }
+        else if(row.observable&&!row.started_at&&!row.lapsed_at&&now-Date.parse(row.opened_at)>=row.bound_ms)
+          markStart.run(at,row.claim_id);
       }
-      else if(row.observable&&!row.started_at&&!row.lapsed_at&&now-Date.parse(row.opened_at)>=row.bound_ms)
-        markStart.run(at,row.claim_id);
-    }
+      return n;
+    })??0;
     // This is legacy local closure evidence only, not W4 service, expiry, stop, or release.
     if(this.observeSettlements) this.#recordSettlement(at,pickupClosed,startClosed);
   }
@@ -533,11 +564,10 @@ export class DispatchDeadlines {
       woken_not_claimed:rows.length,claimed_not_started:starts.length-notObservable,
     };
   }
-  lapsedJobs(worker) {
-    return this.db.prepare(`SELECT request_id,opened_at,lapsed_at,'pickup' AS deadline FROM pickup_deadlines
-      WHERE worker=? AND lapsed_at IS NOT NULL AND closed_at IS NULL
-      UNION ALL SELECT request_id,opened_at,lapsed_at,'start' AS deadline FROM start_deadlines
+  // Missed starts only: missed pickups have their own alert (adaptive-pickup-alert.mjs) and must not fill these 20 places.
+  lapsedStarts(worker) {
+    return this.db.prepare(`SELECT request_id,opened_at,lapsed_at FROM start_deadlines
       WHERE worker=? AND lapsed_at IS NOT NULL AND closed_at IS NULL AND started_at IS NULL
-      ORDER BY lapsed_at,request_id LIMIT 20`).all(worker,worker);
+      ORDER BY lapsed_at,request_id LIMIT 20`).all(worker);
   }
 }

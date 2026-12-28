@@ -1,5 +1,6 @@
 // What the owner would be alerted about and has not seen (v3 W2.1: the inbox stays complete when nothing is sent).
 // Read-only aggregation over rows the Store already keeps. It sends nothing and never changes the attention opt-in default.
+import { waitIsOverSql } from './destinations/preparation-wait.mjs';
 import { decidedSql } from './consumption.mjs';
 import { correctedSql } from './open-results.mjs';
 import { FAILED_COMMANDS_SQL } from './same-job-attempts.mjs';
@@ -8,7 +9,7 @@ import { OWNER_ACTION_NOTE_FILTER_SQL, isOwnerActionNote } from './owner-notice-
 import { defaultInboxScope, streamRef, PARKED_EFFECT_IS_LATEST } from './w2-owner-inbox-stream.mjs';
 
 /** The kinds counted as unseen, in the order `dalan status` prints them. */
-export const OWNER_UNSEEN_KINDS=Object.freeze(['blocked_notes','blocked_results','open_questions','held','unresolved_alerts','parked_effects','refused_notes','failed_commands']);
+export const OWNER_UNSEEN_KINDS=Object.freeze(['blocked_notes','blocked_results','open_questions','held','unresolved_alerts','parked_effects','refused_notes','failed_commands','agent_messages']);
 
 /** v3 is silent on how long a refused notify_owner call stays unseen: it has no read marker (its text is never stored). */
 export const REFUSED_NOTE_WINDOW_MS=7*24*3600*1000;
@@ -66,14 +67,17 @@ export const UNSEEN_SQL=Object.freeze({
   // Alerts that could not be sent. The key of an alert names its condition and the start of the episode, for example
   // alert:dispatch_deadline:fern:2026-01-01T00:00:00.000Z (a growth notice adds :growth:N). Only an episode recorded as ended, or a
   // later one, proves that the alert is over. An alert about a message whose delivery is unknown is over when its job is decided or
-  // cancelled; one about offered jobs, when that worker has claimed a job since. Every other alert stays; none leaves by age.
+  // cancelled; one about offered jobs, when that worker has claimed a job since;
+  // one about a message or follow-up that could not go out, when that no longer waits. Every other alert stays; none leaves by age.
   unresolved_alerts:`WITH alert AS MATERIALIZED (SELECT e.reserved_ms,e.event_id,CASE WHEN instr(e.event_id,':growth:')>0 THEN substr(e.event_id,1,instr(e.event_id,':growth:')-1) ELSE e.event_id END key
-      FROM w2_effects e WHERE e.owner_ref='owner' AND e.action_kind='attention' AND e.state IN ('held','rejected_before_accept','uncertain') AND ${PARKED_EFFECT_IS_LATEST}),
+      FROM w2_effects e WHERE e.owner_ref='owner' AND e.action_kind='attention' AND e.state IN ('held','rejected_before_accept','uncertain') AND ${PARKED_EFFECT_IS_LATEST}
+        AND e.event_id NOT GLOB 'notify:*:batch-*' /* counted as agent_messages */),
     episode AS (SELECT reserved_ms,event_id,substr(key,-24) started,CASE WHEN julianday(substr(key,-24)) IS NULL THEN NULL
       WHEN key GLOB 'alert:attention:*' THEN substr(key,17,length(key)-41) WHEN key GLOB 'alert:dispatch_deadline:*' THEN substr(key,7,length(key)-31) END condition FROM alert)
     SELECT count(*) n,min(reserved_ms) oldest FROM episode p WHERE NOT EXISTS(SELECT 1 FROM alert_episodes a WHERE a.condition=p.condition AND (a.active=0 OR a.started_at>p.started))
       AND NOT (p.event_id GLOB 'alert:uncertain:*' AND EXISTS(SELECT 1 FROM notifications n JOIN assignments a ON a.request_id=n.request_id
         WHERE n.id=substr(p.event_id,17) AND (a.status='cancelled' OR ${decidedSql('n.request_id')})))
+      AND NOT ${waitIsOverSql('p.event_id')}
       AND NOT (p.event_id GLOB 'claim-offer-stalled:*:*' AND COALESCE((SELECT c.claimed_at FROM claims c
         WHERE CAST(c.worker AS TEXT)=substr(p.event_id,21,length(p.event_id)-57) ORDER BY c.claimed_at DESC LIMIT 1),'')>strftime('%Y-%m-%dT%H:%M:%fZ',p.reserved_ms/1000.0,'unixepoch'))`,
   parked_effects:`SELECT count(*) n,min(reserved_ms) oldest FROM w2_effects e WHERE e.owner_ref='owner' AND e.action_kind<>'attention' AND e.state IN ('held','rejected_before_accept','uncertain') AND ${PARKED_EFFECT_IS_LATEST}`,
@@ -81,6 +85,8 @@ export const UNSEEN_SQL=Object.freeze({
   refused_notes:`SELECT count(*) n,min(at) oldest FROM t3_audit WHERE tool='notify_owner' AND result_status LIKE 'error:%' AND at>=?`,
   // Not a blocked note: no worker wrote it. Counted also once its sender was told, for it waits until a person acts.
   failed_commands:FAILED_COMMANDS_SQL,
+  // What agents wrote to the owner that no delivery brought. Listed in the inbox, with the delivered ones.
+  agent_messages:"SELECT count(*) n,min(created_at) oldest FROM agent_messages WHERE read_at IS NULL AND state<>'delivered'",
 });
 
 const ms=value=>typeof value==='number'?value:typeof value==='string'?Date.parse(value):NaN;

@@ -229,7 +229,7 @@ export function syncRollbackTree(file,io=fs) {
   else if(!before.isFile())throw restoreRecoveryRequired();
   syncNamed(file,before,io);
 }
-const syncNamedDirectory=(file,io)=>{
+export const syncNamedDirectory=(file,io)=>{
   const st=statNamed(file,io);
   if(!st.isDirectory())throw restoreRecoveryRequired();
   syncNamed(file,st,io);

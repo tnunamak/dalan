@@ -20,15 +20,29 @@ describe historical receipts; use the recovery object to decide what to do now.
 
 ## Attention budget
 
-The owner thread gets at most 6 bridge alerts in 24 hours. Alerts that repeat by
-themselves (jobs that wait for pickup, a missed pickup or start deadline, a
-used-up estimate, a job that an unknown delivery blocks) are sent only while fewer than 3 of these 6 are used, so
-places stay free for real faults. A held-back alert has the reason
-`suppressed:attention_cap_...` in `owner_attention.suppressed`, and goes out
-later if it still holds. A message whose arrival is unknown is never an alert:
-it is a line in the log, and `uncertain_terminal_deliveries` in the status.
-Only when it keeps a queued job from every worker does an alert
-(`delivery_blocks_job`) name that job. The end of a routine alert is not announced.
+The owner thread gets at most 50 bridge alerts in 24 hours, and all threads
+together also 50. Alerts that repeat by themselves (jobs that wait for pickup, a
+used-up estimate, a job that an unknown delivery blocks) are sent only while
+fewer than 40 of these places are used, so ten stay free for real faults, among
+them a missed pickup or start deadline. Missed deadlines take at most five of
+those ten, so that many at once can't hide another fault. Each of your agents can
+have six messages a day delivered at once. After them, the first message in an
+hour still arrives at once, and the others of that hour arrive together. Each
+message of yours that an agent has read makes room for one more, so an answer to
+you takes no place. All agents together have 40 deliveries a day. To change the
+six, write the number with who set it and why in `limits.json`:
+`"agent_messages_per_day": {"value": 12, "set_by": "Sam", "why": "one agent reports each test run"}`
+(1 to 40), and restart Dalan. `dalan status` shows all three while a message waits.
+Change the two limits with `dalan wake policy --max-attention-per-binding-24h N
+--max-attention-per-owner-24h N`; the share for repeating alerts is always four
+fifths. Messages from your agents have a count of their own, so alerts never use
+up their places, nor they the places of alerts. Only a limit that you set
+yourself with `--max-attention-per-owner-24h` counts both together. A held-back alert has the reason `suppressed:attention_cap_...` in
+`owner_attention.suppressed`, and goes out later if it still holds. A message
+whose arrival is unknown is never an alert: it is a line in the log, and
+`uncertain_terminal_deliveries` in the status. Only when it keeps a queued job
+from every worker does an alert (`delivery_blocks_job`) name that job. The end
+of a routine alert is not announced.
 
 In `owner_attention.budget`, `accepted_alerts_24h` counts notices the host
 accepted, not people who saw them. An unconfirmed send doesn't count as accepted

@@ -12,6 +12,7 @@ import { defaultPath } from './paths.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { initAsFiles } from './as-files.mjs';
 import { WORKER_TOOL_LISTS } from './worker-tool-list.mjs';
+import { persistReleaseDirectory } from './service-update-durability.mjs';
 
 // The package this install came from. A fork or renamed package updates itself from its own name.
 const PACKAGE = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
@@ -185,12 +186,14 @@ export async function installRelease(home, input, options = {}) {
   const localTestRegistry = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(options.registry ?? '');
   const release = validRelease(input, { allowLocalTarball: localTestRegistry }), versions = path.join(home, 'versions'), destination = packageAt(home, release.version);
   fs.mkdirSync(versions, { recursive: true, mode: 0o700 });
+  const versionDir = path.join(versions, release.version);
   const marker = path.join(path.dirname(path.dirname(path.dirname(destination))), '.dalan-release.json');
   if (fs.existsSync(destination)) {
     let existing;
     try { existing = JSON.parse(fs.readFileSync(marker, 'utf8')); } catch { fail(`installed version ${release.version} has no valid integrity receipt`); }
     const pkg = JSON.parse(fs.readFileSync(path.join(destination, 'package.json'), 'utf8'));
     if (existing.integrity !== release.dist.integrity || pkg.name !== PACKAGE || pkg.version !== release.version) fail(`installed version ${release.version} does not match registry integrity`);
+    persistReleaseDirectory(versionDir, versionDir);
     return destination;
   }
   const staging = path.join(versions, `.stage-${release.version}-${process.pid}-${randomBytes(5).toString('hex')}`);
@@ -214,7 +217,7 @@ export async function installRelease(home, input, options = {}) {
     fs.rmSync(path.join(staging, '.cache'), { recursive: true, force: true });
     fs.rmSync(path.join(staging, '.npmrc'), { force: true });
     fs.rmSync(path.join(staging, tarballName), { force: true });
-    fs.renameSync(staging, path.join(versions, release.version));
+    persistReleaseDirectory(staging, path.join(versions, release.version));
     return destination;
   } catch (error) { fs.rmSync(staging, { recursive: true, force: true }); throw error; }
 }
@@ -307,12 +310,13 @@ function prepareProbeConfig(from, to) {
     const stat = fs.lstatSync(a); if (!stat.isFile() || stat.isSymbolicLink()) continue;
     const b = path.join(target, name);
     if (name === 'limits.json') {
-      // The candidate must not bind owner attention to the owner's real thread: the copy drops owner_thread_id.
+      // The candidate must not bind owner attention to the owner's real thread: the copy drops both thread settings.
       // A file that is not valid JSON is copied as is, so the candidate fails on it exactly as the live service would.
       let value = null;
       try { value = JSON.parse(fs.readFileSync(a, 'utf8')); } catch { /* copied unchanged below */ }
       if (value && typeof value === 'object' && !Array.isArray(value)) {
         delete value.owner_thread_id;
+        delete value.worker_notes_thread_id;
         fs.writeFileSync(b, JSON.stringify(value), { mode: stat.mode & 0o777, flag: 'wx' }); fs.chmodSync(b, stat.mode & 0o777);
         continue;
       }

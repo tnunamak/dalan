@@ -1353,8 +1353,8 @@ function retirementFixture(t) {
   const sweep=(store=f.store)=>{
     const ws=Object.create(Workspace.prototype);
     Object.assign(ws,{store,activeChecks:new Set(),sweepMaterializedOrphans:async()=>0,
-      freeBytes:async()=>Number.MAX_SAFE_INTEGER,sweepSetAside:async()=>0,sweepOrphanCaches:async()=>0,
-      sweepSharedCaches:async()=>0,sweepMirrors:async()=>0,sweepPreparedTombstones:()=>0});
+      freeBytes:async()=>Number.MAX_SAFE_INTEGER,sweepUnfinishedRemovals:async()=>{},sweepSetAside:async()=>0,sweepOrphanCaches:async()=>0,
+      sweepSharedCaches:async()=>0,sweepMirrors:async()=>0,packMirrors:async()=>0,sweepPreparedTombstones:()=>0});
     return ws.sweepExpired(()=>{});
   };
   return {f,index,pending,sweep,register,identity,observed,cut:name=>{failing=name;},
@@ -1796,4 +1796,28 @@ test('same-process interruption without a tracked attempt keeps its legacy recei
   workspace.finishVerificationNotRun(f.requestId,f.reportId,'verification_interrupted');
   assert.equal(f.obligation().state,'failed');
   assert.deepEqual(JSON.parse(f.obligation().receipt),{state:'not_run',reason:'verification_interrupted'});
+});
+
+test('recorded failed check survives interrupted verification settlement and an unproved rerun stop',async t=>{
+  const frozen={plan:{id:'fixture-plan',version:1,checks:['unit','slow']},acceptance:[]};
+  const stopped={state:'not_run',reason:'interrupted_by_update',host_stop:'verified'};
+  for(const approach of ['timeout','unproved']){
+    const f=verificationFixture(t,'failure-'+approach), options={...f.options,readRequirements:()=>frozen};
+    const first=await scheduleCommittedVerification(f.store,{...options,runCheck:async ({check_id})=>check_id==='unit'?{...f.exited,exit_code:1}:stopped});
+    assert.deepEqual(first,{interrupted:true});
+    assert.equal(JSON.parse(f.obligation().receipt).receipts[0].state,'failed');
+    if(approach==='timeout'){
+      const {settleVerificationWithoutRun}=await import('../src/delegated-results-store.mjs');
+      f.store.transaction(()=>settleVerificationWithoutRun(f.store.db,f.requestId,f.reportId,'verification_timed_out',STAMP,'unresolved'));
+    }else{
+      await scheduleCommittedVerification(f.store,{...options,runCheck:async ({check_id})=>{
+        assert.equal(check_id,'slow'); return {...stopped,host_stop:'unverified'};
+      }});
+    }
+    const receipt=JSON.parse(f.obligation().receipt);
+    assert.equal(receipt.state,'failed',approach);
+    assert.equal(f.obligation().state,'failed',approach);
+    assert.ok(receipt.receipts.some(x=>x.check_id==='unit'&&x.state==='failed'),approach);
+    if(approach==='unproved')assert.equal(receipt.host_stop,'unverified');
+  }
 });

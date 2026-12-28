@@ -14,7 +14,7 @@ import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
 import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal } from '../src/steward-git.mjs';
 import { failureBrief, failureExcerpt, isStandIn, normalizeCheck } from '../src/steward-github.mjs';
 import { stripAbsolutePaths } from '../src/redaction.mjs';
-import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
+import { createStewardOps, stewardCommand, submitFailure } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
 import { ownerReceiptFile } from '../src/paths.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
@@ -118,7 +118,7 @@ function world({ repos, start = '2026-12-14T00:00:00Z' }) {
   w.ops = {
     scanReceipts: async ({ sinceMs, settled }) => { w.calls.scan.push({ sinceMs, settled }); return [...w.jobs.keys()].filter(id => !settled.has(id)).map(id => ({ id, capability: 'c'.repeat(64) })); },
     statuses: async items => items.map(item => ({ id: item.id, status: w.jobs.get(item.id).status })),
-    getJob: async id => { w.calls.getJob.push(id); if (!w.jobs.has(id)) throw new Error(`no job ${id}`); return structuredClone(w.jobs.get(id)); },
+    getJob: async id => { w.calls.getJob.push(id); if (!w.jobs.has(id)) throw Object.assign(new Error(`no job ${id}`), { local_code: 'unknown_request' }); return structuredClone(w.jobs.get(id)); },
     getPull: async (repo, number) => (w.pulls.get(repo) ?? []).find(item => item.number === number) ?? null,
     owns: id => w.owned.has(id),
     listPulls: async repo => structuredClone(w.pulls.get(repo) ?? []),
@@ -575,6 +575,108 @@ test('a failing pull request gets one fix job per head, and a retry resends the 
   await w.pass();
   assert.equal(w.calls.submit.length, 2);
   assert.equal(w.record.get(fixKey(head)).state, 'done');
+});
+
+// What `dalan submit --json` prints when the bridge has too many open jobs, as the steward reads it.
+let openJobs = 90;
+const tooManyOpenJobs = (said = {}) => submitFailure(1, JSON.stringify({ error: `settlement_capacity_full: This bridge already holds ${++openJobs} of 100 open obligations.`,
+  kind: 'http', http_status: 400, code: 'settlement_capacity_full', request_certainty: 'declined', ...said }));
+async function refusedSends(id, refusal) {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  const head = await publishAndWatch(w, id, { checks: [check('unit')] });
+  const normal = w.ops.submit, payloads = [];
+  w.ops.submit = async args => { payloads.push(args.payload); const error = refusal(payloads.length); if (error) throw error; return normal(args); };
+  return { w, payloads, state: () => w.record.get(fixKey(head)).state };
+}
+
+test('a repair refused for too many open jobs waits an hour between tries, then sends the same job', async () => {
+  const { w, payloads, state } = await refusedSends('job-wait-room', n => n < 5 && tooManyOpenJobs());
+  for (let i = 1; i < 5; i++) {
+    await w.pass();
+    assert.equal(state(), 'retry');
+    await w.pass();
+    assert.equal(payloads.length, i, 'one try an hour');
+    w.advance(3600_000);
+  }
+  assert.equal((await w.pass()).counts.fix_submitted, 1);
+  assert.equal(payloads.length, 5);
+  assert.equal(new Set(payloads).size, 1);
+});
+
+test('a repair that the submit command itself refuses is a clear no: the reason shows, and the owner is asked after three', async () => {
+  const said = 'repository example/repo is not allowed for worker "local"';
+  const { w, payloads, state } = await refusedSends('job-repo-denied', () => submitFailure(1, JSON.stringify({ error: said, kind: 'local', code: 'refused_before_send' })));
+  for (let i = 1; i <= 3; i++) {
+    await w.pass();
+    assert.equal(state(), i === 3 ? 'terminal' : 'retry');
+    assert.equal(w.record.all().find(r => r.action === 'pr_state').detail, i === 3 ? 'needs_owner' : 'fix_not_sent');
+    w.advance(3600_000);
+  }
+  await w.pass();
+  assert.equal(payloads.length, 3);
+});
+
+test('after a day of too many open jobs the owner is asked', async () => {
+  const { w, payloads, state } = await refusedSends('job-room-bound', () => tooManyOpenJobs());
+  for (let i = 0; i < 24; i++) {
+    await w.pass();
+    assert.equal(state(), i === 23 ? 'terminal' : 'retry');
+    w.advance(3600_000);
+  }
+  await w.pass();
+  assert.equal(payloads.length, 24);
+});
+
+test('any other refusal, and room held for repair, still ends after three tries', async () => {
+  for (const [id, said] of [['job-other-code', { error: 'too many open jobs', code: 'scope_denied' }],
+    ['job-room-held', { subreason: 'repair_held_capacity' }], ['job-not-sent', { code: 'deleted', request_certainty: 'not_sent' }],
+    ['job-no-mark', { code: 'forbidden', request_certainty: undefined }]]) {
+    const { w, state } = await refusedSends(id, () => tooManyOpenJobs(said));
+    for (let i = 0; i < 3; i++) { await w.pass(); w.advance(3600_000); }
+    assert.equal(state(), 'terminal', id);
+  }
+});
+
+test('clear refusal count survives alternating codes, doubtful and lost answers', async () => {
+  const errors = [tooManyOpenJobs({code:'scope_denied'}), tooManyOpenJobs({request_certainty:'unconfirmed'}),
+    tooManyOpenJobs({code:'other_refusal'}), new Error('transport lost'), tooManyOpenJobs({code:'scope_denied'})];
+  const {w,payloads,state}=await refusedSends('job-refusal-count', n=>errors[n-1]);
+  for (let i=0;i<errors.length;i++) {
+    await w.pass();
+    assert.equal(state(), i===errors.length-1?'terminal':'retry');
+    w.advance(3600_000);
+  }
+  await w.pass();
+  assert.equal(payloads.length,errors.length);
+});
+
+test('an unsure refusal of a job that never arrived counts, and the owner is asked in the end', async () => {
+  const unsure = said => () => tooManyOpenJobs({ request_certainty: 'unconfirmed', ...said });
+  for (const [id, said, tries] of [['job-unsure-room', {}, 24], ['job-unsure-other', { code: 'scope_denied' }, 3]]) {
+    const { w, payloads, state } = await refusedSends(id, unsure(said));
+    for (let i = 1; i <= tries; i++) {
+      assert.equal((await w.pass()).counts.needs_owner, i === tries ? 1 : 0, `${id} ${i}`);
+      assert.equal(state(), i === tries ? 'terminal' : 'retry', `${id} ${i}`);
+      w.advance(3600_000);
+    }
+    await w.pass();
+    assert.equal(payloads.length, tries, id);
+  }
+});
+
+test('an unsure refusal does not count while nobody can say whether the job arrived', async () => {
+  for (const [id, lookup] of [['job-unsure-lost', new Error('transport lost')], ['job-unsure-hidden', Object.assign(new Error('not yours'), { http_status: 403, code: 'forbidden' })]]) {
+    const { w, state } = await refusedSends(id, n => n < 6 && tooManyOpenJobs({ code: 'scope_denied', request_certainty: 'unconfirmed' }));
+    const getJob = w.ops.getJob;
+    let sent = false;
+    const submit = w.ops.submit;
+    w.ops.submit = async args => { sent = true; return submit(args); };
+    // Only the look-up right after a try fails; the one an hour later finds nothing, so the same job goes out again.
+    w.ops.getJob = async asked => { if (sent && asked !== id) { sent = false; throw lookup; } return getJob(asked); };
+    for (let i = 0; i < 5; i++) { await w.pass(); assert.equal(state(), 'retry', `${id} ${i}`); w.advance(3600_000); }
+    await w.pass();
+    assert.equal(state(), 'done', id);
+  }
 });
 
 test('a fix job is never sent without failure evidence', async () => {
@@ -1048,7 +1150,7 @@ test('request IDs are unique per repository and always fit the limit, and a job 
   const x = requestIdFor('fix', 'a-b/c', 1, head), y = requestIdFor('fix', 'a/b-c', 1, head);
   assert.ok(x.includes('-a-b-c-') && y.includes('-a-b-c-'));
   assert.notEqual(x, y);
-  assert.notEqual(requestIdFor('merge', 'Acme/Widget', 1, head), requestIdFor('merge', 'acme/widget', 1, head), 'the hash covers the exact name');
+  assert.equal(requestIdFor('merge', 'Acme/Widget', 1, head), requestIdFor('merge', 'acme/widget', 1, head), 'case is not a different GitHub repository');
   const long = requestIdFor('merge', `${'o'.repeat(39)}/${'r'.repeat(100)}`, 123456789, head);
   assert.match(long, /^[-\w]{8,128}$/);
   assert.equal(long.length, 128);
@@ -2681,4 +2783,23 @@ test('the moves of a branch are read page by page until the published push, and 
   assert.deepEqual(await asked([{match:[route+'&after=c1'],stdout:page('first','c2')},{match:[route],stdout:page('later','c1')}],'first'),{rows:['later','first'],routes:[route,route+'&after=c1']});
   assert.deepEqual(await asked([{match:[route],stdout:page('later')}],'first'),{rows:['later'],routes:[route]});
   assert.equal((await asked([{match:[route+'&after=c1'],stdout:page('later','c1')},{match:[route],stdout:page('later','c1')}],'first')).routes.length,MAX_ACTIVITY_PAGES);
+});
+
+test('publication proof transport failures stay retryable, while definite client refusal stays a refusal',async()=>{
+  for(const error of [Object.assign(new Error('bridge restarting'),{http_status:503}),new Error('socket closed')]){
+    const id='job-proof-retry',job={request_id:id,status:'finished',report:{outcome:'failed',delegated_result:{requirements:{publication:'draft'}}}};
+    let calls=0;
+    const ops=createStewardOps({home:'/fixture',receipts:'/fixture',receiptFor:()=>({token:'fixture'}),request:async route=>{
+      if(route.startsWith('/get?')) return job;
+      assert.equal(route,'/publication/proof'); calls++; throw error;
+    }},{policy:{repos:{}}});
+    await assert.rejects(ops.materialize({id,clone:'/fixture',dryRun:true}),e=>e===error);
+    assert.equal(calls,1);
+  }
+  const id='job-proof-absent', job={request_id:id,status:'finished',report:{outcome:'failed',delegated_result:{requirements:{publication:'draft'}}}};
+  const ops=createStewardOps({home:'/fixture',receipts:'/fixture',receiptFor:()=>({token:'fixture'}),request:async route=>{
+    if(route.startsWith('/get?')) return job;
+    throw Object.assign(new Error('no proof'),{http_status:404});
+  }},{policy:{repos:{}}});
+  assert.equal((await ops.materialize({id,clone:'/fixture',dryRun:true})).reason,'report_not_completed');
 });

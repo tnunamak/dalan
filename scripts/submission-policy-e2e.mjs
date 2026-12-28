@@ -119,7 +119,7 @@ try {
   fixturePolicy.exceptions.push({id:'inert-sign-in-migration',github_repo:'test/fixture',path:signInMigration,reason:'Reviewed synthetic SQL schema'});
   fs.writeFileSync(policyPath,JSON.stringify(fixturePolicy));
   // Seed legacy larger text before startup; this checks policy upgrade retry/read.
-  const legacy=assignment({brief:'é'.repeat(9000)});
+  const legacy=assignment({brief:'é'.repeat(13000)});
   const store=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));store.submit(legacy,{mode:'none'},null,'policy-test-owner');store.settlement.drain();store.db.close();
   fs.writeFileSync(path.join(home,'.config/dot-bridge/operator.key'),operatorFixture+'\n',{mode:0o600});
   service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});let ready=false,stderr='';service.stdout.on('data',b=>{if(String(b).includes('MCP listening'))ready=true;});service.stderr.on('data',b=>stderr+=b);
@@ -131,9 +131,9 @@ try {
   const legacyConflict=await submit({...legacy,brief:legacy.brief+'x'});assert.equal(legacyConflict.code,400);assert.match(legacyConflict.body.error,/conflict|different|immutable|request_id/i);
   const legacyDb=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));assert.equal(legacyDb.get(legacy.request_id).assignment.brief,legacy.brief);legacyDb.db.close();
   const legacyRead=await admin(`/get?id=${legacy.request_id}`,undefined,{'x-owner-capability':'policy-test-owner'});assert.equal(legacyRead.code,200);assert.equal(legacyRead.body.assignment.brief,legacy.brief);
-  await denied(assignment({brief:'é'.repeat(8193)}),/16386.*16384/);
-  await denied(assignment({brief:'x'.repeat(16000),expected_output:'é'.repeat(5000)}),/task instructions/);
-  assert.equal((await submit(assignment({brief:'é'.repeat(8192)}))).code,200);
+  await denied(assignment({brief:'é'.repeat(32769)}),/65538.*65536/);
+  await denied(assignment({brief:'x'.repeat(65000),expected_output:'é'.repeat(5000)}),/task instructions/);
+  assert.equal((await submit(assignment({brief:'é'.repeat(32768)}))).code,200);
   await denied(assignment({brief:'There are 6 slots available; do this.'}),/live-slot/);
   {const named=await submit(assignment({brief:'Inspect .env.fixture'}));assert.equal(named.code,200,JSON.stringify(named.body));assert.ok(named.body.submission_warnings.some(w=>w.includes('the brief names .env.fixture. Dalan keeps files with this name away')),JSON.stringify(named.body));}
   await denied(scoped({scope_paths:['.env.fixture']}),/hard sensitive/,{sensitive_scope_override:'forbidden-env'});
@@ -330,7 +330,10 @@ try {
   const absoluteScan=()=>({files:['README.md'],diffFiles:[],diff:'',symlinks:[]});
   // An absolute path is no path of the repository, whatever the scope is.
   for(const scope_paths of [['README.md'],['.']]) onlyNamed('Inspect /README.md',absoluteScan,{scope_paths});
-  for(const reference of ['../README.md','./../README.md']) assert.throws(()=>validateSubmission(scoped({scope_paths:['.'],brief:`Inspect ${reference}`}),{scanInput:absoluteScan}),/undeclared/,'parent traversal never inherits repository scope');
+  for(const reference of ['../README.md','./../README.md']) {
+    const warnings=[],result=validateSubmission(scoped({scope_paths:['.'],brief:`Inspect ${reference}`}),{scanInput:absoluteScan,warnings});
+    assert.deepEqual(result.scope_paths,['.']);assert.match(warnings.join('|'),/is not a path in the repository.*gives no access/,'a parent step in the text only warns');
+  }
   for(const url of ['https://github.com/foo/bar','http://localhost/api','https://example.com/secrets']) assert.doesNotThrow(()=>validateSubmission(scoped({brief:`See ${url}`}),{scanInput:plainScan}),'HTTP URL is not absolute host path');
   for(const filename of ['_Makefile_','under_score.ts']) {
     const knownScan=()=>({files:['safe.txt',filename],diffFiles:[],diff:'',symlinks:[]});

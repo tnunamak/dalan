@@ -96,6 +96,26 @@ test('owner reads an artifact of a CLI-submitted job through real stdio: exact b
     assert.match(typed.stderr,/Line 3 of src\/login\.mjs \(a line that the change adds\) holds what looks like a login token\. \(artifact_secret_content\)/);
     assert.ok(typed.stderr.includes(`correct ${work}: replace the whole value with a placeholder in angle brackets`),typed.stderr);
     for(const said of [JSON.stringify(none),typed.stderr]) assert.ok(!said.includes('k7Q2'));
+    // The same for a finished patch: the printed command works word for word, and the worker gets the correction.
+    const stuck='fixture_held_patch_job';
+    await cli(['submit','--stdin','--json','--queue-anyway','--consumer','owner-digest'],JSON.stringify({
+      schema_version:1,request_id:stuck,brief:'held patch fixture',inputs:[],expected_output:'one result',execution_scope:'read-only'}));
+    const stuckClaim=await h.tool('claim',{request_id:stuck,claimant:'fixture runner'});assert.ok(stuckClaim.claim_id,stuckClaim.error);
+    await writeFile(join(artifactDir,'art_fixture_held_patch'),held,{mode:0o600});
+    h.inspect(s=>{
+      const {epoch}=s.db.prepare('SELECT epoch FROM claims WHERE claim_id=?').get(stuckClaim.claim_id);
+      s.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,origin_claim_id,origin_epoch,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,?,?,'patch',?,?,?,1,?)`)
+        .run('art_fixture_held_patch',stuck,stuckClaim.claim_id,stuckClaim.claim_id,epoch,join(artifactDir,'art_fixture_held_patch'),held.length,createHash('sha256').update(held).digest('hex'),s.stamp());
+      s.finish(stuck,stuckClaim.claim_id,'completed','Done','Fixture result.','local-principal');
+    });
+    await cli(['get',stuck,'--json']);
+    const advice=await promisify(execFile)(process.execPath,['bin/dalan.mjs','artifact','art_fixture_held_patch','--output',out],{env,timeout:15_000}).then(()=>assert.fail('held'),e=>e.stderr);
+    const printed=/correction with (?:.*? )?(correct \S+):/.exec(advice);assert.ok(printed,advice);
+    const corrected=await cli([...printed[1].split(' '),'--brief','Put <token> in place of the value.','--consumer','owner-digest','--json']);
+    const next=await h.tool('claim',{request_id:corrected.request_id,claimant:'fixture runner'});
+    assert.ok(next.claim_id,JSON.stringify(next));assert.match(JSON.stringify(next),/Put <token> in place of the value/);
+    // A patch that can be applied stays, also beside a file that is held back.
+    await assert.rejects(cli(['correct',work,'--brief','Again.','--consumer','owner-digest','--json']),/replacement_prior_has_patch/);
     const other=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_other'});
     assert.equal(other.isError,true);assert.equal(other.structuredContent.code,'work_artifact_unavailable');
     assert.match(other.structuredContent.next_step,/dalan apply REQUEST_ID/);

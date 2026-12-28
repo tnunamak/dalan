@@ -119,6 +119,11 @@ try {
     assert.equal(count('assignments',a.request_id),1);assert.equal(count('scope_confirmations',a.request_id),0,'no preview is raised inside the scope');
   }
 
+  // The owner is never asked about a job that is refused afterwards for its length.
+  const long=await submit(repoJob('req_scope_long','acme/other','Read the notes. '.repeat(4097)));
+  assert.ok(long.status>=400,JSON.stringify(long.body));assert.notEqual(long.body.code,'confirmation_required');
+  assert.match(long.body.error,/brief: 65552 UTF-8 bytes exceeds 65536/);assert.deepEqual(states('req_scope_long'),[],'nothing is held');
+
   // v3:649 "show confirmation_required ... exact normalized task ... worker, recipients, scopes, cost ceiling, expiry, operation".
   const held=repoJob('req_scope_held','acme/other','CANARY ungranted repository.');
   const first=await submit(held);

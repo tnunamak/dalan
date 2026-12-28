@@ -119,12 +119,38 @@ const refuse = (code, message) => Object.assign(new Error(`${code}: ${message}`)
 // witness that the copy is the latest state; otherwise it is refused or archived). `reason` names which proof was missing.
 const unverifiedRestore = (reason, message) => Object.assign(new Error(`restore_unverified: ${reason}: ${message}`), { code: 'restore_unverified', reason });
 
-// One value, typed and length-prefixed, so no two different rows hash alike.
-function feedValue(hash, value) {
-  if (value === null || value === undefined) { hash.update('N;'); return; }
-  if (typeof value === 'string') { const bytes = Buffer.from(value, 'utf8'); hash.update(`s${bytes.length}:`); hash.update(bytes); return; }
-  if (value instanceof Uint8Array) { hash.update(`b${value.length}:`); hash.update(value); return; }
-  hash.update(`${typeof value === 'bigint' ? 'i' : 'n'}${String(value)};`);
+// A sha256 that takes many short pieces: it collects their bytes and passes them on in blocks. The digest is over the same bytes as one
+// `update` for each piece, but a call for each value of each row is most of the time a digest over a long history takes.
+const FEED_BLOCK = 64 * 1024;
+class RowHash {
+  #hash = createHash('sha256'); #block = Buffer.allocUnsafe(FEED_BLOCK); #used = 0;
+  #flush() { if (this.#used) { this.#hash.update(this.#block.subarray(0, this.#used)); this.#used = 0; } }
+  bytes(value) {
+    if (value.length > FEED_BLOCK - this.#used) this.#flush();
+    if (value.length > FEED_BLOCK) this.#hash.update(value);
+    else { this.#block.set(value, this.#used); this.#used += value.length; }
+    return this;
+  }
+  text(value) {
+    const size = Buffer.byteLength(value);
+    if (size > FEED_BLOCK - this.#used) this.#flush();
+    if (size > FEED_BLOCK) this.#hash.update(value, 'utf8');
+    else this.#used += this.#block.write(value, this.#used, 'utf8');
+    return this;
+  }
+  hex() { this.#flush(); return this.#hash.digest('hex'); }
+}
+// One row: each value typed and length-prefixed, so no two different rows hash alike.
+function feedRow(hashes, values) {
+  let text = '';
+  for (const value of values) {
+    if (value === null || value === undefined) text += 'N;';
+    else if (typeof value === 'string') text += `s${Buffer.byteLength(value)}:${value}`;
+    else if (value instanceof Uint8Array) { for (const hash of hashes) hash.text(`${text}b${value.length}:`).bytes(value); text = ''; }
+    else text += `${typeof value === 'bigint' ? 'i' : 'n'}${String(value)};`;
+  }
+  text += '\n';
+  for (const hash of hashes) hash.text(text);
 }
 const quote = name => `"${name.replaceAll('"', '""')}"`;
 // The tables of `db` that version 2 covers, each with its columns, sorted by name.
@@ -133,6 +159,22 @@ function factShape(db) {
   const tables = db.prepare("PRAGMA table_list").all().filter(row => row.schema === 'main' && row.type === 'table' && !row.name.startsWith('sqlite_') && !NOT_FACTS.has(row.name)).map(row => row.name).sort();
   for (const table of tables) shape[table] = db.prepare(`PRAGMA table_info(${quote(table)})`).all().map(column => column.name);
   return shape;
+}
+// The shortest order that gives the same rows in the same order as all columns: when the first columns are a unique key without NULL, the others
+// never decide. SQLite then walks the key's index. An order over all columns writes every row of a big table to a temporary file first.
+function rowOrder(db, table, columns, have) {
+  const whole = { by: columns.map((_, i) => i + 1).join(','), from: quote(table) };
+  if (columns.some(column => !have.has(column))) return whole;
+  // A column with its own sort rule orders by that rule here, not by the index's.
+  if (/\bcollate\b/i.test(db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(table)?.sql ?? '')) return whole;
+  for (const index of db.prepare(`PRAGMA index_list(${quote(table)})`).all()) {
+    if (!index.unique || index.partial) continue;
+    const key = db.prepare(`PRAGMA index_xinfo(${quote(index.name)})`).all().filter(column => column.key);
+    if (key.some((column, i) => column.name !== columns[i] || column.desc || column.coll !== 'BINARY')) continue;
+    if (db.prepare(`SELECT 1 FROM ${quote(table)} WHERE ${key.map(column => `${quote(column.name)} IS NULL`).join(' OR ')} LIMIT 1`).get()) continue;
+    return { by: key.map((_, i) => i + 1).join(','), from: `${quote(table)} INDEXED BY ${quote(index.name)}` };
+  }
+  return whole;
 }
 // The version 2 digest of `db` over `shape`: per table, its rows in full-row order. `shape` is the database's own, or the copy's when the live database
 // is compared with a copy at another schema: a table or column the live database lacks reads as empty or NULL, and what only the live database has is not
@@ -144,26 +186,22 @@ function factDigest(db, shape) {
     .map(table => [table, db.prepare(`PRAGMA table_info(${quote(table)})`).all().map(column => column.name)]);
   for (const [table, columns] of [...Object.entries(shape), ...later].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     const prefix = `${table}\x1e${columns.join('\x1f')}\x1e`;
-    const one = createHash('sha256').update(prefix);
+    const one = new RowHash().text(prefix);
     const keyIndex = table === 'bridge_state' ? columns.indexOf('key') : -1;
-    const durable = keyIndex >= 0 ? createHash('sha256').update(prefix) : null;
+    const durable = keyIndex >= 0 ? new RowHash().text(prefix) : null;
     if (present.has(table) && columns.length) {
       const have = new Set(db.prepare(`PRAGMA table_info(${quote(table)})`).all().map(column => column.name));
       const select = columns.map(column => have.has(column) ? quote(column) : 'NULL').join(',');
-      const statement = db.prepare(`SELECT ${select} FROM ${quote(table)} ORDER BY ${columns.map((_, i) => i + 1).join(',')}`);
+      const order = rowOrder(db, table, columns, have);
+      const statement = db.prepare(`SELECT ${select} FROM ${order.from} ORDER BY ${order.by}`);
       statement.setReturnArrays?.(true);
       for (const row of statement.iterate()) {
         const values = Array.isArray(row) ? row : Object.values(row);
-        for (const value of values) feedValue(one, value);
-        one.update('\n');
-        if (durable && !volatileBridgeState(values[keyIndex])) {
-          for (const value of values) feedValue(durable, value);
-          durable.update('\n');
-        }
+        feedRow(durable && !volatileBridgeState(values[keyIndex]) ? [one, durable] : [one], values);
       }
     }
-    const full = one.digest('hex');
-    const current = durable ? durable.digest('hex') : full;
+    const full = one.hex();
+    const current = durable ? durable.hex() : full;
     hashEarlier.update(`${table}:${current}\n`);
     if (later.some(([name]) => name === table)) continue;
     tables[table] = current;
@@ -205,19 +243,19 @@ export function compareRetainedEffects(before,current) {
 export function historyState(file, { shape = null } = {}) {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
-    const hash = createHash('sha256'), counts = {};
+    const hash = new RowHash(), counts = {};
     let newest = null;
     for (const [table, columns, order, where] of TABLES) {
       counts[table] = 0;
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
       for (const row of db.prepare(`SELECT ${columns.map((c, i) => `${c} AS c${i}`).join(',')} FROM ${table}${where ? ` WHERE ${where}` : ''} ORDER BY ${order}`).iterate()) {
-        hash.update(`${table}\x1f${columns.map((_, i) => String(row[`c${i}`])).join('\x1f')}\n`);
+        hash.text(`${table}\x1f${columns.map((_, i) => String(row[`c${i}`])).join('\x1f')}\n`);
         counts[table] += 1;
         if (table === 'assignments' && (newest === null || row.c2 > newest)) newest = row.c2;
       }
     }
     const actualShape=factShape(db), factShapeUsed=shape??actualShape, facts=factDigest(db,factShapeUsed);
-    return { schema: db.prepare('PRAGMA user_version').get().user_version, high_water: { ...counts, newest_created_at: newest }, history_digest: hash.digest('hex'),
+    return { schema: db.prepare('PRAGMA user_version').get().user_version, high_water: { ...counts, newest_created_at: newest }, history_digest: hash.hex(),
       digest_version: DIGEST_VERSION, fact_digest: facts.digest, fact_digest_v2: facts.digestV2, fact_digest_v3: facts.digestV3, fact_digest_earlier: facts.digestEarlier, fact_tables: facts.tables, fact_shape: factShapeUsed, retained_effects:retainedEffectEvidence(db,actualShape) };
   } finally { db.close(); }
 }

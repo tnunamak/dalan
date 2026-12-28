@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROUTE_NAMESPACE } from '../qualification/publication-routes.mjs';
 import { PUBLISHER_ATTESTATION_SCHEMA } from '../src/publisher-credential.mjs';
-import { createStewardOps } from '../src/steward-cli.mjs';
+import { createStewardOps, submitFailure } from '../src/steward-cli.mjs';
 import { openRecord } from '../src/steward-record.mjs';
 import { runStewardPass } from '../src/steward.mjs';
 
@@ -171,9 +171,9 @@ function drafts(t,pulls,{decide=async()=>{},integrated=async()=>{},fetchGithub}=
     // One set of calls for each pass, as `dalan steward tick` makes it.
     const ops={...createStewardOps({home,receipts:join(home,'receipts')},{policy,grantFile,fetchGithub:github}),
       owns:async()=>true,scanReceipts:async()=>[],statuses:async()=>[],grantFingerprint:()=>'',
-      getJob:async id=>({request_id:id,status:id.startsWith('steward-')?'queued':'finished',report:{outcome:'completed'},target_worker:'dot',execution:'worker',
-        assignment:{execution_scope:'implementation',scope_paths:['src'],inputs:[{github_repo:repoOf(id)}]}}),
-      submit:async()=>{w.effects.push('fix');await w.submit?.();},
+      getJob:async id=>w.getJob?.(id)??({request_id:id,status:id.startsWith('steward-')?'queued':'finished',report:{outcome:'completed'},target_worker:'dot',execution:'worker',
+        assignment:{execution_scope:'implementation',scope_paths:['src'],inputs:[{github_repo:w.repoCase??repoOf(id)}]}}),
+      submit:async args=>{w.effects.push('fix');await w.submit?.(args);},
       integrated:async(...args)=>{w.effects.push('integrated');await w.integrated(...args);},decide:async(...args)=>{w.effects.push('decide');await w.decide(...args);}};
     return runStewardPass({policy,record,ops,now:()=>new Date(w.clock)});
   };
@@ -290,10 +290,10 @@ test('a fix job whose answer is lost still counts as the one of this pass',async
 
 test('a fix job that is always refused gives the next pull request its turn, and is tried again after an hour',async t=>{
   const w=drafts(t,[{pr:1,...failing},{pr:2,...failing}]);let sent=0;
-  w.submit=async()=>{if(++sent!==2) throw new Error('refused');};
+  w.submit=async()=>{if(++sent!==2) throw Object.assign(new Error('refused'),{http_status:409});};
   assert.equal((await w.pass()).errors.length,1);assert.equal(w.state('fixture/one#2'),'fix_waiting');
   assert.deepEqual((await w.pass()).errors,[]);
-  assert.deepEqual([w.effects,w.state('fixture/one#1'),w.state('fixture/one#2')],[['fix'],'fix_waiting','fix_running']);
+  assert.deepEqual([w.effects,w.state('fixture/one#1'),w.state('fixture/one#2')],[['fix'],'fix_not_sent','fix_running']);
   assert.equal((await w.pass(61)).errors.length,1);assert.equal(sent,3);
 });
 
@@ -305,4 +305,68 @@ test('a question that GitHub did not answer does not start the hour of an early 
   down=true;await w.pass(30);assert.equal(w.state('fixture/one#1'),'publisher_proof_unreadable');
   down=false;await w.pass();
   assert.deepEqual([w.state('fixture/one#1'),wait().created_at],['branch_activity_unverified',began]);
+});
+
+test('observed merged is separate from refusal and old base-less receipt is not re-read',async t=>{
+  const w=drafts(t,[{pr:1,...merged}]);
+  const key='publish:fixture-draft-one-1', old=JSON.parse(w.record.get(key).detail);
+  delete old.base;w.record.settle(key,'done',JSON.stringify(old));
+  await w.pass();
+  assert.equal(w.state('fixture/one#1'),'recorded_base_unknown');
+  assert.equal(w.record.get('pr_observed:fixture/one#1')?.detail,'merged');
+  assert.deepEqual(w.effects,[]);
+  await w.pass(1441);
+  assert(!w.asked.includes('pull'));
+  assert.deepEqual(w.effects,[]);
+});
+test('three identical confirmed submit refusals stop with needs_owner, not waiting',async t=>{
+  const w=drafts(t,[{pr:1,...failing}]);let sent=0;
+  w.submit=async()=>{sent++;throw Object.assign(new Error('specific refusal'),{http_status:409});};
+  await w.pass();assert.equal(w.state('fixture/one#1'),'fix_not_sent');
+  await w.pass(61);assert.equal(w.state('fixture/one#1'),'fix_not_sent');
+  await w.pass(61);assert.equal(w.state('fixture/one#1'),'needs_owner');
+  await w.pass(61);assert.equal(sent,3);
+});
+test('lost submit answer recovers only matching admitted assignment, no second submit',async t=>{
+  const w=drafts(t,[{pr:1,...failing}]);let known=null,sent=0;
+  w.submit=async({payload,worker,execution})=>{
+    sent++;const assignment=JSON.parse(payload);
+    known={request_id:assignment.request_id,status:'queued',assignment,target_worker:worker,execution};
+    throw new Error('connection reset');
+  };
+  w.getJob=id=>known?.request_id===id?known:undefined;
+  await w.pass();
+  assert.equal(w.state('fixture/one#1'),'fix_running');
+  await w.pass(61);assert.equal(sent,1);
+});
+test('a repair that never reached Dalan is sent again after an hour, and not while Dalan gives no answer',async t=>{
+  const w=drafts(t,[{pr:1,...failing}]);let sent=0,down=true;
+  const fix=id=>id.startsWith('steward-');
+  w.submit=async()=>{sent++;if(down) throw new Error('bridge is not running');};
+  w.getJob=id=>{if(fix(id)) throw Object.assign(new Error(down?'bridge is not running':'no such job'),down?{}:{http_status:404});};
+  await w.pass();assert.equal(w.state('fixture/one#1'),'fix_waiting');
+  await w.pass(61);assert.deepEqual([sent,w.state('fixture/one#1')],[1,'fix_waiting']);
+  down=false;await w.pass(61);
+  assert.deepEqual([sent,w.state('fixture/one#1')],[2,'fix_running']);
+});
+test('another job under the same ID goes to the owner and nothing is sent again',async t=>{
+  const w=drafts(t,[{pr:1,...failing}]);let sent=0;
+  w.submit=async()=>{sent++;throw new Error('connection reset');};
+  w.getJob=id=>id.startsWith('steward-')?{request_id:id,status:'queued',target_worker:'dot',execution:'worker',assignment:{request_id:id,brief:'something else'}}:undefined;
+  await w.pass();await w.pass(61);await w.pass(61);
+  assert.deepEqual([sent,w.state('fixture/one#1')],[1,'needs_owner']);
+});
+test('case-insensitive GitHub repository identity authorizes same exact scoped repair',async t=>{
+  const w=drafts(t,[{pr:1,...failing}]);
+  w.repoCase='Fixture/ONE';
+  const r=await w.pass();
+  assert.deepEqual(w.effects,['fix']);
+  assert.equal(r.counts.fix_submitted,1);
+});
+test('a refused send carries the status of the bridge, and any other failure does not',()=>{
+  const refused=submitFailure(1,'note\n'+JSON.stringify({error:'Not allowed here.',kind:'http',http_status:400})+'\n');
+  assert.deepEqual([refused.message,refused.http_status],['Not allowed here.',400]);
+  const lost=submitFailure(1,JSON.stringify({error:'Dalan is not running.',kind:'transport'}));
+  assert.deepEqual([lost.message,lost.http_status],['Dalan is not running.',undefined]);
+  assert.equal(submitFailure(7,'one\ntwo\nthree').message,'submit failed (exit 7): two three');
 });

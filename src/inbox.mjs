@@ -39,7 +39,11 @@ export function inboxItem(state) {
     ...(typeof v.superseded_by==='string'?{superseded_by:v.superseded_by}:{}),
     ...(v.completion?{completion:v.completion}:{}),
   }:{};
-  if(!held) return item?{...item,...evidence}:item;
+  if(!held) {
+    // Given up on: no later send is promised, and the reason rides with the unread result.
+    const retired=v.wake_retired?{wake_retired:{reason:v.wake_retired.reason}}:{};
+    return item?{...item,...evidence,...retired}:item;
+  }
   const wake_held={kind:held.kind,reason:held.reason,detail:held.detail,since:held.since};
   if(item) return {...item,...evidence,wake_held};
   return {group:'held_wake',request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),status:state.status,...evidence,wake_held,updated_at:held.since,next:[`dalan get ${state.request_id}`]};
@@ -199,6 +203,53 @@ export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrenc
 }
 
 // `own` puts the reader's own Dalan command in the fixed advice, and only there: a title or a question is not Dalan's text.
+// What an agent wrote with notify_owner, for the CLI: marked as its words, with the two things the owner can do.
+export const withAgentWords=message=>({...message,text_is:REPORT_NOTICE,
+  next:[`dalan get ${message.message_id}`,`dalan tell --reply ${message.message_id} "..."`]});
+// Read the existing owner list route. Paging is opt-in so older bridges and the default
+// 20-message display retain their original response shape. Each cursor names a strict suffix.
+export async function readAgentMessagePages(readPage,{all=false}={}) {
+  const items=[];
+  let total=0, cursor=null, legacy=false;
+  const seen=new Set();
+  try {
+    do {
+      const route=all?'/agent-messages?page=1'+(cursor?
+        '&before_at='+encodeURIComponent(cursor.created_at)+'&before_id='+encodeURIComponent(cursor.message_id):''):'/agent-messages';
+      const got=await readPage(route);
+      if(!Number.isSafeInteger(got?.total)||got.total<0||!Array.isArray(got.messages))
+        throw new Error('invalid agent message page');
+      total=got.total;
+      items.push(...got.messages.map(withAgentWords));
+      if(!all) break;
+      if(!Object.hasOwn(got,'next_cursor')) { legacy=true; break; }
+      cursor=got.next_cursor;
+      if(cursor!==null) {
+        if(typeof cursor?.created_at!=='string'||typeof cursor?.message_id!=='string'||!got.messages.length)
+          throw new Error('invalid agent message page cursor');
+        const key=JSON.stringify([cursor.created_at,cursor.message_id]);
+        if(seen.has(key)) throw new Error('agent message page cursor did not advance');
+        seen.add(key);
+      }
+    } while(cursor!==null);
+    return all||total||items.length?{agent_messages:{total,items,...(legacy&&total>items.length?{older_bridge:true}:{}),
+      ...(all&&!legacy&&total!==items.length?{listing_changed:true}:{})}}:{};
+  } catch(error) {
+    const note=String(error?.message??error).slice(0,200);
+    return {agent_messages:items.length?{total,items,partial_read:note}:{error:note}};
+  }
+}
+
+function agentMessageLines(found,own) {
+  if(!found) return [];
+  if(found.error) return [terminalSafeLine(`messages from agents could not be read: ${found.error}`)];
+  const lines=found.items.map(m=>`${terminalSafeLine(`message  ${m.message_id}  ${m.worker}  ${m.state}  ${m.written_at}  ${quoted(firstLine(m.text))}`)}  read: ${own(m.next[0])}  answer: ${own(m.next[1])}`);
+  if(found.partial_read) lines.push(terminalSafeLine(`messages from agents partially read: ${found.partial_read}`));
+  else if(found.listing_changed) lines.push(`Unread messages changed while listing; ${found.total} unread at the last page. Run ${own('dalan inbox --all')} again for the latest list.`);
+  else if(found.total>found.items.length) lines.push(`and ${found.total-found.items.length} older unread messages from agents (${found.older_bridge?'older bridge; update it to use ':''}${own('dalan inbox --all')})`);
+  return lines;
+}
+
 export function formatInbox(inbox,own=text=>text) {
   const hidden=inbox.hidden_older?`${inbox.hidden_older} older item${inbox.hidden_older===1?'':'s'} hidden (--since all to show)`:'';
   const continuation=inbox.older_unread_continuation&&!inbox.hidden_older?
@@ -213,6 +264,7 @@ export function formatInbox(inbox,own=text=>text) {
   // A wake or alert the bridge could not send stays parked with the reason it recorded; the result itself is still listed.
   gaps.push(...(inbox.inbox_parked_effects??[]).map(p=>terminalSafeLine(`parked  ${p.requestId??'-'}  ${p.state}  ${p.reason}  (a ${p.kind} the bridge did not send; the result is not lost)`)));
   if(Number.isSafeInteger(inbox.inbox_parked_more)&&inbox.inbox_parked_more>0) gaps.push(`and ${inbox.inbox_parked_more} more parked`);
+  gaps.push(...agentMessageLines(inbox.agent_messages,own));
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
   const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
   const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';
@@ -220,7 +272,8 @@ export function formatInbox(inbox,own=text=>text) {
   const lines=partial?[partial]:[];
   lines.push(...gaps);
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
-    const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:'';
+    const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:
+      i.wake_retired?` [wake not sent: ${i.wake_retired.reason}; the result is unread here]`:'';
     const superseded=i.superseded_by?` [superseded by ${i.superseded_by}; kept as evidence, not sent to the parent]`:'';
     const pickup=i.requester_pickup;
     const pickupFacts=pickup?[pickup.host_start.state==='observed'?'host start observed':'host start unknown',
@@ -243,9 +296,10 @@ export function formatInbox(inbox,own=text=>text) {
     // Two facts that stay apart: what Dalan's own checks saw, and the worker's own word that it did not finish.
     const tests=i.completion?.tests, checks=tests?` [Dalan's checks: ${tests==='none'?'none ran':tests}]`:'';
     const partial=i.completion?.partial?` [the worker's summary calls this partial: ${i.completion.partial}]`:'';
+    const patchNote=i.completion?.patch_note?` [${i.completion.patch_note}]`:'';
     const moved=i.moved_notice?` [${i.moved_notice}]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text_is&&!i.waiting_on_answer?quoted(i.text):i.text}`:i.group==='dot_pickup_stall'?
-      ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+delivered+superseded+held+verification+moved;
+      ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+patchNote+delivered+superseded+held+verification+moved;
     const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.status}  ${i.updated_at??''}`;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${state}  ${i.title}${why}  -> ${i.next.map(own).join(' | ')}`));
   }

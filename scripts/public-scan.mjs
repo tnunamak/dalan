@@ -7,7 +7,7 @@
 // file fails the scan. Without it only the generic rules below run.
 // Usage: [DALAN_PUBLIC_SCAN_DENYLIST=FILE] node scripts/public-scan.mjs [--list-allowed] [--root DIR]
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -122,7 +122,10 @@ function trackedFiles() {
   return execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 }).split('\0').filter(Boolean);
 }
 
-export function readTrackedFile(root, file, read = readFileSync) {
+// For a symbolic link, Git publishes the path it names, not what lies there.
+const published = at => lstatSync(at).isSymbolicLink() ? readlinkSync(at, { encoding: 'buffer' }) : readFileSync(at);
+
+export function readTrackedFile(root, file, read = published) {
   try { return read(path.join(root, file)); }
   catch (error) {
     const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,32}$/u.test(error.code) ? error.code : 'read_error';

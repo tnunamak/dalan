@@ -1527,9 +1527,11 @@ test('the status says how many places cancelled jobs take, and the command that 
   const free=f.store.fenceRefusal;
   f.store.fenceRefusal=c=>c.worker==='lark'?'exposed_unproven: call_tool_write':free.call(f.store,c);
   assert.deepEqual(places('lark'),[{request_id:'job_mine',taken:'until the stop of its run is proved',freed_by:'dalan retire list'}]);
-  for(const text of texts()) assert.match(text,/^2 places are taken by cancelled jobs \(heron 1, lark 1\)\. 1 stays taken because nothing proves that its run stopped; to free it: dalan retire list, then dalan retire decide REVIEW_ID --generation N\. If retirement is off for the worker, turn it on first: dalan retire policy set --pool WORKER --generation N --enabled true\.$/m);
+  assert.match(texts()[0],/^2 places are taken by cancelled jobs \(heron 1, lark 1\)\. 1 stays taken because nothing proves that its run stopped; to free it: dalan retire list, then dalan retire decide REVIEW_ID --generation N\. If retirement is off for the worker, turn it on first: dalan retire policy set --pool WORKER --generation N --enabled true\.$/m);
+  assert.match(texts()[1],/^2 places are taken by cancelled jobs \(heron 1, lark 1\)\. 1 stays taken until you free it; how: dalan status --all$/m);
   f.store.sweepStaleLeases();
-  for(const text of texts()) assert.match(text,/^1 place is taken by a cancelled job \(lark 1\)\. It stays taken because nothing proves that its run stopped; to free it: dalan retire list, then dalan retire decide REVIEW_ID --generation N\. If retirement is off for the worker, turn it on first: dalan retire policy set --pool WORKER --generation N --enabled true\.$/m);
+  assert.match(texts()[0],/^1 place is taken by a cancelled job \(lark 1\)\. It stays taken because nothing proves that its run stopped; to free it: dalan retire list, then dalan retire decide REVIEW_ID --generation N\. If retirement is off for the worker, turn it on first: dalan retire policy set --pool WORKER --generation N --enabled true\.$/m);
+  assert.match(texts()[1],/^1 place is taken by a cancelled job \(lark 1\)\. It stays taken until you free it; how: dalan status --all$/m);
   // The command it names does free that place.
   f.store.sweepDebtReviews();
   const {reviews}=f.store.debtReviews({state:'open'});
@@ -1721,6 +1723,35 @@ test('what a worker changed is still readable after Dalan ended its job, and not
   }
 });
 
+// Backlog 388. Git deletes a folder's link to its repository first, so a removal that broke off left a folder that nothing removed.
+test('a folder of a finished job goes whole, and one whose removal was cut short is finished by the next clean-up',async t=>{
+  const base=fixtureRepo(), source=process.env.DALAN_GITHUB_REPO_URL_ACME_SAPP;
+  const git=(...args)=>execFileSync('git',['-C',source,'-c','user.name=fixture','-c','user.email=fixture@example.invalid',...args],{encoding:'utf8'}).trim();
+  fs.mkdirSync(path.join(source,'shut')); fs.writeFileSync(path.join(source,'shut/kept.txt'),'kept\n'); git('add','.'); git('commit','-qm','folder');
+  const input={github_repo:repo,base_sha:git('rev-parse','HEAD')}; assert.notEqual(input.base_sha,base);
+  const f=bridge(t,{names:['lark'],worker:{lark:{workspaceAllowed:true}},copyRepositoryPin:copyPinnedSource});
+  prepareGithubRepo(input,{worker:'lark'});
+  const space=new Workspace(f.store,false), id='job_ended_shut', dir=path.join(tmp,'work/worktrees',id);
+  f.submit(id,{inputs:[input],execution_scope:'implementation'});
+  let claim=f.claim('lark',id);
+  space.read(id,claim.claim_id,subject,'allowed.txt',1,5,'lark');
+  const mirror=savedWorkspaceMirror(dir,id);
+  for(let run=1;run<=10;run++) { f.release('lark',claim,'out of time'); if(f.job(id).status!=='queued') break; claim=f.claim('lark',id); space.read(id,claim.claim_id,subject,'allowed.txt',1,5,'lark'); }
+  assert.equal(f.job(id).status,'finished');
+  fs.chmodSync(path.join(dir,'shut'),0o500);
+  t.after(()=>{ try { fs.chmodSync(path.join(dir,'shut'),0o700); } catch {} });
+  assert.equal(await space.removeTerminalWorkspace(id),'removed');
+  assert.deepEqual(fs.readdirSync(path.dirname(dir)).filter(name=>name.startsWith(id)),[]);
+  assert.equal(execFileSync('git',['-C',mirror,'worktree','list','--porcelain'],{encoding:'utf8'}).includes(id),false,'Git keeps no record of it');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id=? AND kind='set-aside-patch'").get(id).n,0,'nothing is said to be changed');
+  // What a stop in the middle leaves: a renamed folder without its link. A folder with any other name stays.
+  const half=`${dir}.evicting-0a1b2c3d`, other=path.join(path.dirname(dir),'job_other.evicting-note');
+  for(const one of [half,other]) { fs.mkdirSync(path.join(one,'shut'),{recursive:true}); fs.writeFileSync(path.join(one,'shut/kept.txt'),'kept\n'); }
+  fs.chmodSync(path.join(half,'shut'),0o500);
+  const failures=[]; await space.sweepUnfinishedRemovals((entry,error)=>failures.push(error.message));
+  assert.deepEqual([fs.existsSync(half),fs.existsSync(other),failures],[false,true,[]]);
+});
+
 // `dalan worker run` makes its change in a new folder of its own; every other worker edits in Dalan's copy and goes on there.
 test('a runner that takes its job again starts from a clean copy, and any other worker finds its edits',t=>{
   const base=fixtureRepo(), inputs=[{github_repo:repo,base_sha:base}];
@@ -1801,6 +1832,16 @@ test('a token or a left-out file in what an ended attempt changed keeps its fold
 // A read of one claim's or one row's own data needs neither, and nor does a read of reports alone: a job has one report, and it
 // is accepted only from the attempt that has the job or written by the bridge when the job ends.
 const EVERY_ATTEMPT={
+  'a saved blocked report compares the job checkpoint watermark across turns; a checkpoint that repeats the text and files of an older one of any turn is not new work, and only one of the exact saved worker and epoch lets the job go on': [
+    ['finish-continuation','SELECT COALESCE(max(seq),0) seq FROM work_checkpoints WHERE request_id=?'],
+    ['finish-continuation','SELECT seq,worker,epoch,summary,artifact_refs FROM work_checkpoints WHERE request_id=? ORDER BY seq']],
+
+  'the alert about a job that goes on with notes only asks if any turn of the job, by any worker, handed in work that was not there before': [
+    ['alerts','SELECT seq,epoch,worker,accepted_at,artifact_refs FROM work_checkpoints WHERE request_id=? ORDER BY seq'],
+    ['alerts','SELECT origin_epoch,sha256,size FROM artifacts WHERE request_id=? AND sealed=1']],
+
+  'a recent self-reported disk measurement belongs to its authenticated worker, not to the current attempt of any job': [
+    ['worker-commands','SELECT created_at,note AS body FROM progress WHERE worker=?']],
   'something of it may still run, have acted or be unproved, whichever attempt started it':[
     ['catalog-switch-inventory','SELECT id,request_id AS job,check_id'],['host-lent-stop-observer','SELECT 1 FROM check_jobs'],
     ['read-api','SELECT COUNT(*) AS total'],['same-job-attempts','SELECT 1 FROM check_jobs k'],['store','SELECT id,status,stop_verified,stop_evidence FROM check_jobs'],
@@ -1823,7 +1864,7 @@ const EVERY_ATTEMPT={
     ['workspace-reclaim','SELECT 1 FROM w2_return_terminal'],['workspace-reclaim','SELECT path,claim_id FROM workspaces'],
     ['workspace','SELECT count(*) count,total(bytes) bytes',2],['workspace','SELECT request_id,path FROM workspaces'],['workspace','SELECT 1 FROM workspaces WHERE request_id=?',2],
     ['workspace','SELECT id FROM artifacts WHERE retention_until'],['workspace','SELECT 1 FROM artifacts WHERE id=? OR path=?'],
-    ['workspace','SELECT w.request_id,w.path,a.payload']],
+    ['workspace','SELECT w.request_id,w.path,a.payload'],['workspace','SELECT w.request_id,w.path FROM workspaces w']],
   'the job has one checkout; an ended attempt\'s is set aside before the next claim':[
     ['owner-use','SELECT fetched_at FROM workspaces'],['owner-use','SELECT count(*) finished'],['workspace','SELECT claim_id,base_sha,path,initial_patch_applied'],
     ['workspace','SELECT claim_id,path FROM workspaces'],['workspace','SELECT * FROM workspaces WHERE request_id=?',3],['workspace','SELECT * FROM workspaces WHERE path=?'],

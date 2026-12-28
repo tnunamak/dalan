@@ -6,6 +6,8 @@ These steps are for Muse. For ChatGPT, type `chatgpt` wherever a command says `m
 
 ## Install it
 
+Before you begin, check the [CLI prerequisites](getting-started.md#1-install), including Git and Python 3.8 or newer on Dalan’s service PATH.
+
 **1. Get a web address that stays the same.** If you have none, start with step 2: the installer then changes nothing and prints your choices. [How this works](service-setup.md#how-your-bridge-gets-a-public-address)
 
 **2. Install Dalan.** The installer asks you to accept that any program you run on this computer can use Dalan, and then to approve the address from step 1. `--enable-workspace` lets the other agent work on repositories you allow. On Linux, Dalan needs systemd.

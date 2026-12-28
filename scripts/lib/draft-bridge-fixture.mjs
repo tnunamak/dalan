@@ -45,9 +45,10 @@ export async function draftBridge({ env: extraEnv = {}, limits = null } = {}) {
 
   const pull = path.join(root, 'pull'), creates = path.join(root, 'creates'), moment = path.join(root, 'moment.json'), merged = path.join(root, 'merged'), lost = path.join(root, 'lost'), others = path.join(root, 'others.json'), target = path.join(root, 'target.json');
   // A test can change one file of the owner, run one command, or stop the publisher as a power cut would, at one moment: when it first reads GitHub, or right
-  // after its push.
+  // after its push. Git can also fail once when it is asked for a file of the base commit.
   executable(path.join(root, 'git-stub'), `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2),hit=args.includes(${JSON.stringify(REMOTE)});
-    const at=when=>{let m;try{m=JSON.parse(fs.readFileSync(${JSON.stringify(moment)},'utf8'))}catch{return} if(m.when===when) { fs.rmSync(${JSON.stringify(moment)}); if(m.file) fs.writeFileSync(m.file,m.text); if(m.run) { const r=spawnSync(process.execPath,m.run,{cwd:m.cwd,env:m.env,encoding:'utf8'}); if(r.status!==0) throw new Error(r.stderr); } if(m.stop) process.kill(process.ppid,'SIGKILL'); } };
+    const at=when=>{let m;try{m=JSON.parse(fs.readFileSync(${JSON.stringify(moment)},'utf8'))}catch{return} if(m.when===when) { fs.rmSync(${JSON.stringify(moment)}); if(m.file) fs.writeFileSync(m.file,m.text); if(m.run) { const r=spawnSync(process.execPath,m.run,{cwd:m.cwd,env:m.env,encoding:'utf8'}); if(r.status!==0) throw new Error(r.stderr); } if(m.stop) process.kill(process.ppid,'SIGKILL'); if(m.fail) process.exit(128); } };
+    if(args.includes('ls-tree')&&args.includes('--literal-pathspecs')&&args.includes('--name-only')) at('base file');
     if(hit&&!args.includes('push')) at('read');
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(hit?{GIT_ALLOW_PROTOCOL:'file'}:{})}});
     if(hit&&args.includes('push')) at('pushed');

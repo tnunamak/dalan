@@ -35,18 +35,18 @@ test('with no attention binding nothing is sent and nothing is written (default 
   assert.equal(h.sent.length,1);
 });
 
-test('the 7th alert per binding and the 13th per owner are suppressed with typed owner-visible reasons',async t=>{
+test('the 51st alert per binding and the 51st per owner are suppressed with typed owner-visible reasons',async t=>{
   const h=setup(t);
   for(const thread of ['thread-a','thread-b','thread-c']) optIn(h,thread);
   const a=h.attention('thread-a');
-  for(let i=1;i<=6;i++) assert.equal(await a.alert('Notice','x',`a${i}`),true,`alert ${i}`);
-  assert.equal(await a.alert('Notice','x','a7'),false);
-  assert.equal(h.sent.length,6);
-  assert.equal(h.db.prepare("SELECT reason FROM w2_effects WHERE event_id='a7'").get().reason,'suppressed:attention_cap_binding');
-  const b=h.attention('thread-b');
-  for(let i=1;i<=6;i++) assert.equal(await b.alert('Notice','x',`b${i}`),true);
+  for(let i=1;i<=50;i++) assert.equal(await a.alert('Notice','x',`a${i}`),true,`alert ${i}`);
+  h.clock.now+=1;
+  assert.equal(await a.alert('Notice','x','a51'),false);
+  assert.equal(h.sent.length,50);
+  assert.equal(h.db.prepare("SELECT reason FROM w2_effects WHERE event_id='a51'").get().reason,'suppressed:attention_cap_binding');
+  h.clock.now+=1;
   assert.equal(await h.attention('thread-c').alert('Notice','x','c1'),false);
-  assert.equal(h.sent.length,12);
+  assert.equal(h.sent.length,50);
   assert.equal(h.db.prepare("SELECT reason FROM w2_effects WHERE event_id='c1'").get().reason,'suppressed:attention_cap_owner');
   const status=a.status();
   assert.ok(status.suppressed.some(item=>item.reason==='suppressed:attention_cap_binding'));
@@ -77,6 +77,19 @@ test('W2a-34: the 3rd alert about jobs in one chain is suppressed through ownerA
   assert.equal(h.db.prepare("SELECT reason FROM w2_effects WHERE event_id='c3'").get().reason,'suppressed:attention_cap_chain');
   // An alert that names no job stays its own chain.
   assert.equal(await a.alert('Notice','x','c4'),true);
+});
+
+test('an alert that may have arrived answers so after the owner thread or its binding changed, and goes nowhere else',async t=>{
+  const h=setup(t);
+  bindOwnerAttention(h.db,h.effects,'thread-a');
+  h.answer({});
+  assert.equal((await h.attention('thread-a').alertResult('Notice','x','moved')).disposition,'uncertain');
+  h.answer({state:'accepted'});
+  bindOwnerAttention(h.db,h.effects,'thread-b');
+  assert.equal((await h.attention('thread-b').alertResult('Notice','x','moved')).disposition,'uncertain');
+  bindOwnerAttention(h.db,h.effects,null);bindOwnerAttention(h.db,h.effects,'thread-a');
+  assert.equal((await h.attention('thread-a').alertResult('Notice','x','moved')).disposition,'uncertain');
+  assert.equal(h.sent.length,1);
 });
 
 test('an unconfirmed send stays uncertain, counts, and is never sent again; a definite refusal may retry',async t=>{
@@ -121,13 +134,10 @@ test('upgrade: legacy bridge_state receipts backfill by stable key, once, with n
 });
 
 async function withNotes(t,h,thread) {
-  const {NotifyLedger}=await import('../src/notify-ledger.mjs');
-  const {mkdtempSync,rmSync}=await import('node:fs');
-  const dir=mkdtempSync(process.env.HOME+'/.tmp/w2a-attn-');
-  const ledger=new NotifyLedger(dir+'/n.db');
-  t.after(()=>{ledger.close();rmSync(dir,{recursive:true,force:true});});
+  const {migrateAgentMessages}=await import('../src/agent-messages.mjs');
+  h.db.exec('CREATE TABLE messages(message_id TEXT)');migrateAgentMessages(h.db);
   bindOwnerAttention(h.db,h.effects,thread);
-  return ownerAttention({db:h.db,effects:h.effects,transact:h.transact,threadId:thread,ledger,log:()=>{},
+  return ownerAttention({db:h.db,effects:h.effects,transact:h.transact,threadId:thread,log:()=>{},
     sanitize:(title,message)=>({title,message}),stamp:()=>new Date(h.clock.now).toISOString(),send:async args=>{h.sent.push(args);return {state:'accepted'};}});
 }
 
@@ -135,45 +145,45 @@ test('worker notes have their own budget: 12 notes cannot suppress a bridge aler
   const h=setup(t);
   const a=await withNotes(t,h,'thread-a');
   let notified=0;
-  for(let i=0;i<12;i++) { try { await a.notify('dot',`note ${i}`,`k${i}`); notified++; } catch {} }
+  for(let i=0;i<12;i++) if((await a.notify('dot',`note ${i}`,`k${i}`)).state==='delivered') notified++;
   assert.equal(notified,6,'notes stop at their own cap');
   assert.equal(await a.alert('Dalan attention','uncertain_delivery: check','alert:uncertain:n1'),true);
   assert.ok(h.sent.some(x=>x.message.includes('uncertain_delivery')),'the alert reached the owner');
 });
 
-test('routine alerts take half of the places at most; the other half stays free for real faults, whichever comes first',async t=>{
+test('routine alerts take four fifths of the places at most; ten stay free for real faults, whichever comes first',async t=>{
   const h=setup(t), a=await withNotes(t,h,'thread-a');
   const routine=i=>a.alertResult('Dalan attention',`digest ${i}`,`alert:pickup-digest:${i}`,{routine:true}), fault=i=>a.alert('Dalan attention',`fault ${i}`,`alert:fault:${i}`);
-  for(let i=0;i<3;i++) assert.equal((await routine(i)).ok,true);
-  assert.match((await routine(3)).disposition,/attention_cap_routine/);
-  assert.equal((await routine(3)).ok,false,'the next pass gets the same answer and writes nothing');
-  assert.equal(h.db.prepare("SELECT count(*) n FROM w2_effects WHERE event_id='alert:pickup-digest:3'").get().n,1);
-  for(let i=0;i<3;i++) assert.equal(await fault(i),true);
-  assert.equal(await fault(3),false,'six a day stays the limit');
+  for(let i=0;i<40;i++) assert.equal((await routine(i)).ok,true);
+  assert.match((await routine(40)).disposition,/attention_cap_routine/);
+  assert.equal((await routine(40)).ok,false,'the next pass gets the same answer and writes nothing');
+  assert.equal(h.db.prepare("SELECT count(*) n FROM w2_effects WHERE event_id='alert:pickup-digest:40'").get().n,1);
+  for(let i=0;i<10;i++) assert.equal(await fault(i),true);
+  assert.equal(await fault(10),false,'fifty a day stays the limit');
   h.clock.now+=25*60*60*1000;
-  for(let i=4;i<7;i++) assert.equal(await fault(i),true);
-  assert.equal((await routine(3)).ok,false,'faults that came first leave no place for a routine one');
-  assert.equal(await fault(7),true);
+  for(let i=11;i<51;i++) assert.equal(await fault(i),true);
+  assert.equal((await routine(40)).ok,false,'faults that came first leave no place for a routine one');
+  assert.equal(await fault(51),true);
   h.clock.now+=25*60*60*1000;
-  assert.equal((await routine(3)).ok,true,'a routine alert that was held back goes out once there is a place');
+  assert.equal((await routine(40)).ok,true,'a routine alert that was held back goes out once there is a place');
 });
 
 test('a note held back by the cap is sent once the window reopens, and a suppressed alert is re-raised once',async t=>{
   const h=setup(t);
   const a=await withNotes(t,h,'thread-a');
-  for(let i=1;i<=6;i++) assert.equal(await a.alert('Notice','x',`a${i}`),true);
-  assert.equal(await a.alert('Notice','x','a7'),false);
-  const rows=()=>h.db.prepare("SELECT count(*) n FROM w2_effects WHERE event_id='a7'").get().n;
-  assert.equal(await a.alert('Notice','x','a7'),false);
+  for(let i=1;i<=50;i++) assert.equal(await a.alert('Notice','x',`a${i}`),true);
+  assert.equal(await a.alert('Notice','x','a51'),false);
+  const rows=()=>h.db.prepare("SELECT count(*) n FROM w2_effects WHERE event_id='a51'").get().n;
+  assert.equal(await a.alert('Notice','x','a51'),false);
   assert.equal(rows(),1,'while the cap binds the same suppressed row is the answer');
   h.clock.now+=25*60*60*1000;
-  assert.equal(await a.alert('Notice','x','a7'),true,'sent once the window reopens');
-  assert.equal(await a.alert('Notice','x','a7'),true);
-  assert.equal(h.sent.filter(x=>x.message==='Notice\nx').length,7,'a7 went out exactly once');
+  assert.equal(await a.alert('Notice','x','a51'),true,'sent once the window reopens');
+  assert.equal(await a.alert('Notice','x','a51'),true);
+  assert.equal(h.sent.filter(x=>x.message==='Notice\nx').length,51,'a51 went out exactly once');
   for(let i=0;i<6;i++) await a.notify('dot',`n${i}`,`nk${i}`);
-  await assert.rejects(a.notify('dot','held','held-key'),/not sent/);
-  h.clock.now+=25*60*60*1000;
-  assert.deepEqual(await a.notify('dot','held','held-key'),{notified:true});
+  assert.equal((await a.notify('dot','held','held-key')).state,'held');
+  h.clock.now+=25*60*60*1000;await a.flushNotes();
+  assert.equal((await a.notify('dot','held','held-key')).state,'delivered');
 });
 
 test('identical keyless worker text is one note per window, not one note forever',async t=>{

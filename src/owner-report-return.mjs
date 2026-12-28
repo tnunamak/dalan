@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { redactOutput } from './redaction.mjs';
 import { buildTestSummary } from './build-test-summary.mjs';
+import { ownerPatchNoteReport } from './implementation-completion-words.mjs';
 import { quoted, REPORT_NOTICE, workerLines } from './terminal-safe.mjs';
 
 // The one line shown above a worker's report wherever a person or a model reads it as text.
@@ -13,7 +14,7 @@ export const REPORT_NOTICE_LINE = `It is ${REPORT_NOTICE}.`;
 const OWN_NOTE = /^\[bridge\] (?:run resumed: epoch \d+ lease expired after \d+s without activity; epoch \d+ continues under a new claim|run returned after its lease expired; epoch \d+ holds this job again|the run's final report arrived after its deadline; it was kept, but its change was not applied or checked)$/;
 // Words of a worker follow in this value as sent: a report (nested, or flat as `wait` returns it), its notes or its questions.
 export const hasReportText = value => value !== null && typeof value === 'object' && !Array.isArray(value) &&
-  (value.report!=null||value.report_result!=null||value.report_summary!=null||value.delegated_result!=null||
+  (value.report!=null||value.continuation_reason!=null||value.report_result!=null||value.report_summary!=null||value.delegated_result!=null||
   (Array.isArray(value.progress)&&value.progress.some(entry=>!OWN_NOTE.test(entry?.note)))||(Array.isArray(value.questions)&&value.questions.length>0));
 // The same anywhere in a reply, or a field or a line that already says so beside the words (a blocker, an inbox row).
 export function holdsWorkerWords(value) {
@@ -35,6 +36,9 @@ export function isOwnerWorkReply(row,requestId,expectedReceiptId=null) {
 export function ownerReportProjection(row, exactOwner = false) {
   const out={...row};
   delete out.owner_report_exact;
+  if(!exactOwner)delete out.continuation_reason;
+  if(out.continuation_reason)out.continuation_reason={...out.continuation_reason,report_text_is:REPORT_NOTICE};
+  if(out.report)out.report=ownerPatchNoteReport(out.report);
   if(out.report&&!exactOwner)out.report={...out.report,summary:redactOutput(out.report.summary),result:redactOutput(out.report.result)};
   if(Array.isArray(out.progress)&&!exactOwner)out.progress=out.progress.map(item=>({...item,note:redactOutput(item.note)}));
   if(exactOwner&&(out.report||out.progress?.length))out.owner_report_exact=true;

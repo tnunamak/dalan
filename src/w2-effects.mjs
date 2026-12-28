@@ -1,6 +1,7 @@
 // W2 effect ledger: the one Store action ledger for automatic continuation and owner alerts (docs/design/target-architecture-v3.md:347).
 // One reserve() is the single atomic step both the native and the receiver caller take (v3:356). Caps, window and gates are
 // checked in the reservation transaction and a refusal is written as a typed, owner-visible disposition (v3:360, 362).
+import { AGENT_MESSAGES_PER_DAY } from './limits.mjs';
 import {createHash,randomBytes} from 'node:crypto';
 import {continuationPolicyGate,currentOwnerPolicy} from './w2-owner-policy.mjs';
 import {verifyInstallation} from './w2-installation.mjs';
@@ -11,8 +12,13 @@ import {inObligationTransaction,openW2EffectReconcile} from './w4-obligation-kin
  *  cap the policy does not name. */
 export const W2_LIMITS=Object.freeze({
   continue:Object.freeze({chain:2,binding24h:4,owner24h:8,windowMs:15*60*1000}),
-  // A routine alert may take a place only while fewer than routine24h are taken, so the others are kept for real faults.
-  attention:Object.freeze({chain24h:2,binding24h:6,routine24h:3,owner24h:12}),
+  // A routine alert may take a place only while fewer than four fifths are taken, so the others are kept for real faults.
+  // Missed deadlines are real faults, but many can come at once: they take at most half of those kept places (attentionCaps).
+  // notes24h: the messages one agent sends its owner that go out at once, counted for each agent; what it writes after them goes
+  // out in one bundle an hour. Beside it, a note counts as routine.
+  // Alerts and notes have separate totals of owner24h, so neither uses up the other's (ownerTotal). Only a total that the
+  // owner has set counts both together.
+  attention:Object.freeze({chain24h:2,binding24h:50,routine24h:40,owner24h:50,notes24h:AGENT_MESSAGES_PER_DAY}),
 });
 /** v3 "Finite autonomous cost" (~476) and W2.4 P1-4: the summed worst-case cost the ledger lets one chain, one binding and one owner
  *  reserve. v3 gives no number, so the named default is the count cap times the wake unit cost of 1: the ceilings only bite when a
@@ -33,9 +39,29 @@ export function continuationCaps(db,owner) {
   }
   return out;
 }
+/** The alert limits in force: the sealed policy's, else the defaults, and which of the two each one is. */
+export function attentionCaps(db,owner) {
+  let named={};
+  try { named=currentOwnerPolicy(db,owner)?.attentionCaps??{}; } catch { named={}; }
+  const out={...W2_LIMITS.attention,source:{}};
+  for(const cap of ['binding24h','owner24h']) {
+    const own=Number.isSafeInteger(named[cap])&&named[cap]>=1;
+    out[cap]=own?named[cap]:W2_LIMITS.attention[cap];
+    out.source[cap]=own?'policy':'default';
+  }
+  const fourFifths=n=>n-Math.ceil(n/5);
+  out.routine24h=fourFifths(out.binding24h);
+  out.routineOwner24h=fourFifths(out.owner24h);
+  const halfOfKept=(all,routine)=>all-Math.floor((all-routine)/2);
+  out.deadline24h=halfOfKept(out.binding24h,out.routine24h);
+  out.deadlineOwner24h=halfOfKept(out.owner24h,out.routineOwner24h);
+  return out;
+}
 /** The bridge has one owner (v3 one-owner bridge); every ledger row names it. */
 export const W2_OWNER='owner';
 export const DAY_MS=24*60*60*1000;
+/** After the messages of the day, an agent's further ones go out together, one bundle in this time. */
+const NOTE_BUNDLE_MS=60*60*1000;
 /** v3-silent default (named): how long an attention effect stays valid after it is raised. */
 export const ATTENTION_WINDOW_MS=DAY_MS;
 /** v3:358 states that count against a cap. rejected_before_accept releases credit; held, suppressed and expired never counted. */
@@ -304,7 +330,7 @@ export function w2EffectFence(db,{installationId,incarnation,reason='installatio
   return {held,uncertain};
 }
 
-export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates,costCeilings=W2_COST_CEILINGS}) {
+export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates,costCeilings=W2_COST_CEILINGS,notesPerDay=()=>undefined}) {
   // The default gates judge quiet hours and credentials on wall time; silently reusing the ledger clock for them
   // would judge both on ledger time after a host sleep, so the caller must name its wall clock (R-30a). The brand/check identity above makes this hold for a wrapped default gates object too (R-34).
   const usesDefaultGates=gates===w2Gates||gates?.[W2_GATES_REQUIRE_WALL_CLOCK]===true
@@ -348,8 +374,34 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       AND binding_id=? AND generation=?`).get(written.owner_ref,purpose,binding.binding_id,binding.generation);
   }
   /** The caps of v3:360/362, counted from the ledger. A typed reason, or null when there is room. */
-  function capRefusal({owner,kind,binding,rootRef,now,cost=0,routine=false}) {
-    const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
+  // A note counts against the agent that wrote it: its event ID is notify:AGENT:KEY (src/agent-messages.mjs).
+  const noteAuthor=eventId=>String(eventId).slice(0,String(eventId).lastIndexOf(':')+1);
+  // Over all threads for messages, so a new thread brings no new places; an alert is never counted as a message.
+  const notesOf=(owner,author,since)=>db.prepare(`SELECT count(*) n,min(reserved_ms) oldest,max(reserved_ms) newest FROM w2_effects WHERE owner_ref=? AND action_kind='attention'
+    AND state IN (${COUNTING_SQL}) AND reserved_ms>? AND substr(event_id,1,?)=?
+    AND binding_id IN (SELECT binding_id FROM w2_bindings WHERE owner_ref=? AND kind='attention' AND route GLOB 't3-notes:*')`).get(owner,since,author.length,author,owner);
+  /** What counts against owner24h for a note or for an alert. */
+  const ownerTotal=(owner,note,since,limits)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind='attention'
+    AND state IN (${COUNTING_SQL}) AND reserved_ms>? AND (?=1 OR (binding_id IN (SELECT binding_id FROM w2_bindings WHERE owner_ref=? AND kind='attention'
+    AND route GLOB 't3-notes:*'))=?)`).get(owner,since,limits.source.owner24h==='policy'?1:0,owner,note?1:0).n;
+  /** How many of an agent's messages go out at once in a day. What it writes after it read a message of the owner is an answer:
+   *  each message of the owner that it read makes room for one more, so an answer takes no place. */
+  function notesAtOnce(owner,author,since) {
+    const worker=/^notify:(.+):$/s.exec(author)?.[1];
+    let answers=0;
+    if(worker) try { answers=db.prepare(`SELECT count(*) n FROM messages WHERE target_worker=? AND status='acknowledged' AND acknowledged_at>?`).get(worker,new Date(since).toISOString()).n; } catch { /* a ledger without messages */ }
+    return (notesPerDay()?.value??attentionCaps(db,owner).notes24h)+answers;
+  }
+  /** When the author of this note may have one delivered again: when a place of its day is free, or an hour after its last one.
+   *  So the first message in an hour always goes out at once, and nothing waits longer than an hour. Null when there is room now. */
+  function noteRoomAt(owner,eventId,now=clock()) {
+    const author=noteAuthor(eventId), used=notesOf(owner,author,now-DAY_MS);
+    if(used.n<notesAtOnce(owner,author,now-DAY_MS)) return null;
+    const at=Math.min(used.oldest+DAY_MS,used.newest+NOTE_BUNDLE_MS)+1;
+    return at>now?at:null;
+  }
+  function capRefusal({owner,kind,binding,rootRef,eventId,now,cost=0,routine=false,deadline=false}) {
+    const limits=kind==='continue'?continuationCaps(db,owner):attentionCaps(db,owner);
     const count=(where,args)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
       .get(owner,kind,...args).n;
     const since=now-DAY_MS;
@@ -367,9 +419,14 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       if(spent('reserved_ms>?',[since])+cost>ceilings.owner24h) return 'inbox_only:budget_exhausted:cost_owner';
     } else {
       if(count('root_ref=? AND reserved_ms>?',[rootRef,since])>=limits.chain24h) return 'suppressed:attention_cap_chain';
-      if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return 'suppressed:attention_cap_binding';
-      if(routine&&count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.routine24h) return 'suppressed:attention_cap_routine';
-      if(count('reserved_ms>?',[since])>=limits.owner24h) return 'suppressed:attention_cap_owner';
+      const note=binding.route.startsWith('t3-notes:'), low=routine||note;
+      const onBinding=count('binding_id=? AND reserved_ms>?',[binding.binding_id,since]), onOwner=ownerTotal(owner,note,since,limits);
+      if(note?noteRoomAt(owner,eventId,now)!==null:onBinding>=limits.binding24h) return 'suppressed:attention_cap_binding';
+      if(low&&onBinding>=limits.routine24h) return 'suppressed:attention_cap_routine';
+      if(deadline&&onBinding>=limits.deadline24h) return 'suppressed:attention_cap_deadline';
+      if(onOwner>=limits.owner24h) return 'suppressed:attention_cap_owner';
+      if(low&&onOwner>=limits.routineOwner24h) return 'suppressed:attention_cap_routine';
+      if(deadline&&onOwner>=limits.deadlineOwner24h) return 'suppressed:attention_cap_deadline';
     }
     return null;
   }
@@ -393,7 +450,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
 
   /** `fenced` (v3:404 "reject heartbeat-only takeover"): the first reserve of the occurrence gets a fence token, returned once as
    *  `fence` and never to a replay. markSending then needs that token (and the binding generation it was reserved under). */
-  function reserve({owner,requestId,revision=0,eventId,kind,route,caller,bodyDigest,cost,installationId=null,incarnation=null,credential=null,sessionId=null,stopGeneration=null,fenced=false,routine=false}) {
+  function reserve({owner,requestId,revision=0,eventId,kind,route,caller,bodyDigest,cost,installationId=null,incarnation=null,credential=null,sessionId=null,stopGeneration=null,fenced=false,routine=false,deadline=false}) {
     requireTransaction(db);
     if(typeof owner!=='string'||!NAME.test(owner)||typeof requestId!=='string'||(requestId===''&&kind!=='attention')||
       typeof eventId!=='string'||!NAME.test(eventId)||!['continue','attention'].includes(kind)||typeof route!=='string'||
@@ -450,7 +507,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       // again as the next revision. While the cap still binds, the existing suppressed row is the answer and nothing is written.
       const capSuppressed=kind==='attention'&&written.state==='suppressed'&&String(written.reason).startsWith('suppressed:attention_cap');
       if(capSuppressed) {
-        if(binding?.enabled===1&&capRefusal({owner,kind,binding,rootRef:written.root_ref,now,routine})) return view(written,true);
+        if(binding?.enabled===1&&capRefusal({owner,kind,binding,rootRef:written.root_ref,eventId,now,routine,deadline})) return view(written,true);
       } else {
         const refusal=retryRefusal(written,now);
         if(refusal) return {state:'refused',reason:refusal,replayed:false};
@@ -491,7 +548,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     const refused=gates?.check?.(db,{binding,installationId,incarnation,credential,wallNow:wallClock()});
     if(refused) return write(refused.state==='suppressed'?'suppressed':'held',refused.reason);
     // 6. caps, counted in this transaction. Attention windows are rolling 24 h; the continuation chain cap is for the whole chain.
-    const capped=capRefusal({owner,kind,binding,rootRef,now,cost,routine});
+    const capped=capRefusal({owner,kind,binding,rootRef,eventId,now,cost,routine,deadline});
     if(capped) return write('suppressed',capped);
     // 7.
     return write('reserved',null);
@@ -566,7 +623,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     if(!binding||binding.enabled!==1||binding.generation!==last.generation) return {ok:false,reason:'retry_binding_changed'};
     const gated=gates?.check?.(db,{binding,installationId:installationId??last.installation_id,incarnation:incarnation??last.incarnation,credential,wallNow:wallClock(),needCredential});
     if(gated) return {ok:false,reason:gated.reason};
-    const capped=capRefusal({owner:last.owner_ref,kind:last.action_kind,binding,rootRef:last.root_ref,now,cost:last.cost});
+    const capped=capRefusal({owner:last.owner_ref,kind:last.action_kind,binding,rootRef:last.root_ref,eventId:last.event_id,now,cost:last.cost});
     if(capped) return {ok:false,reason:capped};
     const moved=db.prepare("UPDATE w2_effects SET state='reserved',reason=NULL,fence_token=CASE WHEN fence_token IS NULL THEN NULL ELSE ? END,next_attempt_ms=?,updated_ms=? WHERE effect_key=? AND state='rejected_before_accept'")
       .run(RETRY_PENDING+randomBytes(8).toString('hex'),next,now,effectKey).changes===1;
@@ -646,17 +703,22 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     const since=now-DAY_MS;
     const out={};
     for(const kind of ['continue','attention']) {
-      const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
-      const used=db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).get(owner,kind,since).n;
+      const limits=kind==='continue'?continuationCaps(db,owner):attentionCaps(db,owner);
       const ownerLimit=limits.owner24h, bindingLimit=limits.binding24h;
       const measured=kind==='attention'?attentionMeasured(owner,since):null;
       const bindings=db.prepare('SELECT * FROM w2_bindings WHERE owner_ref=? AND kind=? ORDER BY route').all(owner,kind).map(b=>{
         const n=db.prepare(`SELECT count(*) n FROM w2_effects WHERE binding_id=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).get(b.binding_id,since).n;
-        return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,bindingLimit-n),
+        // Notes are counted for each agent, so what is left is told for the agent that used most.
+        const notes=kind==='attention'&&b.route.startsWith('t3-notes:');
+        const most=!notes?n:Math.max(0,...Object.values(db.prepare(`SELECT event_id FROM w2_effects WHERE binding_id=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).all(b.binding_id,since)
+          .reduce((sum,row)=>{const author=noteAuthor(row.event_id);sum[author]=(sum[author]??0)+1;return sum;},{})));
+        return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,(notes?notesPerDay()?.value??limits.notes24h:bindingLimit)-most),
           ...(measured?(measured.byBinding.get(b.binding_id)??{accepted_alerts_24h:0,cap_suppressed_24h:0}):{})};
       });
+      // For attention this is the total that ownerTotal counts for an alert: without the notes, unless the owner has set one total for both.
+      const used=bindings.reduce((sum,b)=>kind==='attention'&&limits.source.owner24h!=='policy'&&b.route.startsWith('t3-notes:')?sum:sum+b.used_24h,0);
       out[kind]={owner_24h:{used,limit:ownerLimit,remaining:Math.max(0,ownerLimit-used)},binding_limit_24h:bindingLimit,
-        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h,...measured.total}),bindings};
+        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{agent_messages_24h:notesPerDay()??{value:limits.notes24h,set_by:null,why:null},chain_limit_24h:limits.chain24h,caps_source:limits.source,routine_binding_limit_24h:limits.routine24h,routine_owner_limit_24h:limits.routineOwner24h,...measured.total}),bindings};
     }
     const hostRows=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='w2_host_receipts'").get();
     out.recent=db.prepare(`SELECT e.effect_key,e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
@@ -704,5 +766,5 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       attention:{effects:charged.notices}}};
   }
 
-  return {bind,selectAttentionRoute,reserve,markSending,startSending,sendRefusal,retry,transition,startRead,status,jobAccounting,retireExpired,get:row};
+  return {bind,selectAttentionRoute,reserve,markSending,startSending,sendRefusal,retry,transition,startRead,status,jobAccounting,retireExpired,noteRoomAt,get:row};
 }

@@ -42,6 +42,22 @@ test('same release restarts; receipt and later work are different evidence',()=>
     assert.equal(fresh.status(['dot','muse'],{currentPrincipals:[firstWorker,secondWorker]}).canary_pass,false);
   }finally{db.close();rmSync(root,{recursive:true,force:true});}
 });
+test('a version that is not confirmed yet writes no rows, answers the same, and is on record afterwards',()=>{
+  const db=new DatabaseSync(':memory:');
+  try{
+    const old=create(db), changed=[{name:'claim',inputSchema:{type:'object',required:['selection']}},tools[1]];
+    const rows=()=>['releases','tool_shapes','input_shapes'].map(name=>db.prepare(`SELECT * FROM worker_instruction_${name} ORDER BY 1,2`).all());
+    const before=rows(), next=create(db,{tools:changed,recordNow:false});
+    assert.deepEqual(rows(),before);
+    const answers=()=>[next.refusal(firstWorker,old.metadata,'claim')?.code,next.refusal(firstWorker,next.metadata,'claim'),next.metadata];
+    const waiting=answers();
+    assert.equal(waiting[0],'refresh_your_tools');
+    next.record();next.record();
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM worker_instruction_releases').get().n,2);
+    assert.deepEqual(answers(),waiting);
+    assert.equal(create(db).refusal(firstWorker,next.metadata,'claim').code,'refresh_your_tools','a later version recognizes it');
+  }finally{db.close();}
+});
 test('only a known incompatible exact schema is refused; absent/unknown legacy metadata still works',()=>{
   const db=new DatabaseSync(':memory:');
   try{

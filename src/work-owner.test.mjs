@@ -255,6 +255,7 @@ test('a few are named, many are one line, and what only a person may decide keep
   const w=world(t), first=w.finish({session:S}); w.at(STEP); assert.match(noAgentTookLine(w.owner.forPerson()),new RegExp(`^No agent took: ${first} \\(completed\\)`));
   for(let n=0;n<6;n++) w.finish({session:S}); w.at(STEP); const many=w.owner.forPerson(); assert.equal(many.count,7);
   assert.equal(noAgentTookLine(many),'No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
+  assert.equal(noAgentTookLine(many,'dalan',{steps:false}),'No agent took 7 results and questions, the oldest from 2026-01-05. The list and what to do: dalan status --all');
   const mine={request_id:'fixture_question',question_id:'q',only_a_person:true,since:'2026-01-05T12:00:00.000Z'}, line=noAgentTookLine({count:8,items:[mine,...many.items]});
   assert.equal(line,'Only you may decide: dalan questions fixture_question. No agent took 7 results and questions, the oldest from 2026-01-05. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
   assert.equal(noAgentTookLine({count:0,items:[]}),null);

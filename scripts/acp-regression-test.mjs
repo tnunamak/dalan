@@ -81,8 +81,8 @@ try {
 
   // ---- F2: size refusals say which part is over and by how much
   await step('oversize refusals name the request bytes, the added bytes, the limit and the bytes to cut', async () => {
-    const big = 'é'.repeat(8300); // 16,600 bytes of request: over the brief limit on its own
-    await assert.rejects(prep(big), e => e instanceof Refusal && e.message === `brief is 16,600 bytes: your request alone; the limit is 16,384; cut at least 216 bytes from your request`, 'request alone');
+    const big = 'é'.repeat(32880); // 65,760 bytes of request: over the brief limit on its own
+    await assert.rejects(prep(big), e => e instanceof Refusal && e.message === `brief is 65,760 bytes: your request alone; the limit is 65,536; cut at least 224 bytes from your request`, 'request alone');
     // A synthetic request plus adapter context exceeds the brief limit.
     assert.equal(sizeRefusal('brief: 20000 UTF-8 bytes exceeds 16384; cut at least 3616 bytes', 4000), 'brief is 20,000 bytes: your request 4,000 + context added by the adapter and bridge 16,000; the limit is 16,384; cut at least 3,616 bytes from your request (pushing your local work drops the added context)');
     assert.match(sizeRefusal('task instructions: 25000 UTF-8 bytes exceeds 24576', 9000), /^task instructions \(brief, expected output and scope\) are 25,000 bytes: your request 9,000 \+ context added by the adapter and bridge 16,000; the limit is 24,576; cut at least 424 bytes/);
@@ -117,6 +117,8 @@ try {
     await assert.rejects(prep('[dot-build] a.py\nChange x to 3.'), error => error.code === 'build_input_unpublished' && /untracked work/.test(error.message), 'untracked work refuses a build');
     git('clean', '-fdq');
     const build = await prep('[dot-build] a.py\nChange x to 3.');
+    assert.match(build.expected_output, /run the named check with run_check/);
+    assert.match(build.expected_output, /cannot run the check, run the tests on your own computer if you have one and the brief allows it, hand in the patch anyway, and say what was not tested/);
     assert.equal(build.execution_scope, 'implementation'); assert.equal(build.inputs[0].base_sha, head); assert.ok(build.brief.startsWith('[dot-build] a.py'), 'no note before the build marker');
     write('a.py', 'x = 2\n');
     await assert.rejects(prep('[dot-build] a.py\nChange x to 3.'), /clean checkout/, 'tracked changes still refuse a build');

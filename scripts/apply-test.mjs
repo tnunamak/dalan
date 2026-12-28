@@ -278,11 +278,12 @@ let evidenceSha = sha(PATCH), served = PATCH, decided = [], getStatus = 'finishe
 // The fake bridge's apply reservation: null, 'applying', 'applied' or 'released'. dropConfirm loses the confirm; the other flags break one step.
 let reservation = null, dropConfirm = false, correctionAfterReserve = false, releaseReasons = [], attemptNo = 0, currentAttempt = null, takeoverAfterReserve = false, artifactGate = null, artifactSeen = null;
 const readFixture=peek=>bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { execution_scope:'implementation',scope_paths:['.'],inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && (reservation !== 'applying' || peek === '1') ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, receipt_id: 'receipt_' + RID, delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } },{tree:candidateTree});
+let reportPending = false;
 let takenReads = 0; // reads that a real bridge records as the owner taking the result in
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/status') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({default_worker:'dot'})); }
-  if (url.pathname === '/get') { if (url.searchParams.get('peek') !== '1') takenReads++; res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(readFixture(url.searchParams.get('peek')))); }
+  if (url.pathname === '/get') { if (url.searchParams.get('peek') !== '1') takenReads++; res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ ...readFixture(url.searchParams.get('peek')), ...(reportPending ? { report: null } : {}) })); }
   if (url.pathname === '/artifact') { if (artifactSeen) artifactSeen(); if (artifactGate) return artifactGate.then(() => { if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); res.end(served); }); if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); return res.end(served); }
   if (url.pathname === '/decide') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
     const body = JSON.parse(b), json = (code, value) => { res.statusCode = code; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
@@ -780,5 +781,11 @@ try {
   assert.doesNotMatch(r.stderr, /decide:/, 'a blocked report does not ask for acceptance');
   reportOutcome = 'completed';
   getStatus = 'queued'; r = await run('get', RID); assert.doesNotMatch(r.stderr, /decide:/, 'only a finished result asks for a decision');
+  // While Dalan's checks run, the report is held back. That is not a result without a patch.
+  reportPending = true;
+  for (const [status, words] of [['checking', /has no result yet; its checks still run\. Wait for it with .* wait req_applycli0001/], ['claimed', /has no result yet\. Wait for it with/]]) {
+    getStatus = status; r = await run('apply', RID, '--dir', clone(`early-${status}`));
+    assert.notEqual(r.code, 0); assert.match(r.stderr, words); assert.doesNotMatch(r.stderr, /nothing to apply/);
+  }
   console.log('apply-test ok');
 } finally { server.close(); fs.rmSync(base, { recursive: true, force: true }); }

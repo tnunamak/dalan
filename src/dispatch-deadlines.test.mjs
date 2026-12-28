@@ -164,8 +164,8 @@ test('deadline attention re-pages only after material growth and only for a witn
   const open=()=>{
     const s=new Store(file,{now:()=>now});
     const getStatus=s.status.bind(s);
-    s.status=options=>({...getStatus(options),by_worker:{w1:{pickup:{lapsed:count}}}});
-    s.deadlines.lapsedJobs=()=>witnessed&&count?[{request_id:'witness',deadline:'pickup',opened_at:new Date(origin-T).toISOString()}]:[];
+    s.status=options=>({...getStatus(options),by_worker:{w1:{start:{lapsed:count}}}});
+    s.deadlines.lapsedStarts=()=>witnessed&&count?[{request_id:'witness',opened_at:new Date(origin-T).toISOString()}]:[];
     return s;
   };
   store=open();
@@ -173,8 +173,10 @@ test('deadline attention re-pages only after material growth and only for a witn
   const pages=[];
   const attempted=[];
   let accept=true;
-  const owner={alert:async (_title,message,key)=>{
+  const owner={alert:async (_title,message,key,options)=>{
     if(key.startsWith('alert:dispatch_deadline:w1:')) {
+      assert.equal(options?.routine,false,'missed start deadline is a critical alert');
+      assert.equal(options?.deadline,true,'and it never takes all of the places kept for faults');
       attempted.push({key,message});
       if(accept)pages.push({key,message});
     }
@@ -214,4 +216,44 @@ test('deadline attention re-pages only after material growth and only for a witn
   await tick(2);
   assert.equal(pages.length,6,'retry remains due when current growth is material even below the attempted peak');
   assert.deepEqual(attempted.at(-1),peak,'lower-count retry keeps the same key and historical message');
+  // A record of an earlier version counted missed pickups too: 9 then hides a rise from 2 to 6 missed starts.
+  store.db.prepare("UPDATE bridge_state SET value=json_remove(json_set(value,'$.sent',9),'$.of') WHERE key='dispatch_deadline:w1:page_count'").run();
+  await tick(2);
+  assert.equal(pages.length,6,'the count is learned again without an alert');
+  await tick(6);
+  assert.equal(pages.length,7);
+});
+
+test('many missed pickups do not hide a missed start',t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());migrateDispatchDeadlines(db);
+  const early='2026-12-01T00:00:00.000Z',later='2026-12-01T01:00:00.000Z';
+  for(let i=0;i<25;i++)db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,lapsed_at) VALUES(?,'w1','w','known',?,1,?)").run('p'+i,early,early);
+  db.prepare("INSERT INTO start_deadlines(claim_id,request_id,worker,opened_at,bound_ms,observable,lapsed_at) VALUES('c','late-start','w1',?,1,1,?)").run(later,later);
+  assert.deepEqual(new DispatchDeadlines(db).lapsedStarts('w1').map(row=>row.request_id),['late-start']);
+});
+test('a damaged pause time counts as no pause, and stops nobody',t=>{
+  const h=fixture(t);h.add('hurt');h.add('well','other');
+  h.wake('w1',8);h.wake('w2',8,'other');
+  h.allStarted.add('dot').add('other');h.swept();
+  h.db.prepare("UPDATE pickup_deadlines SET paused_since='not a time' WHERE request_id='hurt'").run();
+  h.advance(5_000);h.allStarted.clear();h.swept();
+  assert.deepEqual(['hurt','well'].map(id=>[h.row(id).paused_since,h.row(id).paused_ms]),[[null,0],[null,5_000]]);
+  h.advance(T);h.swept();
+  assert.ok(h.row('hurt').lapsed_at&&h.row('well').lapsed_at);
+});
+test('a fault in one worker undoes only its own part; its clock then stands still until a pass succeeds',t=>{
+  const h=fixture(t);h.add('gone');h.add('late');h.add('well','other');
+  h.wake('w1',8);h.wake('w2',8,'other');
+  const faults=[],pass=()=>h.d.sweep(h.at(),{pickupClosure:row=>h.jobs.get(row.request_id).closed??null,claimStillActive:row=>h.claims.has(row.claim_id),
+    allLanesStarted:()=>false,onFault:worker=>faults.push(worker)});
+  h.db.exec("CREATE TRIGGER inert_fault BEFORE UPDATE OF lapsed_at ON pickup_deadlines WHEN NEW.worker='dot' BEGIN SELECT RAISE(ABORT,'inert fault'); END");
+  h.jobs.get('gone').closed='cancelled';h.advance(T);pass();
+  assert.deepEqual(faults,['dot']);
+  assert.equal(h.row('gone').closed_at,null,'what the pass wrote for this worker before the fault is undone');
+  assert.ok(h.row('well').lapsed_at,'the other worker is counted');
+  assert.equal(h.row('late').paused_since,h.at());
+  h.db.exec('DROP TRIGGER inert_fault');
+  h.advance(60_000);pass();
+  assert.equal(h.row('late').paused_ms,60_000,'the time of the fault does not count as waiting');
+  assert.ok(h.row('gone').closed_at&&h.row('late').lapsed_at);assert.deepEqual(faults,['dot']);
 });

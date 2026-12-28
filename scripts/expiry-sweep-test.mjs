@@ -37,8 +37,8 @@ try {
     const row=id=>s.db.prepare('SELECT valid_until,cancelled_reason FROM assignments WHERE request_id=?').get(id);
     assert(row('exp_bg_1').valid_until===iso(now+10*MIN)&&row('exp_none_1').valid_until===null&&row('exp_bad_1').valid_until===null,'valid_until mirror: '+JSON.stringify([row('exp_bg_1'),row('exp_none_1'),row('exp_bad_1')]));
     s.cancel('exp_bad_1'); // keep the explicit owner queue cap at the two rows under test
-    let threw=null;try{s.submit(payload('exp_bg_3',iso(now+30*MIN)),{mode:'none'},'','owner',false,null,'background',null,undefined,2);}catch(e){threw=e.message;}
-    assert(/^worker queue is full/.test(threw??''),'cap before expiry: '+threw);
+    let threw=null;try{s.submit(payload('exp_bg_3',iso(now+30*MIN)),{mode:'none'},'','owner',false,null,'background',null,undefined,2);}catch(e){threw=e;}
+    assert(/^worker queue is full/.test(threw?.message??'')&&threw?.code==='worker_queue_full','typed cap before expiry: '+threw);
     // a normal live row hides background ones; let it finish first so background rows are listable
     const c=s.claim('exp_none_1','dot','local-principal',6);s.finish('exp_none_1',c.claim_id,'completed','done','ok');
     assert(s.listPending().map(x=>x.request_id).join()==='exp_bg_1,exp_bg_2','listed before expiry');

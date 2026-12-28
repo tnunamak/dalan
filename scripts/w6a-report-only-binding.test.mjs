@@ -59,8 +59,9 @@ test('wake: the report starts nothing, no subscription or push exists, and autom
   assert.equal(status.enabled, false);
   assert.deepEqual(status.ledger.recent, [], 'no continuation or attention effect was recorded');
   assert.match(bridge.status().by_worker.lark.wake_mode.unattended_note, /not unattended/);
-  // The worker cannot raise its own wake either: notify_owner needs a capability the binding does not hold.
-  assert.match(refused(await bridge.tool(access, 'notify_owner', { text: 'wake up' })), /worker_capability_denied/);
+  // The worker cannot raise its own wake either: what it writes to its owner waits in the owner's inbox and starts nothing.
+  assert.equal(JSON.parse((await bridge.tool(access, 'notify_owner', { text: 'wake up' })).text).state, 'stored');
+  assert.deepEqual(bridge.cli(['wake', 'status', '--json']).json().ledger.recent, []);
 });
 
 test('execute: no host check or workspace write is reachable, and a host-execution job to the binding is refused', async () => {
@@ -75,6 +76,7 @@ test('execute: no host check or workspace write is reachable, and a host-executi
   const submitted = bridge.cli(['submit', '--stdin', '--json', '--worker', 'lark', '--execution', 'host'], JSON.stringify(host));
   assert.notEqual(submitted.code, 0, submitted.stdout);
   assert.match(submitted.stdout + submitted.stderr, /repository acme\/project is not allowed for worker/);
+  assert.equal(JSON.parse(submitted.stderr.trim().split('\n').at(-1)).code, 'refused_before_send', 'a program can tell this no from a lost answer');
   assert.deepEqual(bridge.sql("SELECT request_id FROM assignments WHERE execution<>'none'"), [], 'no job with host execution exists');
 });
 

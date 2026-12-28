@@ -42,7 +42,8 @@ import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
 import { formatUnread, isRepository, repositoryOf, takeDailyTurn, turnTaken, unreadLine } from '../src/unread-in-repository.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, decideWordList, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
+import { isAgentMessageId } from '../src/agent-messages.mjs';
+import { buildInbox, formatInbox, withAgentWords, readAgentMessagePages, parseWhen, decideWords, decideWordList, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -87,6 +88,7 @@ import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers,
 import { forgetWakeAddress, keepWakeAddress } from '../src/signal.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
+import { submissionLimits } from '../src/submission-policy.mjs';
 import { admissionAction, consumerCandidates, sentBy, sentByHeader, readerNames, resultReaderQuery, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { currentThread, returnThread } from '../src/requester-thread.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -474,19 +476,20 @@ function getReadHeaders(id) {
   return {'x-owner-capability':receipt(id).token};
 }
 
-async function readAnswerStdin(input) {
+async function readAnswerStdin(input,{kind='answer',maxBytes=MAX_ANSWER_BYTES,allowWhitespace=false}={}) {
   const chunks=[];
   let size=0;
   for await (const chunk of input) {
     const b=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
     size+=b.length;
-    if(size>MAX_ANSWER_BYTES) throw new Error(`answer stdin exceeds the ${MAX_ANSWER_BYTES} UTF-8 byte limit. Nothing was sent or saved; shorten it, it is never truncated`);
+    if(size>maxBytes) throw new Error(`${kind} stdin exceeds the ${maxBytes} UTF-8 byte limit. Nothing was sent or saved; shorten it, it is never truncated`);
     chunks.push(b);
   }
   let text;
   try { text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(Buffer.concat(chunks,size)); }
-  catch { throw new Error('answer stdin must be valid UTF-8. Nothing was sent or saved'); }
-  if(!text.trim()) throw new Error('answer text must not be blank');
+  catch { throw new Error(`${kind} stdin must be valid UTF-8. Nothing was sent or saved`); }
+  if(text.includes('\u0000')) throw new Error(`${kind} text must not contain NUL`);
+  if(!(allowWhitespace?text:text.trim())) throw new Error(`${kind} text must not be blank`);
   return text;
 }
 
@@ -835,13 +838,17 @@ async function inbox() {
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.
     await acknowledgeOwnerInboxStream(stream);
-    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
+    return {...box,...await readAgentMessages(all),...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
   const due=buildInbox(read.states,all?'all':producer).items.filter(i=>!['question','undecided','running'].includes(i.group)&&Date.parse(i.updated_at)<beforeCutoff);
   const byId=new Map(receiptsInScope.map(r=>[r.id,r]));
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
+}
+// What agents wrote to the owner. A bridge that cannot answer costs the inbox only this part, and the inbox says so.
+async function readAgentMessages(all) {
+  return readAgentMessagePages(path=>request(path,'GET',null,{'x-operator-key':operator()}),{all});
 }
 // One line for this session’s own finished jobs, not announced before. Best effort:
 // with no bridge or no receipts it returns no notice and never fails, so a session-start hook stays quiet.
@@ -1346,16 +1353,20 @@ async function main() {
         }
         // In a trial the user may name the connected agent, for any kind of job; the bridge decides (trial-agent.mjs).
         const agentName=!routing&&bridgeKnowsName(home,policy,worker);
-        const targets=routing?.allowed_workers??(unnamed
+        // This command says no itself, before anything is sent: whoever runs it (the steward) must be able to tell that from a lost answer.
+        const refuse=error=>{ throw Object.assign(error,{local_code:'refused_before_send'}); };
+        const chosen=()=>routing?.allowed_workers??(unnamed
           ?(repoAsked===undefined?ownWorkers(policy):ownWorkers(policy).filter(name=>policy.allowsRepo(name,repoAsked))).slice(0,1)
-          :[(agentName?ownWorkers(policy)[0]:freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']),inputs=body.inputs;
-        if(unnamed&&!targets.length) throw new Error(`repository ${repoAsked} is not allowed for any worker; update one with dalan worker allow NAME OWNER/REPO`);
+          :[(agentName?ownWorkers(policy)[0]:freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']);
+        let targets; try { targets=chosen(); } catch(error) { refuse(error); }
+        const inputs=body.inputs;
+        if(unnamed&&!targets.length) refuse(new Error(`repository ${repoAsked} is not allowed for any worker; update one with dalan worker allow NAME OWNER/REPO`));
         for(const target of targets) {
           if(routing&&!policy.workers.has(target))throw new Error('unknown eligible worker '+target);
           if(Array.isArray(inputs)&&inputs.some(input=>input?.github_repo!==undefined)) {
             const repoName=inputs[0]?.github_repo;
             if(inputs.length!==1) throw new Error('one repository input per job; submit separate jobs for multiple repositories');
-            if(typeof repoName!=='string'||!policy.allowsRepo(target,repoName)) throw new Error(`repository ${typeof repoName==='string'?repoName:'(invalid repository)'} is not allowed for worker "${target}"; update it with dalan worker allow ${target} OWNER/REPO, or choose another worker`);
+            if(typeof repoName!=='string'||!policy.allowsRepo(target,repoName)) refuse(new Error(`repository ${typeof repoName==='string'?repoName:'(invalid repository)'} is not allowed for worker "${target}"; update it with dalan worker allow ${target} OWNER/REPO, or choose another worker`));
           }
         }
       }
@@ -1543,6 +1554,10 @@ async function main() {
         if(!json&&process.stdout.isTTY){result=formatW2Inbox(result);plainOutput=true;}
         break;
       }
+      if(isAgentMessageId(id)) { // a message from an agent: opening it marks it read, --peek does not
+        result=withAgentWords(await request('/agent-messages?id='+encodeURIComponent(id)+(args.includes('--peek')?'&peek=1':''),'GET',null,{'x-operator-key':operator()}));
+        break;
+      }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+readerQuery({peek:Boolean(headers['x-operator-key'])||args.includes('--peek')}),'GET',null,headers); if(!id.startsWith('msg_')) { indexArtifacts(id,result); if(!headers['x-operator-key']) warnAnonymousRead(result); }
       if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=await jobVerification(result,headers,{recordForge:args.includes('--record-forge')});
       // Only a read with the job's own capability may decide it.
@@ -1599,6 +1614,12 @@ async function main() {
     case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
     case 'delete': { const id=refuseUnknownOptions('delete',{flags:['--json'],requestId:true,multipleIds:true}); if(!id) throw new Error('delete requires request id'); if(args.filter(positionalRequestId).length>1) throw new Error(`delete takes one request ID, so nothing was deleted. Run it once for each job, for example: dalan delete ${id}`); result=await request('/delete','POST',{id},{'x-owner-capability':receipt(id).token}); if(!json&&result?.deleted) console.error('Deleted the stored result and notices; result files may remain if cleanup is pending. The original job text remains in the database and may remain in backups or requester receipts. To remove the service data, run dalan service uninstall and inspect and remove the folder it names. The worker’s provider may keep its own copy.'); break; }
     case 'cancel': { const {id,reason}=localCancelArguments(args); result=await request('/cancel','POST',{id,reason},{'x-owner-capability':receipt(id).token}); if(result?.unanswered_question?.note) console.error(`dalan: ${result.unanswered_question.note}`); break; }
+    case 'desktop-notices': {
+      if(args.length!==1||!['on','off'].includes(args[0]))throw new Error('usage: dalan desktop-notices on | off');
+      const {setDesktopNotice}=await import('../src/desktop-result-notice.mjs');
+      setDesktopNotice(defaultPath(home,'.config/dot-bridge'),args[0]==='on');
+      result=`Desktop result notices: ${args[0]}.`; plainOutput=true; break;
+    }
     case 'status': {
       if(supportMode) {
         if(!json||args.length!==2) throw new Error('usage: dalan status --support --json');
@@ -1631,6 +1652,8 @@ async function main() {
         catch { /* Old, disabled or unavailable operator route: retain normal status. */ }
       }
       let recoveryLine='';
+      if(result.desktop_result_notice?.enabled&&!result.desktop_result_notice.available) recoveryLine+='\nDesktop result notices unavailable: '+result.desktop_result_notice.reason+'.';
+      else if(result.desktop_result_notice?.enabled&&['failed_or_unknown','outcome_unknown'].includes(result.desktop_result_notice.last_attempt)) recoveryLine+='\nDesktop result notice program failed or outcome uncertain; results remain in dalan inbox.';
       const native=nativeInboxReceipts(producerId());
       if(native.length) {
         const recovery=await readInboxPages(native,peekInboxPage,{budgetMs:500,hardCapMs:500});
@@ -1722,7 +1745,14 @@ async function main() {
           result.verification_evidence=verificationEvidence(job);
         } else result.verification_evidence=await jobVerification(job,headers);
       } catch(error) {if(forChecks)result.forge_follow={state:'not_run',reason:forgeObservationRouteMissing(error)?error.code:'forge_ci_unreadable'};} } waitOutput=true; process.exitCode=result.forge_follow?.reason==='forge_follow_timeout'?2:result.forge_follow?.state==='failed'?1:waitExitCode(result.status); if(!forChecks&&!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
-    case 'note': { const [id,...parts]=args.filter(a=>a!=='--json'); if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw new Error('note accepts only --json as an option'); const text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
+    case 'note': {
+      const stdinCount=args.filter(a=>a==='--stdin').length;
+      const [id,...parts]=args.filter(a=>!['--json','--stdin'].includes(a));
+      if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw new Error('note accepts only --json and --stdin as options');
+      if(!id||stdinCount>1||(stdinCount&&parts.length)||(!stdinCount&&!parts.join(' '))) throw new Error('note requires request id and exactly one of text or --stdin');
+      const text=stdinCount?await readAnswerStdin(process.stdin,{kind:'note',maxBytes:submissionLimits.note}):parts.join(' ');
+      result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break;
+    }
     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||!existingRequestId.test(ids[0])) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});result=ownerQuestionCommands(result,ids[0]);break; }
     case 'answer': {
       if(args.some((a,i)=>a.startsWith('-')&&!['--json','--stdin'].includes(a)&&!(i===0&&existingRequestId.test(a)))) throw new Error('answer accepts only --json and --stdin as options');
@@ -1754,14 +1784,18 @@ async function main() {
       result=await request('/continuing/decline','POST',{id,question_id:questionId},{'x-owner-capability':receipt(id).token});
       break; }
     case 'tell': {
-      const worker=option('--worker'), work=option('--work');
-      if((parsedArgs.has('--worker')&&!worker)||(parsedArgs.has('--work')&&!work)) throw new Error('tell options require a value');
+      const worker=option('--worker'), work=option('--work'), reply=option('--reply');
+      if((parsedArgs.has('--worker')&&!worker)||(parsedArgs.has('--work')&&!work)||(parsedArgs.has('--reply')&&!reply)) throw new Error('tell options require a value');
       const rest=parsedArgs.positionals;
-      if(parsedArgs.unknown.length||parsedArgs.has('--help')||parsedArgs.has('-h')||rest.some(arg=>arg.startsWith('-'))) throw new Error('tell accepts --worker NAME, --work ID and --json');
-      const text=rest.join(' ');
-      if(!text) throw new Error('tell requires text');
+      if(parsedArgs.unknown.length||parsedArgs.has('--help')||parsedArgs.has('-h')||rest.some(arg=>arg.startsWith('-'))) throw new Error('tell accepts --worker NAME, --work ID, --reply MESSAGE_ID, --stdin and --json');
+      if(reply&&(worker||work)) throw new Error('--reply goes to the agent that wrote the message; leave out --worker and --work');
+      if(reply&&!isAgentMessageId(reply)) throw new Error(`--reply needs the ID of a message from an agent (amsg_...); see: ${cli} inbox`);
+      const stdinCount=parsedArgs.values('--stdin').length;
+      if(stdinCount>1||(stdinCount&&rest.length)||(!stdinCount&&!rest.join(' '))) throw new Error('tell requires exactly one of text or --stdin');
+      const text=stdinCount?await readAnswerStdin(process.stdin,{kind:'tell',maxBytes:4096,allowWhitespace:true}):rest.join(' ');
       const headers=work?{'x-owner-capability':receipt(work).token}:{};
-      result=await request('/tell','POST',{text,...(worker?{worker}:{}),...(work?{request_id:work}:{})},headers);
+      result=await request('/tell','POST',{text,...(worker?{worker}:{}),...(work?{request_id:work}:{}),...(reply?{in_reply_to:reply}:{})},headers);
+      if(!parsedArgs.has('--json')&&result?.unread?.count>1) process.stderr.write(`This worker has ${result.unread.count} unread messages, this one included. The oldest waits since ${result.unread.oldest_at}.\n`);
       break;
     }
     case 'untell': { const worker=option('--worker'),rest=parsedArgs.positionals;if(parsedArgs.has('--worker')&&!worker)throw new Error('--worker requires a name');if(parsedArgs.unknown.length||rest.length!==1||rest[0].startsWith('-')) throw new Error('untell requires message ID (optional --worker NAME, --json)');result=await request('/untell','POST',{message_id:rest[0],...(worker?{worker}:{})});break; }
@@ -2039,7 +2073,7 @@ async function main() {
       break;
     }
     case 'steward': {
-      const {stewardCommand}=await import('../src/steward-cli.mjs');
+      const {stewardCommand,submitFailure}=await import('../src/steward-cli.mjs');
       const outcome=await stewardCommand(args,{home,root,receipts,request,receiptFor:receipt,operatorHeaders:()=>({'x-operator-key':operator()}),
         downloadBytes:async(artifactId,ownerHeaders)=>{
           const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
@@ -2054,9 +2088,9 @@ async function main() {
             const {spawn}=await import('node:child_process');
             await new Promise((resolve,reject)=>{
               const child=spawn(process.execPath,[process.argv[1],'submit','--file',file,'--worker',worker,'--execution',execution,'--deliver','none','--json'],{stdio:['ignore','ignore','pipe']});
-              let stderr=''; child.stderr.on('data',chunk=>{ if(stderr.length<4000) stderr+=chunk; });
+              let stderr=''; child.stderr.on('data',chunk=>{ if(stderr.length<64_000) stderr+=chunk; });
               child.on('error',reject);
-              child.on('close',code=>code===0?resolve():reject(new Error(`submit failed (exit ${code}): ${stderr.trim().split('\n').filter(Boolean).slice(-2).join(' ')}`)));
+              child.on('close',code=>code===0?resolve():reject(submitFailure(code,stderr)));
             });
           } finally { fs.rmSync(temp,{recursive:true,force:true}); }
         }});
@@ -2122,7 +2156,8 @@ async function main() {
             await download(candidate.artifact_id,target,headers);
             return fs.readFileSync(target);
           });
-          if(!selected) throw new Error('this result has no patch artifact (nothing to apply)');
+          if(!selected) throw new Error(got.report?'this result has no patch artifact (nothing to apply)'
+            :`not applied: ${id} has no result yet${got.status==='checking'?'; its checks still run':''}. Wait for it with ${applyCli} wait ${id}, then apply it.`);
           ({artifact:art,patch}=selected);
         }
         const patchArgs={dir,patch,sha256:art.sha256,baseSha:ev?.base_sha??got.assignment?.inputs?.[0]?.base_sha};

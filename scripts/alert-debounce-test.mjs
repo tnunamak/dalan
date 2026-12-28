@@ -14,7 +14,7 @@ async function fixture(run) {
   const originalFile=process.env.DOT_BRIDGE_ALERTS_FILE,originalFetch=globalThis.fetch;
   const alertsFile=path.join(root,'alerts.env'),dbFile=path.join(root,'bridge.db');
   process.env.DOT_BRIDGE_ALERTS_FILE=alertsFile;
-  let now=origin,store,skipped=0,pause=0,mode='ok',recoveryPoint=null;
+  let now=origin,store,skipped=0,pause=0,mode='ok',recoveryPoint=null,publicAddress=null;
   let stale={count:0,max_idle_ms:0},denied={count:0,request_ids:[]};
   const attempts=[],accepted=[],logged=[],closedBodies=[];
   const response=status=>new Response(new ReadableStream({
@@ -47,11 +47,11 @@ async function fixture(run) {
     get store(){return store;},get now(){return now;},set now(value){now=value;},
     advance:ms=>{now+=ms;},skip:value=>{skipped=value;},pause:value=>{pause=value;},
     stale:value=>{stale=value;},denied:value=>{denied=value;},
-    publisher:value=>{mode=value;},recoveryPoint:value=>{recoveryPoint=value;},configure,attempts,accepted,logged,closedBodies,
+    publisher:value=>{mode=value;},recoveryPoint:value=>{recoveryPoint=value;},publicAddress:value=>{publicAddress=value;},configure,attempts,accepted,logged,closedBodies,
     removeConfig:()=>rm(alertsFile,{force:true}),
     // Drive the alert loop with the test publisher. Owner-thread routing and its receipts are tested separately.
     tick:()=>checkAlerts(store,notice=>logged.push(notice),{alert:(title,message,idempotencyKey)=>
-      publishAlert(title,message,notice=>logged.push(notice),{idempotencyKey,skipLog:idempotencyKey.startsWith('alert:uncertain:')})},{recoveryPoint}),
+      publishAlert(title,message,notice=>logged.push(notice),{idempotencyKey,skipLog:idempotencyKey.startsWith('alert:uncertain:')})},{recoveryPoint,publicAddress,home:'/dalan'}),
     reopen:()=>{store.db.close();open();},
     queue:id=>store.submit({schema_version:1,request_id:id,brief:'fixture queued work',inputs:[],expected_output:'report',execution_scope:'read-only'},{mode:'none'},null,'owner'),
     count:(title,prefix)=>accepted.filter(n=>n.title===`Dalan ${title}`&&n.body.startsWith(prefix)).length,
@@ -88,6 +88,16 @@ await test('a message whose arrival is unknown is one line in the log, never an 
   assert.deepEqual(sent.filter(message=>/uncertain_delivery/.test(message)),[]);
 }));
 
+await test('an alert that found no place is dropped once its cause has ended, and only the one that is true now goes out',()=>fixture(async h=>{
+  const tried=[],full=()=>checkAlerts(h.store,()=>{},{alert:(_title,message)=>{tried.push(message.split(':')[0]);return false;}});
+  h.skip(1);await full();h.advance(30*MIN);await full();h.advance(HOUR);await full();
+  assert.deepEqual(tried,['skipped_by_worker','skipped_by_worker'],'it is tried again while there is no place');
+  // That cause ends and another one begins before there is a place again.
+  h.skip(0);h.stale({count:1,max_idle_ms:HOUR});await full();
+  h.advance(30*MIN);await h.tick();await h.tick();
+  assert.deepEqual(h.accepted.map(n=>n.body.split(':')[0]),['stale_claims']);
+}));
+
 await test('a queued job that no worker can take, because an earlier message may have arrived, is named, and each such job for itself',()=>fixture(async h=>{
   const count=title=>h.count(title,'delivery_blocks_job'), notice=(id,kind,state)=>h.store.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at,state) VALUES(?,?,?,?,?)').run(`${id}-${kind}`,kind,id,new Date(h.now).toISOString(),state);
   const taken=id=>h.store.db.prepare("INSERT INTO claims(request_id,claim_id,claimant,claimed_at,state) VALUES(?,?,'fixture',?,'abandoned')").run(id,`claim-${id}`,new Date(h.now).toISOString());
@@ -122,6 +132,16 @@ await test('ntfy basic auth uses the configured owner publisher',()=>fixture(asy
   assert.equal(await publishAlert('Notice','fixture',()=>{},{requirePublisher:true}),true);
   assert.equal(h.accepted.length,1);
   assert.equal(h.accepted[0].authorization,'Basic '+Buffer.from(['fixture-user','fixture-password'].join(':')).toString('base64'));
+}));
+
+await test('a closed public address tells the owner once, with the command that opens it, and says when it is open again',()=>fixture(async h=>{
+  await h.configure(true);const count=title=>h.count(title,'public_address_closed'), at=state=>h.publicAddress(state&&{state,origin:'https://a.example.test'});
+  at('closed');await h.tick();h.advance(MIN);await h.tick();assert.equal(count('attention'),0);
+  h.advance(MIN);await h.tick();h.advance(HOUR);await h.tick();assert.equal(count('attention'),1);
+  assert.match(h.accepted.at(-1).body,/https:\/\/a\.example\.test is closed.*keeps running.*dalan service open-address --home/);
+  h.reopen();at(null);await h.tick();assert.deepEqual([count('attention'),count('recovered')],[1,0]);
+  at('open');await h.tick();assert.equal(count('recovered'),1);
+  h.advance(HOUR);at('renamed');await h.tick();h.advance(2*MIN);await h.tick();assert.equal(count('attention'),2);assert.match(h.accepted.at(-1).body,/another name/);
 }));
 
 await test('a backup check that cannot prove a backup tells the owner once, across restarts, and says when it is over',()=>fixture(async h=>{
@@ -432,4 +452,34 @@ await test('historical migration fixtures retain columns already present on repl
   assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,92);
   assert.deepEqual(h.row(),row,'replayed migration must preserve existing success evidence');
   await h.tick();assert.equal(h.count('attention','skipped_by_worker:'),1);
+}));
+
+await test('unread worker warning uses the owner alert route once, even across repeated service passes',()=>fixture(async h=>{
+  const sent=[];
+  for(let i=0;i<6;i++){
+    const {store}=h;
+    store.ownerUnreadMessageWarnings=()=>[{message_id:'unread-fixture',worker:'worker-a',created_at:new Date(origin).toISOString(),preview:'sanitized first words'}];
+    store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,'owner-thread'));
+    const attention=ownerAttention({db:store.db,threadId:'owner-thread',log:()=>{},stamp:()=>new Date(h.now).toISOString(),effects:store.w2Effects,transact:fn=>store.inTransaction(fn),sanitize:(title,message)=>({title,message}),send:async({threadId,message})=>{assert.equal(threadId,'owner-thread');sent.push(message);return {accepted:true};}});
+    await checkAlerts(store,()=>{},attention);h.advance(MIN);if(i===2)h.reopen();
+  }
+  const matching=sent.filter(s=>s.includes('worker_unread_message:'));
+  assert.equal(matching.length,1);assert.match(matching[0],/worker-a has not read a message since.*sanitized first words/);
+}));
+
+await test('ten delivery blocked jobs are collected durably across Store close and reopen',()=>fixture(async h=>{
+  const sent=[];
+  for(let i=0;i<10;i++){
+    const id=`blocked-group-${i}`;h.queue(id);
+    h.store.db.prepare("INSERT INTO claims(request_id,claim_id,claimant,claimed_at,state) VALUES(?,?,'fixture',?,'abandoned')").run(id,`claim-${id}`,new Date(h.now).toISOString());
+    h.store.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at,state) VALUES(?,?,?,?,?)').run(`note-${id}`,'t3',id,new Date(h.now).toISOString(),'uncertain_terminal');
+  }
+  const tick=async()=>{const {store}=h;store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,'owner-thread'));
+    const attention=ownerAttention({db:store.db,threadId:'owner-thread',log:()=>{},stamp:()=>new Date(h.now).toISOString(),effects:store.w2Effects,transact:fn=>store.inTransaction(fn),sanitize:(title,message)=>({title,message}),send:async({message})=>{sent.push(message);return {accepted:true};}});
+    await checkAlerts(store,()=>{},attention);
+  };
+  const pages=()=>sent.filter(m=>m.includes('delivery_blocks_job:'));
+  await tick();h.advance(30*MIN);await tick();assert.equal(pages().length,1);
+  h.reopen();h.advance(10*MIN);await tick();assert.equal(pages().length,2);
+  assert.match(pages()[1],/9 more alerts/);await tick();assert.equal(pages().length,2);
 }));

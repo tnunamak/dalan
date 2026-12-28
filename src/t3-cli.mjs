@@ -2,7 +2,8 @@
 // Dalan's T3 command. The T3 adapter (src/t3.mjs) runs this file as a child process for every thread operation, so a hung
 // T3 call is bounded and killed like any CLI call. It speaks the small command language the adapter has always used
 // (`threads inspect|read|send|list|create|wait|set`, `projects list`) and answers with one JSON envelope,
-// `{ok:true,data}` or `{ok:false,error:{code,message}}`, and a non-zero exit on failure.
+// `{ok:true,data}` or `{ok:false,error:{code,message}}`, and a non-zero exit on failure. `not_sent:true` beside the code says that
+// `threads send` ended before it handed the message to T3; without it, nobody knows.
 //
 // It talks only to supported T3 surfaces: the local server's HTTP API and orchestration WebSocket, authorized by a short
 // session from the matching `t3 auth session issue`, and the `t3 thread start` command. It never runs `t3code`, which on a
@@ -61,7 +62,7 @@ async function withSession(fn, expectedEnvironment) {
 
 const get = (s, pathname) => authenticatedRequest(s.origin, s.token, pathname);
 
-export async function dispatch(s, command, {expectedEnvironment,readRuntime=runtime,request=authenticatedRequest,invoke=rpcRequest}={}) {
+export async function dispatch(s, command, {expectedEnvironment,readRuntime=runtime,request=authenticatedRequest,invoke=rpcRequest,onHandOver=()=>{}}={}) {
   const issued = await request(s.origin, s.token, '/api/auth/websocket-ticket', 'POST');
   if (typeof issued?.ticket !== 'string' || !issued.ticket) throw new T3CliError('T3_TICKET', 'T3 did not issue a WebSocket ticket');
   const url = new URL('/ws', s.origin);
@@ -76,6 +77,7 @@ export async function dispatch(s, command, {expectedEnvironment,readRuntime=runt
   }
   // No await between the final local environment observation and handing
   // the command to transport; this is not an atomic remote compare-and-send.
+  onHandOver();
   return invoke(url, 'orchestration.dispatchCommand', { commandId: `dalan:${randomUUID()}`, ...command });
 }
 
@@ -247,6 +249,8 @@ export async function run(argv, stdin = readStdin) {
   if (key === 'threads inspect') {
     return withSession(async s => {
       const projection = await bounded(s, flags.thread);
+      // The development T3 answers only while the main one does not. That it does not know a thread says nothing about the main one.
+      if (!projection && s.name === 'dev') throw new T3CliError('T3_PRE_DISPATCH', 'only the development T3 answers, and it does not know this thread; start the main T3');
       return { thread: projection ? threadMetadata(projection) : null, runtime: { environmentId: s.environmentId } };
     });
   }
@@ -257,6 +261,8 @@ export async function run(argv, stdin = readStdin) {
     if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !idempotencyKey)) throw new T3CliError('T3_USAGE', 'threads send: --idempotency-key needs a value');
     const text = flags.stdin ? await stdin() : flags.prompt;
     if (typeof text !== 'string' || !text) throw new T3CliError('T3_USAGE', 'threads send: no message');
+    // From here to the hand-over an error proves that this message is not in the thread. Finding it there ends that too.
+    let mayHaveArrived = false;
     return withSession(async s => {
       const projection = await bounded(s, flags.thread);
       if (!projection||flags['expected-environment']!==undefined&&projection.thread?.id!==flags.thread)
@@ -267,6 +273,7 @@ export async function run(argv, stdin = readStdin) {
       // key on other parameters is refused, never answered with the old message's receipt (R-077).
       const earlier = (projection.messages ?? []).map(message => message?.id).filter(id => typeof id === 'string');
       if (earlier.includes(messageId)) {
+        mayHaveArrived = true;
         const receipt={replayed:true,commandId};
         if(keyRecord) {
           try { recordKeyedSend(s,keyRecord,params); }
@@ -288,15 +295,15 @@ export async function run(argv, stdin = readStdin) {
         if(flags['expected-environment']!==undefined&&fresh?.thread?.id!==flags.thread)
           throw new T3CliError('THREAD_NOT_FOUND','thread not found');
         const freshEarlier = (fresh?.messages ?? []).map(message => message?.id).filter(id => typeof id === 'string');
-        if (freshEarlier.includes(messageId)) { return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } }; }
+        if (freshEarlier.includes(messageId)) { mayHaveArrived = true; return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } }; }
         if (keyPrefix && freshEarlier.some(id => id.startsWith(keyPrefix))) { releaseRecord(); throw new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content'); }
       }
       const receipt = await dispatch(s, {
         type: 'message.dispatch', commandId, threadId: flags.thread, messageId, text, attachments: [], createdBy: 'user', creationSource: 'web',
         dispatchMode: dispatchModeFor(projection, flags['if-busy']), ...(selection ? { modelSelection: selection } : {}),
-      },{expectedEnvironment:flags['expected-environment']});
+      },{expectedEnvironment:flags['expected-environment'],onHandOver:()=>{mayHaveArrived=true;}});
       return { thread: { id: flags.thread }, message: { messageId }, receipt, runtime: { environmentId: s.environmentId } };
-    },flags['expected-environment']);
+    },flags['expected-environment']).catch(error=>{throw mayHaveArrived?error:Object.assign(error,{notSent:true});});
   }
   if (key === 'threads create') {
     unsupported(flags, ['env-mode', 'project-policy', 'wait', 'timeout'], 'threads create');
@@ -377,6 +384,6 @@ if (isMain()) {
   try {
     answer({ ok: true, data: await run(process.argv.slice(2)) }, 0);
   } catch (error) {
-    answer({ ok: false, error: { code: error.code ?? 'T3_ERROR', message: String(error.message ?? error).slice(0, 2000) } }, 1);
+    answer({ ok: false, error: { code: error.code ?? 'T3_ERROR', message: String(error.message ?? error).slice(0, 2000), ...(error.notSent === true ? { not_sent: true } : {}) } }, 1);
   }
 }

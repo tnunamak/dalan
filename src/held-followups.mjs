@@ -1,10 +1,14 @@
+import { safeDiagnostic } from './diagnostic.mjs';
+import { reasonsFromError } from './work-order.mjs';
 import {validateAssignmentAttemptControls} from './assignment-attempt-controls.mjs';
 import {isDeepStrictEqual} from 'node:util';
 import {INVALID_SUBMIT_CONTROLS,validateSubmitControls} from './submit-controls.mjs';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { admitReadableTask, instructionBytes, submissionLimits } from './submission-policy.mjs';
+import { admitReadableTask, instructionBytes, submissionLimits, renderAssignment } from './submission-policy.mjs';
 import { priorResultStart } from './hidden-text.mjs';
 import { requesterLocalContextMarker } from './requester-local-context.mjs';
+import { normalizeMeta, metaFields, canonicalMetaValue } from './objectives.mjs';
+import { parseRequiredCapabilities } from './execution.mjs';
 
 // A follow-up submitted with `after` waits here, outside assignments, so no worker can see it. When its predecessor ends the
 // bridge replays the stored submit through the ordinary /submit path (server.mjs releaseFollowups), under the policy of that day.
@@ -42,11 +46,21 @@ export const heldOwnerRow = (db, id) => {
 export const hasHeldFollowup = (db, id) => heldOwnerRow(db, id) !== undefined;
 
 // What the owner reads for a held or never-released follow-up; null once a real assignment exists.
+// A start refusal is kept in the held row's reason (no new column):
+// retry_after:<iso>:<refusals>:<code>. The legacy form has no suffix.
+const RETRY_AFTER=/^retry_after:(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)(?::(\d+):([a-z][a-z0-9_]*))?$/;
+export const followupWait = r => {
+  const m=RETRY_AFTER.exec(r?.reason??'');
+  return m?{retry_at:m[1],refusals:Number(m[2]??1),code:m[3]??'service_unavailable'}:null;
+};
 export function heldView(db, id) {
   const r = row(db, id);
   if (!r || r.state === 'released') return null;
   const base = { request_id: id, status: r.state === 'held' ? 'held' : 'cancelled', after: r.prior_id, pass_result: !!r.pass_result, on_failure: r.on_failure, created_at: r.created_at };
-  return r.state === 'held' ? base : { ...base, cancelled_reason: r.reason };
+  if (r.state !== 'held') return { ...base, cancelled_reason: r.reason };
+  const wait=followupWait(r);
+  return { ...base, waiting_for:r.prior_id,
+    ...(wait?{start_refused:{code:wait.code,refusals:wait.refusals,retry_at:wait.retry_at}}:{}) };
 }
 
 // Held rows have no assignment or worker progress yet. Report only facts
@@ -62,6 +76,7 @@ export function heldOwnerState(db, id) {
   const view = heldOwnerView(db, id);
   if (!view) return null;
   return {request_id:id,status:view.status,worker_break:false,blocker_count:0,last_blocker:null,
+    ...(view.waiting_for?{waiting_for:view.waiting_for}:{}),...(view.start_refused?{start_refused:view.start_refused}:{}),
     inbox:view.status==='held'?null:{
       cancelled_reason:view.cancelled_reason,
       cancelled_by_owner:view.cancelled_reason==='cancelled_by_owner'
@@ -81,9 +96,18 @@ export function cancelHeld(store, id, reason = null) {
 }
 
 // How the predecessor ended: null while it is open, 'cancelled', or the report outcome of a finished job.
-export function priorOutcome(db, id) {
+export function priorOutcome(db, id, nowMs = Date.now()) {
   const a = db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
-  if (!a) return row(db, id)?.state === 'cancelled' ? 'cancelled' : null;
+  if (!a) {
+    if (row(db, id)?.state === 'cancelled') return 'cancelled';
+    // Before acquisition a routed predecessor has no assignment. Match the
+    // pull queue's projected expiry, including an unswept deadline.
+    const ended = db.prepare(`SELECT 1 FROM policy_work_orders
+      WHERE request_id=? AND child_request_id IS NULL AND
+        (state='cancelled' OR (state='queued' AND json_extract(routing,'$.deadline_at')<=?))`)
+      .get(id,new Date(nowMs).toISOString());
+    return ended ? 'cancelled' : null;
+  }
   if (a.status === 'cancelled') return 'cancelled';
   if (a.status !== 'finished') return null;
   return db.prepare('SELECT outcome FROM reports WHERE request_id=?').get(id)?.outcome ?? 'finished';
@@ -142,7 +166,7 @@ export function followCarry(store, assignment, follows, stored) {
   if (store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(priorId)?.status !== 'finished') return sent;
   const report = store.db.prepare('SELECT summary,result FROM reports WHERE request_id=?').get(priorId);
   if (typeof report?.result !== 'string') return sent;
-  const section = withPriorResult(assignment, priorId, report, priorOutcome(store.db, priorId)).brief.slice(brief.length);
+  const section = withPriorResult(assignment, priorId, report, priorOutcome(store.db, priorId, store.nowMs?.())).brief.slice(brief.length);
   // No room for any result text: the section would hold only the truncation marker, so the follow-up is not a carrying one.
   if (section === head + priorResultMarker(priorId)) return sent;
   const next = { ...assignment, brief: own + section + brief.slice(own.length) };
@@ -168,6 +192,81 @@ function validateAfter(body) {
   return { priorId: after.prior_id, passResult: after.pass_result === true, onFailure: after.on_failure ?? 'cancel' };
 }
 
+// Compare the same envelope held by the original submit. Terminal rows have
+// deliberately erased the body: their existing receipt-only retry remains.
+// The ordinary retry checks immutable material, route and explicit controls,
+// not waiter/producer metadata. A replay must never replace the retained body.
+// POST /submit field inventory. Exact fields also use the default below;
+// new, unclassified envelope fields fail closed automatically. The tests
+// check that a newly read route field has been deliberately classified.
+export const heldIntentFields = Object.freeze({
+  exact: Object.freeze([
+    'continuing_worker_selection','destination_revisions','overlap','revises',
+    'routing','subagent_id','supersedes','w2_return',
+  ]),
+  byRule: Object.freeze([
+    'assignment','worker','delivery','review','background','execution','required_capabilities',
+    'caller_waiting','consumer','action','meta','tools','tool_names','command_key',
+    'destination_revision','relationship_id','return_mode','return_route','environment_id',
+    'sensitive_scope_override','allow_main','exclude_sensitive',
+    // These are checked separately by the unchanged owner / after checks;
+    // the stored envelope has follows in place of after.
+    'owner_token','after','follows',
+  ]),
+  mayDiffer: Object.freeze([
+    // Response waiting/attribution; the retained body is never rewritten.
+    'consumer_waits','requester_thread','return_binding_reason','producer',
+    // Admission/preview controls, not new material for an existing job.
+    'minutes','queue_anyway','refuse_defer','max_queued','defer_queued','dry_run','facade_submit_until',
+  ]),
+});
+const speciallyComparedHeldFields = new Set([...heldIntentFields.byRule,...heldIntentFields.mayDiffer]);
+
+function sameHeldIntent(store, stored, incoming) {
+  if (!isDeepStrictEqual(renderAssignment(stored.assignment),renderAssignment(incoming.assignment))) return false;
+  const oldWorker=stored.worker ?? (store.workers?.workers?.size===1 ? [...store.workers.workers.keys()][0] : 'dot');
+  if (incoming.worker!==undefined && incoming.worker!==oldWorker) return false;
+  const oldDelivery=stored.delivery ?? 'none', newDelivery=incoming.delivery ?? 'none';
+  // An inbox-only repetition must not rewrite the delivery already retained.
+  // An explicitly selected different live route is changed intent.
+  if (newDelivery!=='none' && newDelivery!==oldDelivery) return false;
+  if (!!stored.review!==!!incoming.review || !!stored.background!==!!incoming.background) return false;
+  if (incoming.execution!==undefined && incoming.execution!==(stored.execution??store.workers?.defaultExecution??'none')) return false;
+  const caps=parseRequiredCapabilities(incoming.required_capabilities);
+  if(caps!==null&&!isDeepStrictEqual(caps,parseRequiredCapabilities(stored.required_capabilities))) return false;
+  if (incoming.caller_waiting!==undefined && !!incoming.caller_waiting!==!!stored.caller_waiting) return false;
+  if (incoming.consumer!==undefined && incoming.consumer!==stored.consumer) return false;
+  if (incoming.action!=null && String(incoming.action).trim()!==String(stored.action??'').trim()) return false;
+  const before=normalizeMeta(stored.meta), after=normalizeMeta(incoming.meta);
+  if(metaFields.some(k=>before[k]!=null&&after[k]!=null&&canonicalMetaValue(k,before[k])!==canonicalMetaValue(k,after[k]))) return false;
+  // Explicit identity-bearing controls with no safe derived held default.
+  // No changed field is persisted or applied by the duplicate response.
+  for(const key of ['tools','tool_names','command_key','destination_revision','relationship_id','return_mode',
+    'return_route','environment_id','sensitive_scope_override']) {
+    if(incoming[key]!==undefined&&!isDeepStrictEqual(incoming[key],stored[key])) return false;
+  }
+  for(const key of ['allow_main','exclude_sensitive']) if(incoming[key]!==undefined&&!!incoming[key]!==!!stored[key]) return false;
+  // A field not covered by an existing special rule or by admission-only
+  // metadata must match on both sends. This deliberately includes fields a
+  // future /submit handler starts using before its inventory is updated.
+  for(const key of new Set([...Object.keys(stored),...Object.keys(incoming)])) {
+    if(speciallyComparedHeldFields.has(key)) continue;
+    const before=Object.hasOwn(stored,key)?stored[key]:undefined;
+    const after=Object.hasOwn(incoming,key)?incoming[key]:undefined;
+    if(!isDeepStrictEqual(before,after)) return false;
+  }
+  return true;
+}
+export function assertHeldRetryContent(store, body, controls = null) {
+  const old = row(store.db, body.assignment.request_id);
+  if (old?.state !== 'held') return;
+  const stored = openBody(store, old);
+  if ((controls && (!!old.pass_result !== controls.passResult || old.on_failure !== controls.onFailure)) ||
+      !sameHeldIntent(store, stored, body)) {
+    throw new Error('request_id conflict: held submit content differs');
+  }
+}
+
 // Handles a submit that carries `after`. Returns the reply to send (a held, repeated or cancelled receipt), or null after rewriting
 // `body` in place into the ordinary submit of a predecessor that already ended: follows added, prior result appended.
 export function submitAfter(store, body, {admitNew=()=>{}}={}) {
@@ -187,6 +286,7 @@ export function submitAfter(store, body, {admitNew=()=>{}}={}) {
       delete stored.after;
       if(!isDeepStrictEqual(openBody(store,old),stored)) throw error;
     }
+    assertHeldRetryContent(store, body, {passResult,onFailure});
     const a = old.state === 'released' ? db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id) : null;
     return { request_id: id, status: a?.status ?? (old.state === 'held' ? 'held' : 'cancelled'), after: priorId, duplicate: true, ...(old.state === 'cancelled' ? { cancelled_reason: old.reason } : {}) };
   }
@@ -195,7 +295,7 @@ export function submitAfter(store, body, {admitNew=()=>{}}={}) {
   validateAssignmentAttemptControls(body.assignment);
   if (chainDepth(db, priorId) + 1 > MAX_CHAIN_DEPTH) throw new Error(`chain_too_deep: a chain holds at most ${MAX_CHAIN_DEPTH} jobs after the first`);
   const follows = { prior_id: priorId, prior_token: body.after.prior_token };
-  const outcome = priorOutcome(db, priorId);
+  const outcome = priorOutcome(db, priorId, store.nowMs?.());
   const spec = { on_failure: onFailure };
   if (outcome === null) {
     // The sender is here now and not when the job is released, so an unreadable task is refused before it is kept.
@@ -231,11 +331,73 @@ function prepareRelease(db, stored, priorId, passResult, outcome) {
 export const releaseBody = (store, r, outcome) => prepareRelease(store.db, openBody(store, r), r.prior_id, !!r.pass_result, outcome);
 
 // Held rows whose predecessor has ended, oldest first.
-export const dueFollowups = (db, limit = 20) => db.prepare(`SELECT h.* FROM held_followups h
+export const dueFollowups = (db, limit = 20, nowMs = Date.now()) => db.prepare(`SELECT h.* FROM held_followups h
   LEFT JOIN assignments a ON a.request_id=h.prior_id
   LEFT JOIN held_followups p ON p.request_id=h.prior_id
-  WHERE h.state='held' AND (a.status IN ('finished','cancelled') OR (a.request_id IS NULL AND p.state='cancelled'))
-  ORDER BY h.created_at,h.request_id LIMIT ?`).all(limit);
+  LEFT JOIN policy_work_orders w ON w.request_id=h.prior_id AND w.child_request_id IS NULL
+  WHERE h.state='held' AND (h.reason IS NULL OR h.reason NOT LIKE 'retry_after:%' OR substr(h.reason,13,24)<=?) AND (a.status IN ('finished','cancelled') OR (a.request_id IS NULL AND
+    (p.state='cancelled' OR w.state='cancelled' OR (w.state='queued' AND json_extract(w.routing,'$.deadline_at')<=?))))
+  ORDER BY h.created_at,h.request_id LIMIT ?`).all(new Date(nowMs).toISOString(),new Date(nowMs).toISOString(),limit);
+const waitCode=value=>typeof value==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(value)?value:'service_unavailable';
+// The one word a refused start waits under, whatever shape the 503 body took.
+export const followup503Code = reply => waitCode(reply.body?.diagnostic_code ?? reply.body?.code ?? reply.body?.error);
+// Refusals that sending a changed job would not cure. `refused` is the table's word for a text it does not know.
+const NOT_THE_JOB=new Set(['refused','w1_configuration_unverified','owner_verification_config_unavailable','agent_not_connected']);
+// The table reads every "invalid NAME" as a fault of the job, but NAME can also be a setting of this Dalan (limits.json). Only these are the job's.
+const JOB_FIELDS=new Set(['assignment','delivery','max_queued','review','background','allow_main','exclude_sensitive','required_capabilities',
+  'execution','sensitive_scope_override','dry_run','queue_anyway']);
+/** Why a refused start must wait, in one word, or null when the job ends. A job that ends here loses its text and nobody runs it, so it ends
+ *  only for a known fault of the job itself (it must be changed and sent again) or when its chat is gone. Everything else waits, also a
+ *  refusal that this function has never seen: the owner is told, and can cancel the job. */
+export function startWaitsFor(reply) {
+  if(reply.status>=500||reply.status===429) return followup503Code(reply);
+  const body=reply.body??{}, message=String(body.error??'');
+  if(message==='thread unavailable') return null;
+  const reasons=reasonsFromError(Object.assign(new Error(message),{code:body.code}));
+  const own=reasons.find(reason=>reason.verdict==='defer')?.code;
+  if(own||body.verdict==='defer') return waitCode(own??body.code);
+  if(!reasons.some(reason=>NOT_THE_JOB.has(reason.code)||reason.code==='invalid_schema'&&!JOB_FIELDS.has(reason.field))) return null;
+  return [body.code,/^([a-z][a-z0-9_]+):/.exec(message)?.[1]].find(code=>code&&waitCode(code)===code)??'start_refused';
+}
+// What the owner reads about a refused start: the code, and the refusal's own sentence when it says more.
+export function refusalWords(code,refusal) {
+  const text=refusal?safeDiagnostic(refusal,300).trim():'';
+  return !text||text===code?code:text.startsWith(code+':')?text:`${code}: ${text}`;
+}
+// Every refused start defers only its own job, with a growing pause (30s
+// doubling to five minutes), so jobs behind it are tried in the same turn and a
+// refusal that never ends is not retried every half second. The refusal
+// count is durable in the reason, so a restart keeps the pause and the
+// owner's one alert (keyed by job and code) is not sent again.
+// A refusal of Dalan as a whole ends by itself (a restart, an update, a backup that is not checked yet). Its pause is short and does
+// not grow. No pause is long: the job must not sit idle after Dalan takes jobs again.
+const PASSING=new Set(['bridge_quiescing','service_updating','recovery_point_unverified']), PASSING_MS=15000;
+export const endsByItself=code=>PASSING.has(code);
+export function deferHeldFollowup(store,id,code='service_unavailable') {
+  const held=row(store.db,id);
+  const passing=endsByItself(code), before=followupWait(held)?.refusals??0;
+  const refusals=passing?before:before+1;
+  const delayMs=passing?PASSING_MS:Math.min(300000,30000*2**Math.min(refusals-1,4));
+  const retryAt=new Date(store.nowMs()+delayMs).toISOString();
+  store.transaction(()=>store.db.prepare("UPDATE held_followups SET reason=? WHERE request_id=? AND state='held'")
+    .run(`retry_after:${retryAt}:${refusals}:${waitCode(code)}`,id));
+  return {refusals,delayMs,retryAt,code:waitCode(code)};
+}
+
+export function followupDeferralLog({now=Date.now,intervalMs=3600000}={}) {
+  const recent=new Map();
+  return {
+    shouldLog(id,reason) {
+      const at=now(), prior=recent.get(id);
+      if(prior?.reason===reason&&at-prior.at<intervalMs) return false;
+      recent.set(id,{reason,at});
+      return true;
+    },
+    forget(id) { recent.delete(id); },
+    sweep(isHeld) { for(const id of recent.keys()) if(!isHeld(id)) recent.delete(id); },
+  };
+}
+
 export const anyHeld = db => db.prepare("SELECT 1 FROM held_followups WHERE state='held' LIMIT 1").get() !== undefined;
 
 export function settle(store, id, state, reason = null) {

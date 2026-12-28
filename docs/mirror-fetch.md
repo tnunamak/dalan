@@ -18,6 +18,8 @@ git --git-dir="FOLDER/mirrors/workers/WORKER/OWNER/NAME.git" fetch https://githu
 
 4. Send the job again.
 
+Dalan removes a copy that no job has used for a week, or earlier when the disk is low. The next job then downloads the repository again, and for a large one you repeat these steps.
+
 Each worker has its own copy, so do this for each worker that gets jobs for the repository. For a private repository, Git asks for your sign-in here; `gh auth setup-git` lets it use the one of the GitHub CLI. Dalan itself needs that sign-in too.
 
 ## How a fetch works

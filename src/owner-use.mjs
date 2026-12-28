@@ -84,6 +84,7 @@ export function formatUseStates(states) {
   return `Use: ${['stale', 'unread', 'fetched', 'verified', 'landed', 'used'].map(word).join(', ')}`;
 }
 
+// CROSS JOIN keeps the reports of the window first (recent_owner_reports). Otherwise SQLite starts at every finished job there ever was.
 // Finished jobs in the window, counted once per state. Not exclusive: a job is counted in every state it holds.
 export function useStateCounts(db, now, days = USE_COUNT_WINDOW_DAYS) {
   const since = new Date(now - days * 86400000).toISOString();
@@ -99,7 +100,7 @@ export function useStateCounts(db, now, days = USE_COUNT_WINDOW_DAYS) {
       coalesce(sum(u.request_id IS NOT NULL OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated')),0) used,
       coalesce(sum(u.revision IS NULL AND (u.request_id IS NOT NULL
         OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated'))),0) used_revision_unknown
-    FROM assignments a JOIN reports r ON r.request_id=a.request_id LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id
+    FROM reports r CROSS JOIN assignments a ON a.request_id=r.request_id LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id
     LEFT JOIN owner_use_receipts u ON u.request_id=a.request_id
     WHERE a.status='finished' AND r.created_at>=?
       AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed' AND e.reason='deleted')`).get(since);

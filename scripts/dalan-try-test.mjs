@@ -18,6 +18,7 @@ import { checkPublicIdentity, verifyPublicReady } from '../src/try-exposure.mjs'
 import { connectAgent, finishedNotice, installedAgent, reviewFinishedJob, sendingAgent, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry, tryInternals } from '../src/try.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { WORKER_INSTRUCTIONS } from '../src/worker-instructions.mjs';
+import { every, until } from '../src/test-support/until.mjs';
 import { dalanBin, fakeAgents, liveTry, realHome, runCwd, scrub, sleepMs, tmp, tryUrl } from '../src/test-support/try-world.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
@@ -280,6 +281,20 @@ const bridgeClosed = home => new Promise((resolve, reject) => {
   });
 });
 
+// One held connection that closes does not prove that the listener is gone: both end with the bridge's process, and while that
+// process ends, a new connection can still be accepted. Ask again until the listener refuses; a bridge that never ends fails here.
+const untilBridgeClosed = home => {
+  let closed = false, asking = false, failed = null;
+  return until(() => {
+    if (failed) throw failed;
+    if (!closed && !asking) {
+      asking = true;
+      bridgeClosed(home).then(value => { closed = value; }, error => { failed = error; }).finally(() => { asking = false; });
+    }
+    return closed;
+  }, every(50), { timeoutMs: 60_000, label: 'the bridge to end: nothing may serve this home after `try` was killed' });
+};
+
 const listenOn = port => new Promise((resolve, reject) => {
   const server = net.createServer();
   server.once('error', reject);
@@ -410,6 +425,21 @@ test('a bridge that does not start prints its log, a retry and a concrete new-ho
     await assertNewHomeCommand(commands[2], cli);
     assert.doesNotMatch(text, /NEW_DIR|NEW_PORT/);
   } finally { blocker.close(); }
+});
+
+test('local trial recovery commands keep local mode', async () => {
+  const home = path.join(tmp, 'local-trial-file');
+  fs.writeFileSync(home, 'not a directory');
+  const errorContext = { started: false, shellCli: `'${path.resolve(dalanBin)}'` };
+  try {
+    let failure;
+    try { await runTry({ argv: ['--local', '--home', home], input: new PassThrough(), out: { write() {} }, errorContext }); } catch (error) { failure = error; }
+    assert.ok(failure, 'the trial cannot use a file as its home');
+    const text = await describeTryError(failure, errorContext);
+    const commands = commandLines(text).map(argvOf);
+    assert.ok(commands.length > 0, text);
+    assert.equal(commands[0][3], '--local', text);
+  } finally { fs.rmSync(home, { force: true }); }
 });
 
 test('pending output is read as data, and a changed shape stops the command instead of skipping an attempt', () => {
@@ -1232,14 +1262,15 @@ test('the CLI never prints or logs the path credential, on success or on failure
   try {
     await ok.until(/Waiting for your worker/, 250_000);
     // kill -9 of `try` alone: its Dalan goes too, so nothing keeps serving the worker.
-    // A connection held on its owner socket closes when that Dalan ends; the test's time limit is the failure.
+    // A connection held on its owner socket closes as that Dalan ends, but that alone does
+    // not prove its listener is gone, so the listener is asked again until it refuses.
     const held = net.connect({ path: defaultPath(okHome, '.local/share/dot-bridge', 'admin.sock') });
     await new Promise((resolve, reject) => { held.once('connect', resolve); held.once('error', reject); });
     const gone = new Promise(resolve => held.once('close', resolve));
     held.on('error', () => {}).resume();
     ok.child.kill('SIGKILL');
     await gone;
-    assert.ok(await bridgeClosed(okHome), 'nothing serves this home after `try` was killed');
+    await untilBridgeClosed(okHome);
     assertSecretAbsent(homeSecret(okHome), okHome, ok, 'success');
   } finally { ok.child.kill('SIGKILL'); }
 

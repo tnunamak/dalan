@@ -1,6 +1,6 @@
 import { defaultPath } from './paths.mjs';
 import { serviceHomeFor } from './default-home.mjs';
-import { secretContent, secretContentRule, hasSecretContent, registerSecret, registeredSecrets } from './redaction.mjs';
+import { secretContent, secretContentRule, hasSecretContent, redactOutput, registerSecret, registeredSecrets } from './redaction.mjs';
 import { hiddenFromWorker, hiddenWarning, taskHiddenMessage } from './hidden-text.mjs';
 import {secretArrayFields,secretDiagnosticField,secretDiagnosticFields,secretInputFields} from './secret-place.mjs';
 import {gitEnv} from './git-env.mjs';
@@ -17,7 +17,12 @@ import { firstSegment, laterSegment, readablePath, hasRouterSyntax } from './pat
 import { assertPortableRequesterMetadata, assertRequesterLocalContextPath, decodeRequesterLocalContext, requesterLocalContextMarker, withRequesterLocalContext } from './requester-local-context.mjs';
 
 const infrastructureError=message=>Object.assign(new Error(message),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
-export const submissionLimits = Object.freeze({brief:16384,instructions:24576,note:4096,notes:16384});
+// UTF-8 bytes. The instruction total leaves 8 KiB beside a full brief for the scope list and Dalan's own guidance.
+// No worker has been seen to cut an answer. The largest one confirmed whole, to its last line, held 33,351 bytes (ChatGPT,
+// 26 December 2026); longer ones are not proven. If a worker's client cuts one, set the numbers just below that size.
+export const submissionLimits = Object.freeze({brief:65536,instructions:73728,note:4096,notes:16384});
+// Above this size the sender gets a warning, because nobody has seen a much longer text arrive whole.
+export const longBriefBytes=32768;
 export const malformedSubmissionBytes=invalid_fields=>({brief:null,instructions:null,after_expansion:null,limits:{...submissionLimits},over_by:null,invalid_fields});
 function bytes(value) { return Buffer.byteLength(value,'utf8'); }
 // What the worker is told besides the brief: the instruction total that submissionLimits.instructions caps.
@@ -41,6 +46,22 @@ function cap(value,limit,label) {
   if(measured>limit) throw new Error(`${label}: ${measured} UTF-8 bytes exceeds ${limit}; cut at least ${measured-limit} bytes`);
   return measured;
 }
+function checkInstructionSize(r) {
+  const total=instructionBytes(r);
+  if(total>submissionLimits.instructions) throw Object.assign(new Error(`task instructions: ${total} UTF-8 bytes exceeds ${submissionLimits.instructions}; cut at least ${total-submissionLimits.instructions} bytes`),{expandedPayload:r});
+}
+/** The size limits of validateSubmission alone, for a job that waits for the owner's approval before it is validated: the
+ *  owner is not asked about a job that is refused afterwards. Text that Dalan or the client added is not counted. */
+export function assertTaskSize(rendered) {
+  const at=rendered.brief.indexOf(requesterLocalContextMarker), own=at<0?rendered.brief:rendered.brief.slice(0,at);
+  const brief=briefWithoutBridgeSuffix(own,bridgeSuffixContext(rendered));
+  cap(brief,submissionLimits.brief,'brief');
+  cap(rendered.expected_output,submissionLimits.instructions,'expected output');
+  checkInstructionSize({...rendered,brief});
+}
+/** The size of the brief as the worker gets it, after hidden values were replaced. It stands in front of the task: a client
+ *  that cuts an answer cuts the end, so the worker still sees that something is missing. */
+export const briefSize=assignment=>typeof assignment?.brief==='string'?{brief_bytes:bytes(redactOutput(assignment).brief)}:{};
 export function validateOwnerNote(text,existingNotes=[]) {
   if(!text) throw new Error('invalid note text');
   const measured=cap(text,submissionLimits.note,'owner note');
@@ -738,13 +759,10 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     excludedPaths:p.sensitive_paths,credentialPathTerms:denyTerms,
   });
   const briefBytes=cap(rendered.brief,submissionLimits.brief,'brief');
+  if(briefBytes>longBriefBytes) warn(`the brief has ${briefBytes} bytes. No worker has confirmed that a text much longer than ${longBriefBytes} bytes reaches it whole. Dalan tells the worker the size; ask it to quote the last sentence before it starts.`);
   const outputBytes=cap(rendered.expected_output,submissionLimits.instructions,'expected output');
   if(rendered.scope_text!==undefined&&typeof rendered.scope_text!=='string') throw new Error('invalid scope_text');
   const scopeText=typeof rendered.scope_text==='string'?rendered.scope_text:'';
-  const checkInstructionSize=r=>{
-    const total=instructionBytes(r);
-    if(total>submissionLimits.instructions) throw Object.assign(new Error(`task instructions: ${total} UTF-8 bytes exceeds ${submissionLimits.instructions}; cut at least ${total-submissionLimits.instructions} bytes`),{expandedPayload:r});
-  };
   checkInstructionSize(pagedReadPrior?{...rendered,scope_paths:[]}:rendered);
   if([authority,grantedAuthority].some(pattern=>pattern.test([rendered.brief,rendered.expected_output,scopeText].join('\n')))) throw new Error('live-slot or expanded-authority claim in instructions');
   // A caller-provided diff header is not proof that its text came from the pinned source.
@@ -946,10 +964,17 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     // submitter asked for them, each still passes inspectPath, and the workspace enforces the result. Implementation work,
     // structured briefs and explicit read lists keep the scope exactly as declared.
     const growable=!pagedReadPrior&&(rendered.execution_scope==='read-only'||review)&&rendered.objective===undefined&&rendered.read_paths===undefined&&rendered.read_list===undefined&&!scope.includes('.');
-    const added=[],undeclared=[];
+    const added=[],outsideScope=new Set();
+    // The text writes a name that is no repository path: a parent step (a/../b) or a segment such as $(id). It gives nothing, so it
+    // only warns. When the parent steps lead to a file that is protected, that file's refusal stands.
+    const warnNoPath=file=>{
+      const target=path.posix.normalize(file).replace(/^\/+/,'');
+      if(target!=='.'&&!target.startsWith('..')) inspectPath(target,{directory:isTreeDir(target)});
+      warn(`the brief names ${file}, which is not a path in the repository. ${namingGivesNoAccess}${treeFiles.has(target)?` For the file in the repository, write ${target}.`:''}`);
+    };
     // Review mode cannot write (apply_patch refuses review submissions), so growing a review assignment's scope adds read access only.
     const maxGrowth=200;
-    const want=file=>{ if(within(file,scope)) return; if(growable) { if(added.length>=maxGrowth) throw new Error(`scope growth limit: the brief names more than ${maxGrowth} files outside scope_paths; list them in scope_paths`); scope.push(file);added.push(file); } else warn(`the brief names ${file}, outside scope_paths. ${namingGivesNoAccess} If the job needs the file, add it to scope_paths.`); };
+    const want=file=>{ if(within(file,scope)) return; if(growable) { if(added.length>=maxGrowth) throw new Error(`scope growth limit: the brief names more than ${maxGrowth} files outside scope_paths; list them in scope_paths`); scope.push(file);added.push(file); } else outsideScope.add(file); };
     const treeFiles=new Set(scan.files),treeDirs=new Set();
     validateNamedCheckTargets(namedPaths,scan,outputSet);
     const treePass=mentionedPaths(mentionText,[...scope,...scan.files],nonRepositoryNames);
@@ -1009,21 +1034,21 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       }
       // Not in the tree: an identifier, route or URL path (input.privateKey, secrets.API_TOKEN, /v1) names no file the worker could
       // read. A file-shaped secret name (.env, secrets.yaml), a host path and an absolute spelling of a repository path
-      // (/README.md never inherits scope) warn; parent traversal refuses.
+      // (/README.md never inherits scope) warn, and so does parent traversal.
       // A router group cannot hide a sensitive name: web/(x).env is checked as web/.env.
       if(fileShaped(file)&&hardSensitiveRepoPath(file)) { inspectMention(file);continue; }
       const rest=file.replace(/^\/+/,''),unrouted=file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'');
       // A relative path the tree lacks is usually abbreviated (bin/x.ts for packages/p/bin/x.ts) or not a path (a branch name):
-      // it resolves like a bare filename, by suffix, and otherwise warns. Invalid syntax, traversal and router segments the tree
-      // lacks (x/$(id)/y.ts) refuse. Leading-slash routes (/v1, /me) pass; a file extension makes it a host file (/y.ts), which warns.
+      // it resolves like a bare filename, by suffix, and otherwise warns, as do invalid syntax, traversal and router segments the
+      // tree lacks (x/$(id)/y.ts). Leading-slash routes (/v1, /me) pass; a file extension makes it a host file (/y.ts), which warns.
       // A bare host directory in prose ("use ~/.tmp, not /tmp") names no file: it warns.
       if(/^(?:\/(?:tmp|home|var|etc|usr|opt)|~|~\/\.?\w[\w-]*|\$HOME)\/?$/.test(file)) { warn(`the brief mentions host directory ${file}; the worker cannot read host paths`);continue; }
       const traversal=file.split('/').includes('..');
       if(hostPath.test(file)&&!traversal) { warnOutside(file);continue; }
-      if(hostPath.test(file)||hostPath.test(unrouted)) { undeclared.push(file);continue; }
+      if(hostPath.test(file)||hostPath.test(unrouted)) { warnNoPath(file);continue; }
       if(!file.startsWith('/')) {
         const invalid=hasRouterSyntax(file)||traversal||(()=>{try{paths([file],'mention');return false;}catch{return true;}})();
-        if(invalid) { undeclared.push(file);continue; }
+        if(invalid) { warnNoPath(file);continue; }
         const matches=suffixMatches.get(file)??[];
         if(matches.some(f=>within(f,scope))) continue;
         if(matches.length===1) { if(!inspectMention(matches[0],{directory:isTreeDir(matches[0])})) want(matches[0]);continue; }
@@ -1033,11 +1058,15 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       }
       // A leading-slash token with no file extension whose remainder is a tree directory (/showcase/docs) is a URL route.
       if(!traversal&&!/\.[^/]*$/.test(file)&&!treeFiles.has(rest)&&isTreeDir(rest)) { warn(`the brief mentions ${file}, read as a route; the worker cannot read it`);continue; }
-      if(traversal) undeclared.push(file);
+      if(traversal) warnNoPath(file);
       else if(sourceExtension.test(file)||treeFiles.has(rest)||isTreeDir(rest)) warnOutside(file,treeFiles.has(rest)?rest:null);
     }
     for(const file of scan.diffFiles) { inspectPath(file);if(!within(file,scope)) { if(growable&&input.head_sha) { scope.push(file);added.push(file); } else throw new Error(`diff outside scope_paths: ${file}`); } }
-    if(undeclared.length) throw new Error(`undeclared instruction path: ${[...new Set(undeclared)].join(', ')}`);
+    // One warning for all ordinary files that the text names outside the scope.
+    if(outsideScope.size) {
+      const names=[...outsideScope],more=names.length>20?` and ${names.length-20} more`:'';
+      warn(`the brief names ${names.slice(0,20).join(', ')}${more}, outside scope_paths. ${namingGivesNoAccess} If the job needs ${names.length===1?'the file, add it':'these files, add them'} to scope_paths.`);
+    }
     if(added.length) { warn(`scope_paths grew by ${added.length} path(s) the brief names or the PR changes: ${added.slice(0,10).join(', ')}${added.length>10?', ...':''}`);rendered={...rendered,scope_paths:[...scope]}; }
     const taken=[];
     // Case-insensitive and Unicode-normalizing filesystems (macOS) hold one file under several spellings. An output path that matches

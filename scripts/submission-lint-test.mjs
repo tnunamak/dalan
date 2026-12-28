@@ -3,7 +3,8 @@
 // Regression: valid prose and framework route names must not be misclassified.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { validateSubmission, allowListHeading, outputPathsHeading } from '../src/submission-policy.mjs';
+import { redactOutput, registerSecret } from '../src/redaction.mjs';
+import { briefSize, validateSubmission, allowListHeading, outputPathsHeading } from '../src/submission-policy.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 
 const routeFile='app/api/example-requests/[id]/cancel/route.ts',groupFile='app/(app-shell)/(with-nav)/(main)/mcp/page-client.tsx',consoleFile='app/(console)/lib/client.ts';
@@ -24,6 +25,18 @@ const kept=(brief,name,scope=['src'],scanInput=scan)=>{
 const refused=(brief,pattern,scope)=>assert.throws(()=>validateSubmission(task(brief,scope),{scanInput:scan}),pattern,brief);
 
 
+await test('the size a worker is told is the size of the brief it gets, with hidden values replaced',()=>{
+  const value=['fixture','value','to','hide','4711'].join('-');registerSecret(value);
+  const assignment=task(`Read the notes. ${value} is hidden. The last sentence.`),shown=redactOutput({assignment}).assignment.brief;
+  assert.ok(!shown.includes(value)&&Buffer.byteLength(shown)!==Buffer.byteLength(assignment.brief));
+  assert.deepEqual(briefSize(assignment),{brief_bytes:Buffer.byteLength(shown)});
+});
+await test('a brief above 32 KiB is accepted with a warning, a shorter one without',()=>{
+  const sent=length=>{const warnings=[];validateSubmission({...task('x',['src']),brief:'word '.repeat(20_000).slice(0,length)},{scanInput:scan,warnings});return warnings.filter(w=>/bytes reaches it whole/.test(w));};
+  assert.deepEqual(sent(32_768),[]);
+  assert.equal(sent(40_000).length,1);
+  assert.match(sent(40_000)[0],/ask it to quote the last sentence/);
+});
 await test('quoting a heading does not replace a declared read or output block',()=>{
   const brief=`Update src/app.js. The labels "${allowListHeading}" and "${outputPathsHeading}" describe this request.`;
   const declared={...task(brief,['src/app.js']),output_paths:['docs/new-notes.md']};
@@ -135,8 +148,8 @@ const tsx=[
 ].join('\n');
 assert.deepEqual(ok(tsx),[],'TSX excerpt with </Button>, <Card.Header>, <Icon /> passes');
 assert.deepEqual(ok('Fix src/app.js; the page renders <div class="x"><span>ok</span></div> and <br/>.'),[],'inline HTML passes');
-refused(['Fix src/app.js. Excerpt:','```ts',"import { key } from '../secrets/x.ts';",'```'].join('\n'),/hard sensitive path exclusion|undeclared instruction path/);
-refused(['Fix src/app.js. Excerpt:','```ts',"import { util } from '../lib/util.ts';",'```'].join('\n'),/undeclared instruction path: \.\.\/lib\/util\.ts/);
+warned(['Fix src/app.js. Excerpt:','```ts',"import { key } from '../secrets/x.ts';",'```'].join('\n'),/names \.\.\/secrets\/x\.ts/);
+warned(['Fix src/app.js. Excerpt:','```ts',"import { util } from '../lib/util.ts';",'```'].join('\n'),/names \.\.\/lib\/util\.ts/);
 warned(['Fix src/app.js. Excerpt:','```tsx','<Link href="web/index.html">home</Link>','```'].join('\n'),/web\/index\.html/);
 kept('Do not open <credentials> while fixing src/app.js','credentials');
 
@@ -153,20 +166,36 @@ kept('Fix src/app.js (credentials) too','credentials');
 kept('Fix src/app.js, see (x).env','.env');
 kept('Fix src/app.js, see web/(x).env','web/(x).env');
 warned('Fix src/app.js and src/app.js;rm -rf web/index.html',/web\/index\.html/);
-// Traversal and an injection stay refused, in the text and in scope_paths.
+// Traversal and an injection in the text only warn and give nothing; in scope_paths they stay refused.
 // `[..]` is no parent folder, and backticks end a name: the part after them only warns, and gives no access.
 kept('Fix src/app.js and apps/[..]/web/index.html','/web/index.html');
 kept('Fix src/app.js and x/`id`/y.ts','/y.ts');
 kept('Fix src/app.js and (.)/etc/passwd','(.)/etc/passwd');
-for(const text of ['apps/../web/index.html','x/$(id)/y.ts']) refused(`Fix src/app.js and ${text}`,/undeclared|hard sensitive|sensitive scope/);
+for(const [text,name] of [['apps/../web/index.html','apps/../web/index.html'],['x/$(id)/y.ts','(id)/y.ts']]) {
+  const w=ok(`Fix src/app.js and ${text}`);assert.ok(w.some(x=>x.includes(`the brief names ${name},`)&&x.includes('gives no access')),w.join('|'));
+  // A read-only job grows by the files its text names, but never through such a name.
+  assert.deepEqual(validateSubmission({...task(`Read src/app.js and ${text}`),execution_scope:'read-only'},{scanInput:scan}).scope_paths,['src'],text);
+}
+// A secret file stays refused behind "..".
+for(const text of ['apps/../.env','../.env','apps/../data/.env.production']) refused(`Fix src/app.js and ${text}`,/sensitive/);
 for(const scope of [['a/../b'],['a/[..]/b'],['x/$(id)/y'],['a/[id'],['a/(x/y)'],['a/*.ts'],['a\\b'],['/abs'],['a\u0001b']]) refused('Fix src/app.js',/invalid scope_paths/,scope);
 
-// 9. Names in the text are advisory; traversal still refuses.
+// 9. Names in the text are advisory, also behind a parent step.
 { const w=warned('Edit src/app.js; do not touch web/index.html or gateway/main.go.',/web\/index\.html/);
-  assert.equal(w.length,2);
+  assert.equal(w.length,1);
+  assert.match(w[0],/web\/index\.html.*gateway\/main\.go|gateway\/main\.go.*web\/index\.html/);
+  const brief='Edit src/app.js; do not touch web/index.html or gateway/main.go.';
+  const worker=validateSubmission(task(brief),{scanInput:scan,warnings:[]});
+  assert.equal(worker.brief,validateSubmission(task(brief),{scanInput:scan}).brief);
+  assert.ok(worker.brief.startsWith(brief));
+  assert.deepEqual(worker.scope_paths,['src']);
   for(const brief of ['Edit src/app.js; also read web/index.html and apps/../web/index.html.','Edit src/app.js; also read web/index.html and /etc/../README.md.']) {
-    const f=(()=>{try{validateSubmission(task(brief),{scanInput:scan});}catch(e){return e;}})();
-    assert.match(f.message,/undeclared instruction path/,brief); assert.equal(f.suggested_scope_paths,undefined,brief); }
+    warned(brief,/is not a path in the repository/); }
+  const fictionalPassword='hunter2' + 'pass';
+  const fictionalAddress=['https', '://', 'bob', ':', fictionalPassword, '@', 'api.acme.io', '/v1'].join('');
+  assert.throws(()=>validateSubmission(task(
+    'Edit src/app.js; see web/index.html.\nUse '+fictionalAddress
+  ),{scanInput:scan}),error=>/hard sensitive content exclusion/.test(error.message)&&!error.message.includes(fictionalPassword));
   kept('Edit src/app.js; do not touch web/index.html or .env.production','.env.production');
   assert.deepEqual(ok('Edit src/app.js and read src/app.js.'),[]); }
 
@@ -313,6 +342,6 @@ await test('external markers are informational per occurrence and cannot stand f
   assert.deepEqual(check('Archive label external:untracked-summary.json is illustrative.').scope_paths,['src']);
   warned('Archive label external:untracked-summary.json; then open untracked-summary.json.',/unknown bare filename/);
   assert.deepEqual(check('The label external:.env is illustrative.').scope_paths,['src']);
-  assert.throws(()=>check('The label external:../outside.json is illustrative.'),/undeclared instruction path/);
+  assert.deepEqual(check('The label external:../outside.json is illustrative.').scope_paths,['src']);
   assert.throws(()=>check('Read-list: external:untracked-summary.json'),/contradictory brief read-list/);
 });

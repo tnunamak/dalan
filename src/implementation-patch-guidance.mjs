@@ -2,6 +2,7 @@
 import {RESERVED_PUBLISHER_NAMESPACE,WORKFLOWS_READABLE} from './worker-self-push.mjs';
 import {validPrBase} from './publication-binding.mjs';
 import {redactOutput} from './redaction.mjs';
+import {PATCH_RETURN_CODE,WORKER_PATCH_NOTE} from './implementation-completion-words.mjs';
 const IMPLEMENTATION_SEALED_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify in the bridge workspace. The bridge seals the patch itself: when you finish, it saves the exact workspace diff. Do not copy, upload, export or hash the patch; a masked or shortened preview does not change the saved bytes. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. A sealed patch is a completed result: finish completed even when a check could not run or a choice remains, and list each check that did not run and each open choice in the report. Finish blocked only when you return no usable patch, with a reason code and detail that says what the requester must change, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
 // Every job that is not given push guidance (v3 Amendment 12): the sealed patch is the whole return and the owner publishes it.
 export const IMPLEMENTATION_NO_PUSH_GUIDANCE="Return the sealed patch and do not push a branch or open a pull request: the owner publishes it.";
@@ -35,7 +36,7 @@ export function repositoryReadJob(assignment) {
 }
 
 // Jobs of one cloud computer can share a small /tmp. What earlier jobs left there takes the room that the next one needs for its tests.
-export const JOB_FOLDER_GUIDANCE="Only if you use a computer of your own for this job: make one new folder for it on the file system with the most free room (see df; /tmp is often small and shared), and point TMPDIR and the package caches there. Before you finish or hand back, also after a failure, remove what you made there and no longer need. Keep any patch, log or other work not handed in yet, and never touch another job's files. If a test could not run for lack of room, report the path, its size and the free space.";
+export const JOB_FOLDER_GUIDANCE="Only if you use a computer of your own: make one folder, using work_folder when given, on the file system with most free room (see df; /tmp is often small). Point TMPDIR and package caches there. After the result is stored, remove only your folder if all its work was handed in. On checkpoint or release keep what the next run needs. Never touch another job's files. If a test could not run for lack of room, report the path, size and free space.";
 // A job without a repository, or one that is read page by page inside Dalan, needs no folder.
 const mayNeedFolder=assignment=>assignment?.execution_scope==='implementation'||repositoryReadJob(assignment);
 
@@ -50,6 +51,7 @@ export function workerPushGuidance({branch,target},assignment) {
 export function implementationGuidance(base,assignment,{workspaceReads=false,workerPush,execution=null,review=false,claimed=true}={}) {
   if(mayNeedFolder(assignment)) base+=' '+JOB_FOLDER_GUIDANCE;
   if(assignment?.execution_scope==='implementation') {
+    if(!review)base+=' If you use your own computer, put one measured line in your first progress note and at the end of your report: Free disk: N GB (or MB).';
     if(!review) base+=' '+changeRights(assignment,execution);
     const push=validPrBase(workerPush?.branch)&&validPrBase(workerPush.target)&&!(`refs/heads/${workerPush.branch}/`).startsWith(RESERVED_PUBLISHER_NAMESPACE);
     // What to do with GitHub comes first, where it is read. Before a claim nobody can say yet who opens the pull request.
@@ -60,12 +62,14 @@ export function implementationGuidance(base,assignment,{workspaceReads=false,wor
 }
 
 export function implementationSubmissionWarnings(assignment) {
-  const withheld=assignment?.execution_scope==='implementation'?assignment.scope_excluded?.length??0:0;
+  const excluded=assignment?.execution_scope==='implementation'?assignment.scope_excluded??[]:[];
+  const withheld=excluded.length,links=excluded.filter(({reason})=>reason?.startsWith('symlink')).length;
+  const why=links===0?'as sensitive':links===withheld?'because Dalan never follows links':`as sensitive or, for ${links}, because Dalan never follows links`;
   return [
     ...(assignment?.execution_scope==='implementation'&&typeof assignment.brief==='string'&&
       Buffer.byteLength(assignment.brief,'utf8')>=SPLIT_IMPLEMENTATION_BRIEF_BYTES
       ? [{code:'implementation_brief_large',message:'Split this implementation brief by result ID so each patch has a clear, independently verifiable scope.'}]:[]),
-    ...(withheld>0?[{code:'inputs_withheld',message:`${withheld} path(s) will be withheld from the worker's checkout as sensitive. The worker's checks will report not run (inputs_withheld), not passed or failed; the owner's check or CI checks the sealed result.`}]:[]),
+    ...(withheld>0?[{code:'inputs_withheld',message:`${withheld} path(s) will be withheld from the worker's checkout ${why}. The worker's checks will report not run (inputs_withheld), not passed or failed; the owner's check or CI checks the sealed result.${links?' A normal file in place of a link brings the checks back.':''}`}]:[]),
   ];
 }
 
@@ -81,6 +85,11 @@ const PATCH_CAVEAT_REASONS=new Set(['needs_decision','tests_not_runnable','other
 export const SEALED_PATCH_TURN_BACK='Finish not stored: this job has a sealed patch (the bridge saved your workspace diff), so its result is completed. Call finish again with outcome completed and the same claim_id. In the result, list each check that did not run and each choice the owner must make; they stay with the patch. If the patch must not be used at all, finish blocked again with your reason; that finish is stored.';
 export const PROTOCOL_NOTE_GUIDANCE='Finish not stored: the owner sent the notes above, and you had not read them. Consider them, call get so that the owner sees that you read them, and finish again. This reply used up neither your command_key nor your expected_revision. Your next finish is stored.';
 export const NOTE_TURN_BACK='A finish was turned back once because the owner notes before this one had not been read. The reply carried their text.';
+export const workFolder=(id,scope)=>scope==='implementation'&&typeof id==='string'&&/^[-\w]{8,128}$/.test(id)?`dalan-${id}`:null;
+export function workFolderCleanup(id,scope) {
+  const folder=workFolder(id,scope);
+  return folder?{cleanup_guidance:`Your result is stored. Delete the folder ${folder} that you made for this job, and only that one. Keep it if it holds work that you did not hand in.`}:{};
+}
 export const DECISION_QUESTION_TURN_BACK='Finish not stored: a choice your requester must make is a question, not a blocked ending. Save a checkpoint of your work first, then ask it with ask_question (purpose clarification; if ask_question is not in your tool list, use list_tools and call_tool_write). Asking parks this job; release the claim and pick other work. If ask_question is refused or unavailable, finish blocked again: that finish is stored.';
 export function sealedPatchBlockedFinish(executionScope,outcome,reason,evidence) {
   return executionScope==='implementation'&&outcome==='blocked'&&PATCH_CAVEAT_REASONS.has(reason)&&hasSealedWorkspacePatch(evidence);
@@ -110,5 +119,5 @@ export function leftOutFiles(evidence,say=reason=>reason) {
 export function implementationCompletionWarning(executionScope,outcome,evidence) {
   if(executionScope!=='implementation'||outcome!=='completed')return null;
   if(hasSealedWorkspacePatch(evidence))return null;
-  return {code:'implementation_patch_not_proven',message:'Completed implementation has no nonempty bridge-verified workspace patch. A separate sealed upload, if present, was not classified as a patch by this check.'};
+  return {code:PATCH_RETURN_CODE,message:WORKER_PATCH_NOTE};
 }
