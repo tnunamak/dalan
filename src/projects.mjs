@@ -2,7 +2,7 @@ import { defaultPath,workspaceRoot } from './paths.mjs';
 import { normalizeFirstPartyBuild } from './delegated-build-output-cache.mjs';
 import { readEnv } from './env.mjs';
 import { fetchMirror, firstDownload, hasPins } from './mirror-fetch.mjs';
-import { downloadText, FIRST_DOWNLOAD_FOLDER } from './first-download.mjs';
+import { downloadText, FIRST_DOWNLOAD_FOLDER, lineWasCut, ownWords, readStatus, safeDownload, stillRuns } from './first-download.mjs';
 import { ghLoginHome } from './gh-env.mjs';
 import { gitEnv } from './git-env.mjs';
 import { writeAtomic } from './as-files.mjs';
@@ -297,6 +297,9 @@ function isEmptyMirror(mirror) {
 // How long a caller waits for a first download. A send answers inside the time that every sender gives it (20 seconds at least),
 // says how far the download is, and is sent again; the download itself goes on meanwhile. A caller in the main thread cannot come back.
 const FIRST_WAIT_MS = 12000, FIRST_WAIT_MAIN_MS = 120000;
+// New commits of a repository that is here usually come in one ordinary fetch, in seconds. One that takes longer, or is cut, starts at
+// zero each time; so the steps take over, which keep what has arrived.
+const ORDINARY_MS = 40000;
 
 export function prepareGithubRepo(input,{worker}={}) {
   requireGithubAvailable();
@@ -314,21 +317,30 @@ export function prepareGithubRepo(input,{worker}={}) {
   // own thread and waits its turn there, within the same budget; the server's own thread never waits.
   // A mirror without content gets its first download in steps that stay, without this limit; nothing is refused because of its size.
   const waitMs=isMainThread?FIRST_WAIT_MAIN_MS:FIRST_WAIT_MS, firstUntil=performance.now()+waitMs;
-  let first=isEmptyMirror(mirror);
+  const wanted=pins.map(([,sha])=>sha);
+  let inSteps=false;
   const fetchInTurn = options => {
     for(let pause=100;;pause=Math.min(1000,pause*2)) {
       try {
-        if(first&&isEmptyMirror(mirror)) {
-          const status=firstDownload(mirror, url, env, pins.map(([,sha])=>sha), Math.max(0,firstUntil-performance.now()));
-          if(status) return status;
-          if(hasPins(mirror,pins.map(([,sha])=>sha))) return null;
+        if(options?.refetch!==true) {
+          const here=hasPins(mirror,wanted);
+          // A download for other commits can hold the lock for hours. A job whose commits are here does not wait for it.
+          if(here&&stillRuns(readStatus(mirror))) return null;
+          if(!here&&(inSteps||isEmptyMirror(mirror))) {
+            const status=firstDownload(mirror, url, env, wanted, Math.max(0,firstUntil-performance.now()));
+            if(status) return status;
+            if(hasPins(mirror,wanted)) return null;
+          }
         }
-        first=false;
-        fetchMirror(mirror, url, env, Math.floor(deadline-performance.now()), pins.map(([,sha])=>sha), options);
+        const left=Math.floor(deadline-performance.now()), usual=options?.refetch!==true&&!isMainThread;
+        fetchMirror(mirror, url, env, usual?Math.min(left,ORDINARY_MS):left, wanted, options);
         return null;
       }
       catch(error) {
-        if(isMainThread||!error.message.includes('mirror fetch already in progress')||deadline-performance.now()<=pause+1000) throw error;
+        const busy=error.message.includes('mirror fetch already in progress');
+        // One change to the steps for each call: what stops them is then the answer.
+        if(!busy&&!inSteps&&options?.refetch!==true&&!ownWords(error.message)&&!hasPins(mirror,wanted)&&(lineWasCut(error.message)||error.message.includes('mirror fetch timed out'))) { inSteps=true; continue; }
+        if(isMainThread||!busy||deadline-performance.now()<=pause+1000) throw error;
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,pause);
       }
     }
@@ -344,6 +356,8 @@ export function prepareGithubRepo(input,{worker}={}) {
       if(missing) throw Object.assign(new Error(`${missing[0]} SHA cannot be fetched from the GitHub repository`),{code:'DOT_BRIDGE_INVALID_INPUT',pinnedSourceUnavailable:true});
       const recovery = githubAuthRecovery(error);
       if (recovery) throw recovery;
+      const own = ownWords(error.message);
+      if (own) throw Object.assign(new Error(own), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
       // Provider output can include private URLs, paths, or credentials. Keep
       // the recovery messages we own and use a fixed fallback for other errors.
       const reason = [
@@ -358,8 +372,7 @@ export function prepareGithubRepo(input,{worker}={}) {
       ].find(message => lines.some(line => line.includes(message)));
       throw Object.assign(new Error(reason || 'GitHub mirror fetch failed. Check that the bridge service can read the repository and retry.'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
     }
-    if(status) throw Object.assign(new Error(downloadText(status)),{code:'DOT_BRIDGE_INFRASTRUCTURE',repositoryDownload:
-      {bytes:status.bytes,files_have:status.files_have,files_total:status.files_total,waits_for_line:status.waits_for_line===true}});
+    if(status) throw Object.assign(new Error(downloadText(status)),{code:'DOT_BRIDGE_INFRASTRUCTURE',repositoryDownload:safeDownload(status)});
   };
   const verify = () => { for (const [label, sha] of pins) verifyFetchedCommit(mirror, sha, label); };
   fetch();

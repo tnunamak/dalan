@@ -560,6 +560,7 @@
     "node scripts/pinned-repository-fetch-test.mjs",
     "node scripts/mirror-fetch-test.mjs",
     "node scripts/first-download-test.mjs",
+    "node scripts/first-download-more-test.mjs",
     "node --test scripts/systemd-container-safety-test.mjs",
     "node scripts/host-start-classification-test.mjs",
     "node scripts/t3-result-delivery-test.mjs",

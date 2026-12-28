@@ -694,6 +694,7 @@
   "node scripts/finish-patch-association-test.mjs": 0.8,
   "node scripts/finish-workspace-cleanup-test.mjs": 8.2,
   "node scripts/first-download-test.mjs": 76.0,
+  "node scripts/first-download-more-test.mjs": 60.0,
   "node scripts/fixture-service-test.mjs": 4.7,
   "node scripts/follow-current-test.mjs": 1.4,
   "node scripts/forecast-history-test.mjs": 0.7,

@@ -15,10 +15,19 @@ const STEP_MS = 5000, STEP_LEAST = 2 ** 20, STEP_MOST = 32 * 2 ** 20;
 const STEP_LIMIT_MS = 3600000;
 // Tries in a row that bring nothing. A repository that never answered at all is told sooner.
 const TRIES = 10, FIRST_TRIES = 3;
-const passing = /early EOF|disconnect|RPC failed|hung up|connection (?:reset|refused|timed out|closed)|timed out|timeout|could not resolve host|could(?:n't| not) connect|failed to connect|unable to connect|invalid index-pack output|operation too slow|transfer closed|recv failure|send failure|network is unreachable|no route to host|the requested URL returned error: (?:429|5\d\d)|HTTP (?:429|5\d\d)|curl (?:\d+)|unexpected EOF|pack-objects died|bad band|protocol error: bad line length/i;
-const permanent = /returned error: 4(?!29)\d\d|authentication failed|not our ref|not found|could not read (?:username|password)/i;
-/** A cut line, not an answer of the server. */
-export const lineWasCut = message => passing.test(message) && !permanent.test(message);
+// Cuts in a row of a step that cannot get smaller. Each one brought a part, and none the whole.
+const SMALLEST_TRIES = 6;
+const passing = /early EOF|disconnect|RPC failed|hung up|connection (?:reset|refused|timed out|closed)|timed out|timeout|could not resolve host|could(?:n't| not) connect|failed to connect|unable to connect|invalid index-pack output|operation too slow|transfer closed|recv failure|send failure|network is unreachable|no route to host|the requested URL returned error: (?:429|5\d\d)|HTTP (?:429|5\d\d)|curl (?:\d+)|unexpected EOF|pack-objects died|bad band|protocol error: bad line length|gnutls_handshake\(\) failed|TLS connection was non-properly terminated|SSL_ERROR_SYSCALL|SSL_connect|name resolution|name or service not known/i;
+const permanent = /returned error: 4(?!29)\d\d|authentication failed|not our ref|repository\b.*\bnot found|couldn't find remote ref|could not read (?:username|password)/i;
+// GitHub says 403 for a sign-in that may not read, and also for too many requests in a short time.
+const tooMany = /returned error: 403/i;
+/** A cut line, not an answer of the server. `served`: this server has already sent a part of this repository. */
+export const lineWasCut = (message, served = false) => served && tooMany.test(message) || passing.test(message) && !permanent.test(message);
+const diskIsFull = message => /No space left on device|ENOSPC|disk quota exceeded|EDQUOT/i.test(message);
+export const DISK_FULL = 'The disk of the computer that runs Dalan is full, so the repository cannot be downloaded. Free some space there and send the job again. What has arrived is kept.';
+/** An end that Dalan can name in its own words. It is one line that starts with OWN_WORDS. */
+export const OWN_WORDS = 'Dalan could not download the repository: ';
+export const ownWords = message => diskIsFull(message) ? DISK_FULL : String(message).split(/\r?\n/).map(line => line.replace(/^git failed: /, '')).find(line => line.startsWith(OWN_WORDS)) ?? null;
 
 const read = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
 export function writeJson(file, value) { fs.writeFileSync(file + '.new', JSON.stringify(value), { mode: 0o600 }); fs.renameSync(file + '.new', file); }
@@ -46,14 +55,18 @@ export function downloadText(status, { dryRun = false } = {}) {
   const mb = `${((status?.bytes ?? 0) / 1e6).toFixed((status?.bytes ?? 0) < 1e7 ? 1 : 0)} MB`;
   const files = status?.files_total ? `, ${status.files_have} of ${status.files_total} file versions` : '';
   const waits = status?.waits_for_line ? '; the connection was cut and Dalan tries again' : '';
-  return `The first download of this repository is still running: ${mb} so far${files}${waits}. Nothing has failed, and ${dryRun ? 'this is only a preview; no job is sent' : 'the job is not stored yet'}.`;
+  // Going through a long history sends nothing over the line, so the bytes stand still.
+  const reads = status?.reading ? `; Dalan goes through the history to see which files are missing (${status.scanned} entries read)` : '';
+  const other = status?.other ? ' It fetches the commits of another job first.' : '';
+  return `${status?.more ? 'The download of new commits' : 'The first download'} of this repository is still running: ${mb} so far${files}${waits}${reads}.${other} Nothing has failed, and ${dryRun ? 'this is only a preview; no job is sent' : 'the job is not stored yet'}.`;
 }
 
 /** The figures of a reply, or null. */
 export function safeDownload(value) {
   const whole = n => Number.isSafeInteger(n) && n >= 0;
   return value && whole(value.bytes) && whole(value.files_have) && whole(value.files_total)
-    ? { bytes: value.bytes, files_have: value.files_have, files_total: value.files_total, waits_for_line: value.waits_for_line === true } : null;
+    ? { bytes: value.bytes, files_have: value.files_have, files_total: value.files_total, waits_for_line: value.waits_for_line === true,
+      ...(whole(value.scanned) ? { scanned: value.scanned, reading: value.reading === true } : {}), ...(value.other === true ? { other: true } : {}), ...(value.more === true ? { more: true } : {}) } : null;
 }
 const QUIET_MS = 600000, AWAY_MS = 180000;
 
@@ -86,14 +99,14 @@ export async function runLocalGit(args, stdio, line = () => {}, input = 'ignore'
  */
 export async function sendThroughDownload(send, { tell = () => {}, onRetry = () => {}, dryRun = false, limitMs = Infinity, now = () => performance.now(), pause = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
   const began = now();
-  let last = null, highBytes = -1, highFiles = -1, moved = began, answered = 0, told = -Infinity, away = false;
+  let last = null, highBytes = -1, highFiles = -1, highScan = 0, moved = began, answered = 0, told = -Infinity, away = false;
   for (;; await pause(2000)) {
     try { return await send(); }
     catch (error) {
       const at = now(), how = safeDownload(error?.repository_download);
       if (how) {
-        if (how.bytes > highBytes || how.files_have > highFiles) moved = at;
-        highBytes = Math.max(highBytes, how.bytes); highFiles = Math.max(highFiles, how.files_have);
+        if (how.bytes > highBytes || how.files_have > highFiles || (how.scanned ?? 0) > highScan) moved = at;
+        highBytes = Math.max(highBytes, how.bytes); highFiles = Math.max(highFiles, how.files_have); highScan = Math.max(highScan, how.scanned ?? 0);
         last = error; answered = at; away = false;
         if (at - moved >= QUIET_MS || at - began >= limitMs) throw error;
         if (at - told >= 30000) { tell(`${downloadText(how, { dryRun })} ${dryRun ? 'The preview continues when it is complete.' : 'The job is sent when it is complete.'}`); told = at; }
@@ -113,10 +126,15 @@ export async function sendThroughDownload(send, { tell = () => {}, onRetry = () 
 export async function downloadInSteps({ mirror, url, pins, owner, lock, git, fetch, stdio, pause = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   const home = path.join(mirror, FIRST_DOWNLOAD_FOLDER), repo = path.join(home, 'repo.git'), planFile = path.join(home, 'plan.json');
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-  const status = { state: 'running', pid: process.pid, started_at: Date.now(), pins: [...pins], bytes: storedBytes(repo), files_have: 0, files_total: 0, waits_for_line: false };
+  const status = { state: 'running', pid: process.pid, started_at: Date.now(), pins: [...pins], bytes: storedBytes(repo), files_have: 0, files_total: 0, waits_for_line: false, scanned: 0, reading: false,
+    more: git(['-C', mirror, 'for-each-ref', '--count=1']) !== '' }; // a mirror that has a name has content
   const tell = more => { Object.assign(status, more, { at: Date.now() }); writeJson(statusFile(mirror), status); };
   tell({});
-  const failed = error => tell({ state: 'failed', error: String(error.message).replace(/https:\/\/[^/@\s]+@/g, 'https://<redacted>@').slice(-2000) });
+  // On a full disk the new file may not fit. The old one is then written over; whatever happens, the caller keeps the first error.
+  const failed = error => {
+    try { tell({ state: 'failed', error: String(error.message).replace(/https:\/\/[^/@\s]+@/g, 'https://<redacted>@').slice(-2000) }); }
+    catch { try { fs.writeFileSync(statusFile(mirror), JSON.stringify(status)); } catch {} }
+  };
   const timer = setInterval(() => {
     // The process that asked for it is gone: Dalan was stopped. The steps stay for the next start. Git ends with this process.
     if (owner && !alive(owner)) process.exit(1);
@@ -125,34 +143,41 @@ export async function downloadInSteps({ mirror, url, pins, owner, lock, git, fet
   try {
     if (!fs.existsSync(path.join(repo, 'HEAD'))) git(['init', '--bare', repo]);
     for (const [key, value] of [['gc.auto', '0'], ['maintenance.auto', 'false'], ['core.repositoryformatversion', '1']]) git(['-C', repo, 'config', '--local', key, value]);
+    // What the mirror already has is not asked for again.
+    fs.writeFileSync(path.join(repo, 'objects', 'info', 'alternates'), path.join(mirror, 'objects') + '\n');
     for (const name of ['shallow.lock', 'packed-refs.lock']) fs.rmSync(path.join(repo, name), { force: true });
     const plan = { depth: 0, step: FIRST_DEPTH, files: FIRST_FILES, speed: 0, ...read(planFile) };
     const save = () => writeJson(planFile, plan);
     // Named on the command line only, so that the address is never written to the configuration.
     const remote = ['-c', `remote.first-download.url=${url}`, '-c', 'remote.first-download.promisor=true', '-c', 'remote.first-download.partialclonefilter=blob:none',
-      '-c', 'http.lowSpeedLimit=1', '-c', 'http.lowSpeedTime=120'];
+      // Five minutes below 500 bytes a second are a cut. A server that still counts sends less than that for a while, so not sooner.
+      '-c', 'http.lowSpeedLimit=500', '-c', 'http.lowSpeedTime=300'];
     // The commits are here already, so a server that is told of them takes their files for present and leaves them out. Git's own fetch of
     // missing objects names nothing either.
     const ALONE = ['-c', 'fetch.negotiationAlgorithm=noop'];
-    let empty = 0, silent = 0;
+    let empty = 0, silent = 0, smallest = 0;
     // One transfer. `smaller` is stored before it starts, so that a stop in the middle also makes the next try smaller.
-    const step = async (args, options, size, least, most, settings = []) => {
+    const step = async (args, options, size, least, most, what, settings = []) => {
       dropUnfinished(repo);
       const before = storedBytes(repo), since = performance.now(), wanted = plan[size];
       plan[size] = Math.max(least, Math.floor(wanted / 4)); save();
       try {
         await fetch([...remote, ...settings, '-C', repo, 'fetch', '--no-auto-maintenance', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', '--filter=blob:none', ...options, 'first-download', ...args], STEP_LIMIT_MS);
       } catch (error) {
-        if (!lineWasCut(error.message)) throw error;
+        if (diskIsFull(error.message) || !lineWasCut(error.message, before > 0 || storedBytes(repo) > 0)) throw error;
         // Nothing came at all: the server or the line is away, and a smaller step would not help.
-        if (storedBytes(repo) > before) silent = 0;
-        else { silent++; plan[size] = wanted; save(); }
+        const came = storedBytes(repo) - before;
+        if (came > 0) {
+          silent = 0;
+          if (wanted <= least && ++smallest >= SMALLEST_TRIES) throw new Error(`${OWN_WORDS}the connection was cut ${smallest} times in a row while it fetched ${what()}, the last time after ${(came / 1e6).toFixed(1)} MB. This part cannot be divided, so it needs a connection that holds for longer. The rest is kept, and the next try goes on from here.`, { cause: error });
+        } else { silent++; plan[size] = wanted; save(); }
         if (silent >= (before > 0 ? TRIES : FIRST_TRIES) || ++empty >= 3 * TRIES) throw error;
         tell({ waits_for_line: true });
-        await pause(Math.min(30000, 500 * 2 ** Math.min(empty - 1, 6)));
+        // A line that brings something needs no rest; a server that brings nothing gets a longer one each time.
+        await pause(Math.min(30000, 500 * 2 ** Math.min(Math.max(silent - 1, 0), 6)));
         return null;
       }
-      empty = silent = 0;
+      empty = silent = smallest = 0;
       const bytes = Math.max(1, storedBytes(repo) - before), ms = Math.max(1, performance.now() - since);
       plan.speed = plan.speed ? (plan.speed + bytes / ms) / 2 : bytes / ms;
       const aim = Math.min(STEP_MOST, Math.max(STEP_LEAST, plan.speed * STEP_MS));
@@ -164,24 +189,37 @@ export async function downloadInSteps({ mirror, url, pins, owner, lock, git, fet
     const refs = pins.map(sha => `+${sha}:refs/dot-bridge/pins/${sha}`), wantedPins = [...pins].sort().join(' ');
     // The commits and folders. Git names in `shallow` where the history still ends.
     while (plan.pins !== wantedPins || shallow()) {
-      const edge = shallow(), same = plan.pins === wantedPins, depth = same ? plan.depth + plan.step : plan.depth || plan.step;
-      if (await step(refs, [`--depth=${Math.min(depth, 2 ** 31 - 1)}`], 'step', 1, 2 ** 30) === null) continue;
+      // Other commits than last time: one try with the depth that is here already, which is little when they are close to the old ones.
+      // If that is cut, they get small steps from the start.
+      const edge = shallow(), same = plan.pins === wantedPins, whole = !same && plan.depth > plan.step && plan.tried !== wantedPins;
+      const depth = same ? plan.depth + plan.step : whole ? plan.depth : plan.step;
+      plan.tried = wantedPins;
+      if (await step(refs, [`--depth=${Math.min(depth, 2 ** 31 - 1)}`], 'step', 1, 2 ** 30, () => `one layer of the history (commit ${depth} counted from the newest)`) === null) continue;
       plan.pins = wantedPins; plan.depth = depth; save();
       if (same && edge && shallow() === edge) break; // the source itself ends here
     }
     // The contents. Asked for in the order of their paths, the versions of one file travel together and Git sends the differences only.
     // Each line goes to `line` as it comes: for a long history the whole answer would not fit into memory.
-    const run = (args, line, input) => runLocalGit(args, stdio, line, input);
+    const run = (args, line = () => {}, input) => runLocalGit(args, stdio, data => { status.scanned++; line(data); }, input);
     const missing = async () => {
       const list = []; let total = 0;
+      status.reading = true;
       await run(['-C', repo, 'rev-list', '--objects', '--missing=print', ...pins], line => {
         total++; if (line[0] === 63) list.push(line.toString('latin1', 1, 41));
       });
+      status.reading = false;
       return { list, total };
     };
+    const place = new Map();
     let { list, total } = await missing(), last = null;
+    // The count belongs to these commits; another job's commits have their own.
+    status.files_total = plan.files_total = Math.max(plan.files_pins === wantedPins ? plan.files_total ?? 0 : 0, list.length);
+    plan.files_pins = wantedPins;
+    save();
+    tell({ files_have: status.files_total - list.length });
     if (list.length) {
-      const place = new Map(), open = new Set(list); let n = 0;
+      status.reading = true;
+      const open = new Set(list); let n = 0;
       // Merges are left out: a version that only a merge has gets no place and comes first.
       await run(['-C', repo, 'log', '--raw', '--no-abbrev', '--no-renames', '--root', '--format=', ...pins], line => {
         if (line[0] !== 58) return;
@@ -189,16 +227,15 @@ export async function downloadInSteps({ mirror, url, pins, owner, lock, git, fet
         if (open.delete(oid)) place.set(oid, [line.subarray(line.indexOf(9) + 1).toString('latin1'), n++]);
       });
       const none = ['', 0];
+      status.reading = false;
       list.sort((a, b) => { const x = place.get(a) ?? none, y = place.get(b) ?? none; return x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : x[1] - y[1]; });
     }
-    status.files_total = plan.files_total = Math.max(plan.files_total ?? 0, list.length);
-    save();
     while (list.length) {
       let at = 0;
       tell({ files_have: Math.max(0, status.files_total - list.length) });
       while (at < list.length) {
         const count = plan.files;
-        if (await step(list.slice(at, at + count), [], 'files', 1, MOST_FILES, ALONE) === null) continue;
+        if (await step(list.slice(at, at + count), [], 'files', 1, MOST_FILES, () => `one version of the file ${JSON.stringify(Buffer.from(place.get(list[at])?.[0] || list[at], 'latin1').toString('utf8'))}`, ALONE) === null) continue;
         at += count;
         tell({ files_have: Math.max(0, status.files_total - (list.length - at)) });
       }
@@ -219,7 +256,7 @@ export async function downloadInSteps({ mirror, url, pins, owner, lock, git, fet
       }
     }
     clearInterval(timer);
-    return { repo: source, failed, done: () => tell({ state: 'done', bytes: storedBytes(repo) }), 
+    return { repo: source, failed, done: () => { try { tell({ state: 'done', bytes: storedBytes(repo) }); } catch {} },
       // Into the lock's folder first, which goes as a whole: a stop halfway would leave a folder that looks like an open download.
       remove: () => fs.renameSync(home, path.join(lock, FIRST_DOWNLOAD_FOLDER)) };
   } catch (error) {
