@@ -5,6 +5,7 @@
 //   node scripts/history-growth.mjs                                  1,000, 10,000, 100,000 and 300,000 jobs, three runs each
 //   node scripts/history-growth.mjs --sizes 1000,10000 --runs 3 --json FILE
 //   node scripts/history-growth.mjs fill --jobs 10000 --home DIR     only the home, to look into it
+//   node scripts/history-growth.mjs fill --jobs 100000 --unread 5000 --home DIR  exactly 100,000 finished, 5,000 unread
 //   node scripts/history-growth.mjs measure --home DIR               only the times, in a home that `fill` made
 //
 // The first and the newest BATCH jobs go through the Store itself: submit, claim, progress, finish, read, decide, cancel, note, message.
@@ -44,7 +45,7 @@ function prose(random, bytes) {
 // Many short texts and a few long ones. About 25 KB on disk for one job, as in a well used installation.
 const longTail = (random, middle) => Math.round(Math.min(middle * 12, middle * Math.exp(0.9 * Math.sqrt(-2 * Math.log(random() || 0.5)) * Math.cos(6.283 * random()))));
 
-function runBatch(file, first, count, startAt, spacing) {
+function runBatch(file, first, count, startAt, spacing, exactFinished = false) {
   let clock = startAt;
   const store = new Store(file, { now: () => clock, elapsedNow: () => clock }), random = randomFrom(first + 1), step = part => { clock += Math.round(Math.min(spacing, 1800_000) * part); };
   store.db.exec('PRAGMA synchronous=OFF');
@@ -54,7 +55,7 @@ function runBatch(file, first, count, startAt, spacing) {
       const id = jobId(n), payload = { schema_version: 1, request_id: id, brief: `Invented job ${n}. ${prose(random, longTail(random, 1500))}`,
         inputs: [], expected_output: 'A short report.', execution_scope: 'read-only' };
       store.submit(...withConsumer(Store, [payload, { mode: 'none' }, '', token(id), random() < 0.1, null, random() < 0.2 ? 'background' : 'normal', null, payload, null, 'dot'], consumer(n)));
-      if (random() < 0.04) { step(0.1); store.cancel(id, 'no longer needed'); continue; }
+      if (random() < 0.04 && !exactFinished) { step(0.1); store.cancel(id, 'no longer needed'); continue; }
       step(0.05);
       const failed = random() < 0.05, noted = random() < 0.08;
       // A failed run can put the job back in the queue: then the next run ends it.
@@ -66,8 +67,8 @@ function runBatch(file, first, count, startAt, spacing) {
         store.finish(id, claim.claim_id, failed && !turn ? 'failed' : 'completed', prose(random, 200), prose(random, longTail(random, 5000)), 'local-principal');
       }
       step(0.05);
-      if (random() < 0.8) store.recordConsumed(id, 'get', [consumer(n)]);
-      if (random() < 0.3) store.decide(id, random() < 0.85 ? 'accepted' : 'not_useful');
+      if (random() < 0.8 && !exactFinished) store.recordConsumed(id, 'get', [consumer(n)]);
+      if (random() < 0.3 && !exactFinished) store.decide(id, random() < 0.85 ? 'accepted' : 'not_useful');
       store.sweepDispatchDeadlines(); // the server does this each minute; without it no start deadline of an ended job closes
       if (n % 10 === 0) { const message = store.tell(prose(random, 150), 'dot'); store.ackMessage(message.message_id, 'dot'); }
     }
@@ -117,7 +118,9 @@ function copyBatch(file, batchFile, times, span) {
   if (broken) throw new Error(`the filled database is not consistent: ${JSON.stringify(broken)}`);
 }
 
-export async function fill(home, jobs, { now = Date.now(), settleMs = 15_000 } = {}) {
+export async function fill(home, jobs, { now = Date.now(), settleMs = 15_000, unread } = {}) {
+  if (unread !== undefined && (!Number.isSafeInteger(unread) || unread < 0 || unread > jobs))
+    throw new Error('--unread must be a whole number from zero to --jobs');
   if (!Number.isSafeInteger(jobs) || jobs < 2 * BATCH || jobs % BATCH) throw new Error(`--jobs must be a multiple of ${BATCH}, at least ${2 * BATCH}`);
   const file = databaseOf(home), spacing = Math.floor(YEAR / jobs), span = spacing * BATCH, copies = jobs / BATCH - 1;
   if (fs.existsSync(file)) throw new Error(`${home} already holds a database; choose a new folder`);
@@ -126,10 +129,21 @@ export async function fill(home, jobs, { now = Date.now(), settleMs = 15_000 } =
   const batch = path.join(home, 'batch', 'bridge.db');
   fs.cpSync(path.dirname(file), path.dirname(batch), { recursive: true });
   const newest = now - span;
-  runBatch(batch, 0, BATCH, newest, spacing);
+  runBatch(batch, 0, BATCH, newest, spacing, unread !== undefined);
   copyBatch(file, batch, copies, span);
   fs.rmSync(path.dirname(batch), { recursive: true });
-  runBatch(file, copies * BATCH, BATCH, newest, spacing);
+  runBatch(file, copies * BATCH, BATCH, newest, spacing, unread !== undefined);
+  if (unread !== undefined) {
+    // All jobs in this synthetic home began unread. Record the reads through the Store, leaving the newest N unread.
+    const store = new Store(file, { now: () => now, elapsedNow: () => now });
+    store.db.exec('PRAGMA synchronous=OFF');
+    try {
+      for (let n = 0; n < jobs - unread; n++) store.recordConsumed(jobId(n), 'get', [consumer(n)]);
+      const finished = store.db.prepare("SELECT count(*) n FROM assignments WHERE status='finished'").get().n;
+      const left = store.db.prepare("SELECT count(*) n FROM assignments a WHERE a.status='finished' AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)").get().n;
+      if (finished !== jobs || left !== unread) throw new Error(`fixture expected ${jobs} finished and ${unread} unread; got ${finished} and ${left}`);
+    } finally { store.db.close(); }
+  }
   const receipts = path.join(path.dirname(file), 'receipts');
   fs.mkdirSync(receipts, { mode: 0o700 });
   for (let n = 0; n < jobs; n++) {
@@ -143,7 +157,7 @@ export async function fill(home, jobs, { now = Date.now(), settleMs = 15_000 } =
   const db = new DatabaseSync(file);
   db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
   db.close();
-  return { jobs, bytes: fs.statSync(file).size };
+  return { jobs, bytes: fs.statSync(file).size, ...(unread === undefined ? {} : { finished: jobs, unread }) };
 }
 
 function environment(home) {
@@ -241,11 +255,12 @@ export function table(results) {
 async function main(args) {
   const command = ['fill', 'measure'].includes(args[0]) ? args.shift() : 'all', given = {};
   for (let i = 0; i < args.length; i += 2) {
-    if (!['--jobs', '--home', '--sizes', '--runs', '--json'].includes(args[i]) || args[i + 1] === undefined) throw new Error(`unknown or incomplete option ${args[i]}; see the top of scripts/history-growth.mjs`);
+    if (!['--jobs', '--home', '--sizes', '--runs', '--json', '--unread'].includes(args[i]) || args[i + 1] === undefined) throw new Error(`unknown or incomplete option ${args[i]}; see the top of scripts/history-growth.mjs`);
     given[args[i].slice(2)] = args[i + 1];
   }
   const runs = Number(given.runs ?? 3);
-  if (command === 'fill') { console.log(JSON.stringify(await fill(path.resolve(given.home), Number(given.jobs)))); return; }
+  if (command === 'fill') { console.log(JSON.stringify(await fill(path.resolve(given.home), Number(given.jobs), { unread: given.unread === undefined ? undefined : Number(given.unread) }))); return; }
+  if (given.unread !== undefined) throw new Error('--unread is only for fill');
   const results = [];
   const one = async (home, made) => { results.push({ ...made, times: await measure(home, { runs }) }); };
   if (command === 'measure') {

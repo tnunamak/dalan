@@ -191,10 +191,10 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
   const agentMessagesView=raw?.agent_messages_24h?{at_once_24h:raw.agent_messages_24h.value,set_by:raw.agent_messages_24h.set_by,why:raw.agent_messages_24h.why,held:heldMessages}:null;
   let unreadReminderStale;
   try {
-    const since=db.prepare(`SELECT min(updated_ms) since FROM w2_effects WHERE owner_ref=? AND action_kind='attention'
-      AND event_id GLOB 'unread:*' AND state='rejected_before_accept' AND updated_ms>coalesce(
-        (SELECT max(updated_ms) FROM w2_effects WHERE owner_ref=? AND action_kind='attention' AND event_id GLOB 'unread:*'
-          AND state IN ('host_accepted','turn_started','used')),-1)`).get(ATTENTION_OWNER,ATTENTION_OWNER).since;
+    // At most one such message a day, found by the start of its key and not by reading every message.
+    const told=db.prepare("SELECT state,updated_ms FROM w2_effects WHERE owner_ref=? AND request_id='' AND event_id>='unread:' AND event_id<'unread;' AND +action_kind='attention'").all(ATTENTION_OWNER);
+    const heard=Math.max(-1,...told.filter(row=>['host_accepted','turn_started','used'].includes(row.state)).map(row=>row.updated_ms));
+    const refused=told.filter(row=>row.state==='rejected_before_accept'&&row.updated_ms>heard).map(row=>row.updated_ms), since=refused.length?Math.min(...refused):null;
     if(since!==null&&Date.now()-since>=2*24*60*60_000) unreadReminderStale={since:iso(since)};
   } catch { /* without the ledger there is no evidence of a refused reminder */ }
   const channel=threadId?'t3':'none';

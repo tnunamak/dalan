@@ -240,3 +240,22 @@ test('a refused unread reminder has one warning after two days, cleared by a lat
   await row('unread:3',now-day/2,'host_accepted');
   assert.equal(h.route.status().unread_reminder_stale,undefined);
 });
+
+// The route used by the daily unread note is tested with the same in-memory wire.
+test('unread route distinguishes a refusal from a lost answer and keeps the latter on restart',async t=>{
+  const h=fixture(t,'lead-thread'), route=h.route.unreadRoute;
+  h.pause(true);assert.equal(route.ready(),false);
+  assert.equal(h.calls.length,0);
+  h.pause(false);assert.equal(route.ready(),true);
+  h.reply({state:'refused'});
+  assert.equal(await route.tell('unread:100','practice unread note'),'stored');
+  assert.equal(h.calls.length,1);
+  h.reply(null);
+  assert.equal(await route.tell('unread:200','practice unread note'),'uncertain');
+  assert.equal(h.calls.length,2);
+  const restarted=h.create('lead-thread').unreadRoute;
+  assert.equal(restarted.state('unread:200'),'uncertain');
+  h.reply({written:true});
+  assert.equal(await restarted.tell('unread:200','practice unread note'),'uncertain');
+  assert.equal(h.calls.length,2,'no new send after a lost reply');
+});

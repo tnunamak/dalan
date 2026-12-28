@@ -67,7 +67,9 @@ if (process.env.NODE_ENV !== 'production' && !process.env.DALAN_TEST_ROUTE_RECOR
   const { shippedFacadeFingerprint } = await import('../caller-route-status.mjs');
   const { writeRouteRecords } = await import('./route-records-fixture.mjs');
   const { loadRouteRecords } = await import('../../qualification/route-records.mjs');
-  const root = path.join(os.homedir(), '.tmp', 'dalan-test-route-records');
+  // Share within the suite's own scratch; a direct fixture process uses its own cleaned scratch.
+  const root = process.env.DOT_BRIDGE_TEST_TMP === process.env.TMPDIR && process.env.TMPDIR
+    ? path.join(os.tmpdir(), 'dalan-test-route-records') : path.join(gitRoot, 'route-records');
   const dir = path.join(root, `${shippedFacadeFingerprint() ?? 'no-facade'}-${process.pid}`);
   const shared = path.join(root, shippedFacadeFingerprint() ?? 'no-facade');
   if (!fs.existsSync(path.join(shared, '.complete'))) {

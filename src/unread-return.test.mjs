@@ -9,6 +9,7 @@ import {Store} from './store.mjs';
 import {createThreadMessages,THREAD_MESSAGE_RULES} from './thread-messages.mjs';
 import {createUnreadReturn,notReadWords} from './unread-return.mjs';
 import {createWorkOwner,recordSender} from './work-owner.mjs';
+import {fileAsStale} from './test-support/filed-as-stale.mjs';
 import {sealOwnerPolicy} from './w2-owner-policy.mjs';
 import {W2_OWNER} from './w2-effects.mjs';
 
@@ -17,22 +18,34 @@ const blankRoot=mkdtempSync(join(tmpdir(),'unread-return-blank-'));
 { const store=new Store(join(blankRoot,'state.db')); store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); store.db.close(); }
 test.after(()=>rmSync(blankRoot,{recursive:true,force:true}));
 
-/** `person`: what the person's thread got. `route.fails`: null, 'stored' (it certainly did not arrive), or 'crash' (Dalan stopped before the send). */
-function world(t,{on=true,wake=[A]}={}) {
+/** The wires belong to this fixture. A lost answer may follow a delivered message; a refusal is a definite non-send. */
+function world(t,{on=true,wake=[A],firstAt=Date.parse('2026-01-05T12:00:00Z')}={}) {
   const root=mkdtempSync(join(tmpdir(),'unread-return-')); cpSync(blankRoot,root,{recursive:true});
-  let now=Date.parse('2026-01-05T12:00:00Z'), jobs=0;
+  let now=firstAt, jobs=0;
   const store=new Store(join(root,'state.db'),{now:()=>now}); t.after(()=>{store.db.close();rmSync(root,{recursive:true,force:true});});
-  const threads=new Map([[A,{gone:false,texts:[]}],[B,{gone:false,texts:[]}]]), person=[], states=new Map(), route={ready:()=>true,fails:null}, wire={cut:false};
+  const threads=new Map([A,B].map(id=>[id,{gone:false,texts:[],received:new Set()}])), person=[], personAt=[], states=new Map(), route={ready:()=>true,fails:null}, wire={cut:false,lost:false,refused:false};
   const visit=async(id,work)=>{ const row=threads.get(id);
-    return work({view:row&&!row.gone?{state:'open',reason:null,account:'account-one',model:null,parent:null}:{state:'gone',reason:'not_found'},has:()=>false,turn:()=>'started',
-      send:async({allowed,text})=>{ if(!allowed()) throw Object.assign(new Error('closed'),{notSent:true}); if(wire.cut) throw new Error('no answer'); row.texts.push(text); return 'started'; }}); };
-  const w={store,threads,person,route,wire,at:ms=>{now+=ms;},
+    return work({view:row&&!row.gone?{state:'open',reason:null,account:'account-one',model:null,parent:null}:{state:'gone',reason:'not_found'},has:id=>row?.received.has(id)??false,turn:()=>'started',
+      send:async({allowed,text,messageId})=>{
+        if(!allowed()) throw Object.assign(new Error('closed'),{notSent:true});
+        if(wire.refused) throw Object.assign(new Error('refused'),{refusedBefore:true});
+        if(wire.cut) throw new Error('no answer');
+        if(!row.received.has(messageId)) { row.received.add(messageId); row.texts.push(text); }
+        if(wire.lost) throw new Error('answer lost after arrival');
+        return 'started';
+      }}); };
+  const w={store,threads,person,personAt,route,wire,at:ms=>{now+=ms;},
     start() {
       w.messages=createThreadMessages({store,visit,list:async()=>[...threads].map(([id,row])=>({id,account:'account-one',model:null,parent:null,settled:row.gone}))});
       w.owner=store.workOwner=createWorkOwner({store,visit});
       store.unreadReturn=w.back=createUnreadReturn({store,workOwner:w.owner,may:w.messages.may,reaches:w.messages.reaches,
         route:{ready:()=>route.ready(),state:event=>states.get(event)??'stored',
-          tell:async(event,text)=>{ if(route.fails) throw new Error('not sent'); states.set(event,'delivered'); person.push(text); return 'delivered'; }}});
+          tell:async(event,text)=>{
+            if(route.fails&&route.fails!=='uncertain') throw new Error('not sent');
+            states.set(event,route.fails==='uncertain'?'uncertain':'delivered'); person.push(text); personAt.push(now);
+            if(route.fails==='uncertain') throw new Error('answer lost after arrival');
+            return 'delivered';
+          }}});
     },
     finish({thread=null,consumer=thread?`t3:${thread}`:'session:claude:00000000-0000-4000-8000-000000000001'}={}) {
       const id=`fixture_job_${String(++jobs).padStart(4,'0')}`; w.messages.record(id,thread); recordSender(store,id,{session:null,thread});
@@ -130,4 +143,165 @@ test('both sender and daily reminder name a complete list when they omit names',
   await w.pass(3*DAY);
   const text=w.person.at(-1);
   assert.match(text,/and 5 more\. All of them: dalan status --all --json/);
+});
+
+// Count this fixture's plain finished results directly, without using the work-owner
+// query or its scan cursor. It has no questions, helper threads, patches or revisions.
+function databaseUnread(w) {
+  const now=w.store.stamp(), before=new Date(w.store.nowMs()-30*MIN).toISOString();
+  return w.store.db.prepare(`SELECT count(*) n FROM reports r JOIN assignments a USING(request_id)
+    LEFT JOIN job_senders s USING(request_id)
+    WHERE a.status='finished' AND (s.thread IS NULL OR r.created_at<=?)
+    AND NOT EXISTS(SELECT 1 FROM work_reads x WHERE x.request_id=r.request_id AND (x.closed=1 OR x.at<=?))
+    AND NOT EXISTS(SELECT 1 FROM consumption_receipts x WHERE x.request_id=r.request_id AND x.at<=?)
+    AND NOT EXISTS(SELECT 1 FROM decisions x WHERE x.request_id=r.request_id AND NOT (x.decision='stale' AND x.via='sweep'))`).get(before,now,now).n;
+}
+
+function order(seed) {
+  let x=seed;
+  const pick=n=>{x=(Math.imul(x,1664525)+1013904223)>>>0;return x%n;};
+  return Array.from({length:40},()=>[pick(13),pick(19),pick(23)]);
+}
+
+// The small oracle knows jobs, whether they were read, and their finish times.
+// There is no replay of the production SQL in this model.
+const modelUnread=(jobs,now)=>jobs.filter(j=>!j.closed&&(!j.thread||now-j.done>=30*MIN)).length;
+const personDue=(job,now,reachable)=>!job.closed&&!job.heard&&now-job.done>=(reachable?2*DAY:DAY);
+
+test('20,000 short seeded orders of the small reminder model keep a once-only history',()=>{
+  for(let seed=1;seed<=20000;seed++) {
+    let now=0, enabled=true, reachable=true, last=-Infinity;
+    const jobs=[];
+    for(const [op,a,b] of order(seed)) {
+      const job=jobs[a%(jobs.length||1)];
+      if(op<2)jobs.push({done:now,thread:b%2===0,closed:false,heard:false});
+      else if(op<5&&job)job.closed=true;
+      else if(op===6)now+=[MIN,HOUR,DAY,7*DAY,-MIN,-2*DAY][a%6];
+      else if(op===9)enabled=!enabled;
+      else if(op===10)reachable=!reachable;
+      if(!enabled||now-last<DAY)continue;
+      const due=jobs.filter(j=>personDue(j,now,j.thread&&reachable));
+      if(!due.length)continue;
+      for(const j of due) {
+        if(j.closed||j.heard||now-j.done<DAY)throw new Error('model broke, seed '+seed);
+        j.heard=true;
+      }
+      last=now;
+    }
+  }
+});
+
+async function replay(t,seed,steps=order(seed)) {
+  const w=world(t,{wake:[A]});
+  const jobs=[];
+  let seenPerson=0, seenThreads=new Map([[A,0],[B,0]]);
+  w.route.ready=()=>!w.store.paused();
+  for(const [i,[op,a,b]] of steps.entries()) {
+    const j=jobs[a%(jobs.length||1)];
+    switch(op) {
+      case 0: case 1:
+        if(!w.store.paused()&&jobs.length<12) {
+          const thread=[A,B,null][b%3];
+          const id=w.finish({thread,consumer:thread?`t3:${thread}`:'owner-digest'});
+          jobs.push({id,thread,done:w.store.nowMs(),closed:false,heard:false});
+        } break;
+      case 2:
+        if(j&&!j.closed) {
+          if(j.thread)w.read(j.id);else w.store.recordConsumed(j.id,'get',['owner-digest']);
+          j.closed=true;
+        } break;
+      case 3:
+        if(j&&!j.closed){w.store.markInboxRead(j.id,'inbox-mark-read');j.closed=true;} break;
+      case 4:
+        if(j&&!j.closed){w.store.transaction(()=>w.store.recordDecision(j.id,'accepted',{actor:'owner',via:'fixture'}));j.closed=true;} break;
+      case 5: fileAsStale(w.store); break;
+      case 6: w.at([MIN,HOUR,DAY,3*DAY][a%4]); break;
+      case 7: w.start(); break;
+      case 8:
+        w.wire.cut=a%4===1;w.wire.lost=a%4===2;w.wire.refused=a%4===3;
+        w.route.fails=[null,'stored','uncertain'][b%3]; break;
+      case 9: if(w.store.paused())w.store.setPause(null);else w.store.setPause('fixture',DAY); break;
+      case 10: if(w.messages.isOn())w.messages.off();else w.messages.on(); break;
+      case 11: w.threads.get(A).gone=!w.threads.get(A).gone; break;
+      default: w.at(HOUR);
+    }
+    // Avoid repeatedly ticking the minute gate at the same timestamp.
+    w.at(MIN);
+    await w.messages.tick(); await w.back.tick();
+    const now=w.store.nowMs(), context=`seed ${seed}, step ${i}: ${JSON.stringify(steps.slice(0,i+1))}`;
+    assert.equal(databaseUnread(w),modelUnread(jobs,now),context+' raw count');
+    assert.equal(w.owner.forPerson().unread_results.count,databaseUnread(w),context+' status projection');
+    for(const message of w.person.slice(seenPerson)) for(const job of jobs.filter(j=>message.includes(j.id))) {
+      assert.ok(!job.closed&&!job.heard&&now-job.done>=DAY,context+' person reminder too early, repeated, or after read');
+      job.heard=true;
+    }
+    seenPerson=w.person.length;
+    for(let n=1;n<w.personAt.length;n++)assert.ok(w.personAt[n]-w.personAt[n-1]>=DAY,context+' person daily limit');
+    for(const [thread,row] of w.threads) {
+      for(const message of row.texts.slice(seenThreads.get(thread))) for(const job of jobs.filter(j=>message.includes(j.id))) {
+        assert.ok(!job.closed&&job.thread===thread,context+' sender got a closed or different job');
+        assert.ok(count(row.texts,job.id)<=2,context+' sender reminder repeated');
+      }
+      seenThreads.set(thread,row.texts.length);
+    }
+  }
+  // Once the route is healthy and old enough, named results cannot disappear from the count.
+  w.store.setPause(null);w.route.fails=null;w.wire.cut=w.wire.lost=w.wire.refused=false;w.start();
+  w.at(4*DAY);await w.messages.tick();await w.back.tick();
+  assert.equal(w.owner.forPerson().unread_results.count,modelUnread(jobs,w.store.nowMs()),`seed ${seed}, final count`);
+  for(const j of jobs)assert.equal(count(w.person,j.id),j.closed?Number(j.heard):1,`seed ${seed}, ${j.id}: final reminders`);
+}
+
+async function ownReplay(seed,steps) {
+  const cleanup=[];
+  try { await replay({after:fn=>cleanup.push(fn)},seed,steps); }
+  finally { for(const fn of cleanup.reverse()) await fn(); }
+}
+
+async function minimise(seed,steps) {
+  // Each reduction is a fresh Store. Stop when dropping any one step no longer fails.
+  let kept=steps;
+  for(let i=0;i<kept.length;) {
+    const candidate=kept.filter((_,n)=>n!==i);
+    try { await ownReplay(seed,candidate);i++; }
+    catch { kept=candidate;i=0; }
+  }
+  return kept;
+}
+
+test('fixed random orders agree with the real Store and the reminder wire',async()=>{
+  // Full replay is explicit because making 20,000 complete Store fixtures in the
+  // normal suite would measure setup and disk rather than the notification rules.
+  const seeds=process.env.DALAN_UNREAD_FULL_RANDOM==='1'?Array.from({length:20000},(_,i)=>i+1):[1,7,41,137];
+  for(const seed of seeds) {
+    const steps=order(seed);
+    try { await ownReplay(seed,steps); }
+    catch(error) { throw new Error('seed '+seed+', reduced steps '+JSON.stringify(await minimise(seed,steps)),{cause:error}); }
+  }
+});
+
+test('results included when a clock days behind at first start is put right',async t=>{
+  const initial=Date.parse('2026-01-05T12:00:00Z');
+  const w=world(t,{on:false,firstAt:initial-12*DAY});
+  for(let n=0;n<5;n++)w.finish({consumer:'owner-digest'});
+  w.at(12*DAY);w.start();await w.back.tick();
+  assert.equal(w.owner.forPerson().unread_results.count,5);
+  assert.equal(w.person.length,1);
+});
+
+test('a result finished while the first clock was far ahead keeps that first start date',t=>{
+  const initial=Date.parse('2026-01-05T12:00:00Z'), w=world(t,{on:false,firstAt:initial+21*DAY});
+  w.finish({consumer:'owner-digest'});
+  const since=()=>w.store.db.prepare('SELECT at FROM work_owner_since WHERE one=1').get().at;
+  const first=since();w.at(-21*DAY);w.start();
+  assert.equal(since(),first,'today the future report prevents correction of the first start');
+});
+
+test('a read stays a read when the clock is put back to before it',async t=>{
+  const w=world(t,{on:false}), id=w.finish();
+  w.route.ready=()=>false;w.at(5*DAY);w.read(id);
+  assert.equal(w.owner.forPerson().unread_results.count,0);
+  w.at(-2*DAY);w.start();w.route.ready=()=>true;await w.back.tick();
+  assert.equal(w.owner.forPerson().unread_results.count,0);
+  assert.equal(count(w.person,id),0);
 });

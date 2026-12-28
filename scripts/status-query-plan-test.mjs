@@ -8,6 +8,7 @@
 // whichever module ran it. The plan rules and the list of intended history reads are in scripts/lib/status-plan.mjs.
 // A second check lists every call of the uncached whole-history readers in the shipped code, so a new per-request caller
 // cannot bypass the status cache. No timing here; scripts/status-cost-test.mjs times /status on a store of live size.
+import { EVIDENCE_LOOKBACK } from '../src/status-evidence.mjs';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -20,8 +21,11 @@ import { executedOf, judgeReads, pathReads } from './lib/status-plan.mjs';
 const home = diskHome('dalan-status-plan-');
 prepareHome(home);
 const dbFile = join(dataDir(home), 'bridge.db');
-// A small store with every job state the status read branches on: finished, blocked, cancelled, queued and claimed.
-buildStatusCostFixture(dbFile, { shape: { ...LIVE_SHAPE, finished: 200, cancelled: 20, payloadBytes: 200, resultBytes: 100 } });
+// A small store with every job state the status read branches on. Finished jobs have already been decided; the first
+// status may count them with indexes, but must not bring their rows back to JavaScript.
+// More than the newest rows that the status looks through for a refusal (src/status-evidence.mjs).
+const FINISHED = EVIDENCE_LOOKBACK + 200;
+buildStatusCostFixture(dbFile, { shape: { ...LIVE_SHAPE, finished: FINISHED, cancelled: 20, payloadBytes: 200, resultBytes: 100 } });
 
 // Two requests: the first misses every status cache, the second is served from it. Both are checked.
 const bridge = await startStatusBridge(home);
@@ -33,6 +37,23 @@ try {
   }
 } finally { log = await bridge.stop(); }
 assert.ok(executedOf(log, '/status', dbFile).size > 0, `the spy saw no /status statement on ${dbFile}; files seen: ${[...new Set(log.map(l => l.db))]}`);
+
+// Count returned rows, including repeated single-row reads of one statement. This catches a change that opens all
+// finished jobs even if it uses a good index for each job, so the query-plan check alone would pass.
+function firstHistoryReads(log) {
+  const first = Math.min(...log.filter(row => row.path === '/status').map(row => row.request));
+  const totals = new Map();
+  for (const row of log.filter(row => row.request === first && row.db === dbFile && /\b(?:FROM|JOIN)\s+(?:assignments|reports)\b/i.test(row.sql))) {
+    assert.ok(Number.isSafeInteger(row.rows), `first status has an uncounted history read: ${row.sql}`);
+    totals.set(row.sql, (totals.get(row.sql) ?? 0) + row.rows);
+  }
+  for (const [sql, rows] of totals) assert.ok(rows < FINISHED, `first status returned ${rows} history rows: ${sql}`);
+}
+firstHistoryReads(log);
+// The two ways to reopen a whole history: one list, or a lookup for each ID.
+const read = { request: 1, path: '/status', db: dbFile, sql: 'SELECT * FROM assignments WHERE request_id=?' };
+assert.throws(() => firstHistoryReads([{ ...read, rows: FINISHED }]), /first status returned/);
+assert.throws(() => firstHistoryReads(Array.from({ length: FINISHED }, () => ({ ...read, rows: 1 }))), /first status returned/);
 
 // The lane counts named in the 0.9.81 incident (chargesWithoutStopProof), run directly: they sit on the claim path too.
 const s = new Store(dbFile);

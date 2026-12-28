@@ -29,3 +29,16 @@ test('a filled home opens as a normal one, with the copied jobs whole', async t 
   }
   assert.equal(fs.readdirSync(path.join(home, '.local/share/dot-bridge/receipts')).filter(name => name.endsWith('.json')).length, 750);
 });
+
+test('the first-start fixture can make an exact number of finished and unread jobs', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-growth-exact-')), home = path.join(root, 'home');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const made = await fill(home, 500, { unread: 25, settleMs: 1000 });
+  assert.equal(made.finished, 500);
+  assert.equal(made.unread, 25);
+  const store = new Store(path.join(home, '.local/share/dot-bridge/bridge.db'));
+  try {
+    assert.equal(store.db.prepare("SELECT count(*) n FROM assignments WHERE status='finished'").get().n, 500);
+    assert.equal(store.db.prepare("SELECT count(*) n FROM assignments a WHERE status='finished' AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)").get().n, 25);
+  } finally { store.db.close(); }
+});
