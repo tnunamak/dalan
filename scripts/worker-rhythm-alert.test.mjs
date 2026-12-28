@@ -196,11 +196,11 @@ test('an older version finds its own facts unchanged beside the new tables',t=>{
   assert.equal(historyState(h.file,{shape}).fact_digest,before);
 });
 
-// The digest of a release from before the two tables, which counts them as facts: worked out here, not taken from the code under test.
+// The digest of a release from before some of these tables, which counts them as facts: worked out here, not taken from the code under test.
 const sha=text=>createHash('sha256').update(text).digest('hex');
-const digestWithTables=(db,tables)=>{
+const digestWithTables=(db,tables,names)=>{
   const all={...tables};
-  for(const name of ['worker_pauses','worker_watch']) {
+  for(const name of names) {
     const columns=db.prepare(`PRAGMA table_info(${name})`).all().map(c=>c.name);
     const rows=db.prepare(`SELECT * FROM ${name} ORDER BY ${columns.map((_,i)=>i+1).join(',')}`).all();
     all[name]=sha(`${name}\x1e${columns.join('\x1f')}\x1e`+rows.map(row=>columns.map(c=>row[c]===null?'N;':typeof row[c]==='string'?`s${row[c].length}:${row[c]}`:`n${row[c]};`).join('')+'\n').join(''));
@@ -208,11 +208,14 @@ const digestWithTables=(db,tables)=>{
   return sha(Object.keys(all).sort().map(name=>`${name}:${all[name]}\n`).join(''));
 };
 
-test('a backup that an older version made after a step back is accepted, and one changed fact is still refused',t=>{
+// 0.9.127 knows none of the four tables. 0.9.141 knows the first two as caches and counts only the unread ones.
+for(const [version,names] of [['0.9.127',['worker_pauses','worker_watch','unread_counts','unread_turns']],['0.9.141',['unread_counts','unread_turns']]])
+test(`a backup that ${version} made after a step back is accepted, and one changed fact is still refused`,t=>{
   const h=fixture(t), db=h.store.db, root=mkdtempSync(join(tmpdir(),'dalan-rhythm-witness-')), homeId='0123456789abcdef';
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   h.call(); watchTick(db,h.now); h.away(4); watchTick(db,h.now); h.away(4); watchTick(db,h.now); recordPause(db,'w','list_pending',h.now);
-  const copy=historyState(h.file), older=digestWithTables(db,copy.fact_tables);
+  db.exec("CREATE TABLE IF NOT EXISTS unread_counts(hour INTEGER PRIMARY KEY, n INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS unread_turns(agent TEXT PRIMARY KEY, at_ms INTEGER NOT NULL) WITHOUT ROWID; INSERT INTO unread_counts VALUES(1,2); INSERT INTO unread_turns VALUES('fixture-agent',3)");
+  const copy=historyState(h.file), older=digestWithTables(db,copy.fact_tables,names);
   assert.notEqual(older,copy.fact_digest);
   writeWitness(root,homeId,{kind:'backup',state:{...copy,fact_digest:older},issuer:null,copy:'bridge.db.fixture.bak'});
   const restore=candidate=>checkRestore({witnessRoot:root,homeId,candidate,issuer:null,live:candidate});
@@ -224,7 +227,7 @@ test('a backup that an older version made after a step back is accepted, and one
   refused(historyState(h.file));
   db.prepare("DELETE FROM bridge_state WHERE key='fixture_fact'").run();
   assert.equal(restore(historyState(h.file)).fact_digest,older);
-  db.prepare('UPDATE worker_pauses SET minutes=minutes+1').run();
+  db.prepare(names.includes('worker_pauses')?'UPDATE worker_pauses SET minutes=minutes+1':'UPDATE unread_counts SET n=n+1').run();
   refused(historyState(h.file));
 });
 

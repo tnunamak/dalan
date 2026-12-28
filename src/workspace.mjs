@@ -3004,7 +3004,11 @@ export class Workspace {
       const applied=this.apply(requestId,claimId,subject,text,worker);
       if(applied?.ok===false) throw new Error(applied.error);
     }
-    catch(error) { return notAdopted(series?'no_unified_diff':'apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`); }
+    catch(error) {
+      // Commits that git refused left nothing behind and stay an attachment. A full disk or a stopped git can leave half of them: that is no finished change.
+      const untouched=()=>{const after=this.diff(dir,input.base_sha);return !after.paths.length&&!after.omissions?.length;};
+      return notAdopted(series&&untouched()?'no_unified_diff':'apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`);
+    }
     note(`[bridge] applied the uploaded patch ${id} to the workspace before checks`);
     const adoption={adopted:true,artifact_id:id};
     adoptedPatches.set(adoption,{requestId,dir,text,series});

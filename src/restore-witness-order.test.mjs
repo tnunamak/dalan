@@ -46,7 +46,7 @@ test('the digest of every table is the same with and without its key', t => {
   const keyed = historyState(path.join(dir, 'keyed.db')), bare = historyState(path.join(dir, 'bare.db'));
   assert.deepEqual(Object.keys(keyed.fact_tables).sort(), Object.keys(CASES).sort());
   assert.deepEqual(keyed.fact_tables, bare.fact_tables);
-  for (const digest of ['fact_digest', 'fact_digest_v2', 'fact_digest_v3', 'fact_digest_earlier']) assert.equal(keyed[digest], bare[digest], digest);
+  for (const digest of ['fact_digest', 'fact_digest_v2', 'fact_digest_v3', 'fact_digest_earlier']) assert.deepEqual(keyed[digest], bare[digest], digest);
 });
 
 test('a big table with a key is read without a second copy of it on the disk', t => {

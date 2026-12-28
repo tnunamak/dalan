@@ -90,7 +90,7 @@ test('the shared decoder holds the 8 MiB bound for a plain diff and a gzip uploa
 });
 
 // adoptUploadedPatch against a stub of the Workspace state it reads, so each refusal reason is checked without a bridge.
-const adoptFixture=async(uploads,{applies=true,dirty=false,dir:workDir,then}={})=>{
+const adoptFixture=async(uploads,{applies=true,half=false,dirty=false,dir:workDir,then}={})=>{
   const fs=(await import('node:fs')).default, os=(await import('node:os')).default, path=(await import('node:path')).default;
   const { Workspace } = await import('./workspace.mjs');
   const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','adopt-')), rows=new Map(), progress=[], applied=[];
@@ -106,7 +106,7 @@ const adoptFixture=async(uploads,{applies=true,dirty=false,dir:workDir,then}={})
     },
     ensure:()=>({dir:workDir??dir,input:{base_sha:'a'.repeat(40)}}),
     diff:()=>({paths:dirty?['docs/other.txt']:[]}),
-    apply:(requestId,claimId,subject,text)=>{ if(!applies) throw new Error('git apply --check failed: missing.txt: No such file'); applied.push(text); },
+    apply:(requestId,claimId,subject,text)=>{ if(half) { dirty=true; throw new Error('No space left on device'); } if(!applies) throw new Error('git apply --check failed: missing.txt: No such file'); applied.push(text); },
   };
   const result=Workspace.prototype.adoptUploadedPatch.call(self,requestId,claimId,'dot','dot',uploads.map(([id])=>id));
   const after=then?.(self,result);
@@ -207,6 +207,11 @@ test('a git format-patch series is read as its diffs in order, and applying them
       assert.equal(kept.applied.length,0);
       assert.equal(uploadedPatchRefusal('completed',kept.result),null);
     }
+
+    // The disk ran full in the middle: half of the commits in the folder are no finished change.
+    const half=await adoptFixture([[first,series]],{half:true});
+    assert.equal(half.result.reason,'apply_failed');
+    assert.match(uploadedPatchRefusal('completed',half.result),/^uploaded_patch_not_adopted/);
 
     const selected=await selectUploadedPatch(got([first],[mockRow(first,series)]),opts({[first]:series}));
     assert.deepEqual(selected.patch,decoded.patch);
