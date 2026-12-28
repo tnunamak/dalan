@@ -1,4 +1,4 @@
-import { repositoryOfCorrected } from './correction-repository.mjs';
+import { limitOfCorrected, repositoryOfCorrected } from './correction-repository.mjs';
 import { boundedReadResult } from "./requester-read-cap.mjs";
 import {INVALID_SUBMIT_CONTROLS,SUBMIT_SCOPES,SUBMIT_EXECUTIONS,SUBMIT_PRIORITIES,SUBMIT_PUBLICATIONS,validateMcpSubmitControls} from './submit-controls.mjs';
 import { MAX_STATED_MINUTES } from './stated-minutes.mjs';
@@ -683,6 +683,16 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
         shorthand.defaulted = [...shorthand.defaulted, `repo: taken over from ${rawArgs.revises}, ${carried.repo} at ${carried.base}`];
       }
     } catch (e) { return { isError: true, value: { error: e.message, code: e.code, fix: e.fix, request_certainty: 'not_sent' } }; }
+  }
+  // Naming the same repository again does not end the limit to some of its paths.
+  if (extraFlags[0] === '--revises' && rawArgs.repo !== undefined && rawArgs.assignment?.scope_paths === undefined) {
+    const earlier = await readJob(rawArgs.revises, { peek: true });
+    if (earlier.isError) return earlier;
+    const limited = limitOfCorrected(earlier.value, rawArgs.repo);
+    if (limited) {
+      shorthand.args = { ...shorthand.args, assignment: { ...shorthand.args.assignment, scope_paths: limited } };
+      shorthand.defaulted = [...shorthand.defaulted, `scope_paths: taken over from ${rawArgs.revises}`];
+    }
   }
   // A job that the sender names may be a repeat of one the bridge has; then what the folder holds now does not stop it.
   const named = rawArgs.assignment?.request_id;

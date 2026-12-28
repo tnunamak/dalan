@@ -308,10 +308,10 @@ const fixtureContracts = [
   ['acp-e2e', 'observe repository preparation',
     'let the Git readiness and release barriers drive cancellation without waiting out a timer',
     source => source.includes('existsSync(gitEntered)') && source.includes('writeFile(gitReleased,')],
-  ['acp-review-test', 'observe the preview and Git barriers',
+  ['acp-review-test', 'observe the Git barriers',
     'release held fixtures as soon as the caller reaches the asserted state',
-    source => source.includes('await bounded(previewEntered.promise') &&
-      source.includes('await bounded(previewSent.promise') && source.includes('await writeFile(release,')],
+    source => source.includes("}, 'git started');") &&
+      source.includes("'git ended');") && source.includes('await writeFile(release,')],
   ['dalan-try-hosted-test', 'observe hosted trial output and release watchdogs',
     'completion messages and the virtual deadline let the fixture finish promptly',
     source => source.includes('await run.until(/not as the demo asked') &&

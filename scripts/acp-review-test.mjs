@@ -171,7 +171,7 @@ registerCase(2, async () => fixture(async f => {
     return false;
   });
   await mkdir(shim);
-  await writeFile(join(shim, 'git'), '#!/bin/sh\nprintf started > "$GIT_STARTED"\nwhile [ ! -e "$GIT_RELEASE" ]; do sleep 0.01; done\nexit 1\n', { mode: 0o755 });
+  await writeFile(join(shim, 'git'), '#!/bin/sh\nprintf started > "$GIT_STARTED"\nwhile [ ! -e "$GIT_RELEASE" ]; do sleep 0.01; done\nprintf ended > "$GIT_STARTED.ended"\nexit 1\n', { mode: 0o755 });
   const a = await f.adapter({ PATH: `${shim}:${process.env.PATH}`, GIT_STARTED: marker, GIT_RELEASE: release, DOT_ACP_CANCEL_BUDGET_MS: '5000' });
   try {
     const sid = (await a.newSession(f.cwd)).sessionId;
@@ -182,7 +182,8 @@ registerCase(2, async () => fixture(async f => {
     assert.ok(performance.now() - start < 10000, 'cancel response must arrive while git is still held');
     // Keep git blocked until the cancellation response. Then the cancelled turn goes on, and stops before it asks Dalan anything.
     await writeFile(release, 'release');
-    const sent = await Promise.race([late.promise, sleep(2000).then(() => false)]);
+    await waitFor(async () => readFile(`${marker}.ended`).then(text => text.length > 0, () => false), 'git ended');
+    const sent = await Promise.race([late.promise, sleep(500).then(() => false)]);
     assert.equal(sent, false, 'the cancelled turn must send neither a preview nor a job');
     assert.equal(f.rows.has('review_slow_git'), false, 'a turn cancelled before its submit leaves no job');
   } finally {

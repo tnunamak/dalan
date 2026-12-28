@@ -61,7 +61,7 @@ import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
 import { connectCommand, dalanCommand, ownCommands } from '../src/connect-cli.mjs';
 import { workerAllowNotice } from '../src/client-approval.mjs';
-import { repositoryOfCorrected } from '../src/correction-repository.mjs';
+import { limitOfCorrected, repositoryOfCorrected } from '../src/correction-repository.mjs';
 import { renderScopeConfirmation, scopeConfirmationProof } from '../src/scope-confirmation.mjs';
 import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
@@ -1203,13 +1203,18 @@ async function main() {
       // --brief with --repo: the fields of the agent's submit tool, filled in by the same code. --change asks for a code change.
       let repoGiven=parsedArgs.has('--repo'), carried=null;
       // A correction by --brief is about the repository of the job it corrects, unless it names one itself.
-      const corrected=briefGiven&&!repoGiven?option('--revises'):undefined;
-      if(corrected&&!parsedArgs.has('--base')) {
+      const corrected=briefGiven?option('--revises'):undefined;
+      let limited=null;
+      if(corrected) {
         const earlier=await submitBridgeRequest('/get?id='+encodeURIComponent(corrected)+'&peek=1','GET',null,{'x-owner-capability':receipt(corrected).token});
-        const again=(repo,commit)=>`${cli} correct ${corrected} --brief "..." --repo ${repo} --base ${commit}`;
-        carried=repositoryOfCorrected(corrected,earlier,parsedArgs.has('--change')?'implementation':undefined,
-          {repository:again,change:`${cli} correct ${corrected} --brief "..." --change`,readOnly:again});
-        if(carried) { repoGiven=true; if(carried.scope_paths) body={...body,scope_paths:carried.scope_paths}; }
+        if(repoGiven) limited=limitOfCorrected(earlier,option('--repo'));
+        else {
+          const again=(repo,commit)=>`${cli} correct ${corrected} --brief "..." --repo ${repo} --base ${commit}`;
+          carried=repositoryOfCorrected(corrected,earlier,parsedArgs.has('--change')?'implementation':undefined,
+            {repository:again,change:`${cli} correct ${corrected} --brief "..." --change`,readOnly:again});
+          if(carried) { repoGiven=true; limited=carried.scope_paths??null; if(parsedArgs.has('--base')) carried.base=option('--base'); }
+        }
+        if(limited) body={...body,scope_paths:limited};
       }
       let excludeSensitive=false, filledIn=[];
       // What leaves this computer with the job is said once the bridge has taken it.
@@ -1227,7 +1232,7 @@ async function main() {
         const {assignment,...plain}=completed.args;
         body=plain.repo===undefined?assignment:{...assignment,inputs:[repositoryInput(plain)]};
         excludeSensitive=completed.excludeSensitive===true; filledIn=completed.filled;
-        if(carried) process.stderr.write(`dalan: taken over from ${corrected}: ${carried.repo} at ${carried.base}${carried.scope_paths?`, limited to ${carried.scope_paths.join(', ')}`:''}\n`);
+        if(carried||limited) process.stderr.write(`dalan: taken over from ${corrected}: ${[...(carried?[`${carried.repo} at ${carried.base}`]:[]),...(limited?[`limited to ${limited.join(', ')} (for other paths, send a job file)`]:[])].join(', ')}\n`);
       }
       // --brief makes up the ID. When the reply to an equal earlier send of this session was lost, that send's ID is used again.
       let repeated=false;

@@ -38,7 +38,7 @@ dalan correct REQUEST_ID --brief "Same task, but target the staging environment 
 
 `dalan correct` is `dalan submit --revises REQUEST_ID`. It cancels nothing: the worker still on the job is told, and the earlier job's result can no longer be accepted or applied. The correction gets its own new request ID.
 
-With `--brief`, the correction works on the same repository, at the same commit and in the same paths as the first job, and `dalan` prints what it took over. Name another one with `--repo OWNER/REPO --base COMMIT`. The right to change files does not pass on by itself: if the first job had it, add `--change`, or name the repository again to let the worker only read. Without one of the two, nothing is sent.
+With `--brief`, the correction works on the same repository, at the same commit and in the same paths as the first job, and `dalan` prints what it took over. Name another one with `--repo OWNER/REPO --base COMMIT`. The right to change files does not pass on by itself: if the first job had it, add `--change`, or name the repository again to let the worker only read. Without one of the two, nothing is sent. A limit to some paths stays in every case; to name other paths, send a job file with `--file`.
 
 With MCP, `dalan_correct` does the same: pass `revises` (the earlier `request_id`) and the new `assignment`. It is not in [the short list](../local-agent-mcp.md#the-short-list), so it needs `DALAN_TOOLS=full` in the environment of `dalan mcp`.
 

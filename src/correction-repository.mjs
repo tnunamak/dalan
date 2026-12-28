@@ -16,3 +16,11 @@ export function repositoryOfCorrected(id,job,scope,words) {
     refuse(`job ${id} could change files in ${repo}. A correction does not take that over by itself`,[`if it should change files: ${words.change}`,`if it should only read: ${words.readOnly(repo,base)}`]);
   return {repo,base,...(Array.isArray(assignment.scope_paths)?{scope_paths:assignment.scope_paths}:{})};
 }
+
+const plainName=repo=>typeof repo==='string'?repo.trim().replace(/^https:\/\/github\.com\//i,'').replace(/(?:\.git)?\/?$/,'').toLowerCase():'';
+/** The paths that the corrected job was limited to, when the correction names the same repository itself. A limit ends only when somebody
+ *  says so with paths of their own, never because the repository was named again. */
+export function limitOfCorrected(job,repo) {
+  const {inputs,scope_paths:paths}=job?.assignment??{};
+  return Array.isArray(paths)&&Array.isArray(inputs)&&inputs.some(input=>input?.github_repo&&plainName(input.github_repo)===plainName(repo))?paths:null;
+}

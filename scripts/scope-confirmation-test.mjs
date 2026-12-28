@@ -277,6 +277,13 @@ try {
   assert.deepEqual([payload(corrected).inputs.map(i=>[i.github_repo,i.base_sha]),payload(corrected).scope_paths,payload(corrected).execution_scope],[[['acme/project',sha]],['README.md'],'read-only']);
   const changeFirst=sent('change','implementation'), jobs=()=>db.prepare('SELECT count(*) n FROM assignments').get().n, before=jobs(), refused=correct(changeFirst);
   assert.notEqual(refused.status,0);assert.match(refused.stderr+refused.stdout,/could change files in acme\/project.*nothing was sent/);assert.equal(jobs(),before,'nothing was sent');
+  // The way that the refusal prints for reading only, and another commit alone, keep the limit to README.md too.
+  const printed=refused.stderr.match(/--repo (\S+) --base ([0-9a-f]{40})/)??refused.stdout.match(/--repo (\S+) --base ([0-9a-f]{40})/);
+  for(const [name,options] of [['named',['--repo',printed[1],'--base',printed[2]]],['commit',['--base',sha]]]) {
+    const first=sent(name,name==='named'?'implementation':'read-only'), kept=correct(first,...options);
+    assert.equal(kept.status,0,kept.stderr);assert.match(kept.stderr,/limited to README\.md/);
+    assert.deepEqual([payload(kept).inputs.map(i=>[i.github_repo,i.base_sha]),payload(kept).scope_paths,payload(kept).execution_scope],[[['acme/project',sha]],['README.md'],'read-only'],name);
+  }
   const again=correct(changeFirst,'--change');
   assert.equal(again.status,0,again.stderr);assert.equal(payload(again).execution_scope,'implementation');assert.equal(payload(again).inputs[0].base_sha,sha);
 
