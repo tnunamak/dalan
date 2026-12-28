@@ -4,7 +4,7 @@ Dalan keeps a local Git mirror, a reusable repository cache, so jobs can fetch p
 
 ## First download
 
-The first job of a worker for a repository downloads the repository. That takes as long as it takes. The job waits: `dalan submit` says every half minute how far the download is and sends the job when it is complete. An agent that sends through MCP gets the same words after about a minute and sends the job again, with the same `request_id`; nothing is stored twice.
+The first job of a worker for a repository downloads the repository. `dalan submit` waits while the download makes progress and says how far it is every half minute. A preview waits too, but does not send a job. The local MCP submit retries with the same `request_id`; nothing is stored twice.
 
 The download goes on after a cut connection, and after a stop of Dalan when the job is sent again. It keeps every finished step, so a cut costs only the step that was open: about five seconds of your connection, at most 32 MB, or one file when a single file is larger than that. Several jobs for the same worker and repository share one download. Each worker has its own copy, so each worker downloads once.
 
