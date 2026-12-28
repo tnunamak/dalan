@@ -166,7 +166,7 @@ export function portableFiles(){
     'factory/.factory/droids/dalan.md':factoryDroid,
     'gemini/dalan.md':geminiAgent,
     'opencode/dalan.md':opencodeAgent,
-    'opencode/mcp.example.json':json({$schema:'https://opencode.ai/config.json',mcp:{servers:{dalan:{type:'local',command:['dalan','mcp'],environment:{DALAN_TOOLS:'full'},enabled:true,codemode:false,timeout:305000}}}})};
+    'opencode/mcp.example.json':json({$schema:'https://opencode.ai/config.json',mcp:{servers:{dalan:{type:'local',command:['dalan','mcp','--client','opencode'],environment:{DALAN_TOOLS:'full'},enabled:true,codemode:false,timeout:305000}}}})};
 }
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
   const output=resolve(process.argv[2]??root);

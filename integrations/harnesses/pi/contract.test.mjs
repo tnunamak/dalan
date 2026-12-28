@@ -33,7 +33,7 @@ test('OpenCode profile fits the documented native local MCP and default-deny chi
   assert.deepEqual(Object.keys(config.mcp),['servers']);
   assert.deepEqual(Object.keys(config.mcp.servers),[contract.type]);
   assert.equal(config.mcp.servers.dalan.type,'local');
-  assert.deepEqual(config.mcp.servers.dalan.command,['dalan','mcp']);
+  assert.deepEqual(config.mcp.servers.dalan.command,['dalan','mcp','--client','opencode']);
   assert.equal(config.mcp.servers.dalan.codemode,false);
   const profile=get('../opencode/dalan.md').split('---')[1];
   assert.match(profile,/^mode: subagent$/m);
