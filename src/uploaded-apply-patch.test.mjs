@@ -106,7 +106,7 @@ const adoptFixture=async(uploads,{applies=true,half=false,dirty=false,dir:workDi
     },
     ensure:()=>({dir:workDir??dir,input:{base_sha:'a'.repeat(40)}}),
     deltaBase:()=>'HEAD',
-    diff:()=>({paths:dirty?['docs/other.txt']:[]}),
+    diff:()=>({paths:(half&&dirty?spawnSync('git',['-C',workDir,'status','--porcelain'],{encoding:'utf8'}).stdout:dirty)?['docs/other.txt']:[]}),
     apply:(requestId,claimId,subject,text)=>{ if(half) { dirty=true; half(); throw new Error('No space left on device'); } if(!applies) throw new Error('git apply --check failed: missing.txt: No such file'); applied.push(text); },
   };
   const result=Workspace.prototype.adoptUploadedPatch.call(self,requestId,claimId,'dot','dot',uploads.map(([id])=>id));
@@ -217,6 +217,20 @@ test('a git format-patch series is read as its diffs in order, and applying them
     assert.equal(half.result.reason,'apply_failed');
     assert.equal(git('status','--porcelain'),'','the folder is clean again, so the same finish applies the whole series');
     assert.match(uploadedPatchRefusal('completed',half.result),/^uploaded_patch_not_adopted/);
+
+    assert.doesNotMatch(half.result.detail,/still in the workspace/);
+    // A file of the worker's that git ignores is in no commit. It was there before the series, so it stays, and the answer says what is left.
+    const { writeFileSync, readFileSync } = await import('node:fs'), own=`${dir}/docs/new.txt`;
+    writeFileSync(`${dir}/.git/info/exclude`,'docs/new.txt\n');writeFileSync(own,'mine\n');
+    const ignored=await adoptFixture([[first,series]],{dir,half:()=>writeFileSync(`${dir}/docs/a.txt`,'half\n')});
+    assert.equal(ignored.result.reason,'apply_failed');
+    assert.equal(readFileSync(own,'utf8'),'mine\n');
+    assert.equal(git('status','--porcelain'),'');
+    // Git cannot put the file back (another git holds the index): nothing is deleted, and the answer says so.
+    writeFileSync(`${dir}/.git/index.lock`,'');
+    const stuck=await adoptFixture([[first,series]],{dir,half:()=>writeFileSync(`${dir}/docs/a.txt`,'half\n')});
+    assert.match(stuck.result.detail,/Part of it is still in the workspace/);
+    assert.equal(readFileSync(`${dir}/docs/a.txt`,'utf8'),'half\n');
 
     const selected=await selectUploadedPatch(got([first],[mockRow(first,series)]),opts({[first]:series}));
     assert.deepEqual(selected.patch,decoded.patch);

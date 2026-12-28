@@ -511,11 +511,12 @@ export function withGitHeaders(patch) {
 }
 // Git ends a ---/+++ line with a tab when the name has a space in it.
 const namesPath=(line,expected)=>line===expected||expected.indexOf(' ',4)>0&&line===`${expected}\t`;
-// Give files the state that they have in `base`: its content, or no file. The caller knows that nobody else changed them.
-function putBack(dir,base,files) {
+const isThere=file=>{try{fs.lstatSync(file);return true;}catch(error){if(error.code==='ENOENT'||error.code==='ENOTDIR') return false;throw error;}};
+// Take back what a failed apply wrote. Only a file that was not there before goes; one that was there gets its content from `base`, or
+// stays as it is when git cannot give it (an ignored file is in no commit).
+function putBack(dir,base,files,before) {
   for(const file of files) {
-    const known=spawnSync('git',['-C',dir,'cat-file','-e',`${base}:${file}`],{timeout:10000,env:gitEnv()}).status===0;
-    if(known) spawnSync('git',['--literal-pathspecs','-C',dir,'restore',`--source=${base}`,'--staged','--worktree','--',file],{timeout:10000,env:gitEnv()});
+    if(before.has(file)) spawnSync('git',['--literal-pathspecs','-C',dir,'restore',`--source=${base}`,'--staged','--worktree','--',file],{timeout:10000,env:gitEnv()});
     else fs.rmSync(path.join(dir,file),{force:true});
   }
 }
@@ -3008,7 +3009,9 @@ export class Workspace {
     if(patches.length>1) return notAdopted(whole.length?'more_than_one_patch':'no_unified_diff',`an uploaded patch: more than one upload named at finish is a unified diff (${patches.map(c=>c.id).join(', ')})`);
     const [{id,text,series}]=patches;
     if(attachments) this.verifyFinishAttachments(attachments,{bytes:false});
+    let files=[],before=new Set();
     try {
+      if(series) { files=patchPaths(text); before=new Set(files.filter(file=>isThere(path.join(dir,file)))); }
       const applied=this.apply(requestId,claimId,subject,text,worker);
       if(applied?.ok===false) throw new Error(applied.error);
     }
@@ -3017,8 +3020,9 @@ export class Workspace {
       // The folder was clean before, so put the files of the series back; the same finish sent again then applies all of it.
       const untouched=()=>{const after=this.diff(dir,input.base_sha);return !after.paths.length&&!after.omissions?.length;};
       const whole=!series||untouched();
-      if(!whole) putBack(dir,this.deltaBase(dir,input.base_sha),patchPaths(text));
-      return notAdopted(series&&whole?'no_unified_diff':'apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`);
+      if(!whole) putBack(dir,this.deltaBase(dir,input.base_sha),files,before);
+      const left=!whole&&!untouched()?' Part of it is still in the workspace: undo that before you finish again.':'';
+      return notAdopted(series&&whole?'no_unified_diff':'apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}${left}`);
     }
     note(`[bridge] applied the uploaded patch ${id} to the workspace before checks`);
     const adoption={adopted:true,artifact_id:id};
