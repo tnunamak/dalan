@@ -46,6 +46,8 @@ test('a queued legacy job after the cutover gets exactly one owner signal and ap
   const after = open(W1_LEGACY_ADMISSION_CUTOVER_RELEASE);
   assert.deepEqual(after.status().stranded_legacy, { count: 1, request_ids: ['legacy_job'] });
   assert.equal(after.status().priority_counts.normal.queued, 1, 'a stranded row cannot yield to normal work');
+  assert.equal(after.status().counts.find(row => row.status === 'queued').count, 1, 'the count of all jobs follows the same rule');
+  assert.equal(after.status().by_worker.dot.counts.find(row => row.status === 'queued').count, 1, 'and so does the count of each worker');
   const sent = [];
   await checkAlerts(after, () => {}, publisher(sent));
   assert.equal(sent.length, 1, 'exactly one signal');

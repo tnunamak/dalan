@@ -287,7 +287,7 @@ export function formatInbox(inbox,own=text=>text) {
   const lines=partial?[partial]:[];
   lines.push(...gaps);
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
-    const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:
+    const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail&&i.wake_held.detail!==i.wake_held.reason?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:
       i.wake_retired?` [wake not sent: ${i.wake_retired.reason}; the result is unread here]`:'';
     const superseded=i.superseded_by?` [superseded by ${i.superseded_by}; kept as evidence, not sent to the parent]`:'';
     const pickup=i.requester_pickup;

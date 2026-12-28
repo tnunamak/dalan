@@ -65,7 +65,7 @@ import { repositoryOfCorrected } from '../src/correction-repository.mjs';
 import { renderScopeConfirmation, scopeConfirmationProof } from '../src/scope-confirmation.mjs';
 import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
-import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
+import { initAsFiles, rotateKeys, writeAtomic } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, isTrialHome, ownStartLine, pickupLines, pickupPrompt, startLine, stoppedLine, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
@@ -82,7 +82,7 @@ import { parseDelivery, routeQualification } from '../src/destinations/index.mjs
 import { cliCommand, serviceInstallCommand } from '../src/cli-name.mjs'; import { isDiskFull,plainDiskFull } from '../src/disk-full.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
-import {REFUSED_BEFORE_WRITE, appliedBefore, applyConflict, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
+import {REFUSED_BEFORE_WRITE, STOP_SIGNALS, appliedBefore, applyConflict, applyPatch, holdStops, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs'; import { warnLater } from '../src/runs-later.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, lenderNames, ownWorkers } from '../src/workers.mjs';
@@ -459,9 +459,8 @@ function writeReceipt(id, token, body, delivery, review=false, background=false,
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
   const file=receiptPath(id);
   try {
-    const fd=fs.openSync(file,'wx',0o600);
-    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(wakeIntent?{wake_intent:wakeIntent}:{}),...(w2Submission?{w2_submission:w2Submission}:{})})+'\n'); fs.fsyncSync(fd); }
-    finally { fs.closeSync(fd); }
+    // Whole or not there: half a receipt would refuse every later try with this ID.
+    writeAtomic(file,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(wakeIntent?{wake_intent:wakeIntent}:{}),...(w2Submission?{w2_submission:w2Submission}:{})})+'\n',{createOnly:true});
   } catch(e) { if(e.code!=='EEXIST') throw e; }
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   return receipt(id);
@@ -1812,7 +1811,7 @@ async function main() {
     case 'note': {
       const stdinCount=args.filter(a=>a==='--stdin').length;
       const [id,...parts]=args.filter(a=>!['--json','--stdin'].includes(a));
-      if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw new Error('note accepts only --json and --stdin as options');
+      if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw Object.assign(new Error('note accepts only --json and --stdin as options'),id&&positionalRequestId(id)?{fix:[`if the text itself starts with a dash, send it on standard input: printf '%s' 'TEXT' | ${cli} note ${id} --stdin`]}:{});
       if(!id||stdinCount>1||(stdinCount&&parts.length)||(!stdinCount&&!parts.join(' '))) throw new Error('note requires request id and exactly one of text or --stdin');
       const text=stdinCount?await readAnswerStdin(process.stdin,{kind:'note',maxBytes:submissionLimits.note}):parts.join(' ');
       result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break;
@@ -2219,7 +2218,7 @@ async function main() {
             const target=path.join(tmp,`${candidate.artifact_id}.diff`);
             await download(candidate.artifact_id,target,headers);
             return fs.readFileSync(target);
-          });
+          },dir);
           if(!selected) throw new Error(got.report?'this result has no patch artifact (nothing to apply)'
             :`not applied: ${id} has no result yet${got.status==='checking'?'; its checks still run':''}. Wait for it with ${applyCli} wait ${id}, then apply it.`);
           ({artifact:art,patch}=selected);
@@ -2237,6 +2236,23 @@ async function main() {
         // patch is written only with a token from this run (every touched file is restored if the write fails), then confirmed.
         // If the tree already holds the patch (a run died after the write), only the confirm is missing.
         let files=[], written=false;
+        // The files are partly changed: which ones, and how to get them back.
+        const recover=()=>{
+          let names; try { names=listPatchFiles(worktreeRoot(dir)??dir,patch); } catch { names=[]; }
+          const top=worktreeRoot(dir)??dir;
+          const list=names.map(n=>/^[\w@%+=:,./-]+$/.test(n)?n:`'${n.replace(/'/g,"'\\''")}'`).join(' ');
+          return `Files the patch touches: ${names.join(', ')||'(not listed)'}.\n`
+            +`To recover: (1) inspect them: git -C ${quotePath(top)} diff -- ${list}\n`
+            +`  (2) restore them: git -C ${quotePath(top)} checkout -- ${list}  (this discards edits to those files only; delete any of them that the patch created, and keep unrelated edits)\n`
+            +`  (3) run: ${applyCli} apply ${id} --dir ${quotePath(dir)}\n`
+            +`To give up without applying: ${applyCli} apply ${id} --release (it changes no file).`;
+        };
+        // Ctrl-C during the write waits for its end; the command then says what it did and ends as a stopped command does.
+        const writeFiles=async()=>{
+          const {value,stopped}=await holdStops(()=>applyPatch(patchArgs));
+          if(stopped) process.exitCode=128+STOP_SIGNALS[stopped];
+          return value;
+        };
         if(open&&patchMatchesWorktree(dir,patch)) {
           // The tree already holds the patch. The bridge still checks for a correction: a revised job's result is never recorded.
           // An already-present tree is confirmed without applyPatch, so verify the digest and the base here first: a patch whose bytes
@@ -2283,23 +2299,17 @@ async function main() {
             const own=json?cli:dalanCommand(); // in a trial it names the trial's home
             if(!open||!/git apply --check failed/.test(e.message)) throw open?e:refusal(e,same=>applyConflict(same,{dir,patch,again:`${own} apply ${id}${args.includes('--dir')?` --dir ${shellQuote(dir)}`:''}`,
               aside:{base:patchArgs.baseSha,apply:`${own} apply ${id}`,name:`dalan-${id.replace(/[^A-Za-z0-9]/g,'').slice(-8)}`}}));
-            let names; try { names=listPatchFiles(worktreeRoot(dir)??dir,patch); } catch { names=[]; }
-            const top=worktreeRoot(dir)??dir;
-            const list=names.map(n=>/^[\w@%+=:,./-]+$/.test(n)?n:`'${n.replace(/'/g,"'\\''")}'`).join(' ');
-            throw new Error(`${id} has an apply in progress from an earlier run, and ${dir} matches neither the patch nor the base it applies to: the checkout may be partly changed (${e.message.replace(/^not applied: /,'')}).\n`
-              +`Files the patch touches: ${names.join(', ')||'(not listed)'}.\n`
-              +`To recover: (1) inspect them: git -C ${quotePath(top)} diff -- ${list}\n`
-              +`  (2) restore them: git -C ${quotePath(top)} checkout -- ${list}  (this discards edits to those files only; delete any of them that the patch created, and keep unrelated edits)\n`
-              +`  (3) run: ${applyCli} apply ${id} --dir ${quotePath(dir)}\n`
-              +`To give up without applying: ${applyCli} apply ${id} --release (it changes no file).`);
+            throw new Error(`${id} has an apply in progress from an earlier run, and ${dir} matches neither the patch nor the base it applies to: the checkout may be partly changed (${e.message.replace(/^not applied: /,'')}).\n${recover()}`);
           }
           const reserved=await reserve();
-          if(reserved.state==='applied') { files=applyPatch(patchArgs); written=true; result={request_id:id,applied:true,dir,files,decision:'applied'}; }
+          if(reserved.state==='applied') { files=await writeFiles(); written=true; result={request_id:id,applied:true,dir,files,decision:'applied'}; }
           else {
-            try { files=applyPatch(patchArgs); written=true; }
+            try { files=await writeFiles(); written=true; }
             catch(e) {
+              // The reservation stays, so the next run knows that this one stopped halfway.
+              if(e.partly_changed) throw Object.assign(new Error(`apply_failed: ${e.message}. ${id} still shows an apply in progress.\n${recover()}`),{local_code:'apply_failed',stopped:e.stopped});
               let released=true; try { await phase('release',{attempt:reserved.attempt,reason:`apply_failed: ${e.message}`.slice(0,500)}); } catch { released=false; }
-              throw Object.assign(new Error(`apply_failed: ${e.message}${released?`. ${id} is not applied and can be applied again.`:`. The bridge could not be told; ${id} still shows an apply in progress: run ${applyCli} apply ${id} --release, or run it again.`}`),{local_code:'apply_failed'});
+              throw Object.assign(new Error(`apply_failed: ${e.message}${released?`. ${id} is not applied and can be applied again.`:`. The bridge could not be told; ${id} still shows an apply in progress: run ${applyCli} apply ${id} --release, or run it again.`}`),{local_code:'apply_failed',stopped:e.stopped});
             }
             const decided=await confirm(reserved.attempt);
             result={request_id:id,applied:true,dir,files,already_present:false,decision:decided.decision};
@@ -2628,4 +2638,4 @@ function humanError(e) {
   }
   return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}${e.arrived===true||e.request_certainty==='unconfirmed'?'':'\ndalan: nothing was queued or changed'}`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
 }
-main().catch(e => { if(isDiskFull(e?.message)) e.message=plainDiskFull(e.message); console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.held?{held:e.held}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : ownCommands(humanError(e))); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
+main().catch(e => { if(isDiskFull(e?.message)) e.message=plainDiskFull(e.message); console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.held?{held:e.held}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : ownCommands(humanError(e))); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : e.stopped ? 128+STOP_SIGNALS[e.stopped] : 1; });

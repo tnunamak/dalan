@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { OWNER_SETTING } from '../src/delegated-frozen-requirements.mjs';
 import { changedFilesTitle } from '../src/public-text.mjs';
-import { applyPatch, materializeDecision, publicationVerificationLine, ghLoginCount, checkReceiptProblem, w4DisclosureGate } from '../src/patch-apply.mjs';
+import { applyPatch, holdStops, materializeDecision, publicationVerificationLine, ghLoginCount, checkReceiptProblem, w4DisclosureGate } from '../src/patch-apply.mjs';
 import { readPublicationTarget, judgeTarget, patternMatches } from '../src/publication-target.mjs';
 import { publicationBase } from '../src/publication-binding.mjs';
 import { publisherCommitIdentity } from '../src/publisher-credential.mjs';
@@ -106,12 +106,11 @@ test('materialize rejects invalid or oversized sealed lengths before fixture I/O
   assert.equal(await preflight({id: 'fixture', got: row(64 * 1024 * 1024)}), 'before fixture I/O');
 });
 test('snapshot and rollback preserve filesystem uncertainty', () => {
-  const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
-  const from = source.indexOf('function statIfPresent(');
-  const start = from >= 0 ? from : source.indexOf('// What the patch can touch');
-  const end = source.indexOf('// The patch must apply onto the job', start);
+  const source = fs.readFileSync(new URL('../src/patch-files.mjs', import.meta.url), 'utf8');
+  const start = source.indexOf('export function statIfPresent(');
+  const end = source.indexOf('// Puts the files of a checkout', start);
   assert.ok(start >= 0 && end > start);
-  const helpers = fake => new Function('fs', 'path', source.slice(start, end) + '\nreturn {snapshot,restore};')(fake, path);
+  const helpers = fake => new Function('fs', 'path', source.slice(start, end).replaceAll('export function', 'function') + '\nreturn {snapshot,restore};')(fake, path);
   const denied = Object.assign(new Error('fixture read denied'), {code: 'EACCES'});
   assert.throws(() => helpers({lstatSync: () => { throw denied; }}).snapshot('/fixture', ['item.txt']), {code: 'EACCES'});
   const operations = [];
@@ -282,7 +281,7 @@ test('recording a decision and applying locally do not go through publication', 
   const AsyncFunction = (async () => {}).constructor;
   const cli = new AsyncFunction('command', 'args', 'fakes', `const {
     fs, os, path, process, request, receipt, positionalRequestId, decideWords, option,
-    parsedArgs, refuseParsedUnknown, refuseUnknownOptions, indexArtifacts, download, applyPatch, resolveUploadedApplyPatch,
+    parsedArgs, refuseParsedUnknown, refuseUnknownOptions, indexArtifacts, download, applyPatch, holdStops, resolveUploadedApplyPatch,
     patchMatchesWorktree, worktreeRoot, listPatchFiles, warnLater, materialize, readMaterializeGrant, assertPatchToApply,
   } = fakes;
   const json = true;
@@ -298,6 +297,7 @@ test('recording a decision and applying locally do not go through publication', 
   const id = got.request_id, dir = '/fixture/checkout', events = [];
   const unexpected = () => assert.fail('unexpected fixture operation');
   const fakes = {
+    holdStops,
     fs: { mkdtempSync: () => '/fixture/scratch', readFileSync: () => Buffer.from('synthetic sealed fixture patch'), rmSync: () => {} },
     os: { tmpdir: () => '/fixture' }, path,
     process: { cwd: () => dir, stdout: { isTTY: false } },

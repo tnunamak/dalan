@@ -59,7 +59,8 @@ function pinNativeArtifact(row,{identifyPatch=false}={}) {
       nativeArtifactIdentity(fstatSync(fd,{bigint:true}),row)!==identity||
       nativeArtifactIdentity(lstatSync(row.path,{bigint:true}),row)!==identity)throw finishAttachmentUnavailable();
     // A `git format-patch` series never has the bytes of the captured patch, so it proves nothing for or against it.
-    const decoded=identifyPatch?decodeUploadedPatch(bytes):null, patch=decoded&&!decoded.series?decoded.patch:null;
+    // A diff that cannot be read is not the captured patch.
+    const decoded=identifyPatch?decodeUploadedPatch(bytes):null, patch=!decoded||decoded.series?null:decoded.patch??(decoded.meant?bytes:null);
     return {identity,binding:nativeArtifactBinding(row),patchDigest:patch?createHash('sha256').update(patch).digest('hex'):null,
       ref:{id:row.id,origin_claim:row.origin_claim_id,origin_epoch:row.origin_epoch,sha256:row.sha256,size:row.size}};
   } catch {throw finishAttachmentUnavailable();}
@@ -104,6 +105,9 @@ export function assertRetainedNativeFinishPatch(store,id,report,evidence) {
   assertNamedFinishPatch(evidence,digests);
 }
 
+// Takes back what a refused finish had already written. A step that fails does not stop the others, and the worker reads why its finish
+// was refused, not this error; what stays behind goes with the ordinary sweep.
+export function cleanUpAfter(steps) { for(const step of steps) try { step(); } catch {} }
 export class ProtocolFinishTurnBack extends Error {
   constructor(reply){super('protocol_finish_deferred');this.reply=reply;}
 }
@@ -248,5 +252,5 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
         return bound;
       },connectionId);
     return {...receipt.value,revision:receipt.revision};
-  });} catch(error) {for(const cleanup of rollback)cleanup();throw error;}
+  });} catch(error) {cleanUpAfter(rollback);throw error;}
 }

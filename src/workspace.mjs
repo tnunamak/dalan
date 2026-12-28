@@ -40,7 +40,8 @@ import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { runInCheckerLane } from './checker-lane.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
-import { uploadedArtifactId, decodeUploadedPatch, UPLOADED_PATCH_MAX_BYTES } from './uploaded-apply-patch.mjs';
+import { uploadedArtifactId, decodeUploadedPatch, uploadedChange, UPLOADED_PATCH_MAX_BYTES } from './uploaded-apply-patch.mjs';
+import { listPatchFiles, stackPatches, statIfPresent, switchFiles } from './patch-files.mjs';
 import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
 import { startsOver } from './runner-claim.mjs';
@@ -511,15 +512,6 @@ export function withGitHeaders(patch) {
 }
 // Git ends a ---/+++ line with a tab when the name has a space in it.
 const namesPath=(line,expected)=>line===expected||expected.indexOf(' ',4)>0&&line===`${expected}\t`;
-const isThere=file=>{try{fs.lstatSync(file);return true;}catch(error){if(error.code==='ENOENT'||error.code==='ENOTDIR') return false;throw error;}};
-// Take back what a failed apply wrote. Only a file that was not there before goes; one that was there gets its content from `base`, or
-// stays as it is when git cannot give it (an ignored file is in no commit).
-function putBack(dir,base,files,before) {
-  for(const file of files) {
-    if(before.has(file)) spawnSync('git',['--literal-pathspecs','-C',dir,'restore',`--source=${base}`,'--staged','--worktree','--',file],{timeout:10000,env:gitEnv()});
-    else fs.rmSync(path.join(dir,file),{force:true});
-  }
-}
 function patchPaths(patch) {
   const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false,hunkOld=0,hunkNew=0,counted=null;
   const lines=patch.split('\n');
@@ -654,6 +646,35 @@ function applyPatchToTree(dir,patch,scope=null,implementation=false,onAdmit=null
   if(applied.status!==0) throw new Error(`patch apply failed: ${(applied.stderr||'').slice(0,200)}`);
   for(const p of files) {const f=path.join(dir,p);if(fs.existsSync(f))safePath(dir,p,true);}
   return files;
+}
+// What an uploaded change does to the files of a job whose folder equals `base`. Git reads the patches and applies them to an index of
+// its own, so any shape that git knows will do. Every path that git names is judged before anything is applied: the old and the new
+// name of a rename, and the source of a copy too, whose text would otherwise be readable under the new name. Afterwards the result is
+// judged again: only ordinary files, and no path that was not named. `use` gets the result; the index is gone when it returns.
+function withUploadedChange({dir,base,patches,assignment},use) {
+  const env=gitEnv(),scope=scopeOf(assignment,trackedAtHead(dir));
+  const files=new Set(listPatchFiles(dir,Buffer.concat(patches),env));
+  for(const file of files) {
+    if(/[\x00-\x1f\x7f]/.test(file)) throw new Error(`${JSON.stringify(file)}: a file name with a control character is not accepted`);
+    try {relative(file);} catch {throw new Error(`${JSON.stringify(file)} is not a path inside the project that Dalan accepts`);}
+    requireScope(file,scope);
+    // A file on the way is no link: the change can put a folder in its place.
+    try {safePath(dir,file);} catch(error) {if(error.code!=='ENOTDIR') throw error;}
+    if(isGenerated(file)&&!existsAtHead(dir,file)) throw new Error(`${file} is a new file under a build-output directory, which no patch of Dalan carries; choose another path`);
+  }
+  fs.mkdirSync(path.join(root,'run'),{recursive:true,mode:0o700});
+  const scratch=fs.mkdtempSync(path.join(root,'run','digest-'));
+  try {
+    // A new file whose header names it as a changed one is completed as for apply_patch.
+    const inputs=patches.length>1?patches:[normalizeGrantedNewFiles(dir,withGitHeaders(patches[0].toString('utf8')),scope,true)];
+    const change=stackPatches({dir,base,patches:inputs,scratch,env});
+    for(const {path:file,from,to} of change.entries) {
+      if(!files.has(file)) throw new Error(`the patch changes ${file} without naming it`);
+      if([from,to].some(mode=>mode!==null&&mode!=='100644'&&mode!=='100755')) throw new Error(`${file}: symlink or submodule denied; the mode of a file is 100644 or 100755`);
+    }
+    if(!change.entries.length) throw new Error('it changes no file');
+    return use(change);
+  } finally {fs.rmSync(scratch,{recursive:true,force:true});}
 }
 // Failures land at the end of test output; keep both ends within the 8 KiB preview.
 // The dependency modes an owner-plan verification result names. owner_setup: what the owner's setup command installed at the base
@@ -1286,7 +1307,7 @@ export function uploadedPatchRefusal(outcome,adoption,adoptionError=null) {
   if(outcome!=='completed') return null;
   const detail=adoptionError?`the uploaded change (${String(adoptionError?.message??adoptionError).slice(0,200)})`:adoption?.adopted===false&&adoption.reason!=='no_unified_diff'?adoption.detail:null;
   if(detail===null) return null;
-  return `uploaded_patch_not_adopted: the bridge did not apply ${detail}. No report was stored. Apply the change with apply_patch (each call up to 256 KiB) or upload one patch made against the job's base commit, then finish again; or finish blocked with reason patch_does_not_apply.`;
+  return `uploaded_patch_not_adopted: the bridge did not apply ${detail}. No report was stored. Apply the change with apply_patch (each call up to 256 KiB) or upload one patch, or all commits of git format-patch, made against the job's base commit (up to 8 MiB), then finish again; or finish blocked with reason patch_does_not_apply.`;
 }
 // After a verified stop, why a hosted owner check produced no exit (r091 W5): a timeout or cancel is
 // its own typed reason, never host unavailability; an observed exit is the result (null here).
@@ -2969,7 +2990,7 @@ export class Workspace {
     const a=this.store.assignmentMetadata(requestId);
     if(a.status!=='claimed'||a.review||a.assignment.execution_scope!=='implementation'||a.assignment.paged_read_scope===true) return null;
     const {dir,input}=this.ensure(requestId,claimId,subject,false,worker);
-    const named=[...new Set(artifactIds)],candidates=[];
+    const named=[...new Set(artifactIds)],uploads=[];
     for(const id of named) {
       const row=this.store.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND claim_id=? AND kind='upload' AND sealed=1").get(id,requestId,claimId);
       if(!row||row.size<=0||row.size>UPLOADED_PATCH_MAX_BYTES) continue;
@@ -2983,61 +3004,88 @@ export class Workspace {
         try { bytes=fs.readFileSync(row.path); } catch { continue; }
         if(bytes.length!==row.size||sha(bytes)!==row.sha256) continue;
       }
-      const decoded=decodeUploadedPatch(bytes);
-      if(decoded.patch) candidates.push({id,text:decoded.text,series:decoded.series});
+      uploads.push({name:id,decoded:decodeUploadedPatch(bytes)});
     }
-    // Commit by commit (`git format-patch`) is the change only when no plain diff is named: a worker may attach both forms.
-    const whole=candidates.filter(c=>!c.series);
+    const change=uploadedChange(uploads);
     // The reported workspace diff and a named sealed upload are independent
     // evidence. Without proving they describe the same tree, do not let a dirty
     // workspace silently win and reserve a check on the other change.
     const current=this.diff(dir,input.base_sha);
     if(current.paths.length||current.omissions?.length) {
-      if(whole.length) throw patchEvidenceMismatch('the workspace already has changes and finish names a sealed patch; retry with only the intended workspace change or provide one patch from a clean workspace');
-      return null;
+      if(!uploads.some(({decoded})=>!decoded.series&&(decoded.patch||decoded.meant))) return null;
+      if(change.patches&&this.holdsUploadedChange(dir,input.base_sha,change.patches,a.assignment,current)) return {adopted:true,artifact_id:change.names[0],already:true};
+      throw patchEvidenceMismatch('the workspace already has changes and finish names a sealed patch; retry with only the intended workspace change or provide one patch from a clean workspace');
     }
-    const note=text=>this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
-      .run(requestId,text,this.store.stamp(),worker);
+    // A finish that is sent again says the same again: one note is enough. Another turn of the job gets its own.
+    const note=text=>{
+      if(this.store.db.prepare(`SELECT 1 FROM progress WHERE request_id=? AND worker=? AND note=? AND created_at>=
+        (SELECT min(at) FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed')`).get(requestId,worker,text,requestId,claimId)) return;
+      this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(requestId,text,this.store.stamp(),worker);
+    };
     const notAdopted=(reason,detail)=>{
       note(`[bridge] did not apply ${detail}; checks see no uploaded change`);
       return {adopted:false,reason,detail};
     };
-    if(!candidates.length) return notAdopted('no_unified_diff',`an uploaded patch: no sealed upload named at finish (${named.join(', ')}) is a usable unified diff`);
-    const patches=whole.length?whole:candidates;
-    // Commits that cannot be taken stay attachments, as they always were: the report is stored and names them. Only a plain diff that
-    // cannot be taken refuses the finish.
-    if(patches.length>1) return notAdopted(whole.length?'more_than_one_patch':'no_unified_diff',`an uploaded patch: more than one upload named at finish is a unified diff (${patches.map(c=>c.id).join(', ')})`);
-    const [{id,text,series}]=patches;
+    if(!change) return notAdopted('no_unified_diff',`an uploaded patch: no sealed upload named at finish (${named.join(', ')}) is a usable unified diff`);
+    const ids=change.names.join(', ');
+    if(change.many) return notAdopted('more_than_one_patch',`an uploaded patch: more than one upload named at finish is a unified diff (${ids})`);
+    const refused=reason=>notAdopted('apply_failed',`the uploaded patch ${ids}: ${redactSecrets(String(reason)).text.slice(0,300)}`);
+    if(change.reason) return refused(change.reason);
     if(attachments) this.verifyFinishAttachments(attachments,{bytes:false});
-    let files=[],before=new Set();
-    try {
-      if(series) { files=patchPaths(text); before=new Set(files.filter(file=>isThere(path.join(dir,file)))); }
-      const applied=this.apply(requestId,claimId,subject,text,worker);
-      if(applied?.ok===false) throw new Error(applied.error);
-    }
-    catch(error) {
-      // Commits that git refused left nothing behind and stay an attachment. A full disk or a stopped git can leave half of them: that is no finished change.
-      // The folder was clean before, so put the files of the series back; the same finish sent again then applies all of it.
-      const untouched=()=>{const after=this.diff(dir,input.base_sha);return !after.paths.length&&!after.omissions?.length;};
-      const whole=!series||untouched();
-      if(!whole) putBack(dir,this.deltaBase(dir,input.base_sha),files,before);
-      const left=!whole&&!untouched()?' Part of it is still in the workspace: undo that before you finish again.':'';
-      return notAdopted(series&&whole?'no_unified_diff':'apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}${left}`);
-    }
-    note(`[bridge] applied the uploaded patch ${id} to the workspace before checks`);
-    const adoption={adopted:true,artifact_id:id};
-    adoptedPatches.set(adoption,{requestId,dir,text,series});
+    let undo;
+    try { undo=this.applyUploaded(requestId,claimId,subject,change.patches,worker); }
+    catch(error) { return refused(error?.message??error); }
+    const adoption={adopted:true,artifact_id:change.names[0]};
+    adoptedPatches.set(adoption,{requestId,undo});
+    note(`[bridge] applied the uploaded patch ${ids} to the workspace before checks${change.aside?.length?`; the commits in ${change.aside.join(', ')} were not used, because one whole diff is attached too`:''}`);
     return adoption;
   }
+  // Writes an uploaded change into the clean folder of its job, all of it or nothing. Returns what takes it back out.
+  applyUploaded(requestId,claimId,subject,patches,worker) {
+    const {dir,input,a}=this.ensure(requestId,claimId,subject,false,worker),ignored=this.ignoredWrittenFile(requestId);
+    const ignoredBefore=readOrdinary(ignored);
+    let undoFiles=null;
+    const undo=()=>{
+      if(!undoFiles()) return false;
+      if(ignoredBefore===null) fs.rmSync(ignored,{force:true}); else fs.writeFileSync(ignored,ignoredBefore,{mode:0o600});
+      return true;
+    };
+    try {
+      withUploadedChange({dir,base:this.deltaBase(dir,input.base_sha),patches,assignment:a.assignment},change=>this.store.transaction(()=>{
+        const current=this.store.assignmentMetadata(requestId);
+        this.store.assertClaim(requestId,claimId,subject,worker);
+        if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
+        undoFiles=switchFiles(dir,change);
+        this.noteIgnoredWritten(requestId,dir,change.entries.map(entry=>entry.path));
+        const left=this.diff(dir,input.base_sha).omissions.find(item=>['too_many_untracked_files','diff_total_cap'].includes(item.reason));
+        if(left) throw new Error(`the result cannot carry all of it: ${left.path} and more would be left out (${LEFT_OUT_WORDS[left.reason]}; the limit is ${UNTRACKED_FILE_COUNT} new files and ${DIFF_TOTAL_CAP/2**20} MiB)`);
+      }));
+    } catch(error) {
+      if(undoFiles&&!undo()) throw new Error(`${error.message}. Part of it is still in the workspace: undo that before you finish again`,{cause:error});
+      throw error;
+    }
+    return undo;
+  }
+  // True when the folder holds exactly this change, file for file. So it is after a finish that was cut off behind the adoption.
+  holdsUploadedChange(dir,base,patches,assignment,current) {
+    if(current.omissions?.length) return false;
+    try {
+      return withUploadedChange({dir,base:this.deltaBase(dir,base),patches,assignment},({entries})=>{
+        if(JSON.stringify(entries.map(entry=>entry.path).sort())!==JSON.stringify(current.paths)) return false;
+        const kept=entries.filter(entry=>entry.to),stats=entries.map(entry=>statIfPresent(path.join(dir,entry.path)));
+        if(entries.some((entry,at)=>entry.to?!stats[at]?.isFile()||((stats[at].mode&0o100)!==0)!==(entry.to==='100755'):stats[at])) return false;
+        const found=git(['-C',dir,'hash-object','--stdin-paths'],{input:kept.map(entry=>entry.path+'\n').join('')}).split('\n').filter(Boolean);
+        return found.length===kept.length&&kept.every((entry,at)=>entry.oid===found[at]);
+      });
+    } catch { return false; }
+  }
   // The hand-in that applied this patch was not taken. The workspace was clean before it, and the same call comes again with the same
-  // upload, so take the patch back out; a hand-in never accepts an uploaded change beside one that is already there.
+  // upload, so every file goes back to what it was. A check at work, or a file that was changed since, stops that: then nothing is touched.
   undoAdoptedPatch(adoption) {
     const applied=adoption&&adoptedPatches.get(adoption);
     if(!applied||this.activeChecks.has(applied.requestId)) return false;
     adoptedPatches.delete(adoption);
-    // Commits in one file can create a file and then change it. One reverse call leaves such a file behind, so go back part by part.
-    const parts=applied.series?applied.text.split(/^(?=diff --git )/m).reverse():[applied.text];
-    return parts.every(input=>spawnSync('git',['-C',applied.dir,'apply','--reverse','--whitespace=nowarn','-'],{input,encoding:'utf8',timeout:10000,env:gitEnv()}).status===0);
+    return applied.undo();
   }
   // The automatic check runs the job's own tests: an owner-configured test-file
   // check whose globs match a test file the change adds or edits, else 'default'.
