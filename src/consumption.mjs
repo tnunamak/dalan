@@ -58,8 +58,10 @@ export function settleConsumedWaitNotices(db, at, id = null) {
     .run(...[at, CONSUMED_REASON, ...(id === null ? [] : [id])]).changes;
 }
 
-// Somebody decided this result. The hourly filing as stale only says that nobody did, so it settles nothing.
+// Somebody decided this result. Until 0.9.142 Dalan filed a result as stale when nobody had; that filing settles nothing.
 export const decidedSql = id => `EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=${id} AND NOT (d.decision='stale' AND d.via='sweep'))`;
+// The same for counts, notices and storage. A job from before jobs named a reader (`a` is its row) keeps its filing: nobody waits for it.
+export const settledSql = a => `EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=${a}.request_id AND (${a}.consumer='${UNNAMED_LEGACY}' OR NOT (d.decision='stale' AND d.via='sweep')))`;
 
 // A recorded decision settles any held notice for that result, without fabricating a read or delivery receipt.
 // Same terminal disposition as Store.retireHeld: retain the row and its reason. The startup pass is idempotent.
@@ -76,7 +78,7 @@ const consumerKind = name => name === UNNAMED_LEGACY ? 'unnamed-legacy' : name.s
 const unreceiptedRows = db => db.prepare(`SELECT a.consumer consumer, count(*) n, min(r.created_at) oldest FROM assignments a INDEXED BY assignments_status_consumer
     JOIN reports r INDEXED BY reports_when ON r.request_id=a.request_id
     WHERE a.status='finished' AND NOT EXISTS(SELECT 1 FROM job_deletions j WHERE j.request_id=a.request_id)
-    AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id)
+    AND NOT ${settledSql('a')}
     AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)
     AND NOT ${correctedSql('a.request_id')}
     GROUP BY a.consumer`).all();
@@ -103,8 +105,14 @@ const byReader = (rows, now, limit) => {
   return { readers: all.slice(0, limit), other: { readers: rest.length, count: rest.reduce((n, row) => n + row.count, 0) } };
 };
 export const unreceiptedByReader = (db, now, limit = UNREAD_BY_READER_LIMIT) => byReader(unreceiptedRows(db), now, limit);
+// Results from before jobs named a reader, which Dalan filed when nobody decided them. Nobody waits for one, so they are a number apart.
+const unreadWithoutReader = db => db.prepare(`SELECT count(*) n FROM decisions f CROSS JOIN assignments a ON a.request_id=f.request_id
+    WHERE f.decision='stale' AND f.via='sweep' AND a.consumer='${UNNAMED_LEGACY}' AND a.status='finished'
+      AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=f.request_id AND d.id>f.id)
+      AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=f.request_id AND e.type='consumed')
+      AND NOT EXISTS(SELECT 1 FROM job_deletions j WHERE j.request_id=f.request_id)`).get().n;
 // Both views from one scan of the finished results, for /status.
 export function unreadStatus(db, now) {
   const rows = unreceiptedRows(db);
-  return { unconsumed_results: perKind(rows, now), unconsumed_by_reader: byReader(rows, now, UNREAD_BY_READER_LIMIT) };
+  return { unconsumed_results: perKind(rows, now), unconsumed_by_reader: byReader(rows, now, UNREAD_BY_READER_LIMIT), unread_without_reader: unreadWithoutReader(db) };
 }

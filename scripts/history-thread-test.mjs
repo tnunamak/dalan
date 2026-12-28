@@ -22,14 +22,14 @@ let now = Date.parse('2026-12-01T00:00:00.000Z');
 const file = join(home, 'random.db'), store = new Store(file, { now: () => now });
 prepareRefill(store.db);
 const thread = createHistoryThread({ file });
-const own = name => HISTORY_READS[name](store.db, now, { staleDays: store.decisionStaleDays });
+const own = name => HISTORY_READS[name](store.db, now);
 
 // The counts of /status, 200 made-up histories.
 const ROUNDS = 200, seen = new Set();
 for (let seed = 1; seed <= ROUNDS; seed++) {
   fillRandomHistory(store.db, { random: seeded(seed), now });
   for (const name of COUNTS) {
-    const read = await thread.read(name, now, { staleDays: store.decisionStaleDays });
+    const read = await thread.read(name, now);
     assert.equal(read.at, now);
     assert.deepEqual(plain(read.value), plain(own(name)), `${name}, history ${seed}`);
     seen.add(JSON.stringify([name, read.value]));

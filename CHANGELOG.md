@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.142
+
+An update no longer keeps Dalan offline while it copies, and a result that nobody read comes back.
+
+- **An update no longer keeps Dalan offline while it copies.** It stopped Dalan first and then copied all its files, which took many minutes after a hundred thousand jobs. Now it copies while Dalan runs. In the pause it copies only what has changed since. When the time isn't enough for the update and for the way back, it stops before the pause, and Dalan keeps running. The first update to this version is still made by your old version, in the old way.
+- **A result that nobody has read comes back.** After a day the thread that sent the job gets one more message with everything it hasn't read, if you have turned messages on (`dalan wake threads on`). After two days the result is named in a message to the thread that gets the notes of your workers: one message a day at most, and each result once.
+- **One number for unread results.** `dalan status`, `dalan inbox` and the tools of your agents now say the same, for example "56 finished results not read, the oldest 6 days, 3 more than yesterday". They used to count in three ways.
+- **Dalan no longer files a result away after a week,** and never deletes a patch because of its age when nobody has read it.
+- **No more alarm about a worker that is at work.** Dalan warned that a job had missed its start, although the worker had already written about it several times. Now a second, different note counts as the start.
+- **The second program that waits for a job hears of a question at once** when the first one has stopped waiting. It could take up to half an hour.
+- **Clearer words during a long first download,** and an agent in an editor no longer gives up on it after a few tries.
+- **Small repairs.** The inbox no longer shows "undefined" for a waiting job that Dalan ended. A wrong `ALERT_LEAD_MS` no longer turns off the warning before a subscription ends. The daily self-check looks at the certificate on the port that your address names.
+
 ## 0.9.141
 
 The first job on a large repository works on a slow connection too, and the inbox opens at once.

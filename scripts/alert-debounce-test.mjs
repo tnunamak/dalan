@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
-import {checkAlerts,publishAlert} from '../src/alerts.mjs';
+import {checkAlerts,publishAlert,warningLead} from '../src/alerts.mjs';
 import {bindOwnerAttention,ownerAttention} from '../src/owner-attention.mjs';
 import {dropEmptyPost54FixtureState} from '../src/test-support/pre-worker-fixture.mjs';
 
@@ -502,3 +502,9 @@ await test('ten delivery blocked jobs are collected durably across Store close a
   h.reopen();h.advance(10*MIN);await tick();assert.equal(pages().length,2);
   assert.match(pages()[1],/9 more alerts/);await tick();assert.equal(pages().length,2);
 }));
+
+test('a warning time that is not a number is said once in the log, and six hours apply',()=>{
+  const said=[], log=row=>said.push(row);
+  assert.deepEqual(['6h','6h','-1',undefined,'','0','60000'].map(value=>warningLead(value,log)),[6*HOUR,6*HOUR,6*HOUR,6*HOUR,6*HOUR,0,60_000]);
+  assert.deepEqual(said.map(row=>[row.kind,row.setting]),[['alert_setting_refused','ALERT_LEAD_MS'],['alert_setting_refused','ALERT_LEAD_MS']]);
+});

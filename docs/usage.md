@@ -393,7 +393,7 @@ Every result you request gets one recorded decision. `dalan decide ID WORD [--no
 | `useful_no_change` | It was worth reading and changed nothing (for example, a clean review) | none besides the decision and the owner read |
 | `useful_negative` | It was worth reading because it ruled something out | same |
 | `not_useful` | It was wrong or a waste | `consumed` with reason `rejected` (the old `reject` event) |
-| `stale` | Written only by the bridge: no decision after `DALAN_DECISION_STALE_DAYS` (default 7) | none; actor `system`, not a read |
+| `stale` | Written only by the bridge: the result was corrected or its job deleted. Until 0.9.142 also when nobody had decided it for 7 days; that settles nothing any more | none; actor `system`, not a read |
 
 `accept ID` and `reject ID` still work and are the same as `accepted` and `not_useful`. Decisions go to the append-only `decisions` table (schema version 44). A different decision is added and the latest one wins, so the history stays; the same decision again is a no-op. A decision on an unread result also records the read. Only a finished result can be decided. The bridge sweeps hourly (and at start) for finished results from the last 90 days with no decision, 500 per pass.
 

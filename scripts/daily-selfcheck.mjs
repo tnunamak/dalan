@@ -21,6 +21,8 @@ const own = bridgeSettings();
 const resource = process.env.DALAN_SELFCHECK_RESOURCE || process.env.DALAN_RESOURCE_URL || own.resource;
 const issuer = process.env.DALAN_SELFCHECK_ISSUER || process.env.DALAN_ISSUER_URL || own.issuer;
 const tlsHost = process.env.DALAN_SELFCHECK_TLS_HOST || process.env.DALAN_TLS_HOST || (resource && URL.canParse(resource) ? new URL(resource).hostname : undefined);
+const resourceUrl = resource && URL.canParse(resource) ? new URL(resource) : null;
+const tlsPort = resourceUrl?.protocol === 'https:' && resourceUrl.hostname === tlsHost && resourceUrl.port ? Number(resourceUrl.port) : 443;
 const githubRepository = process.env.DALAN_GITHUB_REPOSITORY;
 const repositoryId = process.env.DALAN_SELFCHECK_REPOSITORY_ID;
 const stateFile = defaultPath(os.homedir(),'.local/state/dot-bridge/daily-selfcheck.json');
@@ -50,7 +52,7 @@ export function repositoryIdMatches(output, expected) {
 async function certificateExpiry() {
   if (!resource) throw new Error('DALAN_RESOURCE_URL is required');
   return new Promise((resolve, reject) => {
-    const socket = tls.connect({ host: tlsHost, port: 443, servername: tlsHost, timeout: 10000 }, () => {
+    const socket = tls.connect({ host: tlsHost, port: tlsPort, servername: tlsHost, timeout: 10000 }, () => {
       const expires = Date.parse(socket.getPeerCertificate().valid_to);
       socket.end();
       Number.isFinite(expires) ? resolve(expires) : reject(new Error('invalid certificate expiry'));

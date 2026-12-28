@@ -334,7 +334,7 @@ for (const [way, { automatic = false, witness, stride = 1 }] of Object.entries(C
 test('the long part of the saved copy is made while the service runs, and what changed until the stop is in it', async t => {
   const f = fixture(t, { healthy: false }), pending = path.join(f.home, 'update-backup/snapshot.pending'), seen = [];
   for (let i = 0; i < 20; i++) write(path.join(f.data, `receipts/${i}`), `receipt ${i}`);
-  await new Promise(done => setTimeout(done, 2100)); // a file changed in the last two seconds is always copied again
+  const realNow = Date.now; t.mock.method(Date, 'now', () => realNow() + 3000); // a file changed in the last two seconds is always copied again
   const control = f.seams.controlService;
   f.seams.controlService = async (receipt, action) => {
     if (action === 'stop' && !seen.length) {

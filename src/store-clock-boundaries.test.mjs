@@ -39,10 +39,10 @@ for(const skew of [-120_000,120_000]) {
     const c=clock(skew),db=new DatabaseSync(':memory:');
     try {
       db.exec(`CREATE TABLE artifacts(id TEXT,path TEXT,request_id TEXT,kind TEXT,sealed INTEGER,size INTEGER,claim_id TEXT,retention_until TEXT,created_at TEXT);
-        CREATE TABLE decisions(request_id TEXT,at TEXT);
+        CREATE TABLE decisions(request_id TEXT,at TEXT,decision TEXT,via TEXT);CREATE TABLE consumption_receipts(request_id TEXT);CREATE TABLE lifecycle_events(request_id TEXT,type TEXT,reason TEXT);
         CREATE TABLE workspace_upload_stage_owners(artifact_id TEXT,principal TEXT);
         CREATE TABLE claims(request_id TEXT,claim_id TEXT,subject TEXT,state TEXT);
-        CREATE TABLE assignments(request_id TEXT,status TEXT,target_worker TEXT);
+        CREATE TABLE assignments(request_id TEXT,status TEXT,target_worker TEXT,consumer TEXT);
         CREATE TABLE w2_return_terminal(artifact_id TEXT,expires_ms INTEGER);
         CREATE TABLE job_input_bindings(input_id TEXT,hold_until_ms INTEGER);`);
       for(const id of ['free','input','return','active','future'])

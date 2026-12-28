@@ -1,6 +1,7 @@
 // `dalan inbox`: what of mine finished, is unread, or needs an answer. Pure classification of /owner-states rows;
 // bin/dot-worker.mjs does the reads. Nothing here, or in the batch read behind it, records an owner read.
 
+import {notReadWords} from './unread-return.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { verificationSummary } from './forge-verification.mjs';
@@ -276,6 +277,9 @@ export function formatInbox(inbox,own=text=>text) {
   gaps.push(...(inbox.inbox_parked_effects??[]).map(p=>terminalSafeLine(`parked  ${p.requestId??'-'}  ${p.state}  ${p.reason}  (a ${p.kind} the bridge did not send; the result is not lost)`)));
   if(Number.isSafeInteger(inbox.inbox_parked_more)&&inbox.inbox_parked_more>0) gaps.push(`and ${inbox.inbox_parked_more} more parked`);
   gaps.push(...agentMessageLines(inbox.agent_messages,own));
+  // The whole computer's number, the same as in `dalan status`; the list below may be a part of it.
+  const notRead=notReadWords(inbox.not_read);
+  if(notRead) gaps.push(`On this computer: ${notRead}`);
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
   const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
   const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';

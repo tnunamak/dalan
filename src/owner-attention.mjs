@@ -518,6 +518,10 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     else if(row.state==='sending') await inFlight.get(row.delivery_event);
     return agentReceipt(messages.get(row.message_id));
   }
+  /** The daily message about unread results (src/unread-return.mjs), on the route of the workers' notes. */
+  const unreadRoute={ready:()=>!!notesThreadId&&available()&&!paused(),
+    state:event=>{ const state=ledgerState(event); return state==='held'?'stored':state; },
+    tell:async(event,text)=>{ const {message}=sanitize('Dalan message',text); await effect(event,message,workerNotesRoute(notesThreadId),'',false,false,null,notesThreadId); return unreadRoute.state(event); }};
   let started=false;
   /** Each minute: what waited goes out, once there is a route and room and its time has come. */
   async function flushNotes() {
@@ -527,5 +531,5 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     if(!started) { transact(()=>messages.tryAllNow()); started=true; }
     for(const worker of messages.dueWorkers(nowMs())) await deliverNotes(worker);
   }
-  return {status,alert,alertResult,notify,flushNotes,beginGroupPass,flushGroups};
+  return {status,alert,alertResult,notify,flushNotes,unreadRoute,beginGroupPass,flushGroups};
 }

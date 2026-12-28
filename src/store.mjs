@@ -93,7 +93,7 @@ import {CLARIFICATION_LIMIT,MODEL_ANSWER_ORIGIN,assertModelAnswer,migrateW2Clari
 import {createW2Effects,migrateW2Effects,migrateLegacyT3Readback,legacyT3Readback,recordJobChain,walkChain,W2_OWNER} from './w2-effects.mjs';
 import {assertSameConsumer,consumerRequiredError,shownDecision,UNNAMED_LEGACY} from './consumer.mjs';
 import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
-import {correctedSql,decisionCounts} from './open-results.mjs';
+import {correctedSql} from './open-results.mjs';
 import {OWNER_UNSEEN_SLOW_CACHE_KEY,SLOW_KINDS,unseenCounts} from './owner-unseen.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,settleDecidedHeldNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
@@ -243,7 +243,7 @@ function unsupportedSchemaVersion(found,filename) {
   });
 }
 
-// Owner decisions on a finished result, in the words the CLI takes. 'stale' is only ever written by the sweep.
+// Owner decisions on a finished result, in the words the CLI takes. 'stale' is only ever written by Dalan itself: for a result that was corrected or deleted, and until 0.9.142 for one that nobody decided.
 // Why a revised job's result stays out of automatic parent delivery. It reuses the existing quiet (wait-queue) state; no new state value.
 export const supersededResultReason=revisedBy=>`result superseded by ${revisedBy}; not delivered automatically`;
 export const staleRevisionError=({request_id,revised_by,at,recorded})=>Object.assign(new Error(`stale_revision: ${request_id} was revised by ${revised_by}; its result is kept as evidence and cannot be accepted or applied. Decide ${revised_by} instead.`),{code:'STALE_REVISION',stale:{request_id,revised_by,at,recorded}});
@@ -422,7 +422,6 @@ const queueKindSql=canonicalKindSql("COALESCE(a.task_kind,json_extract(a.payload
 export const HISTORY_READS=Object.freeze({
   use_states:(db,at)=>useStateCounts(db,at),
   unconsumed_results:(db,at)=>unreadStatus(db,at),
-  result_decisions:(db,at,{staleDays})=>decisionCounts(db,staleDays,at),
   [OWNER_UNSEEN_SLOW_CACHE_KEY]:(db,at)=>unseenCounts(db,at,SLOW_KINDS),
   worker_results:db=>workerResultRows(db),
   // The figures of one forecast. Their methods need the database and the time, nothing else of a Store.
@@ -9445,6 +9444,12 @@ export class Store {
     this.recordClaimDenials(id,note,worker);
     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
     if(changed)this.db.prepare('UPDATE claims SET last_substantive_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
+    // A worker on its own machine may not touch Dalan's workspace for a long time. A second note that says something else shows that it has begun;
+    // the first one often says only that the job was taken.
+    if(prior!==null&&prior!==undefined&&fingerprint!==null&&prior!==fingerprint&&!blocker&&!BLOCKER_NOTE.test(text)&&this.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(id).execution!=='host') {
+      this.deadlines.started(claimId,at,'worker_notes');
+      this.updatePickupClock(worker,at);
+    }
     if(changed&&!blocker&&!BLOCKER_NOTE.test(text)) {
       // A sensitive note can count as work without being copied into a successor's recovery context.
       const safe=handoverNote(text);
@@ -10782,7 +10787,7 @@ export class Store {
   // caller that decides something.
   statusUnreadStatus() {
     const read=this.cachedStatusRead('unconsumed_results',at=>unreadStatus(this.db,at));
-    return {...read.value,unconsumed_results_computed_at:read.computed_at,result_decisions:this.cachedStatusRead('result_decisions',at=>decisionCounts(this.db,this.decisionStaleDays,at)).value};
+    return {...read.value,unconsumed_results_computed_at:read.computed_at};
   }
   // Every client polls /status, and the owner-facing counts over all finished jobs (use states, unreceipted results) cost about a
   // second per read on a large home. They never feed a grant or a claim, so status computes each at most once per statusCacheMs
@@ -10812,7 +10817,7 @@ export class Store {
   async refreshStatusReads() {
     if(!this.historyThread||!(this.statusCacheMs>0)||!this.hasLongHistory()) return;
     await Promise.all(STATUS_HISTORY_READS.filter(key=>!this.keptStatusRead(key)).map(key=>
-      this.historyThread.read(key,this.nowMs(),key==='result_decisions'?{staleDays:this.decisionStaleDays}:{})
+      this.historyThread.read(key,this.nowMs(),{})
         .then(read=>this.keepStatusRead(key,read),()=>{})));
   }
   // The same for a forecast of each worker that a send may ask about. `workers` is a function: a quiet week needs no list.
@@ -11143,19 +11148,6 @@ export class Store {
     const r=this.decide(id,accepted?'accepted':'not_useful',{note,...opts});
     return {request_id:id,verdict:accepted?'accepted':'rejected',decision:r.decision,note,actor_kind:r.actor_kind??null,result_digest:r.result_digest??null,at:r.at??this.stamp()};
   }
-  // Finished reports with no decision for `days` days get decision 'stale' (actor system). Looks back at most 90 days and
-  // records at most `limit` per call, oldest first, so a first run on an old database stays small.
-  // How many days a result may wait for a decision before the sweep files it as stale.
-  get decisionStaleDays() { const days=Number(readEnv('DALAN_DECISION_STALE_DAYS')); return Number.isFinite(days)&&days>0?days:7; }
-  // CROSS JOIN: nearly every report has a decision, and that is seen from two indexes. Starting from the finished jobs reads each one.
-  sweepStaleDecisions(days,{limit=500,now=Date.now()}={}) { return this.transaction(() => {
-    const ids=this.db.prepare(`SELECT r.request_id FROM reports r CROSS JOIN assignments a USING(request_id) WHERE a.status='finished' AND r.created_at<? AND r.created_at>=?
-      AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=r.request_id) AND NOT ${correctedSql('r.request_id')}
-      AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=r.request_id AND (e.type='accepted' OR e.type='consumed' AND e.reason LIKE 'rejected%'))
-      ORDER BY r.created_at LIMIT ?`).all(new Date(now-days*86400000).toISOString(),new Date(now-90*86400000).toISOString(),limit).map(r=>r.request_id);
-    for(const id of ids) this.recordDecision(id,'stale',{actor:'system',via:'sweep',note:`no decision in ${days} days`});
-    return ids;
-  }); }
   // The owner reports where a result was used: the commit on their branch (`revision`) and where to see it (`receipt`).
   // Idempotent per request: the same revision again returns the first record, another revision is refused. A caller with
   // neither (the fix loop, older callers) records the event with no revision, shown as "used, revision unknown".

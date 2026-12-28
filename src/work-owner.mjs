@@ -7,6 +7,7 @@ import {consumerCandidates,isSessionNoticeConsumer} from './consumer.mjs';
 import {isThreadId,returnThread} from './requester-thread.mjs';
 import {correctedSql} from './open-results.mjs';
 import {hasHeldFollowup} from './held-followups.mjs';
+import {migrateUnreadReturn,moreThanYesterday} from './unread-return.mjs';
 
 /** When the next one in the line hears of something unread. In the last days before this, 98.7 % of results were read within 18 minutes. */
 export const HAND_ON_MS=30*60_000;
@@ -27,9 +28,11 @@ export function migrateWorkOwner(db,nowMs) {
     CREATE TABLE IF NOT EXISTS thread_parents(thread_id TEXT PRIMARY KEY, parent TEXT) WITHOUT ROWID; -- null: no agent started this thread
     -- One of the line read it (closed 0), and it counts from "at", when it was its turn. Or its owner marked it as read (closed 1).
     CREATE TABLE IF NOT EXISTS work_reads(request_id TEXT PRIMARY KEY, at TEXT NOT NULL, closed INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS unread_turns(agent TEXT PRIMARY KEY, at_ms INTEGER NOT NULL) WITHOUT ROWID; -- when an agent last heard of what is older than a day
     CREATE TABLE IF NOT EXISTS work_owner_since(one INTEGER PRIMARY KEY CHECK(one=1), at TEXT NOT NULL);
     -- Nothing older than this was open at the last look, so the first look after a start begins here. Without it that look begins at work_owner_since.
     CREATE TABLE IF NOT EXISTS work_owner_scan(one INTEGER PRIMARY KEY CHECK(one=1), at TEXT NOT NULL)`);
+  migrateUnreadReturn(db);
   db.prepare('INSERT OR IGNORE INTO work_owner_since VALUES(1,?)').run(new Date(nowMs-BACK_MS).toISOString());
 }
 
@@ -129,16 +132,30 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
     :`${row.request_id} (${row.outcome==='ended'?'no worker finished it, and it was ended':['completed','blocked','failed'].includes(row.outcome)?row.outcome:'finished'}${row.read?', read but not decided: dalan decide':': dalan get'} ${row.request_id}${row.helper?'; a helper of yours sent it':''})`;
   const words=(rows,said=SAID)=>`Dalan: ${rows.length} waiting for you, the unread first: ${rows.slice(0,said).map(brief).join('; ')}${rows.length>said?`; and ${rows.length-said} more: dalan inbox --turn --all`:''}. `+
     `Said until each is read, answered or decided.${rows.some(row=>!row.question_id)?' Used a result already: dalan inbox --mark-read ID.':''}`;
+  /** On its first day an item is said at each turn. What is older is said once a day, together with the rest. */
+  function today(who,rows) {
+    const fresh=rows.filter(row=>row.age<DAY_MS); if(fresh.length===rows.length) return rows;
+    const {consumer,thread}=asWho(who), agent=thread??consumer, now=store.nowMs(), at=db.prepare('SELECT at_ms FROM unread_turns WHERE agent=?').get(agent)?.at_ms;
+    if(at<=now&&at>now-DAY_MS) return fresh;
+    try { store.inTransaction(()=>{ db.prepare('INSERT INTO unread_turns VALUES(?,?) ON CONFLICT(agent) DO UPDATE SET at_ms=excluded.at_ms').run(agent,now); db.prepare('DELETE FROM unread_turns WHERE at_ms<?').run(now-BACK_MS); }); }
+    catch { /* the store is busy: it is said once more */ }
+    return rows;
+  }
   /** What an agent hears as its turn begins. It names jobs, states and commands only, never a word that a worker wrote. */
-  const turnLine=(who,{all=false}={})=>{ const rows=forAgent(who); return rows.length?words(rows,all?rows.length:SAID):null; };
+  const turnLine=(who,{all=false}={})=>{ const rows=all?forAgent(who):today(who,forAgent(who)); return rows.length?words(rows,all?rows.length:SAID):null; };
   /** The same with a reply of Dalan, for a long turn and for agents without a hook. Only what has waited a while. */
-  const replyLine=who=>{ const rows=forAgent(who).filter(row=>row.age>=replyAfterMs&&!row.read); return rows.length?words(rows):null; };
+  const replyLine=who=>{ const rows=today(who,forAgent(who).filter(row=>row.age>=replyAfterMs&&!row.read)); return rows.length?words(rows):null; };
   /** What stands before the person until somebody closes it. A patch that was read and never decided is a number of its own. */
   function forPerson() {
     const rows=ready(open().filter(row=>row.reached===PERSON)), unread=rows.filter(row=>!row.read).sort((a,b)=>Number(!!b.human)-Number(!!a.human)); // first what only a person may decide
-    return {count:unread.length,undecided:rows.length-unread.length,items:unread.slice(0,LISTED).map(row=>({request_id:row.request_id,...(row.question_id?{question_id:row.question_id,...(row.human?{only_a_person:true}:{})}:{outcome:row.outcome}),
+    const results=unread.filter(row=>!row.question_id), count=results.length;
+    return {count:unread.length,undecided:rows.length-unread.length,
+      unread_results:{count,...(count?{oldest_at:results.reduce((least,row)=>row.at<least?row.at:least,results[0].at)}:{}),more_than_yesterday:moreThanYesterday(db,count,store.nowMs())},
+      items:unread.slice(0,LISTED).map(row=>({request_id:row.request_id,...(row.question_id?{question_id:row.question_id,...(row.human?{only_a_person:true}:{})}:{outcome:row.outcome}),
       since:row.at,...(row.sender??row.above?{sent_by:(row.sender??row.above).thread??(row.sender??row.above).session}:{})}))};
   }
+  /** Every result that nobody of its line has read, whoever it is with now. */
+  const unread=()=>ready(open().filter(row=>row.question_id===''&&!row.read));
   /** T3 knows which thread started another one, and never changes it. It is asked once for each thread whose result was not read in time.
    *  Until it has answered nobody is known above the sender, so the person comes next. A thread that T3 cannot tell about is asked again after
    *  a minute, then ever more rarely, and holds up no other thread. */
@@ -166,6 +183,6 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
   /** `dalan inbox --mark-read`: its owner says that it is done with, whether or not somebody read it before. */
   const mark=requestId=>db.prepare('INSERT INTO work_reads VALUES(?,?,1) ON CONFLICT(request_id) DO UPDATE SET closed=1').run(requestId,store.stamp());
   /** A deleted job leaves nothing here; job_deletions closes it. */
-  const forget=requestId=>{ for(const table of ['job_senders','work_reads']) db.prepare(`DELETE FROM ${table} WHERE request_id=?`).run(requestId); };
-  return {turnLine,replyLine,forPerson,learnParents,took,taken,mark,forget};
+  const forget=requestId=>{ for(const table of ['job_senders','work_reads','unread_returns']) db.prepare(`DELETE FROM ${table} WHERE request_id=?`).run(requestId); };
+  return {turnLine,replyLine,forPerson,unread,learnParents,took,taken,mark,forget};
 }

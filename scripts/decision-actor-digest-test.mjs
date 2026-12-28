@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Decision attribution: actor_kind (person/agent/policy) and result_digest on every decision, expected-digest
 // refusal (result_changed), old rows readable with NULLs, get/track-record exposure.
+import { fileAsStale } from '../src/test-support/filed-as-stale.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -37,10 +38,10 @@ assert.equal(agent.actor_kind, 'agent');
 assert.match(agent.result_digest, /^[a-f0-9]{64}$/);
 assert.equal(store.decide(rid(3), 'not_useful', { via: 'adapter' }).actor_kind, 'agent');
 
-// policy: stale sweep and automatic landing
+// policy: the filing as stale by an older version, and automatic landing
 add(9, { finishedAt: new Date(t0 - 9 * 86400000).toISOString() });
 clock = t0;
-assert.ok(store.sweepStaleDecisions(7, { now: t0 }).includes(rid(9)));
+assert.ok(fileAsStale(store).includes(rid(9)));
 assert.equal(store.latestDecision(rid(9)).actor_kind, 'policy');
 assert.match(store.latestDecision(rid(9)).result_digest, /^[a-f0-9]{64}$/);
 assert.equal(store.decide(rid(4), 'applied', { actor: 'system', via: 'auto-landing' }).actor_kind, 'policy');
