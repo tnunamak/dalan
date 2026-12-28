@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {crc32,gunzipSync,inflateRawSync} from 'node:zlib';
 import {replaceInJson} from './json-layout.mjs';
 
@@ -544,7 +545,7 @@ function redactContainer(value,depth,seen) {
     nextSuffix.set(base,n);
     names.add(name);
     raws.push(item);
-    entries.push([name,redactEntry(value,key,item,depth,seen),false]);
+    entries.push([name,isHandleOf(key,item,value.request_id)?item:redactEntry(value,key,item,depth,seen),false]);
   }
   return Object.fromEntries(splitSiblings(raws,entries).map(([name,clean])=>[name,clean]));
 }
@@ -577,6 +578,12 @@ const isShortSecretName = key => {
   return shortSecretName.test(name) && !ordinaryPass.test(name);
 };
 const fieldName = key => String(key).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().replace(/[-.]/g, '_');
+// The handle of a job that Dalan made: sg_ and a SHA-256 in 43 characters, of which the last can only be one of sixteen. It is an identifier, as a
+// request_id is. By itself it is checked like any text, unless it is the hash of the job number beside it: then everything in it follows from
+// what is shown anyway.
+const isHandle = (key, value) => fieldName(key) === 'subagent_id' && typeof value === 'string' && /^sg_[\w-]{42}[AEIMQUYcgkosw048]$/.test(value);
+const isHandleOf = (key, value, requestId) => isHandle(key, value) && typeof requestId === 'string' &&
+  value === 'sg_' + createHash('sha256').update(requestId).digest('base64url');
 const isSafeField = key => {
   const name = fieldName(key);
   return correlationFields.has(name) || safeStructuredFields.has(name) || nonSecretKeyFields.has(name);
@@ -1231,7 +1238,7 @@ function splitSiblings(raws, cleaned) {
 }
 function joinSiblings(raws, cleaned) {
   maskArmorContinuations(raws, cleaned);
-  const at = raws.flatMap((item, i) => typeof item === 'string' && !cleaned[i][2] ? [i] : []);
+  const at = raws.flatMap((item, i) => typeof item === 'string' && !cleaned[i][2] && !isHandle(cleaned[i][0], item) ? [i] : []);
   if (at.length < 2) return cleaned;
   const texts = at.map(i => raws[i]);
   const kept = text => text.replaceAll('[redacted secret]', '').length;
@@ -1366,7 +1373,8 @@ export function redactLogEntry(value, seen = new WeakSet(), depth = 0, idValue =
       names.add(name);
       const normalized = key.replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase();
       let clean;
-      if (correlationFields.has(normalized) || normalized === 'request_ids') clean = redactLogEntry(item, seen, depth + 1, true);
+      if (isHandleOf(key, item, value.request_id)) clean = item;
+      else if (correlationFields.has(normalized) || normalized === 'request_ids') clean = redactLogEntry(item, seen, depth + 1, true);
       else if (normalized === 'code') clean = typeof item === 'number' || (typeof item === 'string' && /^[A-Z0-9_]{1,40}$/.test(item)) ? (typeof item === 'string' ? redactLogText(item, false) : item) : '[redacted secret]';
       else if (safeStructuredFields.has(normalized)) clean = redactLogEntry(item, seen, depth + 1);
       else if (isCredentialField(key)) clean = '[redacted secret]';

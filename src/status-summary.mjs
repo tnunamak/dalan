@@ -141,21 +141,33 @@ const gb = bytes => bytes < 1e8 ? `${Math.ceil(bytes / 1e6)} MB` : `${(bytes / 1
 export function noAgentTookLine(list,cli='dalan',{steps=true,now=Date.now()}={}) {
   if(!(list?.count>0)) return null;
   const what=item=>item.question_id?item.only_a_person?'a question that only you may decide':'a question':item.outcome;
-  const hasResult=list.items.some(item=>!item.question_id)||list.count>list.items.length;
-  const advice=(many,items=list.items)=>[
-    hasResult?`Read a result: ${cli} get ID.`:'',
-    items.some(item=>item.question_id)?`A question: ${cli} questions ID.`:'',
-    hasResult?`Done with ${many?'one':'it'}: ${cli} inbox --mark-read ID`:'',
-  ].filter(Boolean).join(' ');
-  if(list.count<=5) return terminalSafeLine(`No agent took: ${list.items.map(item=>`${item.request_id} (${what(item)})`).join(', ')}. ${advice(false)}`.trim());
+  const advice=(many,items=list.items)=>{
+    // Hidden items may be questions or results. Give result commands only
+    // when a result is shown or counted.
+    const hasResult=items.some(item=>!item.question_id&&item.outcome!=='ended')||list.unread_results?.count>0;
+    return [
+      hasResult?`Read a result: ${cli} get ID.`:'',
+      items.some(item=>item.question_id)?`A question: ${cli} questions ID.`:'',
+      hasResult?`Done with ${many?'one':'it'}: ${cli} inbox --mark-read ID`:'',
+    ].filter(Boolean).join(' ');
+  };
+  if(list.count<=5&&list.items.length===list.count) return terminalSafeLine(`No agent took: ${list.items.map(item=>`${item.request_id} (${what(item)})`).join(', ')}. ${advice(false)}`.trim());
   const mine=list.items.filter(item=>item.only_a_person), rest=list.count-mine.length, oldest=list.items.find(item=>!item.only_a_person)?.since;
-  const allOfIt=steps?`The list: ${cli} status --json. ${advice(true,list.items.filter(item=>!item.only_a_person))}`.trim():`The list and what to do: ${cli} status --all`;
+  const notNamed=list.count-Math.min(5,mine.length);
+  const allOfIt=`${notNamed} not named here. All of them: ${cli} status --all --json.${steps?' '+advice(true,list.items.filter(item=>!item.only_a_person)):''}`.trim();
   // The number of unread results is the one of the inbox and the agents' tools; questions are counted apart.
   const unread=notReadWords(list.unread_results,now), questions=list.unread_results?rest-list.unread_results.count:0;
   // The short screen has the number one line above.
-  const words=unread?steps?`No agent took these: ${unread}${questions>0?`; ${questions} question${questions===1?'':'s'}`:''}.`:'':`No agent took ${rest} ${rest===1?'result or question':'results and questions'}${oldest?`, the oldest from ${oldest.slice(0,10)}`:''}.`;
+  const onlyQuestions=list.unread_results?.count===0||(list.items.length===list.count&&list.items.every(item=>item.question_id));
+  const kind=onlyQuestions?'question':'item';
+  const words=unread?steps?`No agent took these: ${unread}${questions>0?`; ${questions} question${questions===1?'':'s'}`:''}.`:'':`No agent took ${rest} ${kind+(rest===1?'':'s')}${oldest?`, the oldest from ${oldest.slice(0,10)}`:''}.`;
   return terminalSafeLine([mine.length?`Only you may decide: ${mine.slice(0,5).map(item=>`${cli} questions ${item.request_id}`).join(', ')}${mine.length>5?` and ${mine.length-5} more`:''}.`:'',
-    rest?`${words} ${allOfIt}`.trim():''].filter(Boolean).join(' '));
+    rest?words:'',allOfIt].filter(Boolean).join(' '));
+}
+
+function unreadReminderLine(status,cli) {
+  return status?.owner_attention?.unread_reminder_stale
+    ?`An unread-result reminder was refused two days or more ago and none has been confirmed since. Check the worker-notes route; read the list: ${cli} status --all --json.`:null;
 }
 
 export function folderSizeLine(size, { now = Date.now() } = {}) {
@@ -281,8 +293,9 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   }
   const untaken=noAgentTookLine(status?.waiting_for_person,cli,{now});
   if(untaken) lines.push(untaken);
+  const reminder=unreadReminderLine(status,cli); if(reminder) lines.push(reminder);
   const undecided=status?.waiting_for_person?.undecided;
-  if(undecided>0) lines.push(`${plural(undecided,'patch','patches')} read, but nobody said what became of ${undecided===1?'it':'them'}: ${cli} decide ID`);
+  if(undecided>0) lines.push(`${plural(undecided,'patch','patches')} read, but nobody said what became of ${undecided===1?'it':'them'}: ${cli} decide ID WORD`);
   if(status?.unread_without_reader>0) lines.push(`Apart from these: ${status.unread_without_reader} old results from before jobs named a reader, never read${countedAt(status?.unconsumed_results_computed_at)}`);
   const use = status?.use_states;
   if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}${countedAt(use.computed_at)}`);
@@ -411,6 +424,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}${old ? ` (finished results counted ${age(now - countedMs)} ago)` : ''}`, `Do now: ${todo}`);
   const untaken = noAgentTookLine(status?.waiting_for_person, cli, { steps: false, now });
   if (untaken) lines.splice(-1, 0, untaken);
+  const reminder=unreadReminderLine(status,cli); if(reminder) lines.splice(-1,0,reminder);
   lines.push(...ownerLimitLines(status, now, { ordinary: false }));
   // An agent with an old plugin works with old instructions and may lack a tool. Nothing else would tell its owner.
   for (const [key, label] of PLUGIN_CLIENTS) {

@@ -233,7 +233,10 @@ test('the line that marks a worker\'s words does not use up the room of the repo
     assert.equal(JSON.parse(fits.slice(REPORT_NOTICE_LINE.length+1)).report.result,payload.report.result,'the whole report');
     const over=await read(RESULT_CAP_BYTES+1);
     assert.ok(over.startsWith(REPORT_NOTICE_LINE+'\n'));
-    assert.match(over,/\n\[truncated: output was 32769 bytes, cap is 32768\./);
+    const cut=JSON.parse(over.slice(REPORT_NOTICE_LINE.length+1));
+    assert.ok(Buffer.byteLength(over)<=RESULT_CAP_BYTES+REPORT_NOTICE_LINE.length+1);
+    assert.ok(cut.report.result.length>15000&&payload.report.result.startsWith(cut.report.result.split('[cut here')[0].trimEnd()),'one byte too many: still valid JSON, with the beginning of the report');
+    assert.match(cut.report.result,/\[cut here: the whole text has \d+ bytes\]$/);
     payload={request_id:'fixture-long',status:'queued',assignment:{request_id:'fixture-long',brief:'word '.repeat(10_000),expected_output:'A list.'},how_it_starts:'It waits.'};
     const long=await callTool('dalan_result',{request_id:'fixture-long'}), {brief_left_out,...rest}=long.structuredContent.assignment;
     assert.deepEqual(rest,{request_id:'fixture-long',expected_output:'A list.'},'a queued job with a long brief arrives as values, without the brief');

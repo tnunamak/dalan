@@ -9,8 +9,12 @@ import {recentJobCliOptions, recentOwnedJobs, recentReceiptProofs, recentJobsPar
 import {EventEmitter} from 'node:events';
 import {syncBuiltinESMExports} from 'node:module';
 import {test} from 'node:test';
-import {TOOLS,cliError,handleFrame} from './mcp-stdio.mjs';
+import {TOOLS,cliError,handleFrame,RESULT_CAP_BYTES} from './mcp-stdio.mjs';
 import {adminRequestContext,requesterTransportFields} from './requester-advice.mjs';
+
+// The tools name the session that reads. A run outside every agent has none, and then the command line gets one more option.
+for(const key of ['CODEX_THREAD_ID','T3CODE_THREAD_ID'])delete process.env[key];
+process.env.CLAUDE_CODE_SESSION_ID='00000000-0000-4000-8000-000000000001';
 
 function startWait(t,{seconds=1,signal}={}) {
   const child = new EventEmitter();
@@ -321,4 +325,146 @@ test('dalan_submit pass_result needs a plain literal brief, refused before anyth
   const description=TOOLS.find(tool=>tool.name==='dalan_submit').inputSchema.properties.pass_result.description;
   assert.match(description,/plain literal brief/);
   assert.match(description,/assignment\.objective\/stop_rule/);
+});
+
+async function call(t,name,args,body,code=0) {
+  const spawn=childProcess.spawn;
+  childProcess.spawn=()=>{
+    const child=new EventEmitter();
+    child.stdin=new EventEmitter(); child.stdout=new EventEmitter(); child.stderr=new EventEmitter();
+    child.stdin.end=()=>queueMicrotask(()=>{child.stdout.emit('data',JSON.stringify(body)+'\n'); child.emit('close',code,null);});
+    return child;
+  };
+  syncBuiltinESMExports();
+  try { return (await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})).result; }
+  finally { childProcess.spawn=spawn; syncBuiltinESMExports(); }
+}
+function valid(result) {
+  const text=result.content[0].text;
+  assert.ok(Buffer.byteLength(text)<=RESULT_CAP_BYTES,'output cap');
+  assert.ok(result.structuredContent,'structured reply');
+  // For these synthetic reads no report notice is present.
+  assert.deepEqual(JSON.parse(text.split("\n").at(-1)),result.structuredContent);
+  return result.structuredContent;
+}
+const status=(count=1,extra='')=>({
+  by_worker:Object.fromEntries(Array.from({length:count},(_,i)=>[`worker-${i}`,{last_call_at:new Date().toISOString(),queued_waiting:i,active_claims:1,capacity:{free_lanes:7},details:extra}])),
+  paused:false,worker_break:null,default_worker:null,version:'0.9.142',supported_assignment_versions:[1,2],
+});
+
+test('170KiB status preserves compatibility facts and every worker in structured output',async t=>{
+  const value=status(200,'x'.repeat(800));
+  const got=valid(await call(t,'dalan_status',{},value));
+  assert.equal(got.version,'0.9.142');assert.deepEqual(got.supported_assignment_versions,[1,2]);
+  assert.equal(got.paused,false);assert.equal(got.worker_break,null);assert.equal(got.default_worker,null);
+  assert.equal(Object.keys(got.by_worker).length,200);assert.equal(got.by_worker['worker-199'].active_claims,1);
+  assert.equal(got.by_worker['worker-199'].queued_waiting,199);assert.equal(got.by_worker['worker-199'].capacity.free_lanes,7);
+  assert.ok(got.verdict);assert.match(got.output_truncated.next,/dalan status --json/);
+  assert.ok(got.output_truncated.shortened_fields.includes('by_worker'));
+});
+
+test('status below cap stays whole and large multi-byte source fields are omitted whole', async t=>{
+  const small=status(1,'small'); const got=valid(await call(t,'dalan_status',{},small));
+  const {verdict,...rest}=got; assert.deepEqual(rest,small);
+  const big={...small,extra:'🦑'.repeat(10000)}; const trimmed=valid(await call(t,'dalan_status',{},big));
+  assert.equal(trimmed.extra,undefined);assert.ok(trimmed.output_truncated.omitted_fields.includes('extra'));
+});
+
+test('large list read tools return whole rows and exact continuation',async t=>{
+  const rows=Array.from({length:50},(_,i)=>({id:`row-${i}`,description:'x'.repeat(1200)}));
+  for (const [tool,args,key,command] of [
+    ['dalan_jobs',{limit:50},'jobs','dalan recent-jobs'],
+    ['dalan_questions',{id:'req_cap_fixture'},'questions','dalan questions req_cap_fixture'],
+    ['dalan_tools',{},'tools','dalan tool saved'],
+  ]) {
+    const got=valid(await call(t,tool,args,{[key]:rows}));
+    assert.ok(got[key].length>0&&got[key].length<rows.length,tool);
+    assert.deepEqual(got[key],rows.slice(0,got[key].length));
+    assert.equal(got.output_truncated.omitted_rows[key],rows.length-got[key].length);
+    assert.ok(got.output_truncated.next.includes(command));
+  }
+});
+
+
+test('exact byte cap stays whole, one excess byte leaves a whole field out', async t=>{
+  const body={...status(),padding:''};
+  const baseline=await call(t,'dalan_status',{},body);
+  body.padding='a'.repeat(RESULT_CAP_BYTES-Buffer.byteLength(baseline.content[0].text));
+  const exact=await call(t,'dalan_status',{},body);
+  assert.equal(Buffer.byteLength(exact.content[0].text),RESULT_CAP_BYTES);
+  assert.equal(valid(exact).padding,body.padding);
+  body.padding+='a';
+  const over=valid(await call(t,'dalan_status',{},body));
+  assert.ok(over.output_truncated.omitted_fields.includes('padding'));
+  assert.equal(over.padding,undefined);
+});
+
+test('200 disconnected workers and unusually long fields disclose any missing rows',async t=>{
+  const value=status(200,'🦑'.repeat(300));
+  for(const worker of Object.values(value.by_worker)) worker.last_call_at='2020-01-01T00:00:00Z';
+  const got=valid(await call(t,'dalan_status',{},value));
+  assert.equal(got.version,'0.9.142');
+  assert.equal(Object.keys(got.by_worker).length+got.output_truncated.omitted_rows.by_worker,200);
+  assert.ok(got.output_truncated.shortened_fields.includes('by_worker'));
+});
+
+test('oversize forecast, wait, result and inbox have actionable complete continuations',async t=>{
+  const rows=Array.from({length:50},(_,i)=>({id:`row-${i}`,description:'z'.repeat(1200)}));
+  const forecast=valid(await call(t,'dalan_forecast',{assignment:{schema_version:1,request_id:'req_cap_fixture',brief:'fictional forecast',inputs:[]},execution:'none'},{verdict:'admissible',reasons:rows}));
+  assert.equal(forecast.verdict,'admissible');assert.match(forecast.output_truncated.next,/submit --dry-run --stdin --json/);
+  const waiting=valid(await call(t,'dalan_wait',{request_id:'req_cap_fixture',timeout_seconds:1},{status:'timeout',request_id:'req_cap_fixture',progress:rows},124));
+  assert.equal(waiting.status,'timeout');assert.equal(waiting.output_truncated.omitted_rows.progress,rows.length-waiting.progress.length);assert.match(waiting.output_truncated.next,/get req_cap_fixture --json/);
+  const result=valid(await call(t,'dalan_result',{request_id:'req_cap_fixture'},{status:'claimed',request_id:'req_cap_fixture',progress:rows}));
+  assert.equal(result.status,'claimed');assert.match(result.output_truncated.next,/get req_cap_fixture --json/);
+  const inbox=valid(await call(t,'dalan_inbox',{since:'all'},{scope:'all',items:rows,total:rows.length}));
+  assert.equal(inbox.omitted_items,rows.length-inbox.items.length);assert.match(inbox.inbox_continuation.next,/dalan inbox --all --since all --json/);
+  const artifact=valid(await call(t,'dalan_artifact',{request_id:'req_cap_fixture',artifact_id:'art_fixture_large'},{request_id:'req_cap_fixture',artifacts:[{id:'art_fixture_large',sha256:'a'.repeat(64),size:600000}]}));
+  assert.equal(artifact.code,'work_artifact_inline_limit');assert.match(artifact.next_step,/dalan artifact/);
+});
+
+test('a long report keeps its beginning, in valid JSON, and says where it is cut',async t=>{
+  const long='The finding: '+'🦑 one more line of evidence.\n'.repeat(3000), rows=Array.from({length:50},(_,i)=>({id:`row-${i}`,description:'z'.repeat(1200)}));
+  const report={outcome:'completed',summary:'Read all of it.',result:long};
+  for(const body of [{status:'finished',request_id:'req_cap_fixture',progress:rows,report},{status:'finished',request_id:'req_cap_fixture',report:long}]) {
+    const got=valid(await call(t,'dalan_result',{request_id:'req_cap_fixture'},body)), shown=got.report.result??got.report;
+    assert.ok(shown.startsWith(long.slice(0,15000)),'the beginning is there');assert.ok(shown.isWellFormed());
+    assert.ok(shown.endsWith(`[cut here: the whole text has ${Buffer.byteLength(long)} bytes]`));
+    if(got.report.result)assert.deepEqual({...got.report,result:null},{outcome:'completed',summary:'Read all of it.',result:null});
+    assert.equal(got.status,'finished');assert.ok(got.output_truncated.shortened_fields.includes('report'));
+    assert.match(got.output_truncated.next,/dalan get req_cap_fixture --json/);
+  }
+});
+
+test('a correction by an agent stays with the repository of the job it corrects',async t=>{
+  const sha='a'.repeat(40), sent=[], spawn=childProcess.spawn;
+  let scope='read-only';
+  const earlier=()=>({request_id:'req_first_fixture',status:'claimed',assignment:{execution_scope:scope,scope_paths:['src'],inputs:[{github_repo:'acme/project',base_sha:sha,head_sha:sha}]}});
+  childProcess.spawn=(_file,args)=>{
+    const child=new EventEmitter(), verb=args[1];
+    child.stdin=new EventEmitter(); child.stdout=new EventEmitter(); child.stderr=new EventEmitter(); child.kill=()=>true;
+    child.stdin.end=input=>queueMicrotask(()=>{
+      if(verb==='submit')sent.push(JSON.parse(input));
+      child.stdout.emit('data',JSON.stringify(verb==='submit'?{request_id:JSON.parse(input).request_id,status:'queued'}:earlier())+'\n');child.emit('close',0,null);
+    });
+    return child;
+  };
+  syncBuiltinESMExports();
+  t.after(()=>{childProcess.spawn=spawn;syncBuiltinESMExports();});
+  const correct=async args=>(await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'dalan_correct',arguments:{revises:'req_first_fixture',brief:'Only the staging part.',...args}}})).result;
+  await correct({});
+  assert.deepEqual([sent[0].inputs.map(input=>[input.github_repo,input.base_sha]),sent[0].scope_paths,sent[0].execution_scope],[[['acme/project',sha]],undefined,'read-only'],'no paths: the bridge fills in those of the first job');
+  scope='implementation';
+  const refused=await correct({});
+  assert.equal(refused.isError,true);assert.match(refused.structuredContent.error,/could change files in acme\/project.*nothing was sent/);assert.equal(sent.length,1);
+  await correct({execution_scope:'implementation'});
+  assert.deepEqual([sent[1].execution_scope,sent[1].inputs[0].base_sha,sent[1].scope_paths],['implementation',sha,undefined]);
+  await correct({assignment:{inputs:[]}});
+  assert.deepEqual(sent[2].inputs,[],'inputs that the agent names itself win');
+  // A commit alone is another commit of the same repository: the agent has pushed a repair.
+  const repaired='b'.repeat(40), moved=await correct({execution_scope:'implementation',base:repaired});
+  assert.deepEqual([sent[3].inputs.map(input=>[input.github_repo,input.base_sha]),sent[3].scope_paths],[[['acme/project',repaired]],undefined]);
+  assert.match(JSON.stringify(moved.structuredContent),new RegExp(`acme/project at ${repaired}`));
+  // Another repository is new work: it gets the whole repository, as every change job does.
+  await correct({execution_scope:'implementation',repo:'acme/other',base:sha}); assert.deepEqual(sent[4].scope_paths,['.']);
+  await correct({assignment:{inputs:[{github_repo:'acme/project',base_sha:sha}],execution_scope:'implementation'}}); assert.equal(sent[5].scope_paths,undefined);
 });

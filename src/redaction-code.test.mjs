@@ -1,6 +1,6 @@
 // What a worker may read: ordinary source code and job texts come through; a secret in the same shapes does not.
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
 import { artifactSecretPlace, artifactSecretRule, maskText, redactLogEntry, redactOutput, secretContent } from './redaction.mjs';
 
@@ -448,4 +448,31 @@ test('an address with a password is hidden and refused at the very start of a ch
     for (const [, address] of more.slice(0, count)) assert.ok(!shown.includes(address.slice(address.lastIndexOf(':'), address.indexOf('@') + 1)), `${sign} ${between} ${count}: ${shown}`);
   }
   for (const line of ['+https://api.acme.io/v1', '+postgres://user:pass@localhost/app', '+Postgres://user:pass@LOCALHOST/app', 'HTTPS://user:pass@Example.com/']) assert.ok(!secretContent.test(`@@ -1 +1 @@\n${line}\n`), line);
+});
+
+test('the handle of a job never hides the job number and its state', () => {
+  const handle = id => 'sg_' + createHash('sha256').update(id).digest('base64url');
+  for (const id of ['req_fixture_2', 'req_fixture_1390']) {
+    const answer = { subagent_id: handle(id), request_id: id, status: 'queued', offer_fingerprint: 'a1'.repeat(32), next: 'Call dalan_wait.' };
+    assert.deepEqual(redactOutput(answer), answer);
+    assert.deepEqual(redactLogEntry(answer), answer);
+  }
+  // A later answer about the same handle has another job number.
+  const later = { subagent_id: handle('req_fixture_2'), request_id: 'req_fixture_next', status: 'queued', offer_fingerprint: 'a1'.repeat(32) };
+  assert.deepEqual(redactOutput(later), later);
+});
+
+test('nothing but the handle of this very job passes as one', () => {
+  const token = 'ghp_' + 'aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zAbCd6';
+  const real = 'sg_' + createHash('sha256').update('req_fixture_1390').digest('base64url');
+  const hides = (record, value) => { for (const clean of [redactOutput(record), redactLogEntry(record)]) assert.ok(!JSON.stringify(clean).includes(value), JSON.stringify(clean)); };
+  hides({ subagent_id: token, request_id: 'req_fixture_1' }, token);
+  // The form of a handle with a token inside, which is not the hash of the job number beside it.
+  hides({ subagent_id: real, request_id: 'req_fixture_1' }, real);
+  hides({ subagent_id: real }, real);
+  hides({ other_id: real, request_id: 'req_fixture_1390' }, real);
+  // A name and its value that stand on both sides of a handle.
+  hides({ note: 'password', subagent_id: 'sg_' + createHash('sha256').update('req_fixture_2').digest('base64url'), detail: secret, request_id: 'req_fixture_2' }, secret);
+  // A secret in the handle's place, in any other form.
+  hides({ note: 'password', subagent_id: secret }, secret);
 });

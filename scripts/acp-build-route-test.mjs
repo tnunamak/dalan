@@ -34,6 +34,17 @@ test('T3 role implementation asks for a build; other roles and explicit lines ke
   assert.equal(parsePrompt(`Quote: ${ROLE('implementation')}x`).brief, `Quote: ${ROLE('implementation')}x`);
 });
 
+test('a task in a T3 envelope of an unknown order is refused, never sent as another kind of work', () => {
+  const rules = '<t3_code_rules>\n## T3 Code interaction mode: Default\nrules\n</t3_code_rules>';
+  const orders = [task => `${rules}\n<user_request>\n${task}\n</user_request>`, task => `<user_request>\n${task}\n</user_request>\n${rules}`,
+    task => `<user_request>\n${task}\n</user_request>\n## T3 Code interaction mode: Default\nrules`, task => `${task}\n\n${rules}`, task => `${rules}\n\n${task}`,
+    task => `${task}\n\nrules\n\n[T3 Code 0123456789abcdef]`];
+  for (const order of orders) for (const task of [`${ROLE('implementation')}fix`, '[dot-build]\nfix', `[dalan-read] acme/x@${'a'.repeat(40)} a.js\nread`, 'a question'])
+    assert.throws(() => parsePrompt(promptText([{ type: 'text', text: order(task) }])), /cannot tell the task from T3 Code's own rules\. Nothing was sent/, order(task));
+  const quoted = `Explain:\n${rules}\nWhat is it for?`;
+  assert.equal(parsePrompt(quoted).brief, quoted, 'a question about the rules is a question');
+});
+
 test('whole-repository links are counted; links into a repository are not', () => {
   assert.deepEqual(mentionedRepos('Repository: github.com/tnunamak/dalan, base current origin/main.'), ['tnunamak/dalan']);
   assert.deepEqual(mentionedRepos('See https://github.com/acme/app. Also https://github.com/acme/app.git and github.com/ACME/app'), ['acme/app']);

@@ -88,6 +88,8 @@ const stoodInFor = env => parentHandoff(env) || testHuman(env);
 
 export const humanSeam = {
   interactive: (env = process.env) => Boolean(process.stdin.isTTY && process.stdout.isTTY) || stoodInFor(env),
+  // A person at a real terminal, never somebody standing in: only there is "always" offered.
+  terminal: () => Boolean(process.stdin.isTTY && process.stdout.isTTY),
   show: text => { process.stderr.write(text + '\n'); },
   async typed(prompt, expected, env = process.env) {
     if (stoodInFor(env)) return expected;
@@ -98,13 +100,19 @@ export const humanSeam = {
 
 export const shortOf = digest => String(digest).replace(/^sha256:/, '').replaceAll('-', '').slice(0, TYPED_DIGEST_LENGTH).toLowerCase();
 
-// Throws before anything is committed unless a person at a terminal typed the matching characters.
-export async function requireHuman({ digest, what, preview = '', human = humanSeam }) {
+// Throws before anything is committed unless a person at a terminal typed the matching characters. `always` says in words what a wider
+// yes would allow. It takes the word "always" before the characters, so neither Enter nor the usual answer ever means it. Returns 'once' or 'always'.
+export async function requireHuman({ digest, what, preview = '', always = null, human = humanSeam }) {
   if (!human.interactive()) {
     throw Object.assign(new Error(`${refusalText('human_confirmation_required')} Nothing was approved.`), { code: 'human_confirmation_required' });
   }
   const short = shortOf(digest);
   if (preview) human.show?.(preview);
-  const answer = String(await human.typed(`To ${what}, type the first ${TYPED_DIGEST_LENGTH} characters of the digest shown above (${short}): `, short) ?? '').trim().toLowerCase().replaceAll('-', '');
+  const wider = always && human.terminal?.() ? always : null;
+  if (wider) human.show?.(wider);
+  const prompt = `To ${what}, type the first ${TYPED_DIGEST_LENGTH} characters of the digest shown above (${short})${wider ? `. For this job and all later ones, type: always ${short}` : ''}: `;
+  const answer = String(await human.typed(prompt, short) ?? '').trim().toLowerCase().replaceAll('-', '');
+  if (wider && answer.replace(/\s+/g, ' ') === `always ${short}`) return 'always';
   if (answer !== short) throw Object.assign(new Error(`The characters typed do not match the digest shown (${short}). Nothing was approved.`), { code: 'human_confirmation_mismatch' });
+  return 'once';
 }

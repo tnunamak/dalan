@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.143
+
+Work that you hand over in the newest T3 Code arrives as what it is, and "always" at a held job saves you the next question.
+
+- **Tasks from the newest T3 Code arrive right again.** Since its nightly version of 27 December, T3 Code wraps a task in another order. Dalan then refused a task that names a repository to read, didn't recognise one that asks for a change, and sent T3's own rules to the worker with every task. Now the worker gets your task and nothing else. If T3 Code changes the order once more, Dalan refuses the task and says why.
+- **You can say "always" when a job is held.** A job waits when its worker may not read the repository it names. Until now you could approve only that one job. Now you can also answer `always`, and all later jobs of that worker may read that repository. Enter alone still approves nothing. The question shows the command that takes it back.
+- **A corrected job keeps its repository.** After `dalan correct ID --brief "..."` the new job arrived without its code. It now works on the same repository, commit and paths. If the first job was allowed to change files, say so again with `--change`.
+- **A change that a worker attaches as a file arrives whole.** Renamed files, pictures, empty files, names like "é", changes of more than 256 KiB and one file for each commit used to get lost, while the job looked finished. Dalan takes up to 8 MiB now, and the worker hears the reason when it can't take a file.
+- **Downloads of large repositories hold out.** A big update of a repository goes on after a cut connection instead of starting again at zero. A repository with several hundred thousand files is no longer called unreadable. A job from T3 Code waits for the first download by itself. When a download fails, the message says what is wrong.
+- **After a failed update, Dalan is back sooner.** It puts back only the files that the update changed, instead of copying all of them again.
+- **Ctrl-C during `dalan apply` no longer leaves half a change.** The command finishes writing or puts every file back. If a file can't be put back, it names the file and the command that restores it.
+- **Agents can read long answers.** A long status or list used to be cut in the middle, and an agent couldn't read it. A long report now shows its beginning and says how long it is.
+- **Read results are no longer called waiting.** After sending a job, your agent was reminded of results that you had already read or whose job you had deleted.
+- **Small repairs.** A job can be sent again after a full disk cut its first try. A made-up job number gets a clear answer. An answer about a job always shows its number. `dalan status` counts waiting jobs in one way, and a message that waits gives the true reason. A first download that is still running no longer sets off an alarm.
+
+The database keeps its number, 92. The list of tools that workers see stays the same.
+
 ## 0.9.142
 
 An update no longer keeps Dalan offline while it copies, and a result that nobody read comes back.

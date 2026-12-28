@@ -249,7 +249,9 @@ test('person status gives only useful action instructions',()=>{
   const long=noAgentTookLine({count:6,items:Array.from({length:6},(_,i)=>({...q,request_id:'q'+i}))});
   assert.doesNotMatch(long,/--mark-read|dalan get/); assert.match(long,/dalan questions ID/);
   const truncated=noAgentTookLine({count:60,items:Array.from({length:50},(_,i)=>({...q,request_id:'q'+i}))});
-  assert.match(truncated,/--mark-read/);
+  assert.match(truncated,/All of them: dalan status --all --json/); assert.doesNotMatch(truncated,/--mark-read/);
+  const counted=noAgentTookLine({count:60,items:Array.from({length:50},(_,i)=>({...q,request_id:'q'+i})),unread_results:{count:3,oldest_at:q.since,more_than_yesterday:null}});
+  assert.match(counted,/--mark-read/,'results that are counted but not shown');
 });
 
 test('a few are named, many are one line, and what only a person may decide keeps its name',async t=>{
@@ -257,10 +259,10 @@ test('a few are named, many are one line, and what only a person may decide keep
   for(let n=0;n<6;n++) w.finish({session:S}); w.at(STEP); const many=w.owner.forPerson(); assert.equal(many.count,7);
   assert.deepEqual(many.unread_results,{count:7,oldest_at:'2026-01-05T12:00:00.000Z',more_than_yesterday:null});
   const now=w.store.nowMs();
-  assert.equal(noAgentTookLine(many,'dalan',{now}),'No agent took these: 7 finished results not read, the oldest 1 h. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
-  assert.equal(noAgentTookLine(many,'dalan',{steps:false,now}),'The list and what to do: dalan status --all');
+  assert.equal(noAgentTookLine(many,'dalan',{now}),'No agent took these: 7 finished results not read, the oldest 1 h. 7 not named here. All of them: dalan status --all --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
+  assert.equal(noAgentTookLine(many,'dalan',{steps:false,now}),'7 not named here. All of them: dalan status --all --json.');
   const mine={request_id:'fixture_question',question_id:'q',only_a_person:true,since:'2026-01-05T12:00:00.000Z'}, line=noAgentTookLine({...many,count:8,items:[mine,...many.items]},'dalan',{now});
-  assert.equal(line,'Only you may decide: dalan questions fixture_question. No agent took these: 7 finished results not read, the oldest 1 h. The list: dalan status --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
+  assert.equal(line,'Only you may decide: dalan questions fixture_question. No agent took these: 7 finished results not read, the oldest 1 h. 7 not named here. All of them: dalan status --all --json. Read a result: dalan get ID. Done with one: dalan inbox --mark-read ID');
   assert.equal(noAgentTookLine({count:0,items:[]}),null);
 });
 
@@ -269,4 +271,24 @@ test('a clock that was weeks ahead at the very first start hides nothing after a
   const id=w.finish({session:S});
   db.prepare("UPDATE work_owner_since SET at='2027-01-05T12:00:00.000Z'").run(); w.restart(); assert.equal(since(),right); assert.equal(w.hears(session(S),id),true);
   w.at(-300*DAY); w.restart(); assert.equal(since(),right);
+});
+
+test('person status counts every unread item and has a complete list of 120',t=>{
+  const w=world(t), ids=Array.from({length:120},()=>w.finish({consumer:'owner-digest'}));
+  const limited=w.owner.forPerson(), full=w.owner.forPerson({all:true});
+  assert.equal(limited.count,120); assert.equal(limited.items.length,50);
+  assert.equal(limited.items_omitted,70);
+  assert.equal(limited.items_next,'dalan status --all --json');
+  assert.equal(full.items_omitted,0);
+  assert.deepEqual(full.items.map(item=>item.request_id),ids);
+  assert.match(noAgentTookLine(limited),/120 .*not read.*120 .*not named.*status --all --json/);
+  console.log('120-result fixture: '+full.items.length+' listed, '+full.items_omitted+' omitted; '+full.items[0].request_id+' to '+full.items.at(-1).request_id);
+});
+
+test('the full sender list includes an unread result older than seven days',t=>{
+  const w=world(t), id=w.finish({session:S});
+  w.at(8*DAY);
+  assert.equal(w.owner.turnLine(session(S)),null);
+  assert.ok(w.owner.turnLine(session(S),{all:true})?.includes(id));
+  assert.ok(!w.owner.turnLine(session(T),{all:true})?.includes(id));
 });

@@ -61,10 +61,11 @@ import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
 import { connectCommand, dalanCommand, ownCommands } from '../src/connect-cli.mjs';
 import { workerAllowNotice } from '../src/client-approval.mjs';
+import { repositoryOfCorrected, sameRepository } from '../src/correction-repository.mjs';
 import { renderScopeConfirmation, scopeConfirmationProof } from '../src/scope-confirmation.mjs';
 import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
-import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
+import { initAsFiles, rotateKeys, writeAtomic } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, isTrialHome, ownStartLine, pickupLines, pickupPrompt, startLine, stoppedLine, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
@@ -81,7 +82,7 @@ import { parseDelivery, routeQualification } from '../src/destinations/index.mjs
 import { cliCommand, serviceInstallCommand } from '../src/cli-name.mjs'; import { isDiskFull,plainDiskFull } from '../src/disk-full.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
-import {REFUSED_BEFORE_WRITE, appliedBefore, applyConflict, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
+import {REFUSED_BEFORE_WRITE, STOP_SIGNALS, appliedBefore, applyConflict, applyPatch, holdStops, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs'; import { warnLater } from '../src/runs-later.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, lenderNames, ownWorkers } from '../src/workers.mjs';
@@ -458,9 +459,8 @@ function writeReceipt(id, token, body, delivery, review=false, background=false,
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
   const file=receiptPath(id);
   try {
-    const fd=fs.openSync(file,'wx',0o600);
-    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(wakeIntent?{wake_intent:wakeIntent}:{}),...(w2Submission?{w2_submission:w2Submission}:{})})+'\n'); fs.fsyncSync(fd); }
-    finally { fs.closeSync(fd); }
+    // Whole or not there: half a receipt would refuse every later try with this ID.
+    writeAtomic(file,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(wakeIntent?{wake_intent:wakeIntent}:{}),...(w2Submission?{w2_submission:w2Submission}:{})})+'\n',{createOnly:true});
   } catch(e) { if(e.code!=='EEXIST') throw e; }
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   return receipt(id);
@@ -845,7 +845,7 @@ async function inbox() {
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.
     await acknowledgeOwnerInboxStream(stream);
-    return {...box,...await readAgentMessages(all),...await readNotRead(),...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
+    return {...box,...await readAgentMessages(all),...await readNotRead(box.items),...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
@@ -854,9 +854,16 @@ async function inbox() {
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
 }
 // How many finished results nobody has read, on this whole computer. A bridge without the route says nothing here.
-async function readNotRead() {
-  try { const unread=await request('/owner-inbox/not-read','GET',null,{'x-operator-key':operator()}); return unread?.count>0?{not_read:unread}:{}; }
-  catch { return {}; }
+async function readNotRead(items) {
+  try {
+    const full=await request('/owner-inbox/not-read?all=1','GET',null,{'x-operator-key':operator()});
+    const unread=full.unread_results??full;
+    if(!(unread?.count>0)) return {};
+    if(!Array.isArray(full.items)) return {not_read:unread}; // older bridge
+    const shown=new Set(items.map(item=>item.request_id));
+    const items_omitted=full.items.filter(item=>!item.question_id&&!shown.has(item.request_id)).length;
+    return {not_read:{...unread,items_omitted,...(items_omitted?{items_next:'dalan status --all --json'}:{})}};
+  } catch { return {}; }
 }
 // What agents wrote to the owner. A bridge that cannot answer costs the inbox only this part, and the inbox says so.
 async function readAgentMessages(all) {
@@ -955,6 +962,40 @@ async function main() {
   parsedArgs?.assertRequiredValues();
   const help=resolveHelp([command,...args]);
   if(help){ if(help.stream==='stdout') console.log(help.text); else console.error(help.text); process.exitCode=help.code; return; }
+  // The one way a repository is allowed or denied: `dalan worker allow|deny`, and "always" at a held job.
+  const workersFilePath=()=>readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
+  async function changeWorkerRepository({action,name,repo,file}) {
+    // Enroll first: a database failure must not leave newly granted repository authority without a relationship.
+    const workerDb=path.join(root,'bridge.db'); if(!fs.existsSync(file)&&!hasInstallation(home)) throw notInstalled();
+    if(action==='allow') {
+      const db=openBridgeDatabaseIfPresent(workerDb);
+      try {
+        if(db) {
+          db.exec('PRAGMA busy_timeout=5000');
+          if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
+        }
+      } finally { db?.close(); }
+    }
+    const policyFile=action==='deny'?workerRepoDenialFile(file,defaultPath(home,'.config/dot-bridge/workers.json')):file;
+    const result=updateWorkerRepoPolicy(policyFile,name,action,repo);
+    if(json) return {result,plainOutput:false};
+    const line=`${name}: ${result.mode}${result.repos?.length?` (${result.repos.join(', ')})`:''}${result.denied?.length?` except ${result.denied.join(', ')}`:''}${result.reset_to_audited?.length?`\nthe audit log failed its checkpoint, so workers.json was reset to the audited grants; allow again: ${result.reset_to_audited.map(item=>`${item.worker}${item.repos.length?` (${item.repos.join(', ')})`:''}`).join('; ')}`:''}`;
+    let notice='';
+    if(action==='allow'&&!result.reset_to_audited?.length) {
+      let connections=[]; try { connections=(await request('/connect/list','GET',null,{'x-operator-key':operator()},2500,true))?.connections??[]; } catch { /* no live sign-in list: name no provider */ }
+      notice=`\n${workerAllowNotice(name,repo,connections)}`;
+    }
+    return {result:line+notice,plainOutput:true};
+  }
+  /** The one repository for which a job is held, when "always" would settle exactly that; null for anything else, and then nothing wider is offered. */
+  function repositoryToAllow(held) {
+    const {worker,exceeds,scopes}=held.snapshot??{}, asked=[...new Set(scopes?.repositories??[])];
+    if(json||exceeds?.length!==1||exceeds[0]!=='repo'||typeof worker!=='string') return null;
+    try {
+      const profile=loadOwnerWorkers(workersFilePath()), closed=asked.filter(repo=>!profile.allowsRepo(worker,repo));
+      return profile.workers.has(worker)&&closed.length===1&&/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(closed[0])?{worker,repo:closed[0]}:null;
+    } catch { return null; }
+  }
   switch (command) {
     case 'attachment': {
       if(args[0]==='verify') {
@@ -1026,11 +1067,19 @@ async function main() {
         const held=(await request('/confirmation?review=1&id='+encodeURIComponent(id),'GET',null,headers))?.confirmation;
         if(!held||held.state!=='pending'||held.expired) throw new Error(`No pending confirmation is held for job ${id}${held?` (it is ${held.expired?'expired':held.state})`:''}. Nothing was confirmed.`);
         if(held.revision!==revision) throw Object.assign(new Error(`${adviceRefusal('confirmation_stale',`The held job is now at revision ${held.revision}, not ${revision}.`)} Nothing was confirmed. Run dalan approve ${id} to see it.`),{code:'confirmation_stale'});
-        await requireHuman({digest:held.revision,what:`${decision} held job ${id}`,preview:renderScopeConfirmation(held,{decision})});
+        const allow=decision==='confirm'?repositoryToAllow(held):null;
+        const answer=await requireHuman({digest:held.revision,what:`${decision} held job ${id}`,preview:renderScopeConfirmation(held,{decision}),
+          always:allow&&`\nThe usual answer is for this job only. You can also answer "always": then all later jobs of worker ${allow.worker} may read ${allow.repo}, and you are not asked again.\nTo undo it: ${dalanCommand()} worker deny ${allow.worker} ${allow.repo}`});
         headers['x-dalan-scope-confirmation']=scopeConfirmationProof(ownerSecret,held,decision);
+        result=await request('/confirmation','POST',{id,revision,decision},headers);
+        if(answer==='always') {
+          // This job first: if it can no longer be confirmed, nothing wider is allowed either.
+          try { console.error((await changeWorkerRepository({action:'allow',name:allow.worker,repo:allow.repo,file:workersFilePath()})).result); }
+          catch(error) { throw new Error(`This job is confirmed, but "always" was not stored: ${error?.message??error}. Later jobs are held as before. To allow the repository: ${dalanCommand()} worker allow ${allow.worker} ${allow.repo}`); }
+        }
+        break;
       }
-      result=revision===null?await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers)
-        :await request('/confirmation','POST',{id,revision,decision},headers);
+      result=await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers);
       break;
     }
     case 'grants': {
@@ -1041,7 +1090,7 @@ async function main() {
     case 'worker': {
       const [action,name,repo,...extra]=args.filter(a=>a!=='--json');
       if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker prompt NAME [--for muse|chatgpt] [--json]');
-      const file=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
+      const file=workersFilePath();
       if(action==='prompt') {
         // --for APP prints what to paste into that app once, so that it checks for jobs by itself.
         if(repo==='--for'&&name&&extra.length===1) {
@@ -1094,28 +1143,7 @@ async function main() {
         break;
       }
       if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json]');
-      // Enroll first: a database failure must not leave newly granted repository authority without a relationship.
-      const workerDb=path.join(root,'bridge.db'); if(!fs.existsSync(file)&&!hasInstallation(home)) throw notInstalled();
-      if(action==='allow') {
-        const db=openBridgeDatabaseIfPresent(workerDb);
-        try {
-          if(db) {
-            db.exec('PRAGMA busy_timeout=5000');
-            if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
-          }
-        } finally { db?.close(); }
-      }
-      const policyFile=action==='deny'?workerRepoDenialFile(file,defaultPath(home,'.config/dot-bridge/workers.json')):file;
-      result=updateWorkerRepoPolicy(policyFile,name,action,repo);
-      if(!json) {
-        const line=`${name}: ${result.mode}${result.repos?.length?` (${result.repos.join(', ')})`:''}${result.denied?.length?` except ${result.denied.join(', ')}`:''}${result.reset_to_audited?.length?`\nthe audit log failed its checkpoint, so workers.json was reset to the audited grants; allow again: ${result.reset_to_audited.map(item=>`${item.worker}${item.repos.length?` (${item.repos.join(', ')})`:''}`).join('; ')}`:''}`;
-        let notice='';
-        if(action==='allow'&&!result.reset_to_audited?.length) {
-          let connections=[]; try { connections=(await request('/connect/list','GET',null,{'x-operator-key':operator()},2500,true))?.connections??[]; } catch { /* no live sign-in list: name no provider */ }
-          notice=`\n${workerAllowNotice(name,repo,connections)}`;
-        }
-        result=line+notice; plainOutput=true;
-      }
+      ({result,plainOutput}=await changeWorkerRepository({action,name,repo,file}));
       break;
     }
     case 'submit': {
@@ -1173,23 +1201,38 @@ async function main() {
       // A dry run leaves this to the bridge, which answers it with a typed verdict.
       if(!Array.isArray(body.inputs)&&!parsedArgs.has('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
       // --brief with --repo: the fields of the agent's submit tool, filled in by the same code. --change asks for a code change.
-      const repoGiven=parsedArgs.has('--repo');
+      let repoGiven=parsedArgs.has('--repo'), carried=null;
+      // A correction by --brief is about the repository of the job it corrects, unless it names one itself.
+      const corrected=briefGiven?option('--revises'):undefined;
+      let correction=false;
+      if(corrected) {
+        const earlier=await submitBridgeRequest('/get?id='+encodeURIComponent(corrected)+'&peek=1','GET',null,{'x-owner-capability':receipt(corrected).token});
+        if(!repoGiven) {
+          const again=(repo,commit)=>`${cli} correct ${corrected} --brief "..." --repo ${repo} --base ${commit}`;
+          carried=repositoryOfCorrected(corrected,earlier,parsedArgs.has('--change')?'implementation':undefined,
+            {repository:again,change:`${cli} correct ${corrected} --brief "..." --change`,readOnly:again});
+          if(carried) { repoGiven=true; if(parsedArgs.has('--base')) carried.base=option('--base'); }
+        }
+        // The bridge fills in the paths of the job that is corrected.
+        correction=repoGiven&&sameRepository(earlier?.assignment,{inputs:[{github_repo:carried?.repo??option('--repo')}]});
+      }
       let excludeSensitive=false, filledIn=[];
       // What leaves this computer with the job is said once the bridge has taken it.
       const shared=[], sharing=line=>line.includes('carries your changes');
-      if((repoGiven||parsedArgs.has('--change'))&&!briefGiven) throw jobFix('--repo and --change go with --brief: a job file names its repository in inputs', `${cli} submit --brief "what to do" --repo OWNER/REPO`);
+      if((parsedArgs.has('--repo')||parsedArgs.has('--change'))&&!briefGiven) throw jobFix('--repo and --change go with --brief: a job file names its repository in inputs', `${cli} submit --brief "what to do" --repo OWNER/REPO`);
       if(parsedArgs.has('--change')&&!repoGiven) throw jobFix('--change asks for a code change, so it needs a repository', `${cli} submit --brief "what to change" --repo OWNER/REPO --change`);
       if(repoGiven) {
-        const repo=option('--repo'), revision=parsedArgs.has('--base')?option('--base'):undefined;
+        const repo=carried?.repo??option('--repo'), revision=carried?.base??(parsedArgs.has('--base')?option('--base'):undefined);
         if(!repo||SUBMIT_OPTIONS.includes(repo)) throw jobFix('--repo needs OWNER/REPO', `${cli} submit --brief "what to do" --repo OWNER/REPO`);
         if(parsedArgs.values('--base').length>1) throw jobFix('--base was given more than once','keep one --base, then run the same command again');
         let completed;
-        try { completed=await completeRequest({repo,...(revision!==undefined?{base:revision}:{}),assignment:{...body,...(parsedArgs.has('--change')?{execution_scope:'implementation'}:{})}},{say:value=>`--base ${value}`,preview:parsedArgs.has('--dry-run')}); }
+        try { completed=await completeRequest({repo,...(revision!==undefined?{base:revision}:{}),assignment:{...body,...(parsedArgs.has('--change')?{execution_scope:'implementation'}:{})}},{correction,say:value=>`--base ${value}`,preview:parsedArgs.has('--dry-run')}); }
         catch(e) { if(e.code==='build_input_unpublished') e.message+='\nIf you sent this job before, it may exist already: look with `'+cli+' jobs --json`.';
           if(!e.code||e.request_certainty==='not_sent') throw e; throw jobFix(`${e.message}; nothing was sent`, e.unreachable?ONLINE_FIX:'check the repository and branch name, or name a branch that is pushed with --base BRANCH'); }
         const {assignment,...plain}=completed.args;
         body=plain.repo===undefined?assignment:{...assignment,inputs:[repositoryInput(plain)]};
         excludeSensitive=completed.excludeSensitive===true; filledIn=completed.filled;
+        if(carried) process.stderr.write(`dalan: taken over from ${corrected}: ${carried.repo} at ${carried.base}\n`);
       }
       // --brief makes up the ID. When the reply to an equal earlier send of this session was lost, that send's ID is used again.
       let repeated=false;
@@ -1230,7 +1273,7 @@ async function main() {
         body.inputs=pinned.inputs;
         for(const line of pinned.filled) if(!sharing(line)) process.stderr.write(`dalan: pinned ${line}\n`); else shared.push(`dalan: pinned ${line}\n`);
         // A working-tree input of a job file: its review gets the whole repository, secret files left out.
-        if(pinned.excludeSensitive) { excludeSensitive=true; if(body.scope_paths===undefined) body.scope_paths=['.']; }
+        if(pinned.excludeSensitive) { excludeSensitive=true; if(body.scope_paths===undefined&&!parsedArgs.has('--revises')) body.scope_paths=['.']; }
       }
       for(const line of filledIn) if(!sharing(line)) process.stderr.write(`dalan: ${line}\n`); else shared.push(`dalan: ${line}\n`);
       const id=body.request_id, review=parsedArgs.has('--review'), background=parsedArgs.has('--background'), worker=option('--worker');
@@ -1661,6 +1704,16 @@ async function main() {
         try { wake=wakeStatus(await request('/w2/wake/status','GET',null,{'x-operator-key':operatorKey},2000,true)); }
         catch { wake={...wakeStatus(),reason:'bridge_status_unavailable'}; }
       }
+      if(json&&args.includes('--all')&&result.waiting_for_person?.count>0) {
+        try {
+          const full=await request('/owner-inbox/not-read?all=1','GET',null,{'x-operator-key':operator()});
+          if(!Array.isArray(full.items)||full.items.length!==full.count) throw new Error('incomplete list');
+          result={...result,waiting_for_person:full};
+        } catch {
+          result={...result,waiting_for_person:{...result.waiting_for_person,items_list_error:'Full unread list unavailable. Check the bridge and try again.'}};
+          process.exitCode=1;
+        }
+      }
       result = {...result,caller_routes:(await import('../src/caller-route-status.mjs')).callerRoutes(undefined,{workers:result.configured_workers??Object.keys(result.by_worker??{})}),wake,trust:readTrustForHome(home)};
       if(operatorKey!==null&&process.env.DALAN_ENABLE_FORGE_OBSERVATION_RECORD==='1') {
         try { result.forge_verification=await request('/publication/forge-status','GET',null,{'x-operator-key':operatorKey},2000,true); }
@@ -1763,7 +1816,7 @@ async function main() {
     case 'note': {
       const stdinCount=args.filter(a=>a==='--stdin').length;
       const [id,...parts]=args.filter(a=>!['--json','--stdin'].includes(a));
-      if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw new Error('note accepts only --json and --stdin as options');
+      if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw Object.assign(new Error('note accepts only --json and --stdin as options'),id&&positionalRequestId(id)?{fix:[`if the text itself starts with a dash, send it on standard input: printf '%s' 'TEXT' | ${cli} note ${id} --stdin`]}:{});
       if(!id||stdinCount>1||(stdinCount&&parts.length)||(!stdinCount&&!parts.join(' '))) throw new Error('note requires request id and exactly one of text or --stdin');
       const text=stdinCount?await readAnswerStdin(process.stdin,{kind:'note',maxBytes:submissionLimits.note}):parts.join(' ');
       result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break;
@@ -2170,7 +2223,7 @@ async function main() {
             const target=path.join(tmp,`${candidate.artifact_id}.diff`);
             await download(candidate.artifact_id,target,headers);
             return fs.readFileSync(target);
-          });
+          },dir);
           if(!selected) throw new Error(got.report?'this result has no patch artifact (nothing to apply)'
             :`not applied: ${id} has no result yet${got.status==='checking'?'; its checks still run':''}. Wait for it with ${applyCli} wait ${id}, then apply it.`);
           ({artifact:art,patch}=selected);
@@ -2188,6 +2241,23 @@ async function main() {
         // patch is written only with a token from this run (every touched file is restored if the write fails), then confirmed.
         // If the tree already holds the patch (a run died after the write), only the confirm is missing.
         let files=[], written=false;
+        // The files are partly changed: which ones, and how to get them back.
+        const recover=()=>{
+          let names; try { names=listPatchFiles(worktreeRoot(dir)??dir,patch); } catch { names=[]; }
+          const top=worktreeRoot(dir)??dir;
+          const list=names.map(n=>/^[\w@%+=:,./-]+$/.test(n)?n:`'${n.replace(/'/g,"'\\''")}'`).join(' ');
+          return `Files the patch touches: ${names.join(', ')||'(not listed)'}.\n`
+            +`To recover: (1) inspect them: git -C ${quotePath(top)} diff -- ${list}\n`
+            +`  (2) restore them: git -C ${quotePath(top)} checkout -- ${list}  (this discards edits to those files only; delete any of them that the patch created, and keep unrelated edits)\n`
+            +`  (3) run: ${applyCli} apply ${id} --dir ${quotePath(dir)}\n`
+            +`To give up without applying: ${applyCli} apply ${id} --release (it changes no file).`;
+        };
+        // Ctrl-C during the write waits for its end; the command then says what it did and ends as a stopped command does.
+        const writeFiles=async()=>{
+          const {value,stopped}=await holdStops(()=>applyPatch(patchArgs));
+          if(stopped) process.exitCode=128+STOP_SIGNALS[stopped];
+          return value;
+        };
         if(open&&patchMatchesWorktree(dir,patch)) {
           // The tree already holds the patch. The bridge still checks for a correction: a revised job's result is never recorded.
           // An already-present tree is confirmed without applyPatch, so verify the digest and the base here first: a patch whose bytes
@@ -2234,23 +2304,17 @@ async function main() {
             const own=json?cli:dalanCommand(); // in a trial it names the trial's home
             if(!open||!/git apply --check failed/.test(e.message)) throw open?e:refusal(e,same=>applyConflict(same,{dir,patch,again:`${own} apply ${id}${args.includes('--dir')?` --dir ${shellQuote(dir)}`:''}`,
               aside:{base:patchArgs.baseSha,apply:`${own} apply ${id}`,name:`dalan-${id.replace(/[^A-Za-z0-9]/g,'').slice(-8)}`}}));
-            let names; try { names=listPatchFiles(worktreeRoot(dir)??dir,patch); } catch { names=[]; }
-            const top=worktreeRoot(dir)??dir;
-            const list=names.map(n=>/^[\w@%+=:,./-]+$/.test(n)?n:`'${n.replace(/'/g,"'\\''")}'`).join(' ');
-            throw new Error(`${id} has an apply in progress from an earlier run, and ${dir} matches neither the patch nor the base it applies to: the checkout may be partly changed (${e.message.replace(/^not applied: /,'')}).\n`
-              +`Files the patch touches: ${names.join(', ')||'(not listed)'}.\n`
-              +`To recover: (1) inspect them: git -C ${quotePath(top)} diff -- ${list}\n`
-              +`  (2) restore them: git -C ${quotePath(top)} checkout -- ${list}  (this discards edits to those files only; delete any of them that the patch created, and keep unrelated edits)\n`
-              +`  (3) run: ${applyCli} apply ${id} --dir ${quotePath(dir)}\n`
-              +`To give up without applying: ${applyCli} apply ${id} --release (it changes no file).`);
+            throw new Error(`${id} has an apply in progress from an earlier run, and ${dir} matches neither the patch nor the base it applies to: the checkout may be partly changed (${e.message.replace(/^not applied: /,'')}).\n${recover()}`);
           }
           const reserved=await reserve();
-          if(reserved.state==='applied') { files=applyPatch(patchArgs); written=true; result={request_id:id,applied:true,dir,files,decision:'applied'}; }
+          if(reserved.state==='applied') { files=await writeFiles(); written=true; result={request_id:id,applied:true,dir,files,decision:'applied'}; }
           else {
-            try { files=applyPatch(patchArgs); written=true; }
+            try { files=await writeFiles(); written=true; }
             catch(e) {
+              // The reservation stays, so the next run knows that this one stopped halfway.
+              if(e.partly_changed) throw Object.assign(new Error(`apply_failed: ${e.message}. ${id} still shows an apply in progress.\n${recover()}`),{local_code:'apply_failed',stopped:e.stopped});
               let released=true; try { await phase('release',{attempt:reserved.attempt,reason:`apply_failed: ${e.message}`.slice(0,500)}); } catch { released=false; }
-              throw Object.assign(new Error(`apply_failed: ${e.message}${released?`. ${id} is not applied and can be applied again.`:`. The bridge could not be told; ${id} still shows an apply in progress: run ${applyCli} apply ${id} --release, or run it again.`}`),{local_code:'apply_failed'});
+              throw Object.assign(new Error(`apply_failed: ${e.message}${released?`. ${id} is not applied and can be applied again.`:`. The bridge could not be told; ${id} still shows an apply in progress: run ${applyCli} apply ${id} --release, or run it again.`}`),{local_code:'apply_failed',stopped:e.stopped});
             }
             const decided=await confirm(reserved.attempt);
             result={request_id:id,applied:true,dir,files,already_present:false,decision:decided.decision};
@@ -2579,4 +2643,4 @@ function humanError(e) {
   }
   return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}${e.arrived===true||e.request_certainty==='unconfirmed'?'':'\ndalan: nothing was queued or changed'}`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
 }
-main().catch(e => { if(isDiskFull(e?.message)) e.message=plainDiskFull(e.message); console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.held?{held:e.held}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : ownCommands(humanError(e))); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
+main().catch(e => { if(isDiskFull(e?.message)) e.message=plainDiskFull(e.message); console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.held?{held:e.held}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : ownCommands(humanError(e))); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : e.stopped ? 128+STOP_SIGNALS[e.stopped] : 1; });

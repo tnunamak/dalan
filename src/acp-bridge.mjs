@@ -24,7 +24,7 @@ import { redactLogEntry } from './redaction.mjs';
 import { bridgeSuffixContext, isLiteralScopePath, submissionLimits, withheldRepoPath } from './submission-policy.mjs';
 import { readablePath } from './path-syntax.mjs';
 import { readOrCreateSecret, ownerToken } from './owner-capability.mjs';
-import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity, delegatedRole } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
+import { CONTINUE_PROMPT, promptText, unknownEnvelope, unwrapUserRequest, isT3RuntimeBlock, parseIdentity, delegatedRole } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
 import { resolveRepositoryPin } from './requester-defaults.mjs';
 import { buildRepositoryPolicy, configuredOwners } from './requester-repo-policy.mjs';
 import { validPrBase } from './publication-binding.mjs';
@@ -107,6 +107,9 @@ export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, wallC
 // T3's delegate_task puts `Act as the <role> sub-agent for this task.\n\n` before the task for every role except general
 // (and none); parseIdentity strips it, because otherwise the token line and a [dot-build] line are no longer first.
 export function parsePrompt(prompt, { worker = null } = {}) {
+  if (unknownEnvelope(prompt)) {
+    throw new Refusal("T3 Code sent this task in a form that this version of Dalan does not know, so Dalan cannot tell the task from T3 Code's own rules. Nothing was sent. Update Dalan, or send the job with dalan submit.");
+  }
   const legacy = parseIdentity(prompt, { prefix: 'dot-decision', idPattern });
   const { id: root, text, brief } = worker === 'muse' && legacy.text.startsWith('[muse-decision:')
     ? parseIdentity(prompt, { prefix: 'muse-decision', idPattern })

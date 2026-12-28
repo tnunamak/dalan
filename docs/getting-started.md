@@ -256,7 +256,7 @@ Replace `assistant` if you used a different worker name. Confirm the repository 
 }
 ```
 
-Preview admission without queuing, then submit if Dalan admits the job. The first job for a repository downloads it first, which can take up to about two minutes with no output; that is not a hang. If you interrupt it, submit the same file again: the same `request_id` does not make a second job.
+Preview admission without queuing, then submit if Dalan admits the job. The first download can take longer than two minutes. The preview waits without sending a job; submit waits and reports progress. If you interrupt either command, run it again with the same file: the download resumes and the same `request_id` does not make a second job. See [first download](mirror-fetch.md#first-download).
 
 ```sh
 dalan submit --worker assistant --execution none --consumer owner-digest --file repository-job.json --dry-run
@@ -291,7 +291,7 @@ The worker changes files, may run tests on its own machine, and hands in a patch
 
 ### Apply or publish a patch
 
-The patch stays with Dalan until you apply it. `PATH` is your clone of that repository, without uncommitted changes in the files the patch touches. Its HEAD must contain the job's `base_sha`: be on the pushed branch the job started from, or a later commit on it. Apply the patch, then look at it with `git diff`:
+A patch that nobody has read stays with Dalan; see [what is kept](operations.md#results-that-nobody-has-read). `PATH` is your clone of that repository, without uncommitted changes in the files the patch touches. Its HEAD must contain the job's `base_sha`: be on the pushed branch the job started from, or a later commit on it. Apply the patch, then look at it with `git diff`:
 
 ```sh
 dalan apply REQUEST_ID --dir PATH

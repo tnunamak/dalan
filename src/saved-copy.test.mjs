@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { copyAhead, finishCopy } from './saved-copy.mjs';
-import { snapshotMarker } from './service-update.mjs';
+import { copyAhead, copyBack, finishCopy } from './saved-copy.mjs';
+import { replaceTree, snapshotMarker } from './service-update.mjs';
 import { flushDisk } from './disk-flush.mjs';
 import { syncRollbackTree } from './restore-start-fence.mjs';
 
@@ -106,4 +106,76 @@ test('a flush of the disk counts only when the command says that it worked', () 
   const run = status => (command, args) => { assert.deepEqual([command, ...args], ['sync', '-f', '/x']); if (status === 'throws') throw new Error('no'); return { status }; };
   assert.deepEqual([0, 1, null, 'throws'].map(status => flushDisk('/x', { platform: 'linux', run: run(status) })), [true, false, false, false]);
   assert.equal(flushDisk('/x', { platform: 'darwin', run: () => { throw new Error('not asked'); } }), false);
+});
+
+test('the way-back measurement uses practice data and reports each file stage', async t => {
+  const { runMeasurement } = await import('../scripts/way-back-measure.mjs');
+  const report = runMeasurement({ files: 12, dbMiB: 1, settleMs: 0 });
+  assert.equal(report.files, 12);
+  assert.ok(report.databaseBytes > 1024 * 1024);
+  const rows = new Map(report.rows.map(row => [row.step, row]));
+  assert.ok(rows.get('copyAhead').copies >= 12);
+  assert.ok(rows.get('finishCopy').copies > 0);
+  assert.ok(rows.get('verify saved and stopped inventories').filesRead >= 24);
+  assert.ok(rows.get('replaceTree .local').copies >= 12);
+  assert.equal(rows.get('replaceTree .local').service, 'stopped on rollback');
+  assert.ok(rows.get('syncRollbackTree .local (measurement only)').fsync > 0);
+});
+
+test('if a practice tree runs out of room while staged, the old tree and the saved copy are left intact', async t => {
+  const { replaceTree } = await import('./service-update.mjs');
+  const w = world(t), { home, target, put } = w;
+  put('.config/a', 'settings');
+  put('.local/a', 'saved data', 0o640);
+  fs.symlinkSync('a', path.join(home, '.local/link'));
+  finishCopy(home, target, ROOTS);
+  const roots = { '.config': true, '.local': true };
+  const saved = snapshotMarker(target, roots);
+  put('.local/a', 'candidate data');
+  put('.local/only-in-candidate', 'new file');
+  const live = snapshotMarker(home, roots);
+  assert.throws(() => replaceTree(path.join(target, '.local'), path.join(home, '.local'), {
+    copy(_src, stage) {
+      fs.mkdirSync(stage); fs.writeFileSync(path.join(stage, 'part'), 'incomplete');
+      throw Object.assign(new Error('practice disk full'), { code: 'ENOSPC' });
+    },
+  }), { code: 'ENOSPC' });
+  assert.deepEqual(snapshotMarker(home, roots), live);
+  assert.deepEqual(snapshotMarker(target, roots), saved);
+  assert.ok(!fs.readdirSync(home).some(name => name.startsWith('.local.restore-')));
+  replaceTree(path.join(target, '.local'), path.join(home, '.local'));
+  assert.deepEqual(snapshotMarker(home, roots), saved);
+});
+
+// Going back. Each case is something that the newer release may do to the data folder before it fails.
+test('going back keeps each file that nobody changed and copies the rest; the result is exactly what was saved', t => {
+  const w = world(t), { home, target, put } = w, at = name => path.join(home, '.local/share', name), ino = name => fs.statSync(at(name)).ino;
+  for (const name of ['kept', 'deep/er/kept', 'rewritten', 'same-size', 'other-mode', 'removed', 'replaced', 'becomes-folder', 'gone/with-folder', 'db-shm']) put('.local/share/' + name, 'saved ' + name);
+  put('.config/settings', '{}'); fs.symlinkSync('kept', at('link')); w.settle();
+  const seen = new Map(), ahead = copyAhead(home, target, ROOTS), entries = finishCopy(home, target, ROOTS, { ahead, seen });
+  const kept = ino('kept'), deep = ino('deep/er/kept'), shm = ino('db-shm');
+  fs.writeFileSync(at('rewritten'), 'longer than what was saved');
+  const old = fs.statSync(at('same-size')); fs.writeFileSync(at('same-size'), 'SAVED same-size'); fs.utimesSync(at('same-size'), old.atime, old.mtime); // hides in size and time
+  fs.chmodSync(at('other-mode'), 0o644); fs.rmSync(at('removed')); fs.writeFileSync(at('added'), 'new');
+  fs.writeFileSync(at('replaced.new'), 'saved replaced'); fs.renameSync(at('replaced.new'), at('replaced'));
+  fs.rmSync(at('becomes-folder')); fs.mkdirSync(at('becomes-folder')); fs.rmSync(at('gone'), { recursive: true }); fs.writeFileSync(at('gone'), 'a file now');
+  let count; replaceTree(path.join(target, '.local'), path.join(home, '.local'), { copy: (_from, staging) => { count = copyBack(target, home, '.local', staging, seen); } });
+  w.exact(entries, 'after going back');
+  assert.deepEqual(count, { kept: 2, copied: 8 });
+  assert.equal(ino('kept'), kept); assert.equal(ino('deep/er/kept'), deep); assert.notEqual(ino('db-shm'), shm);
+  assert.equal(fs.statSync(at('kept')).nlink, 1, 'the old folder is gone, and with it the second name');
+  fs.writeFileSync(at('kept'), 'later'); assert.equal(fs.readFileSync(path.join(target, '.local/share/kept'), 'utf8'), 'saved kept', 'the saved copy is a file of its own');
+});
+
+test('a way back that stops half-way leaves the live folder and the saved copy whole, and the next one copies what it no longer knows', t => {
+  const w = world(t), { home, target, put } = w;
+  for (let n = 0; n < 6; n++) put(`.local/share/part-${n}`, `saved ${n}`);
+  put('.config/settings', '{}'); w.settle();
+  const seen = new Map(), entries = finishCopy(home, target, ROOTS, { seen }), link = fs.linkSync; let links = 0;
+  const back = () => { let count; replaceTree(path.join(target, '.local'), path.join(home, '.local'), { copy: (_from, staging) => { count = copyBack(target, home, '.local', staging, seen); } }); return count; };
+  fs.linkSync = (...args) => { if (++links === 4) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); return link(...args); };
+  try { assert.throws(back, /disk full/); } finally { fs.linkSync = link; }
+  w.exact(entries, 'after the failed way back');
+  assert.deepEqual(back(), { kept: 3, copied: 3 }); // the three with a second name in between look changed: they are copied
+  w.exact(entries, 'after the second way back');
 });

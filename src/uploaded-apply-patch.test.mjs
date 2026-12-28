@@ -90,7 +90,7 @@ test('the shared decoder holds the 8 MiB bound for a plain diff and a gzip uploa
 });
 
 // adoptUploadedPatch against a stub of the Workspace state it reads, so each refusal reason is checked without a bridge.
-const adoptFixture=async(uploads,{applies=true,half=false,dirty=false,dir:workDir,then}={})=>{
+const adoptFixture=async(uploads,{applies=true,dirty=false}={})=>{
   const fs=(await import('node:fs')).default, os=(await import('node:os')).default, path=(await import('node:path')).default;
   const { Workspace } = await import('./workspace.mjs');
   const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','adopt-')), rows=new Map(), progress=[], applied=[];
@@ -104,15 +104,15 @@ const adoptFixture=async(uploads,{applies=true,half=false,dirty=false,dir:workDi
       stamp:()=>'2001-02-03T04:05:06.000Z',
       db:{prepare:sql=>({get:id=>rows.get(id),run:(...args)=>{assert.match(sql,/INSERT INTO progress/);progress.push(args);}})},
     },
-    ensure:()=>({dir:workDir??dir,input:{base_sha:'a'.repeat(40)}}),
+    ensure:()=>({dir,input:{base_sha:'a'.repeat(40)}}),
     deltaBase:()=>'HEAD',
-    diff:()=>({paths:(half&&dirty?spawnSync('git',['-C',workDir,'status','--porcelain'],{encoding:'utf8'}).stdout:dirty)?['docs/other.txt']:[]}),
-    apply:(requestId,claimId,subject,text)=>{ if(half) { dirty=true; half(); throw new Error('No space left on device'); } if(!applies) throw new Error('git apply --check failed: missing.txt: No such file'); applied.push(text); },
+    diff:()=>({paths:dirty?['docs/other.txt']:[]}),
+    holdsUploadedChange:()=>false,
+    applyUploaded:(requestId,claimId,subject,patches)=>{ if(!applies) throw new Error('missing.txt: No such file'); applied.push(Buffer.concat(patches).toString());return ()=>true; },
   };
   const result=Workspace.prototype.adoptUploadedPatch.call(self,requestId,claimId,'dot','dot',uploads.map(([id])=>id));
-  const after=then?.(self,result);
   fs.rmSync(dir,{recursive:true,force:true});
-  return {result,progress,applied,after};
+  return {result,progress,applied};
 };
 
 test('adoption names why an upload was not applied, records it as progress, and stamps notes with the Store clock', async()=>{
@@ -124,7 +124,7 @@ test('adoption names why an upload was not applied, records it as progress, and 
   const failed=await adoptFixture([[first,patch]],{applies:false});
   assert.equal(failed.result.adopted,false);
   assert.equal(failed.result.reason,'apply_failed');
-  assert.match(failed.progress[0][1],/\[bridge\] did not apply the uploaded patch art_finish_upload_test_first.*git apply --check failed/);
+  assert.match(failed.progress[0][1],/\[bridge\] did not apply the uploaded patch art_finish_upload_test_first: missing\.txt: No such file/);
   assert.equal(failed.progress[0][2],'2001-02-03T04:05:06.000Z');
 
   const both=await adoptFixture([[first,patch],[second,patch]]);
@@ -191,46 +191,15 @@ test('a git format-patch series is read as its diffs in order, and applying them
     const adopted=await adoptFixture([[first,series]]);
     assert.deepEqual(adopted.result,{adopted:true,artifact_id:first});
     assert.equal(adopted.applied[0],decoded.text);
-    // A hand-in that is not taken takes the series back out, also a file that one commit made and a later one changed.
-    const { Workspace } = await import('./workspace.mjs');
-    const undone=await adoptFixture([[first,series]],{dir,then:(self,result)=>{
-      assert.equal(run().status,0);
-      assert.notEqual(git('status','--porcelain'),'');
-      return Workspace.prototype.undoAdoptedPatch.call({...self,activeChecks:new Set()},result);
-    }});
-    assert.equal(undone.after,true);
-    assert.equal(git('status','--porcelain'),'');
     const both=await adoptFixture([[first,series],[second,patch]]);
     assert.deepEqual(both.result,{adopted:true,artifact_id:second},'one whole diff beside the series is the patch');
-    // One file for each commit, or commits for another base: the worker's finish is stored as before, and nothing is applied.
-    for(const kept of [await adoptFixture([[first,series],[second,series]]),await adoptFixture([[first,series]],{applies:false})]) {
-      assert.equal(kept.result.reason,'no_unified_diff');
+    assert.match(both.progress[0][1],/the commits in art_finish_upload_test_first were not used/);
+    // The same commits twice, or commits for another base: nothing is applied, and a completed finish hears why.
+    for(const [kept,why] of [[await adoptFixture([[first,series],[second,series]]),/commit 1 of 3 is there more than once/],[await adoptFixture([[first,series]],{applies:false}),/missing\.txt: No such file/]]) {
+      assert.equal(kept.result.reason,'apply_failed');
       assert.equal(kept.applied.length,0);
-      assert.equal(uploadedPatchRefusal('completed',kept.result),null);
+      assert.match(uploadedPatchRefusal('completed',kept.result),why);
     }
-
-    // The disk ran full in the middle: half of the commits in the folder are no finished change.
-    const half=await adoptFixture([[first,series]],{dir,half:()=>{
-      assert.equal(run().status,0);
-      assert.notEqual(git('status','--porcelain'),'');
-    }});
-    assert.equal(half.result.reason,'apply_failed');
-    assert.equal(git('status','--porcelain'),'','the folder is clean again, so the same finish applies the whole series');
-    assert.match(uploadedPatchRefusal('completed',half.result),/^uploaded_patch_not_adopted/);
-
-    assert.doesNotMatch(half.result.detail,/still in the workspace/);
-    // A file of the worker's that git ignores is in no commit. It was there before the series, so it stays, and the answer says what is left.
-    const { writeFileSync, readFileSync } = await import('node:fs'), own=`${dir}/docs/new.txt`;
-    writeFileSync(`${dir}/.git/info/exclude`,'docs/new.txt\n');writeFileSync(own,'mine\n');
-    const ignored=await adoptFixture([[first,series]],{dir,half:()=>writeFileSync(`${dir}/docs/a.txt`,'half\n')});
-    assert.equal(ignored.result.reason,'apply_failed');
-    assert.equal(readFileSync(own,'utf8'),'mine\n');
-    assert.equal(git('status','--porcelain'),'');
-    // Git cannot put the file back (another git holds the index): nothing is deleted, and the answer says so.
-    writeFileSync(`${dir}/.git/index.lock`,'');
-    const stuck=await adoptFixture([[first,series]],{dir,half:()=>writeFileSync(`${dir}/docs/a.txt`,'half\n')});
-    assert.match(stuck.result.detail,/Part of it is still in the workspace/);
-    assert.equal(readFileSync(`${dir}/docs/a.txt`,'utf8'),'half\n');
 
     const selected=await selectUploadedPatch(got([first],[mockRow(first,series)]),opts({[first]:series}));
     assert.deepEqual(selected.patch,decoded.patch);

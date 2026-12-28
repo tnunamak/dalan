@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // A directory with more files than one page can be listed in full: each truncated page names the cursor for the next.
+import '../src/test-support/isolated-home.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

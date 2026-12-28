@@ -11,6 +11,9 @@ import path from 'node:path';
 import { answerThroughJournal, journalPath, readJournal } from '../src/answer-journal.mjs';
 import { randomUUID } from 'node:crypto';
 import * as acp from '@agentclientprotocol/sdk';
+import { setTimeout as delay } from 'node:timers/promises';
+import { sendThroughDownload } from '../src/first-download.mjs';
+import { sentByHeader } from '../src/consumer.mjs';
 import { sessionPath, readJsonPrivate, writeJsonPrivate } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import { acquireLock, LockBusyError } from '../integrations/t3/acp-kit/src/lock.mjs';
 import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations/t3/acp-kit/src/errors.mjs';
@@ -270,7 +273,7 @@ function unconfirmedSubmit(info=requesterErrorFields(null,{mutationSent:true})) 
     requester_advice:info.requester_advice,failure_type_source:'dot_acp_transport'});
 }
 
-async function acquire(s, parsed, ctl) {
+async function acquire(s, parsed, ctl, say = async () => {}) {
   const readIntent=explicitReadIntent(parsed.brief);
   // Reuse work admitted before worker-scoped anonymous identities were introduced.
   // A legacy row belongs to this retry only when its authenticated worker matches.
@@ -293,6 +296,41 @@ async function acquire(s, parsed, ctl) {
   let submitRetries = 0;
   let previewRetries = 0;
   let priorSubmitUncertain = false;
+  let lastDownloadNotice = -Infinity;
+  // Keep the request and its deadline fixed while the first download proceeds.
+  const downloadCall = (route, body, subagentOwner, until, dryRun) => {
+    const left = () => until - Date.now();
+    const guard = () => {
+      ctl.abort.signal.throwIfAborted();
+      if (!currentTurn(s, ctl)) throw new Error('Cannot submit outside the active ACP turn.');
+      if (left() <= 0) throw new Refusal('The admission window ended before the download finished.', 'deferred');
+    };
+    guard();
+    const signal = AbortSignal.any([ctl.abort.signal, AbortSignal.timeout(Math.max(1, left()))]);
+    return sendThroughDownload(async () => {
+      guard();
+      try {
+        return await abortable(call(route, null, {method:'POST', payload:body, subagentOwner, signal,
+          timeoutMs:Math.min(SUBMIT_DEADLINE_MS, Math.max(1, left())),
+          ...(dryRun ? {} : {headers:sentByHeader()})}), signal);
+      } catch (error) {
+        // A timeout or cancellation during a send can hide its outcome. A later decline cannot erase that.
+        if (!dryRun && (signal.aborted || error.request_certainty === 'unconfirmed' ||
+            (transient(error) && !error.repository_download && error.request_certainty !== 'not_sent' && error.request_certainty !== 'declined' && error.code !== 'send_not_stored')))
+          priorSubmitUncertain = true;
+        throw error;
+      }
+    }, {
+      dryRun, limitMs:Math.max(0, left()),
+      pause: async ms => { await delay(Math.min(ms, Math.max(1, left())), undefined, {signal}); guard(); },
+      tell: text => {
+        if (Date.now() - lastDownloadNotice < 30_000 || !currentTurn(s, ctl) || signal.aborted) return;
+        lastDownloadNotice = Date.now();
+        const notice = priorSubmitUncertain ? 'An earlier send has not been confirmed. Dalan is checking the same work ID while the repository downloads.' : text;
+        void say('agent_message_chunk', notice + '\n').catch(() => {});
+      },
+    });
+  };
   let conflictExhausted = false;
   let definitiveConflictRid = null;
   const preparedByAttempt=new Map();
@@ -393,7 +431,7 @@ async function acquire(s, parsed, ctl) {
     const {body,validUntil,continuing,subagentOwner}=prepared;
     try {
       let preview;
-      try { preview=await call('/submit-preview',null,{method:'POST',payload:body,subagentOwner,timeoutMs:SUBMIT_DEADLINE_MS}); }
+      try { preview=await downloadCall('/submit-preview', body, subagentOwner, Math.min(Date.parse(validUntil), body.facade_submit_until ?? Infinity), true); }
       catch(error) {
         if(error.http_status===404) throw new Refusal('bridge does not support safe /submit-preview; no assignment was submitted','adapter_error',{failure_type_source:'bridge_compatibility'});
         throw error;
@@ -424,7 +462,7 @@ async function acquire(s, parsed, ctl) {
     publishPending(s, ctl);
     // Admission belongs to the bridge; the richer forecast can replace this reply without changing ACP.
     try {
-      const admitted=await call('/submit',null,{method:'POST',payload:body,subagentOwner,timeoutMs:SUBMIT_DEADLINE_MS});
+      const admitted=await downloadCall('/submit', body, subagentOwner, body.facade_submit_until, false);
       if(continuing) {
         if(admitted.subagent_id!==continuing.id||admitted.request_id!==rid)
           throw new Refusal('The bridge did not confirm the work binding. Recover the original work before retrying.');
@@ -721,7 +759,7 @@ async function runTurn(s, ctl, text, say, client) {
       if (!correctionRetry && steerText && !isContinuation(steerText) && sha256(follow?follow.brief:incoming.brief) !== ctl.pending.briefHash && !ctl.pending.notes.includes(steerText.slice(0, 200))) ctl.pending.notes.push(steerText.slice(0, 200));
     } else {
       // An explicit withdrawal may still have landed despite a failed submit reply; clean up only that scoped request.
-      try { ctl.pending = await acquire(s, parsed, ctl); }
+      try { ctl.pending = await acquire(s, parsed, ctl, say); }
       catch (e) {
         if(!ctl.pending&&ctl.correction) { ctl.pending=ctl.correction.prior; publishPending(s,ctl); }
         if (ctl.cancelled && ctl.withdrawWork && ctl.pending) await cancelPending(s, ctl);

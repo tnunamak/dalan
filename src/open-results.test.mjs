@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { createWorkOwner, migrateWorkOwner } from './work-owner.mjs';
 import { openResultsNote } from './open-results.mjs';
 import { Store } from './store.mjs';
 import { fileAsStale } from './test-support/filed-as-stale.mjs';
@@ -13,6 +14,7 @@ function world(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'open-results-'));
   const w = { now: t0 };
   w.store = new Store(path.join(dir, 'bridge.db'), { now: () => w.now });
+  migrateWorkOwner(w.store.db, w.now); // createWorkOwner does this in the service
   t.after(() => { w.store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   w.add = (n, daysAgo, consumer = 'agent:mine') => {
     const at = new Date(w.now - daysAgo * DAY).toISOString(), { db } = w.store;
@@ -52,6 +54,16 @@ test('a result that an older version filed and somebody read is not said to wait
   assert.equal(fileAsStale(w.store).length, 2);
   w.store.recordConsumed(id(1), 'get', ['agent:mine']);
   assert.deepEqual([w.note().waiting, w.note().oldest], [1, id(2)]);
+});
+
+test('a result that somebody marked as read, or whose job is deleted, is not said to wait', t => {
+  const w = world(t);
+  w.add(1, 3); w.add(2, 4); w.add(3, 5);
+  w.store.workOwner = createWorkOwner({ store: w.store, visit: async () => null });
+  w.store.markInboxRead(id(3), 'inbox-mark-read');
+  assert.deepEqual([w.note().waiting, w.note().oldest], [2, id(2)]);
+  w.store.db.prepare("INSERT INTO job_deletions(request_id,deleted_at,status_before) VALUES(?,?,'finished')").run(id(2), new Date(w.now).toISOString());
+  assert.deepEqual([w.note().waiting, w.note().oldest], [1, id(1)]);
 });
 
 test('names that stand for no one in particular are told nothing', t => {

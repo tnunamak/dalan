@@ -277,7 +277,7 @@ test('each optimized fixture rejects a regression to its former setup', () => {
     ['finish-handoff-test', 'await bridge?.stop();', '', /one live bridge/],
     ['drained-slot-test', 'await first.exit', 'await sleep(2500)', /wait for process exit/],
     ['acp-e2e', 'existsSync(gitEntered)', 'Date.now() > 0', /observe repository preparation/],
-    ['acp-review-test', 'await bounded(previewSent.promise);', '', /preview and Git barriers/],
+    ['acp-review-test', "'git ended');", "'git gone');", /observe the Git barriers/],
     ['dalan-try-hosted-test', '    expire();', '    await sleepMs(6000);', /observe hosted trial output/],
     ['src/test-support/try-hosted-world', 'reservedPort({ attempts: 3, start:', 'reservedPort({ attempts: 1, start:', /trial bind/],
     ['mcp-sse-idle-test', 'reservedPort({ start:', 'reservedPort({ unused:', /streaming fixture ports/],

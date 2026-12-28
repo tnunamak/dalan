@@ -1,10 +1,10 @@
+import {testHome} from '../src/test-support/isolated-home.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { mirrorPath } from '../src/projects.mjs';
-const root=fs.mkdtempSync(path.join(os.homedir(),'.tmp','worker-cache-test-'));
+const root=testHome;
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
 const previous=process.env.DOT_BRIDGE_WORKSPACE_ROOT;
 const previousHome=process.env.HOME;

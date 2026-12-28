@@ -381,6 +381,8 @@ try {
       recordFixtureWork(last);
     }
     assert.match(last.guidance,/All your lanes are busy\. Finish a job before you claim another\./);
+    const full=parse(await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'}));
+    assert.equal(full.next_action,'Finish one in-flight assignment before claiming more.');
     console.log('PASS no claim hint: concrete free, waiting, full and finish guidance');
   } else {
   for(const id of ids)assert.equal((await admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment(id)})).status,200);
@@ -401,7 +403,8 @@ try {
   assert.equal('next_queued' in first,false,'holding the hinted number of claims: no next suggestion');
   const second=parse(await rpc('claim',{request_id:ids[1],claimant:'fixture-worker'}));
   assert.ok(second.claim_id,'the hint refuses nothing');
-  await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'});
+  const early=parse(await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'}));
+  assert.equal(early.next_action,'This worker took its suggested number of jobs (1) in the last minutes, perhaps in another run. If you hold one, finish it first; if not, ask again with list_pending in a few minutes.','places are free, so it is not told to finish one');
   const done=parse(await rpc('finish',{request_id:second.request_id,claim_id:second.claim_id,outcome:'completed',result:'done'}));
   assert.equal(done.next_queued.length,1);
   assert.match(done.guidance,/Hold at most 1 claims touched in the last 3 minutes/);

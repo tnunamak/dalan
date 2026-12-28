@@ -189,9 +189,18 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
   let heldMessages=0;
   try { heldMessages=db.prepare(`SELECT count(*) n FROM (SELECT 1 FROM agent_messages WHERE worker>'' AND read_at IS NULL AND state<>'delivered' AND state='held' LIMIT 1000)`).get().n; } catch { heldMessages=0; }
   const agentMessagesView=raw?.agent_messages_24h?{at_once_24h:raw.agent_messages_24h.value,set_by:raw.agent_messages_24h.set_by,why:raw.agent_messages_24h.why,held:heldMessages}:null;
+  let unreadReminderStale;
+  try {
+    // At most one such message a day, found by the start of its key and not by reading every message.
+    const told=db.prepare("SELECT state,updated_ms FROM w2_effects WHERE owner_ref=? AND request_id='' AND event_id>='unread:' AND event_id<'unread;' AND +action_kind='attention'").all(ATTENTION_OWNER);
+    const heard=Math.max(-1,...told.filter(row=>['host_accepted','turn_started','used'].includes(row.state)).map(row=>row.updated_ms));
+    const refused=told.filter(row=>row.state==='rejected_before_accept'&&row.updated_ms>heard).map(row=>row.updated_ms), since=refused.length?Math.min(...refused):null;
+    if(since!==null&&Date.now()-since>=2*24*60*60_000) unreadReminderStale={since:iso(since)};
+  } catch { /* without the ledger there is no evidence of a refused reminder */ }
   const channel=threadId?'t3':'none';
   return {channel,state:!threadId||!available?'unresolved':statusItem?.state??'ready',
     reason:!threadId?'no_owner_thread':!available?'t3_unavailable':statusItem?.reason??null,
+    ...(unreadReminderStale?{unread_reminder_stale:unreadReminderStale}:{}),
     items:items.map(publicReceipt),...(grouped.length?{grouped}:{}),suppressed,budget,...(agentMessagesView?{agent_messages:agentMessagesView}:{}),recovery:attentionRecovery(threadId,available,open,stuck),
     unseen:(read=>({...unseenView(read.value,Date.now(),{channel,suppressed:suppressed.length}),computed_at:read.computed_at}))(
       statusUnseenCounts(db,statusRead))};

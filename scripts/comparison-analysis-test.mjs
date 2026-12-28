@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Comparison freeze and analysis: refusals, exact sign test, unknown-vs-loss, safety, simple baseline, clusters, attrition.
+import {testHome} from '../src/test-support/isolated-home.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {manifestProblems, canonicalDigest} from './comparison-freeze.mjs';
@@ -37,7 +37,7 @@ fewShapes.blocks.filter(b=>b.workload_shape==='restarted_requester').forEach(b=>
 assert(manifestProblems(fewShapes).some(r=>r.includes('restarted_requester')));
 
 // CLI: freeze, stable digest, changed manifest fails --check.
-const dir = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'comparison-'));
+const dir = fs.mkdtempSync(path.join(testHome, 'comparison-'));
 const file = path.join(dir, 'manifest.json');
 fs.writeFileSync(file, JSON.stringify(m));
 const run = (...args) => spawnSync('node', [new URL(`./${args[0]}`, import.meta.url).pathname, ...args.slice(1)], {encoding: 'utf8'});

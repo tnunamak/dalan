@@ -60,10 +60,28 @@ function token(worker) {
 }
 const env={...process.env};
 for(const key of Object.keys(env))if(key.startsWith('DALAN_')||key.startsWith('DOT_BRIDGE_'))delete env[key];
-Object.assign(env,{HOME:home,NODE_ENV:'test',DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
+Object.assign(env,{HOME:home,DALAN_HOME:home,NODE_ENV:'test',DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
   DALAN_AUTH_MODE:'oauth',DALAN_TEST_OAUTH:'1',DALAN_ENABLE_WORKSPACE:'0',DALAN_CATALOG_PROFILE:'stable',
   DALAN_GITHUB_URL_ACME_PROJECT:fixture,DOT_BRIDGE_GITHUB_URL_ACME_PROJECT:fixture,
   DALAN_GITHUB_URL_ACME_OTHER:fixture,DOT_BRIDGE_GITHUB_URL_ACME_OTHER:fixture,DALAN_ALLOW_PRIVATE_WEBHOOKS:'1',PATH:bin+path.delimiter+process.env.PATH});
+// A person at a terminal: runs a command on one, answers its first question, prints exit code and screen.
+const TERMINAL=`
+import json,os,pty,re,select,subprocess,sys,time
+ours,its=pty.openpty()
+p=subprocess.Popen(json.loads(sys.argv[1]),stdin=its,stdout=its,stderr=its,start_new_session=True);os.close(its)
+seen=b"";said=False;end=time.monotonic()+50
+while time.monotonic()<end:
+    if select.select([ours],[],[],.1)[0]:
+        try:part=os.read(ours,65536)
+        except OSError:break
+        if not part:break
+        seen+=part
+        if not said and re.search(rb"type the first [^\\n]*: (\\x1b\\[[0-9;]*[A-Z])*$",seen):said=True;os.write(ours,(sys.argv[2]+"\\r").encode())
+    elif p.poll() is not None:break
+try:code=p.wait(timeout=5)
+except subprocess.TimeoutExpired:p.kill();code=p.wait()
+print(json.dumps({"code":code,"screen":seen.decode(errors="replace").replace("\\r","")}))
+`;
 let server,db,port,secret,operatorKey,stderr='',exited=false;
 function git(args){const r=spawnSync('git',args,{env,encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();}
 function admin(route,body,headers={},method='POST') {return new Promise((resolve,reject)=>{
@@ -217,6 +235,118 @@ try {
   // The person saw every fact the revision binds, not only the revision and worker.
   for(const fact of ['repos','acme/other','scope','deliver','disclosure','valid_until','task','CANARY confirm from the command line','cost ceiling','retention']) assert.ok(done.stderr.includes(fact),'the held-job preview does not show '+fact);
   assert.equal((await submit(viaCli)).status,200);assert.equal(count('assignments',viaCli.request_id),1);
+
+  // On a real terminal the owner can also answer "always" for this worker and this repository.
+  const onTerminal=(answer,...args)=>{const r=spawnSync('python3',['-c',TERMINAL,JSON.stringify([process.execPath,'bin/dot-worker.mjs',...args]),answer],{cwd:repo,env,encoding:'utf8',timeout:60000});
+    assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout);};
+  const listed=()=>JSON.parse(cli('worker','list','alpha').stdout).workers[0].repos;
+  const askAt=async(id,answer,...flags)=>{const a=repoJob(id,'acme/other'),h=await submit(a);assert.equal(h.status,409,id+' is held');
+    return {a,...onTerminal(answer(h.body.confirmation.revision.slice(7,13)),'approve',id,'--revision',h.body.confirmation.revision,...flags)};};
+  // Enter alone, or "always" without the characters, approves nothing at all.
+  for(const [id,answer] of [['req_always_enter',''],['req_always_word','always']]) {
+    const no=await askAt(id,()=>answer);assert.notEqual(no.code,0);assert.match(no.screen,/Nothing was approved/);
+    assert.deepEqual(states(id),['pending']);assert.deepEqual(listed(),['acme/project']);
+  }
+  const once=await askAt('req_always_once',short=>short);
+  assert.equal(once.code,0,once.screen);assert.deepEqual(states('req_always_once'),['confirmed']);
+  assert.deepEqual(listed(),['acme/project'],'the usual answer is for this job only');
+  // The question names the worker, the repository, what "always" means and the command that ends it.
+  assert.match(once.screen,/for this job only/);assert.match(once.screen,/all later jobs of worker alpha may read acme\/other/);
+  assert.match(once.screen,/To undo it: dalan worker deny alpha acme\/other/);
+  // With --json it is neither offered nor taken.
+  const asJson=await askAt('req_always_json',short=>'always '+short,'--json');
+  assert.notEqual(asJson.code,0);assert.doesNotMatch(asJson.screen,/later jobs/);assert.deepEqual(states('req_always_json'),['pending']);assert.deepEqual(listed(),['acme/project']);
+  const always=await askAt('req_always_yes',short=>'always '+short);
+  assert.equal(always.code,0,always.screen);assert.match(always.screen,/From now on, alpha can read acme\/other/);
+  assert.deepEqual(listed(),['acme/project','acme/other'],'dalan worker list shows it');
+  assert.equal((await submit(always.a)).status,200,'the job itself is admitted');
+  assert.equal((await submit(repoJob('req_always_next','acme/other'))).status,200,'and the next one with no question');
+  const undone=cli('worker','deny','alpha','acme/other');assert.equal(undone.status,0,undone.stderr);assert.deepEqual(listed(),['acme/project']);
+  assert.equal((await submit(repoJob('req_always_undone','acme/other'))).body.code,'confirmation_required','after the undo the next job is held again');
+  // A decline never offers it.
+  const no=await askAt('req_always_decline',short=>'always '+short,'--decline');
+  assert.notEqual(no.code,0);assert.doesNotMatch(no.screen,/later jobs/);assert.deepEqual(listed(),['acme/project']);
+
+  // A correction by --brief stays with the repository of the job it corrects, and never takes over the right to change files.
+  const sent=(name,scope)=>{const file=path.join(home,name+'.json');fs.writeFileSync(file,JSON.stringify({...repoJob('req_correct_'+name,'acme/project'),execution_scope:scope}));
+    const run=cli('submit','--file',file,'--worker','alpha','--consumer','owner-digest','--execution','none');assert.equal(run.status,0,run.stderr);return 'req_correct_'+name;};
+  const correct=(id,...more)=>spawnSync(process.execPath,['bin/dalan.mjs','correct',id,'--brief','Same task, but look at the staging part only.','--worker','alpha','--consumer','owner-digest','--execution','none',...more,'--json'],{cwd:repo,env,encoding:'utf8'});
+  const payload=run=>JSON.parse(db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(JSON.parse(run.stdout).request_id).payload);
+  const readFirst=sent('read','read-only'), corrected=correct(readFirst);
+  assert.equal(corrected.status,0,corrected.stderr);assert.match(corrected.stderr,/taken over from req_correct_read: acme\/project at [0-9a-f]{40}\n[^]*limited to README\.md/);
+  assert.deepEqual([payload(corrected).inputs.map(i=>[i.github_repo,i.base_sha]),payload(corrected).scope_paths,payload(corrected).execution_scope],[[['acme/project',sha]],['README.md'],'read-only']);
+  const changeFirst=sent('change','implementation'), jobs=()=>db.prepare('SELECT count(*) n FROM assignments').get().n, before=jobs(), refused=correct(changeFirst);
+  assert.notEqual(refused.status,0);assert.match(refused.stderr+refused.stdout,/could change files in acme\/project.*nothing was sent/);assert.equal(jobs(),before,'nothing was sent');
+  // The way that the refusal prints for reading only, and another commit alone, keep the limit to README.md too.
+  const printed=refused.stderr.match(/--repo (\S+) --base ([0-9a-f]{40})/)??refused.stdout.match(/--repo (\S+) --base ([0-9a-f]{40})/);
+  for(const [name,options] of [['named',['--repo',printed[1],'--base',printed[2]]],['commit',['--base',sha]]]) {
+    const first=sent(name,name==='named'?'implementation':'read-only'), kept=correct(first,...options);
+    assert.equal(kept.status,0,kept.stderr);assert.match(kept.stderr,/limited to README\.md/);
+    assert.deepEqual([payload(kept).inputs.map(i=>[i.github_repo,i.base_sha]),payload(kept).scope_paths,payload(kept).execution_scope],[[['acme/project',sha]],['README.md'],'read-only'],name);
+  }
+  const again=correct(changeFirst,'--change');
+  assert.equal(again.status,0,again.stderr);assert.equal(payload(again).execution_scope,'implementation');assert.equal(payload(again).inputs[0].base_sha,sha);
+  // What was kept out of the first job stays out of its correction, also when the owner has shortened the list of sensitive paths since.
+  // A correction with paths of its own is a new choice.
+  const policyFile=path.join(config,'submission-policy.json'), sensitive=paths=>fs.writeFileSync(policyFile,JSON.stringify({version:1,sensitive_paths:paths}),{mode:0o600});
+  for(const name of ['private','docs']){fs.mkdirSync(path.join(fixture,name));fs.writeFileSync(path.join(fixture,name,'page.md'),name+'\n');}
+  git(['-C',fixture,'add','.']);git(['-C',fixture,'commit','-qm','two folders']);const wide=git(['-C',fixture,'rev-parse','HEAD']);
+  sensitive(['private']);
+  const wideJob=(id,more={})=>({...repoJob(id,'acme/project'),inputs:[{github_repo:'acme/project',base_sha:wide}],scope_paths:['.'],execution_scope:'implementation',...more});
+  const wideFile=path.join(home,'wide.json');fs.writeFileSync(wideFile,JSON.stringify(wideJob('req_correct_wide')));
+  const wideFirst=cli('submit','--file',wideFile,'--worker','alpha','--consumer','owner-digest','--execution','none','--json');assert.equal(wideFirst.status,0,wideFirst.stderr);
+  const leftOut=run=>(payload(run).scope_excluded??[]).map(entry=>entry.path);
+  assert.deepEqual(leftOut(wideFirst),['private/page.md']);
+  sensitive(['docs']);
+  // After the first job a file was pushed and another one is gone: the correction works on what is there now.
+  fs.writeFileSync(path.join(fixture,'NEW.md'),'new\n');fs.rmSync(path.join(fixture,'docs','page.md'));fs.writeFileSync(path.join(fixture,'docs','next.md'),'next\n');
+  git(['-C',fixture,'add','-A','.']);git(['-C',fixture,'commit','-qm','a push']);const pushed=git(['-C',fixture,'rev-parse','HEAD']);
+  for(const options of [['--change'],['--repo','acme/project','--base',wide,'--change'],['--base',wide,'--change']]) {
+    const kept=correct('req_correct_wide',...options);assert.equal(kept.status,0,kept.stderr);
+    assert.deepEqual(leftOut(kept).sort(),['docs/page.md','private/page.md'],options.join(' '));
+  }
+  // Every way of sending has one rule: a job file, the agents' tool with inputs of its own, a reading job, and a correction of a correction.
+  const dalan=(args,input)=>spawnSync(process.execPath,['bin/dalan.mjs',...args],{cwd:repo,env,encoding:'utf8',input,timeout:60000}), route=['--worker','alpha','--consumer','owner-digest','--execution','none','--json'];
+  const byFile=(name,first,more)=>{const file=path.join(home,name+'.json');fs.writeFileSync(file,JSON.stringify({...wideJob('req_file_'+name),scope_paths:undefined,brief:'Again: '+name,...more}));return dalan(['correct',first,'--file',file,...route]);};
+  const byTool=(first,args)=>{const run=dalan(['mcp'],[{jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'fixture',version:'1'}}},{jsonrpc:'2.0',method:'notifications/initialized'},
+    {jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'dalan_correct',arguments:{revises:first,worker:'alpha',execution:'none',consumer:'owner-digest',...args}}}].map(line=>JSON.stringify(line)+'\n').join(''));
+    const line=run.stdout.split('\n').find(text=>text.includes('"id":2'));assert.ok(line,run.stderr+run.stdout);return {status:0,stderr:'',stdout:JSON.parse(line).result.content[0].text};};
+  const at=(base_sha,github_repo='acme/project')=>[{github_repo,base_sha}];
+  const readAll=path.join(home,'read-all.json');fs.writeFileSync(readAll,JSON.stringify({...wideJob('req_correct_read_all'),execution_scope:'read-only',scope_paths:undefined}));
+  sensitive(['private']);
+  const readFirstAll=cli('submit','--file',readAll,...route);assert.equal(readFirstAll.status,0,readFirstAll.stderr);
+  assert.deepEqual([payload(readFirstAll).scope_paths.sort(),leftOut(readFirstAll)],[['README.md','docs'],['private/page.md']],'stored as what was left of the repository at that commit');
+  const folder=path.join(home,'folder.json');fs.writeFileSync(folder,JSON.stringify(wideJob('req_correct_folder',{scope_paths:['docs']})));
+  assert.equal(cli('submit','--file',folder,...route).status,0);
+  sensitive([]);
+  const readable=run=>{assert.equal(run.status,0,run.stderr);const {scope_paths}=payload(run),within=file=>scope_paths.some(entry=>entry==='.'||entry===file||file.startsWith(entry+'/'));
+    return ['README.md','NEW.md','docs/page.md','docs/next.md','private/page.md'].filter(file=>within(file)&&!leftOut(run).includes(file));};
+  const chain=byFile('chain-1','req_correct_wide',{inputs:at(pushed)});
+  for(const [name,run] of Object.entries({
+    'job file':byFile('all','req_correct_wide',{inputs:at(pushed)}), 'other spelling':byFile('spelling','req_correct_wide',{inputs:at(pushed,'Acme/Project')}),
+    'tool, own inputs':byTool('req_correct_wide',{brief:'Look again.',assignment:{inputs:at(pushed),execution_scope:'implementation'}}),
+    'reading job, new commit':correct('req_correct_read_all','--base',pushed), 'reading job, tool':byTool('req_correct_read_all',{brief:'Look once more.',assignment:{inputs:at(pushed)}}),
+    'tool, structured change':byTool('req_correct_wide',{assignment:{inputs:at(pushed),execution_scope:'implementation',objective:'Change the readme.',stop_rule:'Stop after one pass.',scope_text:'Only the readme matters.'}}),
+    'correction of a correction':byFile('chain-2',JSON.parse(chain.stdout).request_id,{inputs:at(pushed)}),
+  })) assert.deepEqual(readable(run),['README.md','NEW.md','docs/page.md','docs/next.md'],name);
+  for(const [name,run] of Object.entries({'job file':byFile('folder-all','req_correct_folder',{inputs:at(pushed)}),
+    'tool, own inputs':byTool('req_correct_folder',{brief:'Only the folder.',assignment:{inputs:at(pushed),execution_scope:'implementation'}}), 'command, read only':correct('req_correct_folder','--repo','acme/project','--base',pushed)}))
+    assert.deepEqual(readable(run),['docs/page.md','docs/next.md'],'one folder: '+name);
+  // Sent twice, it is one job; with a wrong token it is refused, and the refusal tells no paths of the first job.
+  const twice=dalan(['correct','req_correct_wide','--file',path.join(home,'all.json'),...route]);assert.equal(twice.status,0,twice.stderr);assert.equal(JSON.parse(twice.stdout).duplicate,true);
+  // An older version stored the paths that its command had filled in. The same correction, sent again after the update, finds that job.
+  const old={...wideJob('req_old_version'),brief:'As the older command sent it.',inputs:at(pushed)}, link={prior_id:'req_old_first',prior_token:'owner-req_old_first'};
+  assert.equal((await submit(wideJob('req_old_first',{scope_paths:['docs']}))).status,200);
+  const stored=await submit(old,{revises:link});assert.equal(stored.status,200,JSON.stringify(stored.body));
+  const {scope_paths:_,...bare}=old, repeated=await submit(bare,{revises:link});
+  assert.equal(repeated.status,200,JSON.stringify(repeated.body));assert.equal(repeated.body.duplicate,true);
+  const foreign=await submit({...wideJob('req_foreign_token'),scope_paths:undefined},{revises:{prior_id:'req_correct_folder',prior_token:'owner-of-something-else'}});
+  assert.notEqual(foreign.status,200);assert.doesNotMatch(JSON.stringify(foreign.body),/docs/);
+  sensitive(['docs']);
+  fs.writeFileSync(wideFile,JSON.stringify(wideJob('req_correct_own_paths',{scope_paths:['private'],brief:'Only the private folder.'})));
+  const own=spawnSync(process.execPath,['bin/dalan.mjs','correct','req_correct_wide','--file',wideFile,'--worker','alpha','--consumer','owner-digest','--execution','none','--json'],{cwd:repo,env,encoding:'utf8'});
+  assert.equal(own.status,0,own.stderr);assert.deepEqual([payload(own).scope_paths,leftOut(own)],[['private'],[]]);
+  fs.rmSync(policyFile);
 
   // Decline settles with no job, and the same job is not offered again.
   const declined=repoJob('req_scope_declined','acme/other','CANARY decline me.');

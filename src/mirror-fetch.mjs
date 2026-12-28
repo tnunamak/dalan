@@ -40,7 +40,7 @@ export function otherPinFailure(status, pins) {
 }
 
 /**
- * The first download of a repository. It runs in a process of its own, for as long as it moves, and keeps every finished step
+ * The first download of a repository, or of commits that an ordinary fetch did not bring in time. It runs in a process of its own, for as long as it moves, and keeps every finished step
  * (src/first-download.mjs). This waits for it for `waitMs`. Returns null when the pins are in the mirror, or else how far it is; the
  * next call finds the same download, also after a restart. One download runs for all that ask for the same mirror. It ends with the
  * process that started it.
@@ -52,6 +52,8 @@ export function firstDownload(mirror, url, env, pins, waitMs) {
     if (retriedOther || !otherPinFailure(status, pins)) return false;
     retriedOther = true; return true;
   };
+  // Another job's commits come first: then these figures are not about the caller's own.
+  const mine = status => status && pins.every(sha => status.pins?.includes(sha)) ? status : status && { ...status, other: true };
   for (let start = 0; ; ) {
     let status = readStatus(mirror);
     if (!stillRuns(status)) {
@@ -74,7 +76,7 @@ export function firstDownload(mirror, url, env, pins, waitMs) {
       }
     }
     for (let ms = 25; stillRuns(status = readStatus(mirror)); ms = Math.min(500, ms * 2)) {
-      if (performance.now() >= until) return status;
+      if (performance.now() >= until) return mine(status);
       sleep(ms);
     }
     if (status?.state === 'failed') {
@@ -82,7 +84,7 @@ export function firstDownload(mirror, url, env, pins, waitMs) {
       throw new Error(`git failed: ${status.error}`);
     }
     if (!status || status.state === 'done') return null;
-    if (performance.now() >= until) return status;
+    if (performance.now() >= until) return mine(status);
   }
 }
 /** Each pin has its name in the mirror and its commit is there. */
@@ -199,7 +201,7 @@ async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = fal
     if (first) {
       steps = await downloadInSteps({ mirror, url, pins: [...new Set(revisions)], owner, lock, git, fetch: (args, ms) => fetch(mirror, args, ms, state), stdio: input => [input, 'pipe', 'pipe', ...inheritedLock()] });
       deadline = performance.now() + timeoutMs;
-      // The ordinary fetch below then finds every object here, asks the server once more and publishes the names.
+      // The ordinary fetch below then finds every object here, does not need the server for them and publishes the names.
       publishObjects(path.join(steps.repo, 'objects'), path.join(mirror, 'objects'), remaining);
     }
     const stage = path.join(lock, 'repo.git');

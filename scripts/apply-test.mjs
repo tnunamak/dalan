@@ -605,6 +605,27 @@ try {
     r = await run('apply', RID, '--dir', sub); assert.equal(r.code, 0, r.stderr); assert.deepEqual(phases(at), ['reserve', 'release', 'reserve', 'confirm']);
     served = stash; evidenceSha = sha(PATCH);
   }
+  // A write that fails and a file that cannot be put back: the reservation stays, and this run and the next one show the way back.
+  if (process.getuid?.() !== 0) {
+    const stuck = clone('cannot-restore'), halfGit = path.join(base, 'half-write-git'); reservation = null; at = decided.length;
+    fs.writeFileSync(halfGit, ['#!/bin/sh', 'writing=no', 'for arg do case "$arg" in apply) writing=yes;; --check|--numstat) writing=no; break;; esac; done',
+      'if [ "$writing" = yes ]; then cat >/dev/null; echo half > "$HALF/a.txt"; chmod 444 "$HALF/a.txt"; chmod 555 "$HALF"; echo "synthetic half write" >&2; exit 9; fi', 'exec git "$@"'].join('\n') + '\n', { mode: 0o700 });
+    try { r = await runWithEnv({ DALAN_GIT: halfGit, HALF: stuck }, 'apply', RID, '--dir', stuck); } finally { fs.chmodSync(stuck, 0o755); }
+    assert.equal(r.code, 1); assert.match(r.stderr, /a\.txt could not be restored/); assert.match(r.stderr, /still shows an apply in progress/); assert.doesNotMatch(r.stderr, /can be applied again/);
+    assert.match(r.stderr, /git -C .*checkout -- a\.txt new\.txt/); assert.deepEqual(phases(at), ['reserve']); assert.equal(reservation, 'applying');
+    r = await run('apply', RID, '--dir', stuck); assert.equal(r.code, 1); assert.match(r.stderr, /may be partly changed/); assert.match(r.stderr, /git -C .*checkout -- a\.txt new\.txt/);
+    git(stuck, 'checkout', '--', 'a.txt'); r = await run('apply', RID, '--dir', stuck); assert.equal(r.code, 0, r.stderr); assert.equal(reservation, 'applied');
+  }
+  // Ctrl-C while Git writes reaches both programs: every file is put back. A stop signal for Dalan alone waits until the change is in and recorded.
+  const stopGit = path.join(base, 'stop-write-git');
+  fs.writeFileSync(stopGit, ['#!/bin/sh', 'writing=no', 'for arg do case "$arg" in apply) writing=yes;; --check|--numstat) writing=no; break;; esac; done',
+    'if [ "$writing" = yes ]; then git "$@" || exit "$?"; kill -"$STOP" "$PPID"; [ "$STOP" = INT ] || exit 0; trap - INT; kill -INT $$; exit 1; fi', 'exec git "$@"'].join('\n') + '\n', { mode: 0o700 });
+  const ctrlC = clone('ctrl-c'), clean = worktreeSnapshot(ctrlC); reservation = null; at = decided.length;
+  r = await runWithEnv({ DALAN_GIT: stopGit, STOP: 'INT' }, 'apply', RID, '--dir', ctrlC);
+  assert.equal(r.code, 130, r.stderr); assert.deepEqual(worktreeSnapshot(ctrlC), clean); assert.match(r.stderr, /restored.*stopped by SIGINT.*can be applied again/s); assert.deepEqual(phases(at), ['reserve', 'release']);
+  const told = clone('terminated'); reservation = null; at = decided.length;
+  r = await runWithEnv({ DALAN_GIT: stopGit, STOP: 'TERM' }, 'apply', RID, '--dir', told);
+  assert.equal(r.code, 143, r.stderr); assert.match(r.stdout, /applied 2 files/); assert.equal(fs.readFileSync(path.join(told, 'a.txt'), 'utf8'), 'uno\ntwo\n'); assert.deepEqual(phases(at), ['reserve', 'confirm']);
   // A crash after the write and before the confirm: the response is lost, the tree has the patch, the reservation is uncertain.
   // A re-run sees the patch in the tree, does not write again, and confirms.
   const crashed = clone('crash-after-write'); reservation = null; at = decided.length; dropConfirm = true;

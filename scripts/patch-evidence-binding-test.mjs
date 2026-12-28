@@ -88,7 +88,7 @@ test('dirty finish refuses a different named sealed patch before any check or re
   const ws=Object.create(Workspace.prototype), writes=[], checks=[];
   Object.assign(ws,{store:s,ensure:()=>({dir:'/fixture/never-open',input:{base_sha:'fixture-pin'}}),
     diff:()=>({paths:['fixture.txt'], omissions:[]}),
-    apply:(...args)=>{writes.push(args);return {ok:true};}});
+    applyUploaded:(...args)=>{writes.push(args);return ()=>true;}});
   const dir=fs.mkdtempSync(process.env.TMPDIR+'/dirty-named-');
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const add=s.db.prepare(`INSERT INTO artifacts

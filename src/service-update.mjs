@@ -20,7 +20,7 @@ import { requireUpgradeCustody } from './service-recovery-custody.mjs';
 import { planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages, CONFIG_MIGRATIONS, compareVersions } from './config-migrations.mjs';
 import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, rebindRestoredServiceHome, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
-import { copyAhead, finishCopy } from './saved-copy.mjs';
+import { copyAhead, copyBack, finishCopy } from './saved-copy.mjs';
 import { COMPLETE_BUT_BACKUPS, backupsParked, bytesOf, finishedBackups, leavesBackupsInPlace, notInSavedCopy, parkBackups, putBackupsBack, validLeftOut } from './finished-backups.mjs';
 import { compareRetainedEffects, historyState, issuerGeneration, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, servicePid as defaultPid, sealServiceRestart } from './service-update-runtime.mjs';
@@ -243,12 +243,14 @@ function snapshot(home, txn, backups = null, ahead = null) {
   const target = pendingSnapshot(txn), roots = snapshotRoots(home);
   if (!ahead) { fs.rmSync(target, { recursive: true, force: true }); privateDir(target); }
   for (const item of SNAPSHOT_ROOTS) if (!roots[item]) fs.rmSync(path.join(target, item), { recursive: true, force: true });
-  const entries = finishCopy(home, target, copiedRoots(roots), { leaveOut: staysInPlace(home, backups), ahead });
+  const seen = new Map(), entries = finishCopy(home, target, copiedRoots(roots), { leaveOut: staysInPlace(home, backups), ahead, seen });
   atomic(path.join(target, '.snapshot-complete.json'), JSON.stringify(markerOf(roots, entries, backups)));
   syncNamedDirectory(target, fs);
   const ready = path.join(txn, 'snapshot'); fs.rmSync(ready, { recursive: true, force: true }); fs.renameSync(target, ready);
-  syncNamedDirectory(txn, fs); return ready;
+  syncNamedDirectory(txn, fs); savedFrom = { home, ready, seen }; return ready;
 }
+// The live files as this process saved them. A later process, after a crash, has none of it and copies everything back.
+let savedFrom = null;
 const markerOf = (roots, entries, backups) => ({ ...(backups ? { complete: COMPLETE_BUT_BACKUPS, version: 2, backups: { dir: backups.dir, left_out: [...backups.files.keys()].sort() } } : { complete: true, version: 1 }), roots, entries });
 /** The integrity marker of a finished snapshot: every entry under the copied roots, read now. Tests build interrupted updates with it. */
 export const snapshotMarker = (root, roots, backups = null) => markerOf(roots, snapshotInventory(root, roots), backups);
@@ -935,7 +937,9 @@ function restoreFiles(home, tx) {
   try {
     displacedConfig=replaceTree(path.join(tx.snapshot,'.config'),path.join(home,'.config'),
       {allowResidue:allowConfigResidue,retainReplaced:true,...(tx.config_migration_target?{beforeAside:(live,aside,stat)=>rememberConfigAside(home,tx,live,aside,stat)}:{})});
-    replaceTree(path.join(tx.snapshot,'.local'),path.join(home,'.local'));
+    // Not for the settings: there the replaced folder stays, and two names of one file would change together.
+    const known=savedFrom?.home===home&&savedFrom.ready===tx.snapshot?savedFrom.seen:null;
+    replaceTree(path.join(tx.snapshot,'.local'),path.join(home,'.local'),known?{copy:(_saved,staging)=>copyBack(tx.snapshot,home,'.local',staging,known)}:{});
     replaced=true;
   }
   finally {

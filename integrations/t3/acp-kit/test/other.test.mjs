@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { readOrCreateSecret, ownerToken } from '../src/capability.mjs';
 import { assertSessionId, sessionPath, writeJsonPrivate, readJsonPrivate } from '../src/session-store.mjs';
-import { promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity, stripRolePreamble, CONTINUE_PROMPT } from '../src/t3-envelope.mjs';
+import { promptText, unknownEnvelope, unwrapUserRequest, isT3RuntimeBlock, parseIdentity, stripRolePreamble, CONTINUE_PROMPT } from '../src/t3-envelope.mjs';
 import { createRefuse, REFUSE_CODE, CANCEL_BUDGET_MS, cancelBudgetMs, T3_CANCEL_WINDOW_MS, CANCEL_CLEANUP_MS } from '../src/errors.mjs';
 
 const tmp = () => fs.mkdtempSync(path.join(os.homedir(), '.tmp-acpkit-'));
@@ -99,7 +99,7 @@ test('t3 envelope: newer final runtime text is removed without dropping the requ
   const newer = runtime.replace('images and videos', 'images, video, and audio');
   const info = newer.split('\n\n')[0];
   const oldInfo = runtime.split('\n\n')[0];
-  assert.equal(promptText([b('bare task'), b(oldInfo)]), 'bare task\n' + oldInfo);
+  assert.equal(promptText([b('bare task'), b(oldInfo)]), 'bare task');
   assert.equal(promptText([b('bare task'), b(info)]), 'bare task');
   assert.equal(promptText([b('bare task'), b(newer)]), 'bare task');
   assert.equal(promptText([b(envelope('wrapped task')), b(info)]), 'wrapped task');
@@ -233,4 +233,39 @@ test('envelope: an agent-sent delegate_task keeps a [dot-build] first line after
   assert.equal(parseIdentity('[T3 Code: the agent in T3 thread "t1" sent this message, not the user.]\n\n[dot-decision:abcdefgh12]\n[dot-build] x.go\nbrief', { prefix: 'dot-decision' }).id, 'abcdefgh12');
   // A user's own text that merely mentions the phrase mid-brief is kept.
   assert.match(parseIdentity('fix it\n[T3 Code: the agent in T3 thread "t" sent this message, not the user.]', { prefix: 'dot-decision' }).brief, /T3 Code: the agent/);
+});
+
+// T3 0.1.19-nightly.20261227 (t3AcpPromptWithInstructions, buildRuntimeInstructions): the request first, T3's instructions after it.
+const rules0119 = "## T3 Code interaction mode: Default\n\nPrefer making reasonable assumptions and carrying out the user's request.\n\n## T3 Code orchestration\n\nmore";
+const requestFirst = (text, checksum = '0123456789abcdef') => `<user_request>\n${text}\n</user_request>\n\n<t3_code_instructions>\n${rules0119}\n\n[T3 Code ${checksum}]\n</t3_code_instructions>`;
+const linking0119 = '<pull_request_linking>\nIf the user wants no PR links, or this thread open after merges: unlink_pull_request each PR you open, even via CLI (T3 links it), never link it; watch only if asked. After PR work, a child\'s last line is: PR <full URL>, head <SHA>, checks and reviews <state>. pull_request_create links for you.\nIf available, link_issue each issue you take on or file, even via CLI; skip ones you only read.\n</pull_request_linking>';
+
+test('t3 envelope: the request comes first since T3 0.1.19, and nothing of T3 stays in the task', () => {
+  const tail = `${info0118}\n\n${linking0119}`;
+  for (const text of ['the task', '', 'two\n\nparts', `Explain:\n${requestFirst('inner')}\nthanks`, 'a </user_request> b']) {
+    assert.equal(promptText([b(requestFirst(text))]), text, 'alone');
+    assert.equal(promptText([b(requestFirst(text)), b(tail)]), text, 'with the final block');
+    assert.equal(promptText([b(requestFirst(text)), b(info0118), b(linking0119)]), text, 'with two final blocks');
+    assert.equal(promptText([b(`${requestFirst(text)}\n\n${tail}`)]), text, 'in one block');
+  }
+  assert.equal(promptText([b('and now this'), b(tail)]), 'and now this', 'a follow-up has no envelope');
+  const more = `${requestFirst('the task')}\nThe user wrote on.`;
+  assert.equal(promptText([b(more)]), more, 'text after the envelope is not T3\'s');
+});
+
+test('t3 envelope: an identity token and a role are found in the request-first envelope, whoever sent it', () => {
+  for (const sender of ['', '[T3 Code: the agent in T3 thread "mcp:launch:1" sent this message, not the user.]\n\n',
+    '[T3 Code: the agent in T3 thread "mcp:launch:1" on linked environment "env-2" sent this message, not the user.]\n\n',
+    "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n",
+    '[T3 Code: scheduled task "scheduled-task:7" sent this prompt, not the user typing in this chat.]\n\n']) {
+    const text = promptText([b(requestFirst(`${sender}Act as the review sub-agent for this task.\n\n[dot-decision:dec_1234abcd]\nthe task`)), b(info0118)]);
+    assert.deepEqual([parseIdentity(text, { prefix: 'dot-decision' })].map(({ id, brief }) => ({ id, brief })), [{ id: 'dec_1234abcd', brief: 'the task' }]);
+  }
+});
+
+test('t3 envelope: an order this version does not know is told from a request', () => {
+  const swapped = `<t3_code_rules_instructions>\nx\n</t3_code_rules_instructions>\n<user_request>\ny\n</user_request>`;
+  assert.ok(unknownEnvelope(swapped));
+  assert.ok(unknownEnvelope(`${requestFirst('the task')}\nMore from T3.`));
+  for (const text of ['the task', '', '<user_request>\nonly this\n</user_request>', `Explain:\n${swapped}`]) assert.ok(!unknownEnvelope(text));
 });

@@ -92,6 +92,31 @@ const scenarios={
   async 'the bridge is killed after the hand-on, and still one agent answers'() { const parent=session(), id=await finish(await offer(parent,'killed after the hand-on')); passes(id); await told(parent,id); await stop('SIGKILL'); await start(); await told(parent,id); },
   async 'another agent never hears of it, and its look changes nothing'() { const me=session(randomUUID()), other=session(randomUUID()), id=await finish(await submit(me,'not for others')); await silent(other,id);
     assert.equal((await cli(other,'inbox','--all','--json')).code,0); await read(other,id); await told(me,id); },
+  // Last: these jobs fill the first page of `dalan jobs`.
+  async 'the full status command lists 120 unread results, including ones outside the usual page'() {
+    const db=new DatabaseSync(join(home,'.local','share','dot-bridge','bridge.db')), at=new Date().toISOString();
+    const ids=Array.from({length:120},(_,n)=>`fixture_unread_${String(n+1).padStart(3,'0')}`);
+    try {
+      db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+      for(const [n,id] of ids.entries()) {
+        db.prepare("INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,source,task_kind,target_worker,consumer) VALUES(?,'{}','h','','','finished',?,'agent','review','dot','owner-digest')").run(id,at);
+        db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,'completed','s','r',?,?)").run(id,`claim_${n}`,`report_${randomUUID()}`,at);
+      }
+      db.exec('COMMIT');
+      const limited=await cli({},'status','--json'), full=await cli({},'status','--all','--json');
+      assert.equal(limited.code,0,limited.err); assert.equal(full.code,0,full.err);
+      const a=JSON.parse(limited.out).waiting_for_person,b=JSON.parse(full.out).waiting_for_person;
+      assert.ok(a.count>=120); assert.equal(a.items.length,50); assert.equal(a.items_omitted,a.count-50);
+      assert.equal(a.items_next,'dalan status --all --json');
+      assert.equal(b.count,a.count); assert.equal(b.items.length,b.count); assert.equal(b.items_omitted,0);
+      const listed=new Set(b.items.map(item=>item.request_id)); assert.deepEqual(ids.filter(id=>!listed.has(id)),[]);
+      console.log(`dalan status --all --json: ${b.count} unread, ${b.items.length} listed, ${b.items_omitted} omitted; ${b.items[0].request_id} to ${b.items.at(-1).request_id}`);
+    } finally {
+      if(db.isTransaction) db.exec('ROLLBACK');
+      for(const id of ids)db.prepare('INSERT OR REPLACE INTO work_reads VALUES(?,?,1)').run(id,at);
+      db.close();
+    }
+  },
 };
 /** As the `dalan` helper of Claude Code does it: over the MCP server of the session that the helper works for. */
 async function offer(as,brief) {

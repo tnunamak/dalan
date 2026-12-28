@@ -1,10 +1,10 @@
+import {testHome} from '../src/test-support/isolated-home.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'unsupported-deps-'));
+const home = testHome;
 process.env.HOME = home;
 const { unsupportedDependencies, resolvePreparedNodeModules } = await import('../src/prepared-node-modules.mjs');
 const { Workspace } = await import('../src/workspace.mjs');

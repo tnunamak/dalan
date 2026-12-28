@@ -49,7 +49,7 @@ A session that `dalan wake` resumes gets the full list.
 
 ## Results after you close the session
 
-A job keeps running after the session that submitted it ends. Its result stays in the bridge home until you read it. The server instructions ask the agent to call `dalan_inbox` once at session start, so a new session in any MCP client finds results that an earlier session asked for. Reading one with `dalan_result` marks it read.
+A job keeps running after the session that submitted it ends. Its result stays in the bridge home until you read it. The server instructions ask the agent to call `dalan_inbox` once at session start, so a new session in any MCP client finds results that an earlier session asked for. Reading one with `dalan_result` marks it read. See [results that nobody has read](operations.md#results-that-nobody-has-read) for reminders and what stays.
 
 For a client that can run a command when a session starts, run `dalan inbox --notice`. It prints one line about finished jobs that no earlier notice or inbox list has shown, or nothing. Each job is named at most once, even when two sessions start together. The Dalan Claude Code plugin does this with a `SessionStart` hook and shows the line to you and to Claude.
 

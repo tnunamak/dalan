@@ -200,7 +200,7 @@ test('HTTP authentication refuses revoked A; other worker cannot get A job',asyn
   assert.equal((await f.ok(f.a,'get',{request_id:id},'A get before revocation')).assignment.brief,'CANARY state path');
   assert.deepEqual(await f.ok(other,'list_pending',{},'C list_pending').then(x=>x.assignments),[]); // C is authorized and sees nothing of A
   const missing=await f.rpc(other,'get',{request_id:id});
-  assert.equal(missing.http,200);assert.equal(missing.rpcError,undefined);assert.equal(missing.toolError,'message not found'); // another worker gets the same answer as for a missing job
+  assert.equal(missing.http,200);assert.equal(missing.rpcError,undefined);assert.match(missing.toolError,/^message not found: no job or message with this ID is here for you\..*(Jobs you hold now|You hold no job now)/); // another worker gets the same answer as for a missing job
   f.auth.revokeGrant(f.a.grantId,'owner');
   const revoked=await f.rpc(f.a,'get',{request_id:id});
   assert.equal(revoked.http,401); // a revoked bearer is refused at authentication, before any tool runs

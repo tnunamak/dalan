@@ -1,4 +1,6 @@
 import {createReadyLookWatch,formatReadyLook} from './ready-look-watch.mjs';
+import { keptFromCorrected, keptPathsNote, namesPaths, sentPaths } from './correction-repository.mjs';
+import { unknownJobHelp } from './unknown-job-help.mjs';
 import { questionReminderInterval } from './w2-question-park.mjs';
 import { unreadInRepository } from './unread-in-repository.mjs';
 import { STATED_MINUTES_TOO_LONG, statedMinutesRefusal, tooLongFor } from './stated-minutes.mjs';
@@ -2373,7 +2375,9 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
   const hintRoom = hint===null ? Infinity : Math.max(0,hint-store.recentClaimCount(principal.worker));
   if (free_lanes<=0 || hintRoom===0) {
     const {next_queued,next_action,...rest}=reply;
-    const guidance='Finish one in-flight assignment before claiming more.';
+    // A free place, but this worker took its suggested number of jobs in the last minutes; it may hold none of them any more.
+    const guidance=free_lanes<=0?'Finish one in-flight assignment before claiming more.'
+      :`This worker took its suggested number of jobs (${hint}) in the last minutes, perhaps in another run. If you hold one, finish it first; if not, ask again with list_pending in a few minutes.`;
     return {...rest,next_action:guidance,guidance};
   }
   if (!reply.next_queued?.length) return reply;
@@ -2676,7 +2680,12 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
       catch { /* No work stamp if the grant was replaced, cancelled or expired. */ }
     }
     return result;
-  } catch(e) { error=redactNote(String(e?.message??e)); if(e.destination&&typeof a?.request_id==='string')notifyAttachedWaiter(a.request_id); throw e; }
+  } catch(e) {
+    error=redactNote(String(e?.message??e)); if(e.destination&&typeof a?.request_id==='string')notifyAttachedWaiter(a.request_id);
+    let help=null; try { help=unknownJobHelp(store.db,{message:e?.message,requestId:a?.request_id,worker:principal.worker,subject:principal.subject}); } catch { /* the plain refusal stands */ }
+    if(help) { e.message=help; console.error(JSON.stringify({kind:'unknown_job_id',worker:principal.worker,tool:name})); }
+    throw e;
+  }
   finally {
     try {
       const rid=a?.request_id;
@@ -3109,6 +3118,14 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'consume_answer': return store.consumeAnswer(id(a.request_id),id(a.claim_id,'claim_id'),str(a.question_id,'question_id',128),subject,worker,commandContext('consume',{question_id:a.question_id}),connectionId);
     case 'finish':
       { const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
+        // An uploaded change that was applied for this call. If the call does not store a report, the change goes back out, so the same call can come again.
+        let adoption=null;
+        const takeBack=()=>{
+          if(!adoption?.adopted||adoption.already) return;
+          let undone=false;try { undone=workspace.undoAdoptedPatch(adoption); } catch { /* logged below */ }
+          if(!undone) log({kind:'upload_adopt_not_undone',request_id:requestId});
+        };
+        try {
         const finishClaim=store.assertFinishClaim(requestId,claimId,subject,worker,{finishing:true});
         // A replaced or revoked connection learns connection_not_live before any question or artifact error. Read-only; expired and foreign claims return early.
         workspaceFence();
@@ -3172,7 +3189,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           // would act under a grant that ended at the deadline (v3:195). The finish transaction still snapshots the worktree.
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(a.outcome==='completed'||a.outcome==='blocked')&&!store.heldNativeEpoch(requestId,claimId)) {
             // A worker that sent its change as an uploaded file gets it applied here, so checks and the stored patch see it.
-            let adoption=null,adoptionError=null;
+            let adoptionError=null;
             if(attachments) workspace.verifyFinishAttachments(attachments,{bytes:false});
             try { adoption=workspace.adoptUploadedPatch(requestId,claimId,subject,worker,a.artifact_ids??[],attachments); }
             catch(error) {
@@ -3186,12 +3203,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             finishFence();
             workspaceScopeFence(requestId);
             // The wait for a check is bounded for every job. Host readiness never holds intake (v3 W5.3 item 2).
-            let pending;
-            try { pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true,connectionId}); }
-            catch(error) {
-              if(error.code==='bridge_quiescing'&&adoption?.adopted&&!workspace.undoAdoptedPatch(adoption)) log({kind:'upload_adopt_not_undone',request_id:requestId});
-              throw error;
-            }
+            const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true,connectionId});
             finishFence();
             workspaceScopeFence(requestId);
             if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
@@ -3247,6 +3259,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           pendingIntake.busy=null;
           receipt=storeFinish();
         }
+        if(receipt.deferred) takeBack();
+        adoption=null;
         traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
         if(receipt.deferred||receipt.moved) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
@@ -3275,6 +3289,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           json_extract(fields,'$.verification.reason') reason FROM delegated_results WHERE report_id=?`).get(receipt.receipt_id):null;
         return finishReply({...receipt,...repaired.marks,...(recorded?.state?{verification_state:recorded.state,
           ...(recorded.reason?{verification_reason:recorded.reason}:{})}:{})},{principal,requestId,claimId,outcome:a.outcome,signal});
+        } catch(error) { takeBack();throw error; }
       }
     case 'list_files': case 'read_file': {
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
@@ -3973,6 +3988,21 @@ const adminServer=http.createServer(async(req,res)=>{
       let priorResultCarried=false;
       if(follows!==null) ({assignment:body.assignment,carried:priorResultCarried}=followCarry(store,body.assignment,follows,
         retry?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(body.assignment.request_id).payload):undefined));
+      // Decided here for every way of sending: a correction that names no paths has those of its first job, without the files kept out of
+      // it. Only for the sender of that job; checkRetry below refuses anybody else.
+      let kept=null, keptNote=null;
+      const ownsPrior=()=>{ try { store.owner(revises.prior_id,revises.prior_token); return store.hasAssignment(revises.prior_id); } catch { return false; } };
+      const sent=revises&&retry&&!namesPaths(body.assignment)?sentPaths(readAdmissionRecord(store.db,body.assignment.request_id).scope_diff):undefined;
+      if(sent) { if(sent.length) body.assignment={...body.assignment,scope_paths:sent}; }
+      else if(revises&&ownsPrior()) {
+        const prior=store.get(revises.prior_id).assignment;
+        kept=keptFromCorrected(prior,readAdmissionRecord(store.db,revises.prior_id).scope_diff,body.assignment);
+        if(kept?.scope_paths&&!(revises.require_active_prior===true&&prior.paged_read_scope===true)) {
+          body.assignment={...body.assignment,scope_paths:kept.scope_paths};
+          keptNote=keptPathsNote(revises.prior_id,kept.scope_paths);
+        } else if(kept===null&&revises.require_active_prior===true&&body.assignment?.execution_scope==='implementation'&&!namesPaths(body.assignment)&&
+          body.assignment.inputs?.some?.(input=>input?.github_repo)) body.assignment={...body.assignment,scope_paths:['.']}; // another repository is new work, and a change job gets it whole
+      }
       let payload=renderAssignment(body.assignment);
       if(!payload||!payload.brief||!Array.isArray(payload.inputs)||typeof payload.expected_output!=='string'||typeof payload.execution_scope!=='string') {
         const wrong=payload?[!payload.brief&&'brief',!Array.isArray(payload.inputs)&&'inputs (an array)',typeof payload.expected_output!=='string'&&'expected_output (a string)',typeof payload.execution_scope!=='string'&&'execution_scope (a string)'].filter(Boolean):[];
@@ -4247,7 +4277,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(isNew) {
         // checkRetry has already verified the prior owner's capability and the active worker.
         const priorAssignment=revises?.require_active_prior===true?store.get(revises.prior_id).assignment:null;
-        const inheritedExclusions=priorAssignment?.scope_excluded;
+        const inheritedExclusions=priorAssignment?priorAssignment.scope_excluded:kept?.left_out;
         order=await compileWorkOrder({assignment:payload,privateOwnerProse,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
           render:renderAssignment,
@@ -4256,7 +4286,7 @@ const adminServer=http.createServer(async(req,res)=>{
             // No usable executor, or a required capability the backend does not declare verified: never degraded to a run without it.
             if(r.jobExecution==='host'&&(p.execution_scope==='implementation'||r.requiredCapabilities)) admitHostExecution(r.requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)&&name!==PINNED_CHECKOUT_PREPARED_DEPENDENCIES));
           },
-          validate:(p,{warnings,onPolicy})=>validateSubmissionAsync(p,{onPolicy,sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
+          validate:(p,{warnings,onPolicy})=>validateSubmissionAsync(p,{onPolicy,sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,pagedCorrected:priorAssignment?null:kept?.paged??null,
             privateOwnerProse,
             filteredHostRead:privateOwnerProse&&jobExecution==='host'&&body.exclude_sensitive===true,
             admittedNonRepoNames,
@@ -4342,7 +4372,7 @@ const adminServer=http.createServer(async(req,res)=>{
             order?.check_readiness?.host_check_observation,preparedCheckDefinitions);
       }
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):(existingRequest??store.get(payload.request_id)).destination_approval?.snapshot??null;
-      const submissionWarnings=[...(order?.warnings??[]),...publicTitleWarnings(payload),...implementationSubmissionWarnings(payload),
+      const submissionWarnings=[...(keptNote?[keptNote]:[]),...(order?.warnings??[]),...publicTitleWarnings(payload),...implementationSubmissionWarnings(payload),
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
       const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);};
       const warnNoCommands=()=>{
@@ -4621,7 +4651,8 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       const readers=readersOf(url.searchParams.get('reader')),receiveVia=url.searchParams.get('receive');
       // A peek is a status read and records nothing, unless the caller says it is taking the result in (an offer recovery or a steward pass).
-      const received=url.searchParams.get('peek')!=='1'?(store.recordConsumed(requestId,'get',readers),true)
+      // The operator key reads for the service, not for the job's owner, so it records nothing at all.
+      const received=operatorPeek?false:url.searchParams.get('peek')!=='1'?(store.recordConsumed(requestId,'get',readers),true)
         :['recover','steward-pass'].includes(receiveVia)&&store.receiveResult(requestId,readers,receiveVia);
       if(received) { got.consumption=store.consumptionFor(requestId); { const latest=store.latestDecision(requestId); got.decision=latest&&{...latest,decision:shownDecision(latest)}; } }
       else if(got.decision) got.decision={...got.decision,decision:shownDecision(got.decision)};
@@ -4710,7 +4741,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const who={consumer:url.searchParams.get('consumer'),thread:url.searchParams.get('thread')};
       return json(res,200,{line:url.searchParams.get('reply')==='1'?workOwner.replyLine(who):workOwner.turnLine(who,{all:url.searchParams.get('all')==='1'})});
     }
-    if(url.pathname==='/owner-inbox/not-read'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); return json(res,200,workOwner.forPerson().unread_results); }
+    if(url.pathname==='/owner-inbox/not-read'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); return json(res,200,url.searchParams.get('all')==='1'?workOwner.forPerson({all:true}):workOwner.forPerson().unread_results); }
     if(url.pathname==='/owner-inbox/unread'&&req.method==='GET') {
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       return json(res,200,unreadInRepository(store.db,{repository:url.searchParams.get('repository'),nowMs:store.nowMs()}));
@@ -5730,7 +5761,7 @@ async function releaseFollowups() {
       try { reply=await acceptedRecoveryReplay.send(replay,
         ()=>heldView(store.db,held.request_id)?.status==='held'&&mayRun(held,priorOutcome(store.db,held.prior_id,store.nowMs())),
         permit=>adminRequest(socket,'/submit',{method:'POST',payload:replay,acceptedRecoveryReplay:permit}).then(
-          body=>({status:200,body}),error=>{if(error.kind==='http')return {status:error.http_status,body:{error:error.message,code:error.code,diagnostic_code:error.diagnostic_code,verdict:error.verdict}};throw error;})); }
+          body=>({status:200,body}),error=>{if(error.kind==='http')return {status:error.http_status,body:{error:error.message,code:error.code,diagnostic_code:error.diagnostic_code,verdict:error.verdict,repository_download:error.repository_download}};throw error;})); }
       catch(error) {
         // Only the answer may be lost. A job that is in the queue has started, and must not read as held until the next try.
         if(store.hasAssignment(held.request_id)||store.pullQueue.row(held.request_id)) { followupDeferrals.forget(held.request_id); settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }

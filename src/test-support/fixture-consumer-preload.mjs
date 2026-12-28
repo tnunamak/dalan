@@ -1,7 +1,7 @@
 // Test-only preload (node --import), set by scripts/test-runner-env.mjs (the shared test environment) for every test process: when src/store.mjs loads,
 // name the consumer of fixture submits and isolate Git commands from the invoking worktree.
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,8 @@ for (const key of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECT
 // Numbered config pairs (GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n) carry caller config too.
 for (const key of Object.keys(process.env))
   if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key)) delete process.env[key];
+// Many tests make their folders in ~/.tmp, and a new computer does not have it. A home that a test made itself stays as it is.
+if (homedir() === userInfo().homedir) mkdirSync(join(homedir(), '.tmp'), { recursive: true, mode: 0o700 });
 const gitRoot = mkdtempSync(join(tmpdir(), 'dalan-fixture-git-'));
 const gitConfig = join(gitRoot, 'config');
 writeFileSync(gitConfig, '', {mode:0o600});
@@ -67,7 +69,9 @@ if (process.env.NODE_ENV !== 'production' && !process.env.DALAN_TEST_ROUTE_RECOR
   const { shippedFacadeFingerprint } = await import('../caller-route-status.mjs');
   const { writeRouteRecords } = await import('./route-records-fixture.mjs');
   const { loadRouteRecords } = await import('../../qualification/route-records.mjs');
-  const root = path.join(os.homedir(), '.tmp', 'dalan-test-route-records');
+  // Share within the suite's own scratch; a direct fixture process uses its own cleaned scratch.
+  const root = process.env.DOT_BRIDGE_TEST_TMP === process.env.TMPDIR && process.env.TMPDIR
+    ? path.join(os.tmpdir(), 'dalan-test-route-records') : path.join(gitRoot, 'route-records');
   const dir = path.join(root, `${shippedFacadeFingerprint() ?? 'no-facade'}-${process.pid}`);
   const shared = path.join(root, shippedFacadeFingerprint() ?? 'no-facade');
   if (!fs.existsSync(path.join(shared, '.complete'))) {
