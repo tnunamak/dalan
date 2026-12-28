@@ -619,7 +619,7 @@ try {
   // Ctrl-C while Git writes reaches both programs: every file is put back. A stop signal for Dalan alone waits until the change is in and recorded.
   const stopGit = path.join(base, 'stop-write-git');
   fs.writeFileSync(stopGit, ['#!/bin/sh', 'writing=no', 'for arg do case "$arg" in apply) writing=yes;; --check|--numstat) writing=no; break;; esac; done',
-    'if [ "$writing" = yes ]; then git "$@" || exit "$?"; kill -"$STOP" "$PPID"; [ "$STOP" = INT ] || exit 0; trap - INT; kill -INT $$; sleep 5; fi', 'exec git "$@"'].join('\n') + '\n', { mode: 0o700 });
+    'if [ "$writing" = yes ]; then git "$@" || exit "$?"; kill -"$STOP" "$PPID"; [ "$STOP" = INT ] || exit 0; trap - INT; kill -INT $$; exit 1; fi', 'exec git "$@"'].join('\n') + '\n', { mode: 0o700 });
   const ctrlC = clone('ctrl-c'), clean = worktreeSnapshot(ctrlC); reservation = null; at = decided.length;
   r = await runWithEnv({ DALAN_GIT: stopGit, STOP: 'INT' }, 'apply', RID, '--dir', ctrlC);
   assert.equal(r.code, 130, r.stderr); assert.deepEqual(worktreeSnapshot(ctrlC), clean); assert.match(r.stderr, /restored.*stopped by SIGINT.*can be applied again/s); assert.deepEqual(phases(at), ['reserve', 'release']);
