@@ -845,13 +845,18 @@ async function inbox() {
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.
     await acknowledgeOwnerInboxStream(stream);
-    return {...box,...await readAgentMessages(all),...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
+    return {...box,...await readAgentMessages(all),...await readNotRead(),...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
   const due=buildInbox(read.states,all?'all':producer).items.filter(i=>!['question','undecided','running'].includes(i.group)&&Date.parse(i.updated_at)<beforeCutoff);
   const byId=new Map(receiptsInScope.map(r=>[r.id,r]));
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
+}
+// How many finished results nobody has read, on this whole computer. A bridge without the route says nothing here.
+async function readNotRead() {
+  try { const unread=await request('/owner-inbox/not-read','GET',null,{'x-operator-key':operator()}); return unread?.count>0?{not_read:unread}:{}; }
+  catch { return {}; }
 }
 // What agents wrote to the owner. A bridge that cannot answer costs the inbox only this part, and the inbox says so.
 async function readAgentMessages(all) {
