@@ -511,6 +511,14 @@ export function withGitHeaders(patch) {
 }
 // Git ends a ---/+++ line with a tab when the name has a space in it.
 const namesPath=(line,expected)=>line===expected||expected.indexOf(' ',4)>0&&line===`${expected}\t`;
+// Give files the state that they have in `base`: its content, or no file. The caller knows that nobody else changed them.
+function putBack(dir,base,files) {
+  for(const file of files) {
+    const known=spawnSync('git',['-C',dir,'cat-file','-e',`${base}:${file}`],{timeout:10000,env:gitEnv()}).status===0;
+    if(known) spawnSync('git',['--literal-pathspecs','-C',dir,'restore',`--source=${base}`,'--staged','--worktree','--',file],{timeout:10000,env:gitEnv()});
+    else fs.rmSync(path.join(dir,file),{force:true});
+  }
+}
 function patchPaths(patch) {
   const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false,hunkOld=0,hunkNew=0,counted=null;
   const lines=patch.split('\n');
@@ -3006,8 +3014,11 @@ export class Workspace {
     }
     catch(error) {
       // Commits that git refused left nothing behind and stay an attachment. A full disk or a stopped git can leave half of them: that is no finished change.
+      // The folder was clean before, so put the files of the series back; the same finish sent again then applies all of it.
       const untouched=()=>{const after=this.diff(dir,input.base_sha);return !after.paths.length&&!after.omissions?.length;};
-      return notAdopted(series&&untouched()?'no_unified_diff':'apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`);
+      const whole=!series||untouched();
+      if(!whole) putBack(dir,this.deltaBase(dir,input.base_sha),patchPaths(text));
+      return notAdopted(series&&whole?'no_unified_diff':'apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`);
     }
     note(`[bridge] applied the uploaded patch ${id} to the workspace before checks`);
     const adoption={adopted:true,artifact_id:id};

@@ -105,8 +105,9 @@ const adoptFixture=async(uploads,{applies=true,half=false,dirty=false,dir:workDi
       db:{prepare:sql=>({get:id=>rows.get(id),run:(...args)=>{assert.match(sql,/INSERT INTO progress/);progress.push(args);}})},
     },
     ensure:()=>({dir:workDir??dir,input:{base_sha:'a'.repeat(40)}}),
+    deltaBase:()=>'HEAD',
     diff:()=>({paths:dirty?['docs/other.txt']:[]}),
-    apply:(requestId,claimId,subject,text)=>{ if(half) { dirty=true; throw new Error('No space left on device'); } if(!applies) throw new Error('git apply --check failed: missing.txt: No such file'); applied.push(text); },
+    apply:(requestId,claimId,subject,text)=>{ if(half) { dirty=true; half(); throw new Error('No space left on device'); } if(!applies) throw new Error('git apply --check failed: missing.txt: No such file'); applied.push(text); },
   };
   const result=Workspace.prototype.adoptUploadedPatch.call(self,requestId,claimId,'dot','dot',uploads.map(([id])=>id));
   const after=then?.(self,result);
@@ -209,8 +210,12 @@ test('a git format-patch series is read as its diffs in order, and applying them
     }
 
     // The disk ran full in the middle: half of the commits in the folder are no finished change.
-    const half=await adoptFixture([[first,series]],{half:true});
+    const half=await adoptFixture([[first,series]],{dir,half:()=>{
+      assert.equal(run().status,0);
+      assert.notEqual(git('status','--porcelain'),'');
+    }});
     assert.equal(half.result.reason,'apply_failed');
+    assert.equal(git('status','--porcelain'),'','the folder is clean again, so the same finish applies the whole series');
     assert.match(uploadedPatchRefusal('completed',half.result),/^uploaded_patch_not_adopted/);
 
     const selected=await selectUploadedPatch(got([first],[mockRow(first,series)]),opts({[first]:series}));
