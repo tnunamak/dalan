@@ -12,6 +12,10 @@ import {test} from 'node:test';
 import {TOOLS,cliError,handleFrame,RESULT_CAP_BYTES} from './mcp-stdio.mjs';
 import {adminRequestContext,requesterTransportFields} from './requester-advice.mjs';
 
+// The tools name the session that reads. A run outside every agent has none, and then the command line gets one more option.
+for(const key of ['CODEX_THREAD_ID','T3CODE_THREAD_ID'])delete process.env[key];
+process.env.CLAUDE_CODE_SESSION_ID='00000000-0000-4000-8000-000000000001';
+
 function startWait(t,{seconds=1,signal}={}) {
   const child = new EventEmitter();
   child.stdin = new EventEmitter();
@@ -416,4 +420,17 @@ test('oversize forecast, wait, result and inbox have actionable complete continu
   assert.equal(inbox.omitted_items,rows.length-inbox.items.length);assert.match(inbox.inbox_continuation.next,/dalan inbox --all --since all --json/);
   const artifact=valid(await call(t,'dalan_artifact',{request_id:'req_cap_fixture',artifact_id:'art_fixture_large'},{request_id:'req_cap_fixture',artifacts:[{id:'art_fixture_large',sha256:'a'.repeat(64),size:600000}]}));
   assert.equal(artifact.code,'work_artifact_inline_limit');assert.match(artifact.next_step,/dalan artifact/);
+});
+
+test('a long report keeps its beginning, in valid JSON, and says where it is cut',async t=>{
+  const long='The finding: '+'🦑 one more line of evidence.\n'.repeat(3000), rows=Array.from({length:50},(_,i)=>({id:`row-${i}`,description:'z'.repeat(1200)}));
+  const report={outcome:'completed',summary:'Read all of it.',result:long};
+  for(const body of [{status:'finished',request_id:'req_cap_fixture',progress:rows,report},{status:'finished',request_id:'req_cap_fixture',report:long}]) {
+    const got=valid(await call(t,'dalan_result',{request_id:'req_cap_fixture'},body)), shown=got.report.result??got.report;
+    assert.ok(shown.startsWith(long.slice(0,15000)),'the beginning is there');assert.ok(shown.isWellFormed());
+    assert.ok(shown.endsWith(`[cut here: the whole text has ${Buffer.byteLength(long)} bytes]`));
+    if(got.report.result)assert.deepEqual({...got.report,result:null},{outcome:'completed',summary:'Read all of it.',result:null});
+    assert.equal(got.status,'finished');assert.ok(got.output_truncated.shortened_fields.includes('report'));
+    assert.match(got.output_truncated.next,/dalan get req_cap_fixture --json/);
+  }
 });

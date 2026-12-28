@@ -198,7 +198,7 @@ test('redaction matrix: normal text passes every sink unchanged',async() => {
       assert.notEqual(await SINKS.worker({text}),'[refused]',`intake refuses ${text}`);
     }
     const footer=await stdio({request_id:'req-normal-0001',report:'x'.repeat(40000)});
-    assert(footer.includes('dalan get req-normal-0001'),'footer changes a normal request id');
+    assert(footer.includes('req-normal-0001')&&footer.includes('dalan status --json'),'a shortened answer changes a normal request id');
   } finally {
     server.kill('SIGTERM');await new Promise(r=>server.once('exit',r));
     await new Promise(r=>admin.close(r));
