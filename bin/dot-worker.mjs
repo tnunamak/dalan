@@ -673,7 +673,8 @@ function nativeInboxReceipts(producer) {
   }
   return [...owned.values()];
 }
-const peekInboxPage=(items,timeoutMs,signal)=>request('/owner-states','POST',{items},{},timeoutMs,true,signal);
+// list_only: the bridge answers with the id alone for a job this list does not show. An older bridge sends every row whole.
+const peekInboxPage=(items,timeoutMs,signal)=>request('/owner-states','POST',{items,list_only:true},{},timeoutMs,true,signal);
 
 // A failure worth retrying: the bridge restarting (transport) or unavailable (5xx).
 const transient=e=>e.kind==='transport'||e.http_status>=500;
@@ -751,22 +752,24 @@ async function acknowledgeOwnerInboxStream(stream) {
 // The requests the bridge says changed since `cutoff` (ms), joined to the receipt files this host holds for them. Only those
 // files are opened, by name, so the cost is the window's size, not the host's lifetime receipt count. Null means the bridge
 // has no such route (an older bridge) or could not answer: the caller then walks every receipt, bounded by its read budget.
-async function readRecentWindow(cutoff, deadline = null, consumer = null, offset = 0, after = null) {
+async function readRecentWindow(cutoff, deadline = null, consumer = null, offset = 0, after = null, session = null) {
   const timeLeft = deadline === null ? 30000 : Math.ceil(deadline-performance.now());
   if(timeLeft<=0) return {timed_out:true};
   let got;
   try {
-    got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff)+(consumer===null?'':'&consumer='+encodeURIComponent(consumer))+(after?'&after_at='+encodeURIComponent(after.at)+'&after_id='+encodeURIComponent(after.id):offset>0?'&offset='+offset:''),'GET',null,{'x-operator-key':operator()},timeLeft,deadline!==null);
+    got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff)+(session===null?'':'&unfinished=1')+(consumer===null?'':'&consumer='+encodeURIComponent(consumer))+(after?'&after_at='+encodeURIComponent(after.at)+'&after_id='+encodeURIComponent(after.id):offset>0?'&offset='+offset:''),'GET',null,{'x-operator-key':operator()},timeLeft,deadline!==null);
   }
   catch(error) {
     if(deadline!==null&&(performance.now()>=deadline||error?.[Symbol.for('dalan.admin_timed_out')])) return {timed_out:true};
     return null;
   }
   if(!Array.isArray(got?.ids)||(consumer!==null&&got.consumer!==consumer)) return null;
+  // For one session the list must be whole: every request without an end, and none cut off. Otherwise its receipts are walked.
+  if(session!==null&&(got.unfinished!==true||got.more===true)) return null;
   const receiptsFor=[];
   for(const id of got.ids) {
     let r; try { r=JSON.parse(fs.readFileSync(receiptPath(id),'utf8')); } catch { continue; }
-    if(r&&typeof r==='object'&&r.request_id===id&&typeof r.token==='string') receiptsFor.push({id,token:r.token,local:true});
+    if(r&&typeof r==='object'&&r.request_id===id&&typeof r.token==='string'&&(session===null||r.producer===session||r.thread===session)) receiptsFor.push({id,token:r.token,local:true});
   }
   return {ids:new Set(got.ids),receipts:receiptsFor,more:got.more===true,next_cursor:got.next_cursor};
 }
@@ -813,9 +816,9 @@ async function inbox() {
   const producer=scopeAll||(markRead&&ids.length)?null:detectedProducer;
   if(!scopeAll&&!producer&&!(markRead&&ids.length)) throw new Error('inbox needs --producer ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID), or --all for every receipt on this host');
   const legacy={on:false};
-  // The start-of-session inbox: ask the bridge which requests changed inside the window, then read only those receipts.
+  // Ask the bridge which requests changed inside the window, then read only those receipts.
   // Its cost does not grow with the receipts on the host. A bridge without the route is walked receipt by receipt.
-  const recent=!markRead&&scopeAll&&cutoff!==null?await readRecentWindow(cutoff):null;
+  const recent=!markRead&&cutoff!==null?await readRecentWindow(cutoff,null,null,0,null,producer):null;
   const receiptsInScope=recent?recent.receipts.filter(r=>r.local):producerReceipts(receipts,producer);
   if(markRead&&ids.length) {
     return markInboxRead(ids.map(id=>({id,token:receipt(id).token}))); // the same proof as `dalan get`

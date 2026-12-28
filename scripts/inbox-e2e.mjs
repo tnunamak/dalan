@@ -9,8 +9,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { readdirSync } from 'node:fs';
-import { buildInbox, formatInbox } from '../src/inbox.mjs';
+import { readdirSync, readFileSync } from 'node:fs';
+import { buildInbox, formatInbox, listedState } from '../src/inbox.mjs';
 import { completionFacts } from '../src/build-test-summary.mjs';
 import { readLines } from '../src/request-log.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
@@ -35,6 +35,8 @@ import { startAdapter } from './acp-client.mjs';
     {request_id:'unavailable-owner-state',error:'fixture unavailable'},
   ];
   const projected=buildInbox(states,'owner fixture',{cutoff:Date.parse(at)});
+  assert.deepEqual(buildInbox(states.map(listedState),'owner fixture',{cutoff:Date.parse(at)}),projected,'a shortened row lists and counts the same');
+  assert.deepEqual(listedState(states.find(x=>x.request_id==='consumed-and-decided')),{request_id:'consumed-and-decided',settled:true});
   const lookup=id=>projected.items.find(item=>item.request_id===id);
   assert.equal(lookup('notice-only')?.group,'finished_unread','transport notice is not a read');
   assert.deepEqual(lookup('notice-only').next,['dalan get notice-only']);
@@ -136,7 +138,17 @@ try {
   const claim=async request_id=>({request_id,claim_id:(await rpc('claim',{request_id,claimant:'inbox-test'})).claim_id});
   const finish=(item,outcome='completed')=>rpc('finish',{...item,outcome,summary:outcome==='blocked'?'reason: other, fixture blocked':'done',result:'done'});
   const json=r=>JSON.parse(r.stdout.trim());
-  const rawInbox=async(...a)=>{ const r=await cli('inbox','--json',...(a.length?a:['--producer',producer])); assert.equal(r.code,0,r.stderr); return json(r); };
+  // At every step of this file: the short answer the inbox asks for lists exactly what the whole rows list.
+  let shortened=0;
+  const ownerStates=body=>new Promise((resolve,reject)=>{const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:'/owner-states',method:'POST',headers:{'content-type':'application/json'}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve(JSON.parse(b).states));});req.on('error',reject);req.end(JSON.stringify(body));});
+  const sameList=async()=>{
+    const dir=join(home,'.local/share/dot-bridge/receipts'), items=readdirSync(dir).filter(n=>n.endsWith('.json')).map(n=>JSON.parse(readFileSync(join(dir,n),'utf8'))).map(r=>({id:r.request_id,capability:r.token}));
+    const whole=await ownerStates({items}), short=await ownerStates({items,list_only:true});
+    assert.deepEqual(short.map(x=>x.request_id),whole.map(x=>x.request_id),'every job is answered');
+    assert.deepEqual(buildInbox(short,'all'),buildInbox(whole,'all'));
+    shortened+=short.filter(x=>x.settled).length;
+  };
+  const rawInbox=async(...a)=>{ const r=await cli('inbox','--json',...(a.length?a:['--producer',producer])); assert.equal(r.code,0,r.stderr); await sameList(); return json(r); };
   // Sections 0-9 are about unread work; results the owner read and has not decided yet are the 'undecided' group (section 10).
   const inbox=async(...a)=>{ const box=await rawInbox(...a); const items=box.items.filter(i=>i.group!=='undecided'); return {...box,items,total:items.length}; };
   const ids=(box,group)=>box.items.filter(i=>i.group===group).map(i=>i.request_id).sort();
@@ -264,17 +276,17 @@ try {
   assert.equal(consumed(),3,'restart or inbox changed the consumed count');
   // 6. Reading the cancelled item clears it.
   await cli('get',expiring,'--consumer','owner-digest','--json'); box=await inbox(); assert.deepEqual(ids(box,'cancelled_unread'),[]);
-  // 7. Window: an old unread result is hidden and counted; --since all shows it; a bad --since fails.
+  // 7. Window: an old unread result is not looked up and the inbox says so; --since all shows it; a bad --since fails.
   const writeDb=fn=>{ const db=new DatabaseSync(join(home,'.local/share/dot-bridge/bridge.db')); db.exec('PRAGMA busy_timeout=5000'); try { return fn(db); } finally { db.close(); } };
   const [oldA,oldB,oldC,fresh]=[await claim(await submit()),await claim(await submit()),await claim(await submit()),await claim(await submit())];
   for(const x of [oldA,oldB,oldC,fresh]) await finish(x);
   const ago=h=>new Date(Date.now()-h*3600000).toISOString();
   writeDb(db=>{ const up=db.prepare('UPDATE reports SET created_at=? WHERE request_id=?'); up.run(ago(100),oldA.request_id); up.run(ago(200),oldB.request_id); up.run(ago(300),oldC.request_id); });
-  box=await inbox(); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,fresh.request_id].sort()); assert.equal(box.hidden_older,3); assert.equal(box.delivered_t3,0);
-  assert.match((await cli('inbox','--producer',producer)).stdout,/older items hidden \(--since all to show\)/);
+  box=await inbox(); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,fresh.request_id].sort()); assert.equal(box.older_unread_continuation.checked,false); assert.equal(box.delivered_t3,0);
+  assert.match((await cli('inbox','--producer',producer)).stdout,/older unread results outside this window were not checked and may exist; run .*--since all/);
   box=await inbox('--producer',producer,'--since','all'); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,oldA.request_id,oldB.request_id,oldC.request_id,fresh.request_id].sort()); assert.equal(box.hidden_older,0);
-  box=await inbox('--producer',producer,'--since','5d'); assert.equal(box.hidden_older,2);
-  box=await inbox('--producer',producer,'--since',ago(250)); assert.equal(box.hidden_older,1);
+  box=await inbox('--producer',producer,'--since','5d'); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,oldA.request_id,fresh.request_id].sort());
+  box=await inbox('--producer',producer,'--since',ago(250)); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,oldA.request_id,oldB.request_id,fresh.request_id].sort());
   assert.notEqual((await cli('inbox','--producer',producer,'--since','soon')).code,0);
   // 8. A transport notice is displayed, but only observed consumption moves a result out of unread.
   const sentOne=await claim(await submit()), uncertainOne=await claim(await submit());
@@ -497,5 +509,6 @@ Native recovery fixture`);
       await new Promise(resolve=>faux.close(resolve));
     }
   }
+  assert.ok(shortened>0,'no settled job was ever left out of the short answer');
   console.log('PASS inbox: producer scope, --all, finished unread until get, question until answered, expiry reason, restart, no consumed events, window, notice separate from request read, mark-read');
 } finally { if(service&&service.exitCode===null&&service.signalCode===null) { service.kill('SIGTERM'); await new Promise(r=>service.once('exit',r)); } await rm(fixtureParent,{recursive:true,force:true}); }

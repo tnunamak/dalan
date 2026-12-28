@@ -102,6 +102,17 @@ export function parseWhen(text,now=Date.now()) {
 }
 const stale=(item,cutoff)=>cutoff!==null&&item.group!=='question'&&item.group!=='running'&&Date.parse(item.updated_at)<cutoff;
 
+// What buildInbox needs of one row, for a reader that only lists: a row it would not count becomes its id alone, so that
+// the reader still sees an answer for every id. The brief is shortened to the title the list shows.
+export function listedState(state) {
+  if(state.error) return state;
+  const counted=state.status==='finished'&&state.inbox&&!state.inbox.consumed&&state.inbox.delivered_t3
+    ||state.status==='checking'&&state.verification_evidence;
+  if(!counted&&!inboxItem(state)) return {request_id:state.request_id,settled:true};
+  const {last_blocker,...row}=state;
+  return row.inbox&&'brief' in row.inbox?{...row,inbox:{...row.inbox,brief:firstLine(row.inbox.brief)}}:row;
+}
+
 // Old receipt-only results are counted, not listed, when they were fetched. Stream rows and unanswered questions are
 // not age-filtered. A windowed read may never fetch an older receipt-only result at all (the recent-window route
 // omits it), so hidden_older alone cannot prove none exist: every windowed inbox therefore carries an explicit,

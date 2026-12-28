@@ -109,3 +109,18 @@ test('startup scans past a full page of announced jobs and does not read consume
   assert.equal(walks,1);
   assert.deepEqual(requested,[own]);
 });
+
+test('the list for one session leaves out only what ended before the window',t=>{
+  const db=fixture(t), old=new Date(now-30*86400000).toISOString();
+  db.exec("CREATE TABLE policy_work_orders(request_id TEXT, created_at TEXT, cancelled_at TEXT, state TEXT)");
+  const add=(id,status)=>db.prepare("INSERT INTO assignments(request_id,status,consumer,created_at,target_worker) VALUES(?,?,?,?,'dot')").run(id,status,consumer,old);
+  add('old-queued','queued'); add('old-claimed','claimed'); add('old-finished','finished'); add('old-cancelled','cancelled'); add(own,'finished');
+  db.prepare('INSERT INTO reports VALUES(?,?)').run('old-finished',old);
+  db.prepare('INSERT INTO reports VALUES(?,?)').run(own,created);
+  db.prepare("INSERT INTO policy_work_orders VALUES('old-order',?,NULL,'queued')").run(old);
+  assert.deepEqual(recentOwnerRequestIds(db,{sinceMs}).ids,[own],'without the option nothing changes');
+  const got=recentOwnerRequestIds(db,{sinceMs,unfinished:true});
+  assert.deepEqual(got.ids.sort(),[own,'old-claimed','old-order','old-queued'].sort());
+  assert.equal(got.unfinished,true); assert.equal(got.more,false);
+  assert.equal(recentOwnerRequestIds(db,{sinceMs,unfinished:true,limit:2}).more,true,'a list that was cut says so');
+});

@@ -120,7 +120,8 @@ import { ownerBuildRead, isExactOwnerArtifact, REPORT_NOTICE } from './owner-rep
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {withReusedStatements} from './reused-statements.mjs';
-import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,sessionNoticeOwnsRequest,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
+import {listedState} from './inbox.mjs';
+import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,settledForInbox,sessionNoticeOwnsRequest,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
 import {buildReceiptIndex} from './receipt-index.mjs';
 import {workArtifactProjection,bindWorkArtifact,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
@@ -4691,7 +4692,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/owner-inbox/recent'&&req.method==='GET') {
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       const limit=url.searchParams.get('limit'), offset=url.searchParams.get('offset');
-      const options={sinceMs:Number(url.searchParams.get('since')),...(limit===null?{}:{limit:Number(limit)}),...(offset===null?{}:{offset:Number(offset)})};
+      const options={sinceMs:Number(url.searchParams.get('since')),unfinished:url.searchParams.get('unfinished')==='1',...(limit===null?{}:{limit:Number(limit)}),...(offset===null?{}:{offset:Number(offset)})};
       const consumer=url.searchParams.get('consumer');
       const afterAt=url.searchParams.get('after_at'), afterId=url.searchParams.get('after_id');
       const after=afterAt!==null||afterId!==null?{at:afterAt,id:afterId}:undefined;
@@ -4738,7 +4739,8 @@ const adminServer=http.createServer(async(req,res)=>{
             if(!sessionNoticeOwnsRequest(store.db,requestId,body.notice_consumer)) return {request_id:requestId,error:'not_owned'};
             return {...ownerStateRow(requestId),notice_consumer:body.notice_consumer};
           }
-          return ownerStateRow(requestId);
+          if(body.list_only!==true) return ownerStateRow(requestId);
+          return settledForInbox(store,requestId)?{request_id:requestId,settled:true}:listedState(ownerStateRow(requestId));
         });
       };
       for(let from=0;from<body.items.length;from+=20) {

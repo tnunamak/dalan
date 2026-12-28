@@ -217,6 +217,8 @@ export function ensureRecentOwnerInboxIndexes(db) {
 
 /** Most request ids one recent-results answer names (v3 sets no number; the start-of-session inbox needs a bound). */
 export const RECENT_INBOX_ID_LIMIT=1000;
+// One session's inbox opens a small local file for each id and asks the bridge only for its own, so its list may be longer.
+export const SESSION_INBOX_ID_LIMIT=5000;
 const BLOCKER_LIKE=['%BLOCKED:%','%QUESTION:%'];
 /**
  * The requests whose inbox state may have changed since `sinceMs`: finished, cancelled, or got a progress note in the window,
@@ -225,11 +227,13 @@ const BLOCKER_LIKE=['%BLOCKED:%','%QUESTION:%'];
  * `more` says older ones exist beyond the bound. Open questions have no age limit and sit outside the caller's `limit`, but
  * they are bounded too: at most RECENT_INBOX_ID_LIMIT of them, oldest first, and `more_questions` (also folded into `more`)
  * says newer ones were cut; they surface as the older ones are answered, so no question starves behind newer arrivals.
+ * `unfinished` adds every request without an end, however old, and lifts the bound to SESSION_INBOX_ID_LIMIT: with it the
+ * list leaves out only what ended before the window, so a session's inbox can use it in place of a walk over its receipts.
  */
-export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT,consumer,offset,after}) {
+export function recentOwnerRequestIds(db,{sinceMs,unfinished=false,limit=unfinished?SESSION_INBOX_ID_LIMIT:RECENT_INBOX_ID_LIMIT,consumer,offset,after}) {
   if(consumer!==undefined) return recentSessionNoticeIds(db,{sinceMs,limit,consumer,offset,after});
   if(!Number.isFinite(sinceMs))throw new Error('since must be a time in milliseconds');
-  const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),RECENT_INBOX_ID_LIMIT);
+  const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),unfinished?SESSION_INBOX_ID_LIMIT:RECENT_INBOX_ID_LIMIT);
   const hasLiveness=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_liveness'").get();
   const hasPolicy=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get();
   // Open questions page outside the caller's bound: the cap counts only other rows (rn is per open_q partition), so newer
@@ -251,13 +255,24 @@ export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT,co
       UNION ALL SELECT request_id,created_at,0 FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
       ${hasLiveness?"UNION ALL SELECT request_id,strftime('%Y-%m-%dT%H:%M:%fZ',requester_ms/1000.0,'unixepoch'),0 FROM worker_liveness WHERE requester_ms IS NOT NULL AND closed_ms IS NULL":''}
       ${hasPolicy?'UNION ALL SELECT request_id,created_at,0 FROM policy_work_orders WHERE created_at>=?1 OR cancelled_at>=?1':''}
+      ${unfinished?"UNION ALL SELECT request_id,created_at,0 FROM assignments WHERE status NOT IN ('finished','cancelled')":''}
+      ${unfinished&&hasPolicy?"UNION ALL SELECT request_id,created_at,0 FROM policy_work_orders WHERE state='queued'":''}
     ) GROUP BY request_id
     ) WHERE rn<=CASE open_q WHEN 1 THEN ?5 ELSE ?4 END ORDER BY at DESC`).all(since,BLOCKER_LIKE[0],BLOCKER_LIKE[1],cap+1,RECENT_INBOX_ID_LIMIT+1);
   const moreQuestions=rows.some(r=>r.open_q&&r.rn>RECENT_INBOX_ID_LIMIT);
   return {ids:rows.filter(r=>r.open_q?r.rn<=RECENT_INBOX_ID_LIMIT:r.rn<=cap).map(r=>r.request_id),
-    more:moreQuestions||rows.some(r=>!r.open_q&&r.rn>cap),more_questions:moreQuestions};
+    more:moreQuestions||rows.some(r=>!r.open_q&&r.rn>cap),more_questions:moreQuestions,...(unfinished?{unfinished:true}:{})};
 }
 
+
+/** True for a finished job that no inbox lists: its result was read, it is decided or replaced, and no wake of it is held.
+ * These few reads take the place of the whole row, which costs ten times as much. False only means: build the row. */
+export function settledForInbox(store,requestId) {
+  if(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='finished') return false;
+  if(!store.db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='consumed' LIMIT 1").get(requestId)) return false;
+  if(!store.latestDecision(requestId)&&!store.newerRevision(requestId)) return false;
+  return !store.heldWake(requestId)&&!store.pullQueue.inbox(requestId)&&store.requesterResultStatus(requestId,'finished')==='finished';
+}
 
 // Startup needs terminal notices only, not the owner's global recent history.
 // Apply the exact consumer before ordering/limiting so no global identifiers
