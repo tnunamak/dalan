@@ -10,9 +10,12 @@ Each exists for the `first` and the `second` job:
 - `-patch`: `apply` changes one file in the person's clone, to this job's word.
 - `-listed-once`: the job is in the list of finished jobs once.
 
+- `recent-includes-just-sent`: the second job appears in recent jobs immediately after submission.
+- `recent-newest-first`: that new job is first, followed by the first job.
+
 ## How to get to it (user POV)
 
-`dalan worker allow`, `dalan submit`, `dalan wait`, `dalan get`, `dalan apply` and `dalan jobs`.
+`dalan worker allow`, `dalan submit`, `dalan wait`, `dalan get`, `dalan apply`, `dalan jobs` and `dalan recent-jobs`.
 
 ## Driving it with the harness
 
