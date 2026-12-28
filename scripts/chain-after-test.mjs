@@ -9,6 +9,7 @@ import { scheduler } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
+import { recordSession } from '../src/wake.mjs';
 
 // A real bridge and the real CLI: a job submitted with --after is held out of sight of workers, then released, or cancelled, when
 // the job it waits for ends.
@@ -42,7 +43,7 @@ function bridge() {
     assert.equal(json.result.isError, false, JSON.stringify(json));
     return JSON.parse(json.result.content[0].text);
   };
-  state.cli = (args, input) => spawnSync(process.execPath, ['bin/dalan.mjs', ...args, '--json'], { cwd: repo, env, input, encoding: 'utf8', timeout: 20_000 });
+  state.cli = (args, input, extra = {}) => spawnSync(process.execPath, ['bin/dalan.mjs', ...args, '--json'], { cwd: repo, env: { ...env, ...extra }, input, encoding: 'utf8', timeout: 20_000 });
   state.ok = result => { assert.ifError(result.error); assert.equal(result.status, 0, result.stdout + result.stderr); return JSON.parse(result.stdout); };
   state.submit = (id, extra = []) => state.cli(['submit', '--stdin', '--queue-anyway', ...extra], job(id));
   state.get = id => state.ok(state.cli(['get', id]));
@@ -309,5 +310,26 @@ test('a waiting job whose stored text cannot be opened keeps it, waits, and star
     const started = await b.settled('req_shut_next');
     assert.equal(started.status, 'queued');
     assert.ok(started.assignment.brief.startsWith(brief));
+  } finally { await b.stop(); b.cleanup(); }
+});
+
+test('a Claude Code session that something follows sends a waiting job like any other, and it starts after that session is gone', async () => {
+  const b = bridge();
+  try {
+    await b.start();
+    b.ok(b.submit('req_after_prior'));
+    const session = '11111111-2222-4333-8444-555555555555', configDir = path.join(b.home, '.claude'), folder = path.join(configDir, 'projects', 'p');
+    fs.mkdirSync(folder, { recursive: true });
+    const transcriptPath = path.join(folder, `${session}.jsonl`);
+    fs.writeFileSync(transcriptPath, JSON.stringify({ type: 'user', entrypoint: 'sdk-cli', timestamp: '2026-01-01T00:00:00.000Z' }) + '\n');
+    recordSession(path.dirname(b.dbFile()), { pid: 2_000_000_302, sessionId: session, transcriptPath, configDir });
+    const send = (id, extra) => b.cli(['submit', '--stdin', '--queue-anyway', ...extra], job(id), { CLAUDE_CODE_SESSION_ID: session, DALAN_CONSUMER: '' });
+    assert.equal(b.ok(send('req_after_alone', [])).return_record?.mode, 'native_followed', 'the same session sends a job that waits for nothing');
+    assert.equal(b.ok(send('req_after_next', ['--after', 'req_after_prior'])).status, 'held');
+    fs.rmSync(configDir, { recursive: true, force: true });
+    await b.finish('req_after_prior', 'completed');
+    assert.equal((await b.settled('req_after_next')).status, 'queued');
+    const db = new DatabaseSync(b.dbFile(), { readOnly: true });
+    try { assert.equal(db.prepare('SELECT mode FROM w2_return_binding WHERE request_id=?').get('req_after_next').mode, 'native_followed'); } finally { db.close(); }
   } finally { await b.stop(); b.cleanup(); }
 });

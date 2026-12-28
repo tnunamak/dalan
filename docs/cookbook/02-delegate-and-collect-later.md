@@ -10,14 +10,14 @@ Submit without waiting:
 dalan submit --worker WORKER --execution none --consumer owner-digest --brief "Summarize the tradeoffs of a message queue versus a work queue." --json
 ```
 
-Keep your `request_id`. Come back whenever you like:
+If the answer is `clarify` (exit 3) or `reject` (exit 2), nothing was queued; fix it and send again. A `defer` answer does queue the job, unless you added `--refuse-defer`. Keep your `request_id`. Come back whenever you like:
 
 ```sh
 dalan inbox
-dalan get REQUEST_ID --json
+dalan get REQUEST_ID --consumer owner-digest --json
 ```
 
-`dalan inbox` lists what needs you: finished results you have not read, open questions, undecided results and bridge-cancelled jobs, by default for the last 72 hours. Outside an agent session, `dalan inbox --all` lists every producer's jobs on this bridge home. `dalan get` on a finished job prints the report and marks it read.
+`dalan inbox` lists what needs you: finished results you have not read, open questions, undecided results and bridge-cancelled jobs, by default for the last 72 hours. Outside an agent session, `dalan inbox --all` lists every producer's jobs on this bridge home. `dalan get` on a finished job prints the report and, with `--consumer owner-digest`, marks it read.
 
 ### Wait for one job, or wait for room to refill
 
@@ -32,15 +32,15 @@ dalan wait --drained --producer-thread PRODUCER_ID --max-claimed 0 --max-queued 
 
 Use the producer ID that submitted the jobs. Inside the same Claude Code or Codex session, omit `--producer-thread` to use that session's ID. This looks at the producer's readable jobs, not a snapshot of your batch. If the JSON lists IDs under `unknown`, check them separately; zero in flight does not mean those jobs finished.
 
-The command prints one JSON line. Exit 0 (`drained`) means the selected limits were met. Exit 3 (`attention`) means a new blocker or question; 5 (`worker_break`), 6 (`paused`), and 124 (`timeout`) do not mean the queue is empty. An existing pause, break, or throttle hold can delay the refill signal.
+The command prints one JSON line. Exit 0 (`drained`) means the selected limits were met. Exit 3 (`attention`) means a new blocker or question; 5 (`worker_break`) and 6 (`paused`) do not mean the queue is empty. By default `dalan wait` gives up after 300 seconds, `dalan wait --drained` after 1,740, and `dalan_wait` after 120; exit 124 (or `status: "timeout"`) means the job is still open, so wait again. An existing pause, break, or throttle hold can delay the refill signal.
 
-For an exact batch, keep its request IDs and check each with `dalan get REQUEST_ID --json` or wait on each ID. A terminal job may be cancelled or have a blocked or failed report. Review the outcome and patch before recording a decision, even when nothing is queued or claimed.
+For an exact batch, keep its request IDs and check each with `dalan get REQUEST_ID --consumer owner-digest --json` or wait on each ID. A terminal job may be cancelled or have a blocked or failed report. Review the outcome and patch before recording a decision, even when nothing is queued or claimed.
 
-If you lose the request ID, `dalan recent-jobs` finds recent jobs you submitted from this bridge home.
+If you lose the request ID, `dalan recent-jobs` finds recent jobs you submitted from this bridge home — 15 by default, up to 50 with `--limit N`.
 
 ## With MCP tools (`dalan mcp`)
 
-- `dalan_submit` queues the job and returns; do not wait in the same turn.
+- `dalan_submit` queues the job and returns — a `clarify` or `reject` verdict queues nothing; do not wait in the same turn.
 - Later, `dalan_wait` and `dalan_result` with the `request_id`, or `dalan_jobs` to find the job again if you lost the ID.
 
 The continuing-work tools are built for this pattern ([docs/local-agent-requester.md](../local-agent-requester.md)):

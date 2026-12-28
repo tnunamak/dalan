@@ -87,6 +87,7 @@ import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; impor
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, lenderNames, ownWorkers } from '../src/workers.mjs';
 import { forgetWakeAddress, keepWakeAddress } from '../src/signal.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
+import { safeDownload, sendThroughDownload } from '../src/first-download.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { submissionLimits } from '../src/submission-policy.mjs';
 import { admissionAction, consumerCandidates, sentBy, sentByHeader, readerNames, resultReaderQuery, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -334,6 +335,9 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
         let value;
         try { value=JSON.parse(out); }
         catch { return transportFailure(new Error('invalid admin response')); }
+        const download=res.statusCode===503?safeDownload(value?.repository_download):null;
+        if(download) return reject(Object.assign(new Error(value.error),{kind:'http',http_status:503,repository_download:download,
+          ...(['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{})}));
         const successorRefusal=res.statusCode===409&&value?.code===SUCCESSOR_CAPACITY_FULL&&value.request_certainty==='declined'?
           safeSuccessorCapacityRefusal(value.successor_refusal):null;
         const ownerAction=method==='POST'&&['/answer','/continuing/decline','/confirmation'].includes(route)&&!ownerAccessConcealed(value)
@@ -673,7 +677,8 @@ function nativeInboxReceipts(producer) {
   }
   return [...owned.values()];
 }
-const peekInboxPage=(items,timeoutMs,signal)=>request('/owner-states','POST',{items},{},timeoutMs,true,signal);
+// list_only: the bridge answers with the id alone for a job this list does not show. An older bridge sends every row whole.
+const peekInboxPage=(items,timeoutMs,signal)=>request('/owner-states','POST',{items,list_only:true},{},timeoutMs,true,signal);
 
 // A failure worth retrying: the bridge restarting (transport) or unavailable (5xx).
 const transient=e=>e.kind==='transport'||e.http_status>=500;
@@ -751,22 +756,24 @@ async function acknowledgeOwnerInboxStream(stream) {
 // The requests the bridge says changed since `cutoff` (ms), joined to the receipt files this host holds for them. Only those
 // files are opened, by name, so the cost is the window's size, not the host's lifetime receipt count. Null means the bridge
 // has no such route (an older bridge) or could not answer: the caller then walks every receipt, bounded by its read budget.
-async function readRecentWindow(cutoff, deadline = null, consumer = null, offset = 0, after = null) {
+async function readRecentWindow(cutoff, deadline = null, consumer = null, offset = 0, after = null, session = null) {
   const timeLeft = deadline === null ? 30000 : Math.ceil(deadline-performance.now());
   if(timeLeft<=0) return {timed_out:true};
   let got;
   try {
-    got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff)+(consumer===null?'':'&consumer='+encodeURIComponent(consumer))+(after?'&after_at='+encodeURIComponent(after.at)+'&after_id='+encodeURIComponent(after.id):offset>0?'&offset='+offset:''),'GET',null,{'x-operator-key':operator()},timeLeft,deadline!==null);
+    got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff)+(session===null?'':'&unfinished=1')+(consumer===null?'':'&consumer='+encodeURIComponent(consumer))+(after?'&after_at='+encodeURIComponent(after.at)+'&after_id='+encodeURIComponent(after.id):offset>0?'&offset='+offset:''),'GET',null,{'x-operator-key':operator()},timeLeft,deadline!==null);
   }
   catch(error) {
     if(deadline!==null&&(performance.now()>=deadline||error?.[Symbol.for('dalan.admin_timed_out')])) return {timed_out:true};
     return null;
   }
   if(!Array.isArray(got?.ids)||(consumer!==null&&got.consumer!==consumer)) return null;
+  // For one session the list must be whole: every request without an end, and none cut off. Otherwise its receipts are walked.
+  if(session!==null&&(got.unfinished!==true||got.more===true)) return null;
   const receiptsFor=[];
   for(const id of got.ids) {
     let r; try { r=JSON.parse(fs.readFileSync(receiptPath(id),'utf8')); } catch { continue; }
-    if(r&&typeof r==='object'&&r.request_id===id&&typeof r.token==='string') receiptsFor.push({id,token:r.token,local:true});
+    if(r&&typeof r==='object'&&r.request_id===id&&typeof r.token==='string'&&(session===null||r.producer===session||r.thread===session)) receiptsFor.push({id,token:r.token,local:true});
   }
   return {ids:new Set(got.ids),receipts:receiptsFor,more:got.more===true,next_cursor:got.next_cursor};
 }
@@ -813,9 +820,9 @@ async function inbox() {
   const producer=scopeAll||(markRead&&ids.length)?null:detectedProducer;
   if(!scopeAll&&!producer&&!(markRead&&ids.length)) throw new Error('inbox needs --producer ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID), or --all for every receipt on this host');
   const legacy={on:false};
-  // The start-of-session inbox: ask the bridge which requests changed inside the window, then read only those receipts.
+  // Ask the bridge which requests changed inside the window, then read only those receipts.
   // Its cost does not grow with the receipts on the host. A bridge without the route is walked receipt by receipt.
-  const recent=!markRead&&scopeAll&&cutoff!==null?await readRecentWindow(cutoff):null;
+  const recent=!markRead&&cutoff!==null?await readRecentWindow(cutoff,null,null,0,null,producer):null;
   const receiptsInScope=recent?recent.receipts.filter(r=>r.local):producerReceipts(receipts,producer);
   if(markRead&&ids.length) {
     return markInboxRead(ids.map(id=>({id,token:receipt(id).token}))); // the same proof as `dalan get`
@@ -1419,10 +1426,12 @@ async function main() {
       // No clear answer to a send: ask the bridge whether the job is there. When it is, the same request again returns the reply
       // that was lost; a request ID never makes a second job.
       const send=async()=>{
-        if(dryRun) return sendOnce();
-        try { return await sendAfterClockStop(()=>sendOnce(),{tell:line=>console.error(`dalan: ${line}`)}); }
+        const tell=line=>console.error(`dalan: ${line}`), fromMcp=process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'; // an MCP call has a time limit of its own
+        const waiting={tell,...(fromMcp?{limitMs:60_000}:{})};
+        if(dryRun) return sendThroughDownload(()=>sendOnce(),waiting);
+        try { return await sendThroughDownload(()=>sendAfterClockStop(()=>sendOnce(),{tell}),waiting); }
         catch(error) {
-          if(activeW2||error.request_certainty!=='unconfirmed') throw error;
+          if(activeW2||error.repository_download||error.request_certainty!=='unconfirmed') throw error;
           error.arrived=await sendArrived(id);
           if(error.arrived!==true) throw error;
           // The stored job can be another one under the same ID; then that refusal is the answer.
@@ -1458,6 +1467,7 @@ async function main() {
           result=await send();
         }
       } catch(error) {
+        if(error.repository_download) error.fix=['run the same command again; the download goes on meanwhile and keeps what it has'];
         if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
         if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
         if(!dryRun&&!activeW2&&error.refusal_code==='send_not_stored') { error.local_code='send_not_stored';error.fix=['wait a minute, then run the same dalan submit command again; if it fails three times, look with dalan doctor']; }

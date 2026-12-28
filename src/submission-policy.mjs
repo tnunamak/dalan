@@ -804,7 +804,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const loadScan=()=>{
     loadedScan??=scanInput?scanInput(input):(()=>{
       let mirror;
-      try { mirror=prepareGithubRepo(input,{worker}); } catch(error) { if(error.code==='DOT_BRIDGE_INVALID_INPUT') throw error;throw infrastructureError(error.message); }
+      try { mirror=prepareGithubRepo(input,{worker}); } catch(error) { if(error.code==='DOT_BRIDGE_INVALID_INPUT'||error.repositoryDownload) throw error;throw infrastructureError(error.message); }
       const revision=input.head_sha||input.base_sha;
       const tree=git(mirror,['ls-tree','-r','-z',revision]).split('\0').filter(Boolean).map(entry=>{const tab=entry.indexOf('\t');if(tab<0) throw infrastructureError('submission scope scanner failed');return {mode:entry.slice(0,6),path:entry.slice(tab+1)};});
       const files=tree.map(entry=>entry.path),symlinks=tree.filter(entry=>entry.mode==='120000').map(entry=>entry.path);
@@ -1343,6 +1343,8 @@ export function awaitSubmissionScanner(worker, assignment, options = {}) {
   return new Promise((resolve,reject)=>{
     let replied = false;
     const timer=setTimeout(()=>{reject(infrastructureError('submission scope scanner timeout'));worker.terminate();},180000);
+    // The repository is still on its way: no verdict yet, and nothing of the job is told.
+    worker.once('message',message=>{if(message.repositoryDownload) {replied=true;clearTimeout(timer);reject(Object.assign(infrastructureError(message.error),{repositoryDownload:message.repositoryDownload}));}});
     // The worker holds a snapshot of the registry taken when it started. A secret registered later is checked here,
     // in the main thread, before any verdict is returned.
     const lateSecret=()=>{try{return hasSecretContent(renderAssignment(assignment));}catch{return false;}};
@@ -1362,5 +1364,5 @@ if(!isMainThread&&workerData?.operation==='submission') setImmediate(()=>{
   for(const secret of workerData.secrets??[]) registerSecret(secret);
   let policy;
   try {const warnings=[];parentPort.postMessage({assignment:validateSubmission(workerData.assignment,{...workerData.options,warnings,onPolicy:value=>{policy=value;}}),warnings,policy});}
-  catch(error) {parentPort.postMessage({error:error.message,code:error.code,policy,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,sensitive_field:error.sensitive_field,secret_place:error.secret_place,expandedPayload:error.expandedPayload??null,pinnedSourceUnavailable:error.pinnedSourceUnavailable===true});}
+  catch(error) {parentPort.postMessage({error:error.message,code:error.code,policy,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,sensitive_field:error.sensitive_field,secret_place:error.secret_place,expandedPayload:error.expandedPayload??null,pinnedSourceUnavailable:error.pinnedSourceUnavailable===true,repositoryDownload:error.repositoryDownload});}
 });

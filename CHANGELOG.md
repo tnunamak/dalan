@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.141
+
+The first job on a large repository works on a slow connection too, and the inbox opens at once.
+
+- **The first download of a repository goes on where it stopped.** A download that was cut off or took longer than two minutes was thrown away, and the next try began from nothing. Now it continues, and `dalan submit` waits and says how far it is. The first download of a small repository takes a little longer than before.
+- **`dalan inbox` answers in about a quarter of a second.** In an agent session on a computer that has sent many thousands of jobs, it took one to two seconds. It no longer counts unread results older than its time window; it says that there may be some and names the command that lists them.
+- **The first `dalan status` after a start comes sooner.** With 50,000 old jobs it takes a little over one second instead of more than four.
+- **A job that waits for another one can be sent from Claude Code like any other.** `dalan submit --after` was refused there with `consumer_unreachable`.
+- **One alert for each worker that has stopped reading its messages.** You got one for every single message.
+- **The guides say what Dalan really does.** The getting-started guide answers what a first user ran into, and thirty other points are corrected.
+- **`dalan service open-address` names the right next step in two rare cases.**
+
 ## 0.9.140
 
 Dalan stays quick when it has many old jobs, and a job that waits for another one is safer.

@@ -1133,6 +1133,9 @@ export class Store {
       -- History reads use the expression explicitly, so live lane joins keep their existing access path.
       CREATE INDEX IF NOT EXISTS claims_worker_time ON claims(CAST(worker AS TEXT), claimed_at);
       CREATE INDEX IF NOT EXISTS assignments_stranded_legacy ON assignments(status,consumer,created_at,request_id) WHERE cancelled_at IS NULL;
+      -- Counts and start passes over every finished job: these two hold all they need, so no job text and no report text is read.
+      CREATE INDEX IF NOT EXISTS assignments_status_consumer ON assignments(status,consumer,request_id);
+      CREATE INDEX IF NOT EXISTS reports_when ON reports(request_id,created_at,outcome);
       CREATE INDEX IF NOT EXISTS messages_unread_inbox ON messages(target_worker,status,created_at,message_id,preview);`);
   }
   migrate() {
@@ -10369,10 +10372,10 @@ export class Store {
   deliveryMuted(id) { return !!this.db.prepare('SELECT 1 FROM assignment_delivery_mutes WHERE request_id=?').get(id); }
   suppressFinishedQuestions(requestId=null) {
     // One job, or every finished job. The two statements are not merged with `? IS NULL OR`: that form defeats the request_id index
-    // and scanned every pending row on each finish.
-    const supersede="UPDATE notifications SET state='suppressed',last_error='result superseded question' WHERE (kind='blocker' OR kind='wait' AND body IS NOT NULL) AND state IN ('pending','failed') AND id NOT GLOB 'evt_refused_*'";
-    if(requestId===null) this.db.prepare(`${supersede} AND request_id IN (SELECT request_id FROM assignments WHERE status='finished')`).run();
-    else this.db.prepare(`${supersede} AND request_id=? AND request_id IN (SELECT request_id FROM assignments WHERE status='finished' AND request_id=?)`).run(requestId,requestId);
+    // and scanned every pending row on each finish. For every job it starts at the notices that can still go out, not at the jobs.
+    const supersede=(index='')=>`UPDATE notifications${index} SET state='suppressed',last_error='result superseded question' WHERE (kind='blocker' OR kind='wait' AND body IS NOT NULL) AND state IN ('pending','failed') AND id NOT GLOB 'evt_refused_*'`;
+    if(requestId===null) this.db.prepare(`${supersede(' INDEXED BY notifications_due')} AND EXISTS(SELECT 1 FROM assignments a WHERE a.request_id=notifications.request_id AND a.status='finished')`).run();
+    else this.db.prepare(`${supersede()} AND request_id=? AND request_id IN (SELECT request_id FROM assignments WHERE status='finished' AND request_id=?)`).run(requestId,requestId);
   }
   quietDelivery(id,reason) {
     // Keep results/questions in the existing wait queue. Watches stay visible to

@@ -4,23 +4,27 @@ Dalan keeps a local Git mirror, a reusable repository cache, so jobs can fetch p
 
 ## First download
 
-The first job of a worker for a repository downloads the repository. Dalan stops that download after two minutes and throws it away, so for a large repository or a slow connection the next try starts from nothing and most likely fails too. Later jobs fetch only what is new.
+The first job of a worker for a repository downloads the repository. That takes as long as it takes. The job waits: `dalan submit` says every half minute how far the download is and sends the job when it is complete. An agent that sends through MCP gets the same words after about a minute and sends the job again, with the same `request_id`; nothing is stored twice.
 
-Until Dalan can continue such a download, do it once yourself. Git has no time limit there:
+The download goes on after a cut connection, and after a stop of Dalan when the job is sent again. It keeps every finished step, so a cut costs only the step that was open: about five seconds of your connection, at most 32 MB, or one file when a single file is larger than that. Several jobs for the same worker and repository share one download. Each worker has its own copy, so each worker downloads once.
 
-1. Send the job once. The refused job leaves an empty copy that you can fill.
-2. Find the folder that Dalan works in. For an installed service, `dalan paths --workspace-root` prints it. For a trial, it is the folder `workspace` in the `Home` that `dalan try` printed.
-3. Fill the copy. Put that folder in the place of `FOLDER`, and your names in the place of `WORKER`, `OWNER` and `NAME`:
+It stops with an error only when the server refuses (for example, without a sign-in), or when nothing at all arrived in ten tries in a row (three, when nothing ever arrived). What is there stays for the next job. Later jobs fetch only what is new, within two minutes.
 
-```sh
-git --git-dir="FOLDER/mirrors/workers/WORKER/OWNER/NAME.git" fetch https://github.com/OWNER/NAME.git '+refs/heads/*:refs/heads/*'
-```
+Dalan removes a copy that no job has used for a week, or earlier when the disk is low. The next job then downloads the repository again.
 
-4. Send the job again.
+### How it goes on
 
-Dalan removes a copy that no job has used for a week, or earlier when the disk is low. The next job then downloads the repository again, and for a large one you repeat these steps.
+Git cannot continue a pack that was cut off, so `src/first-download.mjs` asks for less at a time and keeps its steps in `first-download/` inside the mirror:
 
-Each worker has its own copy, so do this for each worker that gets jobs for the repository. For a private repository, Git asks for your sign-in here; `gh auth setup-git` lets it use the one of the GitHub CLI. Dalan itself needs that sign-in too.
+1. The commits and folders, without the contents of files (`--filter=blob:none`), first 1,000 commits deep and then deeper.
+2. The contents, by their object names, sorted by path. This request does not name the commits that are here already: GitHub would take their files for present and leave them out. Versions of one file then travel together and Git sends the differences. In Git's own order, the objects of Dalan's repository took 2.5 to 3.6 times as many bytes.
+3. Then the ordinary fetch below runs once. It finds everything there, checks it and publishes the names.
+
+A step grows to about five seconds of the line's speed, between 1 and 32 MB, and gets smaller after a cut. A server that does not know the filter sends contents with the commits; then only the depth steps divide the download, and a very large single commit is one step.
+
+Other ways do not fit. Depth steps alone cannot divide a large first commit. Bundles need a file that the server prepares, which GitHub does not offer. A lasting partial clone would fetch missing files during a job, with a sign-in that a job must not have. That is why the steps end in a complete copy, without a partial-clone setting.
+
+The download is a process of its own under the locks described below. It ends within about a second when the Dalan process that started it is gone.
 
 ## How a fetch works
 
@@ -30,7 +34,7 @@ Python 3.8+ must be on the bridge service PATH as `python3`; install Python 3
 and update that service's PATH if the prerequisite diagnostic appears. The
 supervisor checks `python3` before launching the guardian, independently of host-check execution. This prerequisite applies whenever mirror fetching runs, before creating a mutex, receipt, or disposable attempt.
 No compiler is required. Both platforms use `flock` and a fetch-specific Python group anchor. Linux additionally uses `PR_SET_CHILD_SUBREAPER`; macOS uses
-`kqueue NOTE_EXIT`. A job has 120 seconds for its fetch. That time also covers the one
+`kqueue NOTE_EXIT`. After the first download, a job has 120 seconds for its fetch. That time also covers the one
 `--refetch` that a corruption error permits, and the second fetch that repairs an incomplete mirror. There is no setting for it. A caller inside Dalan that names no limit gets 15 minutes; none does today: a continuing job that copies its source from another worker's mirror has 60 seconds.
 The remaining deadline also gates publication: it is checked between object operations and caps
 the Git commands that list staged refs and publish their transaction. Expiry before the ref
@@ -119,6 +123,6 @@ The fixture transport can close its own stream after a fixed delay. The test doe
 
 `scripts/mirror-dangling-refs-test.mjs` builds a mirror with dangling pin, branch and pull-request refs and a missing needed pin. It shows that an ordinary fetch fails with `bad object`, that the repair logs and deletes only the dangling refs, that the needed pin is restored and verified, and that an unfetchable pin is refused. `scripts/mirror-repair-test.mjs` tests real missing-blob repair with a live worktree.
 
-These tests prove local object and process ownership behavior. They do not
+These tests prove local object and process ownership behavior. `scripts/first-download-test.mjs` serves an invented repository over HTTP at a limited speed, cuts it three times and stops the asking process; `FIRST_DOWNLOAD_MB=300 FIRST_DOWNLOAD_RATE=12000000` makes it a measurement. They do not
 measure transfer time for a large GitHub repository, test power loss durability,
 or prove containment of a hostile executable that escapes its process group.

@@ -120,7 +120,8 @@ import { ownerBuildRead, isExactOwnerArtifact, REPORT_NOTICE } from './owner-rep
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {withReusedStatements} from './reused-statements.mjs';
-import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,sessionNoticeOwnsRequest,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
+import {listedState} from './inbox.mjs';
+import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,settledForInbox,sessionNoticeOwnsRequest,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
 import {buildReceiptIndex} from './receipt-index.mjs';
 import {workArtifactProjection,bindWorkArtifact,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
@@ -3847,7 +3848,8 @@ const adminServer=http.createServer(async(req,res)=>{
       // A held job is replayed later, so a missing consumer is refused now, not when the predecessor ends.
       const heldConsumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment?.schema_version);
       if(!heldReplayCandidate&&!(typeof id==='string'&&store.hasAssignment(id)))
-        assertReachable(heldConsumer,body,parseDelivery(body.delivery===undefined?'none':body.delivery),selectReachabilityDisposition('held'));
+        assertReachable(heldConsumer,body,parseDelivery(body.delivery===undefined?'none':body.delivery),
+          selectReachabilityDisposition('held',store.returnModeOf(body.return_mode===undefined?null:{mode:body.return_mode,route:body.return_route})));
       admissionAction(body.action,body.assignment?.schema_version);
       // The name is kept as it was given: who is connected is checked again when the job is released.
       if(trialWorker&&!heldReplayCandidate) workerOfTrial(body.worker,trialAgent());
@@ -3950,7 +3952,6 @@ const adminServer=http.createServer(async(req,res)=>{
       // A retry that omits the consumer keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
       const sentConsumer=typeof body.consumer==='string'?body.consumer:undefined;
       const consumer=sentConsumer===undefined&&store.hasAssignment(body.assignment.request_id)?null:admissionConsumer(sentConsumer,body.assignment.schema_version);
-      // A release replay is a new admission. Recheck the current delivery, but do not convert the held request into native evidence.
       if(!retry) {
         const heldAdmission=submitsAfter||(follows!==null&&hasHeldFollowup(store.db,body.assignment.request_id));
         const selectedMode=store.returnModeOf(returnRequest,w2Horizon);
@@ -4691,7 +4692,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/owner-inbox/recent'&&req.method==='GET') {
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       const limit=url.searchParams.get('limit'), offset=url.searchParams.get('offset');
-      const options={sinceMs:Number(url.searchParams.get('since')),...(limit===null?{}:{limit:Number(limit)}),...(offset===null?{}:{offset:Number(offset)})};
+      const options={sinceMs:Number(url.searchParams.get('since')),unfinished:url.searchParams.get('unfinished')==='1',...(limit===null?{}:{limit:Number(limit)}),...(offset===null?{}:{offset:Number(offset)})};
       const consumer=url.searchParams.get('consumer');
       const afterAt=url.searchParams.get('after_at'), afterId=url.searchParams.get('after_id');
       const after=afterAt!==null||afterId!==null?{at:afterAt,id:afterId}:undefined;
@@ -4738,7 +4739,8 @@ const adminServer=http.createServer(async(req,res)=>{
             if(!sessionNoticeOwnsRequest(store.db,requestId,body.notice_consumer)) return {request_id:requestId,error:'not_owned'};
             return {...ownerStateRow(requestId),notice_consumer:body.notice_consumer};
           }
-          return ownerStateRow(requestId);
+          if(body.list_only!==true) return ownerStateRow(requestId);
+          return settledForInbox(store,requestId)?{request_id:requestId,settled:true}:listedState(ownerStateRow(requestId));
         });
       };
       for(let from=0;from<body.items.length;from+=20) {
@@ -5355,6 +5357,14 @@ const adminServer=http.createServer(async(req,res)=>{
     } catch { /* the original response is authoritative */ }
     if(e.code==='confined_workspace_unavailable')return json(res,503,{code:e.code,error:e.message});
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
+    // The first download of the repository still runs: nothing failed, and the sender asks again (src/first-download.mjs).
+    if(e.repositoryDownload) {
+      let notStored=false;
+      if(sentId!==null&&!mutationMayHaveCommitted&&preparing?.only())
+        try { notStored=!store.hasAssignment(sentId)&&!store.pullQueue.row(sentId)&&!hasHeldFollowup(store.db,sentId); } catch { /* unreadable store: stay unconfirmed */ }
+      if(rejected) log({kind:'submit_waits_for_repository',...rejected,...e.repositoryDownload,attempt_latency_ms:Date.now()-requestStartedAt});
+      return json(res,503,{code:e.code,error:e.message,reason:e.message,repository_download:e.repositoryDownload,...(notStored?{stored:false}:{}),request_certainty:notStored?'declined':'unconfirmed'});
+    }
     if(e.code===RECOVERY_POINT_REQUIRED)return json(res,503,recoveryPoint.problem());
     if(e.destinationMetadataTimeout===true) {
       if(rejected) log({kind:'submit_rejected',...rejected,status:503,reason:'t3_metadata_timeout',reason_codes:['t3_metadata_timeout'],attempt_latency_ms:Date.now()-requestStartedAt});

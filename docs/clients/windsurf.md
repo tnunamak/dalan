@@ -26,7 +26,7 @@ Every Windsurf tool call prompts for approval unless you allow the tool. Review 
    dalan setup --client windsurf --write
    ```
 
-   which merges the `dalan` key into `~/.codeium/windsurf/mcp_config.json` and keeps your other servers, or run `dalan setup --client windsurf` to print the entry and merge it into the `mcpServers` map of that file by hand:
+   which merges the `dalan` key into `~/.codeium/windsurf/mcp_config.json` and keeps your other servers; a different `dalan` entry already there stops the write — add `--replace-existing` to replace it, or run `dalan setup --client windsurf` to print the entry and merge it into the `mcpServers` map of that file by hand:
 
    ```json
    {
@@ -42,7 +42,7 @@ Every Windsurf tool call prompts for approval unless you allow the tool. Review 
 
    For a `dalan try` bridge, pass `--home /absolute/path/to/the-running-bridge-home` (or run setup with `DALAN_HOME` set) so `env` also carries `"DALAN_HOME": "..."`. Use an absolute path; do not leave `$HOME` or `~` in it. If Windsurf cannot start `dalan`, add `--command "$(command -v dalan)"`. Newer builds also read `~/.config/devin/mcp_config.json`; use `--path FILE` with `--write` to target that file.
 4. Restart Windsurf so it loads the server, open Cascade, and ask it to call `dalan_status`. Check that the returned status belongs to your bridge before submitting a job.
-5. Delegate a job. Ask Cascade to run `dalan_submit` with your assignment and your worker's name, then `dalan_wait` with the returned `request_id` (repeat it while it reports `timeout`), then `dalan_result` and show you the report. If `dalan_wait` reports a question, Cascade reads it with `dalan_questions`, asks you, and answers with `dalan_answer` before waiting again.
+5. Delegate a job. Ask Cascade to run `dalan_submit` with your brief and your worker's name, then `dalan_wait` with the returned `request_id` (repeat it while it reports `timeout`), then `dalan_result` and show you the report. If `dalan_wait` reports a question, Cascade reads it with `dalan_questions`, asks you, and answers with `dalan_answer`, giving the job's `id`, the returned `question_id` and your reply as `text`, before waiting again.
 
 Closing Windsurf does not cancel the job: the bridge owns it, and its result stays available through `dalan_result` with the request ID. To withdraw a job, ask Cascade to call `dalan_cancel` with its request ID.
 

@@ -454,6 +454,7 @@
   "node scripts/fixture-service-test.mjs",
   "node scripts/pinned-repository-fetch-test.mjs",
   "node scripts/mirror-fetch-test.mjs",
+  "node scripts/first-download-test.mjs",
   "node --test scripts/systemd-container-safety-test.mjs",
   "node scripts/host-start-classification-test.mjs",
   "node scripts/t3-result-delivery-test.mjs",
@@ -1105,6 +1106,7 @@
   "node --test src/desktop-result-notice.test.mjs",
   "node --test scripts/history-growth.test.mjs",
   "node --test scripts/owner-use-window.test.mjs",
+  "node --test scripts/start-reads.test.mjs",
   "node --test src/restore-witness-blocks.test.mjs",
   "node --test src/reused-statements.test.mjs"
 ]

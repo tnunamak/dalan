@@ -88,7 +88,7 @@ The distinction matters: **`execution_scope` is `read-only`; executor selection 
 
 ```sh
 dalan submit --worker NAME --execution none --consumer owner-digest --file first-job.json
-dalan get REQUEST_ID --json
+dalan get REQUEST_ID --consumer owner-digest --json
 ```
 
 Use the `request_id` from the submit response for `REQUEST_ID`. Save the JSON and that ID; if the response is lost, retry the identical file/ID, not a new job. Confirm `execution` is `none` and the intended target worker before continuing.
@@ -102,7 +102,7 @@ Use the connector you enabled in the intended Claude chat. Push delivery and sch
 After the worker finishes, the owner reads the bridge record, not just the chat reply:
 
 ```sh
-dalan get REQUEST_ID --json
+dalan get REQUEST_ID --consumer owner-digest --json
 ```
 
 Confirm that the job's status is `finished` and its report outcome is `completed`. Check the intended worker, execution `none` and the exact `SMOKE` value from `first-job.json`. A chat answer without the matching bridge report is not completion. After reviewing the report, run `dalan decide REQUEST_ID accepted`. Stop after this one job; repository work and recurring runs need their own setup.

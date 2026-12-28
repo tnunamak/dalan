@@ -381,7 +381,7 @@ function walker({ spec, home, commands, markdown, account }) {
         return session.text;
       };
       // The page gives the command for the commit from 0.9.109 on. An older page does not, and the walk says what it ran.
-      const how = 'git fetch && git rev-parse origin/HEAD';
+      const how = 'git fetch && git rev-parse origin/main';
       const told = markdown.includes(how);
       expect(told || walk.version.localeCompare('0.9.109', 'en', { numeric: true }) < 0, `${GUIDE} no longer has the command that prints the commit: ${how}`);
       const work = fs.mkdtempSync(path.join(home, 'walk-change-'));
@@ -402,7 +402,7 @@ function walker({ spec, home, commands, markdown, account }) {
         await done(dalan(named('dalan worker allow assistant OWNER/REPO')), 'dalan worker allow failed');
         const listed = await done(dalan(readme('dalan worker list assistant --json')), 'dalan worker list failed');
         expect(listed.toLowerCase().includes(REPOSITORY.toLowerCase()), `dalan worker list does not show ${REPOSITORY}`);
-        const sha = (await done(shell(told ? how : 'git rev-parse origin/HEAD', { cwd: clone }), 'could not read the commit')).trim();
+        const sha = (await done(shell(told ? how : 'git rev-parse origin/main', { cwd: clone }), 'could not read the commit')).trim();
         expect(/^[0-9a-f]{40}$/.test(sha), `not a commit: ${sha}`);
         const job = readmeJson(markdown, '"execution_scope": "implementation"');
         job.request_id = `walk_change_${randomBytes(6).toString('hex')}`;

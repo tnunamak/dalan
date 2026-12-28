@@ -22,7 +22,7 @@
 | `dalan_questions` | Lists identified questions for a job. Pass `id` (the request_id). Human-only questions require operator action. | yes |
 | `dalan_answer` | Answers a question through the answer journal. Pass `id`, `question_id` and `text`. Exact retries reuse the saved attempt; different text is refused. Cannot answer human-only questions with owner authority alone. | no |
 | `dalan_tools` | Lists the host tools the owner saved with `dalan tool save` (`dalan tool saved --json`): name, class, description. Pass a name in `dalan_submit` `tools` (with `worker`) to attach it. | yes |
-| `dalan_publish` | Previews or opens a finished job's patch as a draft pull request from a local clone, like `dalan materialize`. Pass `request_id` and `dir` (absolute path of the clone). `dry_run` defaults to true (preview only); with `dry_run` false it publishes only under a standing grant and returns the PR URL. The job must have asked for it at hand-over (`publication` and `base_ref`). It never approves: with a `per_pr` policy nothing is published in this version. | no |
+| `dalan_publish` | Previews or opens a finished job's patch as a draft pull request from a local clone, like `dalan materialize`. Pass `request_id` and `dir` (absolute path of the clone). `dry_run` defaults to true (preview only); with `dry_run` false it publishes only under a standing grant and returns the PR URL. The call gives up after 90 seconds; a draft may still have been opened, so look before calling again. The job must have asked for it at hand-over (`publication` and `base_ref`). It never approves: with a `per_pr` policy nothing is published in this version. | no |
 | `dalan_status` | Returns `dalan status --json`. | yes |
 
 Recent jobs searches the 80 latest private local receipts; jobs without a receipt are not listed. The bridge verifies each receipt and never returns an unowned job, a full brief, or a receipt capability. Reading a list does not authorize or perform cancellation.
@@ -127,7 +127,7 @@ Keep `--scope user`. Without it, Claude Code registers the server for the curren
 
 ### Background delegation in Claude Code
 
-In an interactive terminal on Claude Code 2.1.332 or newer, ask Claude to delegate to your hosted worker using `dalan_delegate`. Keep the MCP runtime on its default v2 settings. The call appears in `/tasks` after submission. Claude Code follows it in the background and starts a turn with the result if the conversation is idle. To cancel, select the task in `/tasks` and press `x`. To recover a task after exiting, resume the same Claude Code session with the same Dalan server name and bridge home. [Claude Code MCP Tasks](https://code.claude.com/docs/en/mcp#mcp-tasks-that-run-on-the-server)
+In an interactive terminal on Claude Code 2.1.332 or newer, ask Claude to delegate to your hosted worker using `dalan_delegate`. Keep the MCP runtime on its default v2 settings. The call appears in `/tasks` after submission. Claude Code follows it in the background and starts a turn with the result if the conversation is idle. Pressing `x` on the task cancels it only before a worker takes it; once taken, withdraw it with `dalan_cancel` — the worker may still finish computing. To recover a task after exiting, resume the same Claude Code session with the same Dalan server name and bridge home. [Claude Code MCP Tasks](https://code.claude.com/docs/en/mcp#mcp-tasks-that-run-on-the-server)
 
 ### Optional local resume adapter
 

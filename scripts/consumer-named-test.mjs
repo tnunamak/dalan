@@ -460,7 +460,7 @@ test('existing jobs migrate to unnamed-legacy and are neither decided nor moved'
   const id = submit('req_mig_000000001', 'steward'); finish(id);
   const before = dump(store, 'assignments').replace(/"(?:consumer|action)":(?:"[^"]*"|null),?/g, '').replace(/,(?=[}\]])/g, '');
   const decisionsBefore = dump(store, 'decisions');
-  store.db.exec('DROP TABLE consumption_receipts; DROP INDEX IF EXISTS assignments_stranded_legacy; ALTER TABLE assignments DROP COLUMN consumer;');
+  store.db.exec('DROP TABLE consumption_receipts; DROP INDEX IF EXISTS assignments_stranded_legacy; DROP INDEX IF EXISTS assignments_status_consumer; ALTER TABLE assignments DROP COLUMN consumer;');
   store.db.close();
   const reopened = new Store(file);
   assert.ok(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='assignments_stranded_legacy'").get(), 'the upgrade recreates the stranded-legacy index after adding the consumer column');
@@ -783,7 +783,7 @@ test('a consumed result settles its waiting notice; a one-time migration settles
   // pending. A fourth job was never read. The backfill runs on the open that adds the consumer column, and only then.
   const never = submit('req_set_000000004', 'owner-digest'); finish(never); waiting(never, 'n4');
   store.consumeOnce(old, 'get'); store.db.prepare("UPDATE notifications SET state='pending',terminal_reason=NULL WHERE id='n3'").run();
-  store.db.exec('DROP TABLE consumption_receipts; DROP INDEX IF EXISTS assignments_stranded_legacy; ALTER TABLE assignments DROP COLUMN consumer;');
+  store.db.exec('DROP TABLE consumption_receipts; DROP INDEX IF EXISTS assignments_stranded_legacy; DROP INDEX IF EXISTS assignments_status_consumer; ALTER TABLE assignments DROP COLUMN consumer;');
   store.db.close();
   const reopened = new Store(file);
   assert.ok(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='assignments_stranded_legacy'").get(), 'the upgrade recreates the stranded-legacy index after adding the consumer column');

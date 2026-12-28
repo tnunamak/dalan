@@ -18,7 +18,7 @@ Answer from an MCP agent: `dalan_wait` reports the waiting question, then call `
 
 Several questions can be open at once; answer each by its ID. A question marked for a person (for example, a sign-in or a payment) needs you, not your agent.
 
-A question does not pause the worker's time limit. A worker that runs on a schedule sees the answer on its next run.
+On an ordinary job, asking ends that run at once; after your answer, a new run takes the job and reads the answer. Answer within 72 hours, or before the job's own deadline if sooner, or the job ends as blocked.
 
 ## Send a note to a running job
 
@@ -28,7 +28,7 @@ A note goes to one job. The worker sees it in `get`, and `list_pending` lists jo
 dalan note REQUEST_ID "Skip the flaky integration test; it is tracked separately."
 ```
 
-A note is up to 4 KiB.
+A note is up to 4 KiB, 16 KiB in all per job.
 
 ## Send a message to a worker
 

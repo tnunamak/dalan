@@ -8,7 +8,7 @@ dalan checks enable OWNER/REPO --dir ~/code/REPO
 
 Dalan reads the repository, shows the commands it will use and the limits it will apply, and asks `y/N`. Pass `--yes` to skip the question (you need it when there is no terminal). It then writes two owner files and, on Linux, turns host checks on for the installed service. It prints the restart command to run. If the bridge keeps its own copy of the repository, `--dir` is optional.
 
-Host checks need Linux. On macOS and Windows the command says so and writes nothing; jobs on the repository return untested patches.
+Host checks need Linux. On macOS and Windows the command says so and writes nothing; jobs on the repository return without Dalan's own checks; the worker may have tested.
 
 ## What it detects
 

@@ -34,7 +34,7 @@ The table lists the common commands. Run `dalan help --all` to see every command
 | `dalan doctor --json` | Reports local execution readiness and configuration warnings. |
 | `dalan submit --worker NAME --execution none --consumer owner-digest --file job.json --json` | Queues a job without requesting host checks or automatic owner delivery. `--consumer owner-digest` names you as the reader of its result. |
 | `dalan wait REQUEST_ID` | Waits for completion, a question, a blocker, cancellation or timeout. The default timeout is 300 seconds. |
-| `dalan get REQUEST_ID --json` | Reads progress, report, artifacts and evidence; marks the result read. |
+| `dalan get REQUEST_ID --consumer owner-digest --json` | Reads progress, report, artifacts and evidence; with `--consumer owner-digest` it marks the result read (an unnamed piped read only looks). |
 | `dalan inbox --all --json` | Finds receipts across requester sessions without marking results read. Covers the last 72 hours unless you pass `--since`. |
 | `dalan note REQUEST_ID "text"` | Appends a job-specific message. |
 | `dalan questions REQUEST_ID --json` | Lists identified questions when the selected catalog supports them. |

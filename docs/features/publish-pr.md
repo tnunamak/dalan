@@ -72,7 +72,7 @@ The brief, the answers to a worker's questions and later notes are your requeste
 
 ## From an agent with no terminal
 
-The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the local clone) and `dry_run`. It runs the same code as `dalan materialize`. `dry_run` defaults to `true`: the first call previews and changes nothing. With `dry_run` set to `false` it publishes only when a standing grant in `materialize.json` covers the repository, and it returns the draft pull request URL. It never passes `--approve`. With a `per_pr` policy nothing is published in this version. A refusal comes back as `not_published` with the reason, what it means and the fix.
+The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the local clone) and `dry_run`. It runs the same code as `dalan materialize`. `dry_run` defaults to `true`: the first call previews and changes nothing. With `dry_run` set to `false` it publishes only when a standing grant in `materialize.json` covers the repository, and it returns the draft pull request URL. The call gives up after 90 seconds; a draft may still have been opened, so look for the `dalan/v1/…` branch or draft on GitHub before calling again. It never passes `--approve`. With a `per_pr` policy nothing is published in this version. A refusal comes back as `not_published` with the reason, what it means and the fix.
 
 ## A pull request that the worker opened
 

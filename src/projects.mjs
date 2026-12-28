@@ -1,8 +1,8 @@
 import { defaultPath,workspaceRoot } from './paths.mjs';
 import { normalizeFirstPartyBuild } from './delegated-build-output-cache.mjs';
-import { docsUrl } from './docs-url.mjs';
 import { readEnv } from './env.mjs';
-import { fetchMirror } from './mirror-fetch.mjs';
+import { fetchMirror, firstDownload, hasPins } from './mirror-fetch.mjs';
+import { downloadText, FIRST_DOWNLOAD_FOLDER } from './first-download.mjs';
 import { ghLoginHome } from './gh-env.mjs';
 import { gitEnv } from './git-env.mjs';
 import { writeAtomic } from './as-files.mjs';
@@ -278,9 +278,17 @@ export function pinnedMirrorReady(assignment,worker) {
   }
 }
 
-const hasRefs = mirror => { try { return runGit(['-C', mirror, 'for-each-ref', '--count=1']) !== ''; } catch { return false; } };
-// A stopped attempt is thrown away, so the next one starts from nothing again. The server shows at most 300 characters.
-const FIRST_DOWNLOAD_TOO_LONG = `The first download of this repository took longer than two minutes and was stopped. Sending the job again will most likely fail the same way. Download it once yourself, without a time limit: ${docsUrl('docs/mirror-fetch.md', 'first-download')}`;
+// A mirror that holds nothing yet. One that lost a part has content, and the ordinary fetch repairs it.
+function isEmptyMirror(mirror) {
+  try {
+    if (!fs.readdirSync(path.join(mirror, 'objects')).some(name => /^[a-f0-9]{2}$/.test(name)) && !fs.readdirSync(path.join(mirror, 'objects', 'pack')).some(name => name.endsWith('.pack'))) return true;
+    // Objects without any name: a download that stopped just before it gave them one, or a copy that lost its names.
+    return fs.existsSync(path.join(mirror, FIRST_DOWNLOAD_FOLDER));
+  } catch (error) { return error.code === 'ENOENT'; }
+}
+// How long a caller waits for a first download. A send answers inside the time that every sender gives it (20 seconds at least),
+// says how far the download is, and is sent again; the download itself goes on meanwhile. A caller in the main thread cannot come back.
+const FIRST_WAIT_MS = 12000, FIRST_WAIT_MAIN_MS = 120000;
 
 export function prepareGithubRepo(input,{worker}={}) {
   requireGithubAvailable();
@@ -296,9 +304,21 @@ export function prepareGithubRepo(input,{worker}={}) {
   const deadline=performance.now()+120000;
   // One process at a time fetches into a mirror, and another one is refused at once. A send's admission scan runs in its
   // own thread and waits its turn there, within the same budget; the server's own thread never waits.
+  // A mirror without content gets its first download in steps that stay, without this limit; nothing is refused because of its size.
+  const waitMs=isMainThread?FIRST_WAIT_MAIN_MS:FIRST_WAIT_MS, firstUntil=performance.now()+waitMs;
+  let first=isEmptyMirror(mirror);
   const fetchInTurn = options => {
     for(let pause=100;;pause=Math.min(1000,pause*2)) {
-      try { return fetchMirror(mirror, url, env, Math.floor(deadline-performance.now()), pins.map(([,sha])=>sha), options); }
+      try {
+        if(first&&isEmptyMirror(mirror)) {
+          const status=firstDownload(mirror, url, env, pins.map(([,sha])=>sha), Math.max(0,firstUntil-performance.now()));
+          if(status) return status;
+          if(hasPins(mirror,pins.map(([,sha])=>sha))) return null;
+        }
+        first=false;
+        fetchMirror(mirror, url, env, Math.floor(deadline-performance.now()), pins.map(([,sha])=>sha), options);
+        return null;
+      }
       catch(error) {
         if(isMainThread||!error.message.includes('mirror fetch already in progress')||deadline-performance.now()<=pause+1000) throw error;
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,pause);
@@ -308,7 +328,8 @@ export function prepareGithubRepo(input,{worker}={}) {
   const fetch = options => {
     const budget=Math.floor(deadline-performance.now());
     if(budget<=0) throw Object.assign(new Error('GitHub mirror fetch timed out before the incomplete mirror could be refetched'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
-    try { fetchInTurn(options); }
+    let status;
+    try { status=fetchInTurn(options); }
     catch (error) {
       const lines=String(error.message).split(/\r?\n/);
       const missing=pins.find(([,sha])=>lines.some(line=>line.endsWith(`not our ref ${sha}`)||line.endsWith(`couldn't find remote ref ${sha}`)));
@@ -324,9 +345,10 @@ export function prepareGithubRepo(input,{worker}={}) {
         'fetch writers still settling',
         'Mirror fetch requires Python 3.8+ on Linux or macOS',
       ].find(message => lines.some(line => line.includes(message)));
-      if (reason === 'mirror fetch timed out' && !hasRefs(mirror)) throw Object.assign(new Error(FIRST_DOWNLOAD_TOO_LONG), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
       throw Object.assign(new Error(reason || 'GitHub mirror fetch failed. Check that the bridge service can read the repository and retry.'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
     }
+    if(status) throw Object.assign(new Error(downloadText(status)),{code:'DOT_BRIDGE_INFRASTRUCTURE',repositoryDownload:
+      {bytes:status.bytes,files_have:status.files_have,files_total:status.files_total,waits_for_line:status.waits_for_line===true}});
   };
   const verify = () => { for (const [label, sha] of pins) verifyFetchedCommit(mirror, sha, label); };
   fetch();

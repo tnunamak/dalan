@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {spawn} from 'node:child_process';
-import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
+import {mkdtemp,mkdir,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {ownerReceiptFile} from '../src/paths.mjs';
@@ -28,7 +28,7 @@ for(let i=0;i<OLD_RECEIPTS;i++) await receipt('req_old_resolved_'+i);
 for(const id of jobs.keys()) await receipt(id);
 const state=(id,at)=>({request_id:id,status:'finished',inbox:{target_worker:'dot',brief:'fixture '+id,finished_at:new Date(at).toISOString(),delivered_t3:false,consumed:false,decision:null}});
 
-let reads, recentCalls, ackCalls=0, recentStatus=200, failPagesWithout=null, hangPages=false, hangRecent=false, legacyPages=false;
+let reads, recentCalls, ackCalls=0, recentStatus=200, failPagesWithout=null, hangPages=false, hangRecent=false, legacyPages=false, oldRecent=false;
 const faux=http.createServer((req,res)=>{
   let data=''; req.on('data',c=>data+=c);
   req.on('end',()=>{
@@ -39,7 +39,7 @@ const faux=http.createServer((req,res)=>{
       const since=Number(url.searchParams.get('since'));
       const scope=url.searchParams.get('consumer');
       if(scope!==null&&scope!==consumer) return send(200,{ids:[],more:false});
-      return send(200,{...(scope?{consumer:scope}:{}),ids:[...jobs].filter(([,at])=>at>=since).map(([id])=>id),more:false});
+      return send(200,{...(scope?{consumer:scope}:{}),...(url.searchParams.get('unfinished')==='1'&&!oldRecent?{unfinished:true}:{}),ids:[...jobs].filter(([,at])=>at>=since).map(([id])=>id),more:false});
     }
     if(url.pathname==='/owner-states') {
       reads++;
@@ -59,7 +59,7 @@ const env={...process.env,HOME:home,DALAN_HOME:home,NODE_ENV:'test'};
 for(const k of ['CODEX_THREAD_ID','DALAN_CONSUMER']) delete env[k];
 env.CLAUDE_CODE_SESSION_ID=session;
 const cli=(...argv)=>new Promise(r=>{const t=performance.now(),c=spawn(process.execPath,['bin/dalan.mjs',...argv],{cwd:repo,env,stdio:['ignore','pipe','pipe']});const deadline=setTimeout(()=>c.kill(),10000);deadline.unref();let stdout='',stderr='';c.stdout.on('data',b=>stdout+=b);c.stderr.on('data',b=>stderr+=b);c.on('close',code=>{clearTimeout(deadline);r({code,stdout,stderr,ms:performance.now()-t});});});
-const reset=()=>{reads=0;recentCalls=0;recentStatus=200;failPagesWithout=null;hangPages=false;hangRecent=false;legacyPages=false;};
+const reset=()=>{reads=0;recentCalls=0;recentStatus=200;failPagesWithout=null;hangPages=false;hangRecent=false;legacyPages=false;oldRecent=false;};
 // The notice deadline decisions, deterministically on an injected clock: a synchronous receipt walk that
 // crosses the cap with nothing owned still prints the timeout notice, and a bare ETIMEDOUT before the cap
 // (a connect timeout, not the wall timer) does not.
@@ -145,6 +145,27 @@ try {
   const silent=JSON.parse(r.stdout);
   assert.match(silent.notice,/inbox could not be read in time.*dalan inbox/i); assert.ok(silent.error,'the silent bridge is named, not shown as an empty inbox');
   assert.ok(reads>=1);
+  // 7. A session's own inbox opens the receipts the bridge names, not every receipt on the host, and shows only its own.
+  const sessionJob='req_recent_job_of_this_session', touched=join(parent,'touched');
+  await writeFile(ownerReceiptFile(receipts,sessionJob),JSON.stringify({request_id:sessionJob,token:'cap-'+sessionJob,producer:session}),{mode:0o600});
+  jobs.set(sessionJob,now-7200000);
+  const spy=join(parent,'spy.mjs');
+  await writeFile(spy,`import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';let n=0;
+for(const name of ['readFileSync','lstatSync']) {const real=fs[name];fs[name]=(...a)=>{if(String(a[0]).includes('/receipts/')) n++;return real(...a);};}
+syncBuiltinESMExports();process.on('exit',()=>fs.writeFileSync(${JSON.stringify(touched)},String(n)));`);
+  env.NODE_OPTIONS=[process.env.NODE_OPTIONS,'--import='+spy].filter(Boolean).join(' ');
+  reset();
+  r=await cli('inbox','--json');
+  assert.equal(r.code,0,r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).items.map(i=>i.request_id),[sessionJob]);
+  assert.equal(recentCalls,1); assert.equal(reads,1);
+  assert.ok(Number(await readFile(touched,'utf8'))<=2*jobs.size,`${await readFile(touched,'utf8')} receipt files were looked at for ${jobs.size} recent jobs`);
+  // A bridge that cannot name every unfinished job is not trusted for one session: the receipts are walked as before.
+  reset(); oldRecent=true;
+  r=await cli('inbox','--json');
+  assert.deepEqual(JSON.parse(r.stdout).items.map(i=>i.request_id),[sessionJob]);
+  assert.ok(Number(await readFile(touched,'utf8'))>OLD_RECEIPTS,'the older bridge costs the whole walk');
+  if(process.env.NODE_OPTIONS===undefined) delete env.NODE_OPTIONS; else env.NODE_OPTIONS=process.env.NODE_OPTIONS;
   // 6. A legacy bridge within budget keeps its exact notice output: no notice, the predates error.
   reset(); legacyPages=true;
   r=await cli('inbox','--notice','--json');

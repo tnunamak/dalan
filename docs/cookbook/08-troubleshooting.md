@@ -22,11 +22,11 @@ dalan worker list WORKER    # does the worker have the repositories the job need
 dalan breaks --worker WORKER --json   # is a usage break holding re-wakes?
 ```
 
-A paused bridge holds dispatch until the pause ends, which `dalan status` shows, or until `dalan resume`. If the job must move now, cancel it and submit it again under a new request ID: `dalan cancel REQUEST_ID --reason "stuck"`.
+A paused bridge holds dispatch until the pause ends, which `dalan status` shows, or until `dalan resume`. Sending it again does not get past a pause; if it must move now, run `dalan resume`.
 
 ## A refused job
 
-A refused `submit` comes back as a typed verdict instead of a queued job: `clarify` (exit 3), `reject` (exit 2) or a refused `defer` (exit 4), with reasons; local validation failures exit 1. Nothing is stored, so a corrected retry under the same request ID goes through. The refusal usually names the fix, for example `add FILE to scope_paths`. During a pause, a usage break or a full queue the job is stored and waits; it is refused only if you add `--refuse-defer`.
+A refused `submit` comes back as a typed verdict instead of a queued job: `clarify` (exit 3), `reject` (exit 2) or a refused `defer` (exit 4), with reasons; local validation failures exit 1. Nothing is stored, so a corrected retry under the same request ID goes through. The refusal usually names the fix, for example `add FILE to scope_paths`. During a pause or a usage break the job is stored and waits; a long queue does that only if a limit was set (`--defer-if-queued N` or a limit set on the bridge), and it is refused only if you also add `--refuse-defer`.
 
 Summarize refusals and preview before submitting:
 
@@ -54,7 +54,7 @@ A lease that expires requeues the job by itself, unless the run may still be wor
 dalan abandon REQUEST_ID --reason "worker stuck"
 ```
 
-`abandon` ends the claim's grant: the old `claim_id` stops working, but that does not prove the worker's session stopped. If the worker declares it cannot act outside Dalan and the job used no outside tools, the job goes back to the queue at once (the reply shows `status: queued`). Otherwise the reply shows `lane: held`: the job and the worker's lane stay held until the host proves the run stopped, the run releases the job itself, or you retire the held run (`dalan retire`, off by default; abandoning it again never retires it, because `abandon` names no generation and is refused as `generation_required`: use `dalan retire decide REVIEW_ID --generation N`). The reply's `note` names the route that works on your bridge, and the owner gets a held-job notice. `dalan cancel` withdraws the job itself; a result arriving after a cancel is kept as audit evidence, not accepted.
+`abandon` ends the claim's grant: the old `claim_id` stops working, but that does not prove the worker's session stopped. The job goes back to the queue at once only when Dalan can rule out that the old run still acts (the reply shows `status: queued`). Otherwise the reply shows `lane: held`: the job and lane stay held until the host proves the run stopped or you retire the held run (`dalan retire`, off by default; retiring ends the job, and abandoning again never retires it — `generation_required`: use `dalan retire decide REVIEW_ID --generation N`). The abandoned run cannot release the job itself. The reply's `note` names the route that works on your bridge, and the owner gets a held-job notice. `dalan cancel` withdraws the job itself; a result arriving after a cancel is kept as audit evidence, not accepted.
 
 If the host itself looks wrong:
 
