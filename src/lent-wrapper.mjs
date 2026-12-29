@@ -41,6 +41,14 @@ export function hiddenFailure(hide, { bwrap = BWRAP, node = process.execPath, sp
   const result = spawn(program, args, { stdio: 'ignore', timeout: 10_000 });
   return result.status === 0 ? null : 'the publisher credential is still readable';
 }
+// How often the kernel stopped a process of this unit because of its memory limit. The manager does not report it: with
+// OOMPolicy=continue it sees only the exit status of this process. Not readable (cgroup v1) counts as none.
+export function memoryStops({ read = file => fs.readFileSync(file, 'utf8') } = {}) {
+  try {
+    const group = /^0::(\/.*)$/m.exec(read('/proc/self/cgroup'))[1];
+    return Number(/^oom_kill (\d+)$/m.exec(read(path.join('/sys/fs/cgroup', group, 'memory.events')))?.[1] ?? 0);
+  } catch { return 0; }
+}
 const namespace = name => fs.readlinkSync('/proc/self/ns/' + name);
 const inside = (file, dir) => file === dir || file.startsWith(dir + '/');
 const system = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/lib32', '/etc'];
@@ -175,7 +183,9 @@ function main() {
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => { terminated = true; try { child.kill(signal); } catch { /* already gone */ } });
   child.on(isolated ? 'close' : 'exit', (code, signal) => {
     if (!started && !terminated) unavailable();
-    writeExit({ code, signal, ...(terminated ? { wrapper_terminated: true } : {}) });
-    process.exit(terminated ? 143 : statusOf(code, signal));
+    const status = statusOf(code, signal), outOfMemory = !terminated && status !== 0 && memoryStops() > 0;
+    if (outOfMemory) try { fs.writeSync(log, 'dalan: a process of this command was stopped because the command reached its memory limit.\n'); } catch { /* the output is full or gone */ }
+    writeExit({ code, signal, ...(terminated ? { wrapper_terminated: true } : {}), ...(outOfMemory && status === 137 ? { out_of_memory: true } : {}) });
+    process.exit(terminated ? 143 : status);
   });
 }

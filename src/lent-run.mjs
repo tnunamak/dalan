@@ -631,7 +631,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       // Only these fields are taken from a file the command can also write. ended_at must be a real ISO time that is not in the
       // future, else the bridge's own time is used where the record is stored.
       const at = lentExitTimeMs(exit.ended_at);
-      return { code: exit.code, signal: exit.signal ?? null, ...(at !== null && at <= now() + 60_000 ? { ended_at: iso(at) } : {}), ...(exit.wrapper_terminated === true ? { wrapper_terminated: true } : {}) };
+      return { code: exit.code, signal: exit.signal ?? null, ...(at !== null && at <= now() + 60_000 ? { ended_at: iso(at) } : {}), ...(exit.wrapper_terminated === true ? { wrapper_terminated: true } : {}),
+        ...(exit.out_of_memory === true ? { out_of_memory: true } : {}) };
     } catch { return null; } finally { fs.closeSync(fd); }
   };
   // An exit.json that is a link, a directory or holds something other than a record: the command touched it (the bridge
@@ -668,7 +669,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (activeNow && exit && !exit.wrapper_terminated) return row(id);
     if (exit && !exit.wrapper_terminated) {
       const cancelled = r.cancel_requested_at && (exit.signal || exit.code !== 0);
-      finish(id, cancelled ? 'cancelled' : exit.code === 0 ? 'succeeded' : 'failed', { exit_code: exit.code, signal: exit.signal, ended_at: exit.ended_at ?? ended, ...(exit.signal && !cancelled ? { cause: 'signal' } : {}) });
+      finish(id, cancelled ? 'cancelled' : exit.code === 0 ? 'succeeded' : 'failed', { exit_code: exit.code, signal: exit.signal, ended_at: exit.ended_at ?? ended, ...(cancelled || exit.code === 0 ? {} : exit.out_of_memory ? { cause: 'oom' } : exit.signal ? { cause: 'signal' } : {}) });
     } else if (activeNow && r.cancel_requested_at) {
       // A stop intent is durable: whenever the unit is observable and a cancel was asked for, the stop is (re)issued. It is idempotent.
       if (r.state !== 'stopping') setState(id, 'stopping');
