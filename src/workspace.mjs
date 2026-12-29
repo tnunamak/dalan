@@ -678,6 +678,11 @@ function withUploadedChange({dir,base,patches,assignment},use) {
   } finally {fs.rmSync(scratch,{recursive:true,force:true});}
 }
 // Failures land at the end of test output; keep both ends within the 8 KiB preview.
+// An install step has no network, so a package manager in it ends with a name lookup error that reads like a passing fault or like
+// the job's own mistake. Say what it is, first, where the preview shows it.
+const NAME_LOOKUP_FAILED=/ENOTFOUND|EAI_AGAIN|Name or service not known|Temporary failure in name resolution|Could not resolve host|dns error/i;
+export const installNetworkNote=(install,later)=>!later&&install.exit?.code!==0&&NAME_LOOKUP_FAILED.test(install.bytes.toString('latin1'))
+  ?'Not caused by the change: this check\'s install step has no network. Its owner can move the download to the check\'s setup command (docs/features/check-setup.md).\n':'';
 // The dependency modes an owner-plan verification result names. owner_setup: what the owner's setup command installed at the base
 // commit, not pinned and not offline (v3 Amendment 3 item 3). base_lockfile: no setup, but the host mounted dependencies the bridge
 // had already prepared from the base commit's lockfile (v3 is silent on this case; the smallest honest label).
@@ -2920,7 +2925,7 @@ export class Workspace {
       if(install) this.store.recordSandboxStop(checkRunId,'install',hosted.stop);
       if(check) this.store.recordSandboxStop(checkRunId,'check',hosted.stop);
       const receipt={...(check||build||install),exit:hosted.exit,timedOut:hosted.timedOut,cancelled:hosted.cancelled};
-      const rawCombined=Buffer.concat([...(install?[Buffer.from('INSTALL\n'),install.bytes]:[]),...(build?[Buffer.from('\nBUILD\n'),build.bytes]:[]),...(check?[Buffer.from('\nCHECK\n'),check.bytes]:[])]);
+      const rawCombined=Buffer.concat([...(install?[Buffer.from(installNetworkNote(install,check||build)+'INSTALL\n'),install.bytes]:[]),...(build?[Buffer.from('\nBUILD\n'),build.bytes]:[]),...(check?[Buffer.from('\nCHECK\n'),check.bytes]:[])]);
       const completedPhase=check||build||install,failed=completedPhase?.exit.code!==0||completedPhase?.timedOut||completedPhase?.cancelled;
       const maskedNote=failed?maskedOutputNote(masked.paths,rawCombined.toString('utf8')):'';
       const diagnostic=Buffer.from(redactSecrets(maskedNote).text);

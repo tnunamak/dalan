@@ -1,6 +1,6 @@
 # Checks for any language: setup and toolchains
 
-A check runs in a sandbox with no network. A Node.js or Go repository gets its dependencies from Dalan's own preparers. Every other repository gets them from the check's `setup` command. The owner's check definition in `checks.json` declares it:
+A check runs in a sandbox with no network, and so does the older `install_argv` step before it. A Node.js or Go repository gets its dependencies from Dalan's own preparers. Every other repository gets them from the check's `setup` command. The owner's check definition in `checks.json` declares it:
 
 ```json
 {
@@ -84,7 +84,7 @@ Setup runs code with network access: build backends, dependency build scripts an
 
 Setup still gets much less than the owner's own `uv sync` or `cargo fetch`:
 
-- **No owner files.** It has an isolated home directory and no credentials. Sensitive paths stay masked, and the only parts of `/etc` it can see are CA certificates.
+- **No owner files.** It has an isolated home directory and no credentials. Sensitive paths stay masked. Of the owner's `/etc` it sees only CA certificates; its user entry is a made-up `worker`.
 - **Public addresses only.** Setup runs in its own network namespace from pasta, the rootless network tool that Podman uses. Its traffic leaves through ordinary sockets of this machine.
   - The machine's own loopback services are not mapped.
   - The private ranges are blackhole routes: 10/8, 172.16/12 and 192.168/16, 100.64/10 (carrier-grade NAT, which includes tailnets), 169.254/16 (link-local, which includes cloud metadata), and IPv6 unique-local and link-local addresses.

@@ -223,7 +223,12 @@ if sys.argv[1] != '--inside':
             if os.path.exists(name):
                 command += ['--ro-bind', name, name]
     hosts_lookup = b'hosts: files dns\n' if setup_cache else b'hosts: files\n'
-    name_files = [('/etc/hosts', b'127.0.0.1 localhost\n::1 localhost\n'), ('/etc/nsswitch.conf', hosts_lookup)]
+    # Programs also ask who they are (Node's os.userInfo, Python's getpass, git) and fail without an answer.
+    # The one entry is made up here: it names neither the owner's account nor any other user of this computer.
+    account = 'worker:x:%d:%d::/home/worker:/bin/sh\n' % (os.getuid(), os.getgid())
+    name_files = [('/etc/hosts', b'127.0.0.1 localhost\n::1 localhost\n'),
+                  ('/etc/nsswitch.conf', b'passwd: files\ngroup: files\n' + hosts_lookup),
+                  ('/etc/passwd', account.encode()), ('/etc/group', ('worker:x:%d:\n' % os.getgid()).encode())]
     if setup_cache:
         # The only resolver is pasta's DNS forwarder (start_setup_sandbox), never the host's own resolver address.
         name_files.append(('/etc/resolv.conf', ('nameserver ' + SETUP_DNS + '\n').encode()))
