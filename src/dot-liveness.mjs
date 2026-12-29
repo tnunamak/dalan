@@ -38,6 +38,9 @@ export function observeDotLiveness(store,{policy,ready,capacity,recheck}) {
     return null;
   }
   if(row&&(now<row.sampled_ms||now-row.sampled_ms>sampleGapMs))close('observation_gap');
+  // A worker can take the job and return it between two samples. Its new wait starts at this observation.
+  if(row&&db.prepare(`SELECT 1 FROM pickup_deadlines WHERE request_id=? AND closed_reason IN ('claimed','claimed_elsewhere')
+    AND closed_at>? LIMIT 1`).get(row.request_id,new Date(row.sampled_ms).toISOString()))close('claimed_between_samples');
   if(capacity.state!=='known'||!(capacity.free_lanes>0)||!ready.size)return null;
   const rid=row?.request_id??ready.values().next().value;
   // Current queue status and sealed admissions must still match before recording a rung or offering an alternate.

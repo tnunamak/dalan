@@ -31,7 +31,7 @@ function cleanErrors(list) {
 const DISABLED = { enabled: false, last_pass_at: null, age_seconds: null, ok: null, errors: [], refused: [], timer: null, stale: false, failing: false };
 // Jobs the last pass ended because their owner checks are absent or failed, or because their patch changes files under .github. Only a short request id and a known reason are kept.
 const cleanRefused = list => (Array.isArray(list) ? list : [])
-  .filter(entry => /^[-\w]{8,128}$/.test(entry?.object ?? '') && ['check_receipt_absent', 'check_failed', 'github_files_changed'].includes(entry?.reason))
+  .filter(entry => /^[-\w]{8,128}$/.test(entry?.object ?? '') && ['check_receipt_absent', 'check_failed', 'candidate_root_ancestor_untrusted', 'github_files_changed'].includes(entry?.reason))
   .slice(0, MAX_REFUSED).map(({ object, reason }) => ({ object, reason }));
 
 // What the bridge knows about the steward schedule: is it on, and did its last pass finish recently and cleanly.

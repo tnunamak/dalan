@@ -1,3 +1,5 @@
+import { excerpt, quoted, terminalSafeLine } from './terminal-safe.mjs';
+
 // Additive delegated result facts (design delegated-builds-amendment, E5).
 // This module does not read a report, launch a check, or authorize an effect.
 
@@ -8,6 +10,48 @@ export function isBridgeVerified(hasDelegatedResult, verificationState, legacyPa
 }
 const id = value => typeof value === 'string' && value.trim() === value && value.length > 0;
 
+function hostEvidence(check) {
+  if(typeof check?.evidence!=='string') return check?.evidence;
+  try { return JSON.parse(check.evidence); } catch { return null; }
+}
+
+export const withheldCount=check=>(check?.inputs_withheld??hostEvidence(check)?.inputs_withheld)?.count??0;
+
+// A workspace exit is useful even when the checkout was incomplete. It cannot prove a full pass.
+// Callers still bind the run to the right diff, claim, stop proof and (where required) owner plan.
+export function fullWorkspacePass(check) {
+  const e=hostEvidence(check);
+  return check?.status==='completed'&&(check.phase??e?.phase)==='check'&&check.exit_code===0&&
+    !check.error&&!check.blocker&&!check.timed_out&&!check.cancelled&&!check.skipped_segments&&!check.skipped_checks&&
+    !e?.blocker&&!e?.timed_out&&!e?.cancelled&&!e?.skipped_segments&&!e?.skipped_checks&&
+    !check.inputs_withheld&&!e?.inputs_withheld;
+}
+
+// Coverage gaps cannot turn a witnessed exit on an incomplete checkout into a test verdict.
+export const observedWithheldExit=check=>withheldCount(check)>0&&checkRunOutcome(check)==='ran'&&Number.isSafeInteger(check.exit_code);
+
+// Keep names out of the shared receipt. Only a reader with the original assignment supplies them.
+function withheldRun(check,excluded) {
+  if(!observedWithheldExit(check)) return null;
+  const count=withheldCount(check);
+  const names=Array.isArray(excluded)&&excluded.length===count?excluded.slice(0,10).map(({path})=>terminalSafeLine(path)):[];
+  if(names.length&&names.length<count) names.push(`and ${count-names.length} more in scope_excluded`);
+  const files=count===1?'1 file was':count+' files were';
+  return `ran, exit ${check.exit_code}; ${files} held back${names.length?': '+names.join(', '):''}`+
+    (check.exit_code?`; the failure may come from ${count===1?'that file':'those files'}`:'');
+}
+
+// Skip labels come from command output. A routed message gets counts only.
+export function withheldExit(check,excluded) {
+  const run=withheldRun(check,excluded);
+  if(!run) return null;
+  const evidence=hostEvidence(check)??check;
+  if(Array.isArray(excluded)&&evidence.check_summary)
+    return run+'; '+terminalSafeLine(quoted(excerpt(evidence.check_summary,300)));
+  const count=(n,what)=>Number.isSafeInteger(n)&&n>0?`; ${n} skipped ${what}${n===1?'':'s'}`:'';
+  return run+count(evidence.skipped_segments,'segment')+count(evidence.skipped_checks,'check');
+}
+
 // v3 W5.3: what a host check row proves. Only a completed, unstopped run in the check phase is a test result ('ran').
 // A stop by a budget, a start that never happened, a setup phase, a cancel, or a stop the host did not verify says
 // nothing about the tests: not_run (no result produced), timed_out (wall budget), or indeterminate (cancelled, or the
@@ -15,14 +59,17 @@ const id = value => typeof value === 'string' && value.trim() === value && value
 export function checkRunOutcome(check) {
   const status=check?.status;
   if(!['completed','skipped','failed','interrupted','busy'].includes(status)) return null;
-  const evidence=typeof check.evidence==='string'?(()=>{try{return JSON.parse(check.evidence);}catch{return null;}})():check.evidence;
+  const evidence=hostEvidence(check);
   const blocker=String(check.blocker??check.error??evidence?.blocker??'');
   if(check.timed_out===true||check.timed_out===1||blocker==='budget exceeded: wall') return 'timed_out';
   if(status==='interrupted'||check.cancelled===true||blocker==='host budget stop unverified'||check.stop_verified===false) return 'indeterminate';
   if(status==='busy'||blocker||status==='failed'||check.phase!=='check') return 'not_run';
   return 'ran';
 }
-export const withCheckOutcome=check=>{const outcome=checkRunOutcome(check);return outcome?{...check,outcome}:check;};
+export function withCheckOutcome(check,excluded) {
+  const outcome=checkRunOutcome(check), summary=withheldRun(check,excluded);
+  return outcome?{...check,outcome,...(summary?{check_summary:[summary,check.check_summary].filter(Boolean).join('; ')}:{})}:check;
+}
 export const HOST_CHECK_EVIDENCE_SCOPE='workspace_observation_not_candidate_verification';
 
 // v3 W5: what a check result proves. An attested exit is a host-observed exit code from the owner's command; a program can
@@ -52,13 +99,13 @@ export function withCheckEvidence(verification) {
 // Legacy results keep their historical prose. Typed reports keep the raw
 // bridge observation, but only delegated_result.verification can say the
 // candidate passed or failed.
-export function describeHostCheckObservations(rows,delegated,{platform=process.platform}={}) {
+export function describeHostCheckObservations(rows,delegated,{platform=process.platform,scope_excluded}={}) {
   const checks=rows.map(c=>{const outcome=checkRunOutcome(c);return outcome&&outcome!=='ran'?{...c,outcome}:c;});
   const observedOnly=delegated!=null;
   const stopped={not_run:'not run',timed_out:'timed out',indeterminate:'outcome indeterminate'};
-  const word=c=>c.status!=='completed'&&stopped[c.outcome]?`${stopped[c.outcome]}${c.blocker?` (${c.blocker})`:''}${c.phase?`, phase ${c.phase.replace('_',' ')}`:''}`:c.status!=='completed'?c.status:c.timed_out?'timed out':
+  const word=c=>withheldExit(c,scope_excluded)??(c.status!=='completed'&&stopped[c.outcome]?`${stopped[c.outcome]}${c.blocker?` (${c.blocker})`:''}${c.phase?`, phase ${c.phase.replace('_',' ')}`:''}`:c.status!=='completed'?c.status:c.timed_out?'timed out':
     c.exit_code===null?'outcome unavailable':observedOnly?`observed exit ${c.exit_code}`:
-      c.exit_code===0?(c.phase==='check'?'passed':'completed'):`failed (exit ${c.exit_code})`;
+      c.exit_code===0?(c.phase==='check'?'passed':'completed'):`failed (exit ${c.exit_code})`);
   const labels={delivered:observedOnly?'matching recorded diff digest':'delivered diff',
     earlier:'earlier diff',unavailable:'diff unavailable'};
   const said=checks.map(c=>`${c.check_id}${c.phase==='install'?' install phase':''} ${word(c)}${c.duration_ms!=null?` in ${(c.duration_ms/1000).toFixed(1)} s`:''} (${labels[c.diff_relation]}${c.claim_relation==='prior_claim'?'; prior claim':''})`);

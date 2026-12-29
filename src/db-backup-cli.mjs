@@ -75,11 +75,12 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
   const lost = plan.jobs_not_in_backup;
   const lostLine = lost === null ? 'Jobs made after the backup cannot be counted here; they are not in the restored copy.'
     : lost === 0 ? 'No job in the current database is newer than the backup.'
-    : `${lost} job${lost === 1 ? '' : 's'} in the current database ${lost === 1 ? 'is' : 'are'} newer than the backup and will not be in the restored copy. They stay in the kept database file.`;
+    : `${lost} job${lost === 1 ? '' : 's'} in the current database will not be in the restored copy. The kept database file still holds ${lost === 1 ? 'it' : 'them'}.`;
   const lines = [
     `${yes ? 'Restored' : 'Plan: restore'} ${plan.backup.path} (schema ${plan.backup.schema}, ${plan.backup.jobs} jobs, ${mb(plan.backup.size)})`,
     plan.current ? `current database: ${plan.current.path} (${plan.current.jobs ?? '?'} jobs)` : 'current database: none',
     lostLine,
+    ...(plan.waiting_jobs_not_in_backup?.length?[`Absent from the copy and waiting for another job — ${plan.waiting_jobs_not_in_backup.join(', ')}`]:[]),
     plan.witness.ok ? `witness: checkpoint generation ${plan.witness.generation} (${plan.witness.at}) matches this copy and the covered live history.` : `witness: NOT OK. ${plan.witness.message}`,
     witnessLimit,
     'Only the bridge database changes; keys, receipts, artifacts and the delivery-acknowledgment ledger are left as they are.',

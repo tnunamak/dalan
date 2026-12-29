@@ -194,6 +194,18 @@ test('steward_publication_refused names the job the steward will not publish, at
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test('a folder that blocks the owner check reaches the owner with the repair', async () => {
+  const f = fixture({ steward: true });
+  try {
+    await withAlerts(f, async h => {
+      writePass(f, { finished_at: new Date(h.now() - MIN).toISOString(), ok: true, refused: [{ object: 'job-folder-1', reason: 'candidate_root_ancestor_untrusted' }] });
+      await h.tick(); await h.tick();
+      assert.equal(h.stewardAlerts().length, 1);
+      assert.match(h.stewardAlerts()[0].message, /job-folder-1: .*folder.*dalan doctor/i);
+    });
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test('what a real pass refuses reaches the owner, once: a patch that changes files under .github', async () => {
   const f = fixture({ steward: true });
   try {

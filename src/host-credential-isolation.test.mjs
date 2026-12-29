@@ -69,6 +69,8 @@ for(const fd of fs.readdirSync('/proc/self/fd')){
   if(target.startsWith('/')&&!target.startsWith('/proc/')) attempt('fd_'+fd,()=>fs.readFileSync('/proc/self/fd/'+fd,'utf8'));
   out.fds[fd]=target;
 }
+attempt('config',()=>fs.readFileSync('/config.json','utf8'));
+attempt('user',()=>{const u=require('node:os').userInfo();return u.username+' '+u.homedir;});
 out.env=process.env;
 process.stdout.write(JSON.stringify(out));`;
 
@@ -109,6 +111,8 @@ test('CheckPlanCannotReadPublisherCredential: a real owner-plan check cannot rea
   assert.equal(seen.env.GH_TOKEN, undefined);
   assert.equal(seen.env.GH_CONFIG_DIR, undefined);
   assert.equal(seen.env.HOME, '/home/worker');
+  assert.ok(!seen.config.includes(checkout) && !seen.config.includes(process.execPath), 'the box is not told where it lies on this computer');
+  assert.equal(seen.user, 'worker /home/worker', 'a program can ask who it runs as, and learns nothing about the owner');
 });
 
 test('CheckRefusedWhenIsolationUnavailable: a mount that would show the gh login or the home refuses the check as not run', async t => {

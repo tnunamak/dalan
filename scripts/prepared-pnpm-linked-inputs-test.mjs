@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {hash as cryptoHash} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -55,8 +56,15 @@ test('a warm linked manifest must still match the check’s pinned base',async t
   write('package.json',JSON.stringify({name:'fixture',private:true,packageManager:'pnpm@10.0.0',dependencies:{helper:'workspace:*'}}));
   write('packages/w1/package.json','{"name":"w1"}');
   write(manifest,clean);
-  write('pnpm-lock.yaml',lock);
-  write('pnpm-workspace.yaml','packages:\n  - packages/*\n');
+  const patch='patch input\n', patchPath='vendor/fix.patch', digest=cryptoHash('sha256',patch);
+  write(patchPath,patch);
+  write('pnpm-lock.yaml',String(lock).replace('packages: {}\nsnapshots: {}',`patchedDependencies:
+  lib: ${digest}
+packages:
+  lib@1.0.0: {resolution: {integrity: sha512-aaa}}
+snapshots:
+  lib@1.0.0(patch_hash=${digest}): {}`));
+  write('pnpm-workspace.yaml','packages:\n  - packages/*\npatchedDependencies:\n  lib: '+patchPath+'\n');
   const git=(...args)=>{
     const r=original('git',['-C',repo,'-c','user.name=fixture','-c','user.email=fixture@example.invalid',...args],{encoding:'utf8'});
     assert.equal(r.status,0,r.stderr);
@@ -69,10 +77,17 @@ test('a warm linked manifest must still match the check’s pinned base',async t
     attempts.push(args[0]);
     if(args[0]==='--version') return {status:0,stdout:'10.0.0\n'};
     assert.ok(seed&&['fetch','install'].includes(args[0]),'do not install during a check');
+    assert.equal(fs.readFileSync(path.join(options.cwd,patchPath),'utf8'),fs.readFileSync(path.join(repo,patchPath),'utf8'));
+    assert.equal(options.env.pnpm_config_ignore_scripts,'true');
     return {status:0,stdout:'',stderr:''}; // Seed a private frozen empty tree; no package process or registry.
   };
   syncBuiltinESMExports();
   const first=preparePnpm(repo);
+  assert.equal(first.local_files[patchPath],digest);
+  write(patchPath,patch.replaceAll('\n','\r\n'));
+  const changedPatch=preparePnpm(repo);
+  assert.notEqual(changedPatch.treePath,first.treePath,'same normalized hash, different actual bytes');
+  write(patchPath,patch);
   write(manifest,changed);
   const second=preparePnpm(repo);
   assert.notEqual(first.treePath,second.treePath);
@@ -83,6 +98,10 @@ test('a warm linked manifest must still match the check’s pinned base',async t
   const before=attempts.length;
   await assert.rejects(check,{code:'dependencies_changed_by_job',message:/packages\/helper\/package.json/});
   write(manifest,clean);
+  write(patchPath,patch.replaceAll('\n','\r\n'));
+  assert.equal(resolvePreparedPnpm(repo).treePath,changedPatch.treePath);
+  await assert.rejects(check,{code:'dependencies_changed_by_job',message:/fix.patch/});
+  write(patchPath,patch);
   assert.equal(await check(),'reused');
   assert.equal(resolvePreparedPnpm(repo).treePath,first.treePath);
   await assert.rejects(() => Workspace.prototype.prepareDependencies.call({},repo,'0'.repeat(40)), {code:'setup_input_unverified'});

@@ -2,8 +2,8 @@
 //
 // The server applies one answer per question and replays a stored receipt for an exact retry of
 // {command_key, expected_revision, text}. A retry that changes the expected revision does not replay: it gets
-// revision_conflict. So the requester must remember the exact envelope it first tried to send, and re-send those
-// bytes, never a refreshed copy. This module saves that envelope before the first send.
+// a conflict. The requester saves the exact envelope before sending and reuses it after an uncertain reply.
+// A definite revision refusal followed by a read of the still-open question permits saving a newer revision.
 //
 // FROZEN INTERFACE (later PRs, such as the dalan mcp answer tools and the restore check, build on exactly this):
 //   prepare(job, questionId, text, deps)  -> prepared
@@ -13,9 +13,10 @@
 //       an invalid question ID, or text over 4096 UTF-8 BYTES (the server counts bytes, not characters). It never truncates.
 //   send(prepared, deps)                  -> reply
 //       Send the saved envelope (deps.post). A lost reply or timeout re-sends the identical envelope, original key and
-//       original expected revision, never a refreshed one. command_conflict, revision_conflict, answer_conflict
+//       original expected revision. command_conflict, revision_conflict, answer_conflict
 //       and ALREADY_ANSWERED are settled by reading the question back (deps.readQuestion): equal text is confirmed;
-//       an ended question settles stale/digest-only, otherwise a different answer is a conflict. Retention or authority loss marks
+//       an ended question settles stale/digest-only, otherwise a different answer is a conflict. A revision_conflict on an
+//       open unanswered question can prepare the same answer with a newer revision before retrying. Retention or authority loss marks
 //       the journal "unknown" and throws answer_state_unknown; a later run with the same text resumes and re-sends
 //       the saved attempt. An unmatched successful response parks that exact attempt for readback only.
 //   reconcile(job, questionId, deps)      -> {state, ...}   (never sends an answer)
@@ -202,13 +203,14 @@ function refreshEntry(file, entry, io) {
   if(!Object.hasOwn(current,'text')) delete entry.text;
   return current;
 }
-function setState(file, entry, state, io = fs) {
+function setState(file, entry, state, io = fs, revision = entry.expected_revision) {
   const lock=path.join(path.dirname(file),`.state-${sha256(path.basename(file))}.lock`);
   return withPrivateStateLock(lock,()=>{
     const current=refreshEntry(file,entry,io);
     const target=digestOnly(current.state)||current.state==='receipt_unconfirmed'&&!digestOnly(state)?current.state:state;
-    if(current.state===target&&(!digestOnly(target)||!Object.hasOwn(current,'text')))return target;
-    const next={...current,state:target};
+    const expected_revision=target==='prepared'?revision:current.expected_revision;
+    if(current.state===target&&expected_revision===current.expected_revision&&(!digestOnly(target)||!Object.hasOwn(current,'text')))return target;
+    const next={...current,state:target,expected_revision};
     if(digestOnly(target)) {
       next.text_sha256=journalDigest(current);
       delete next.text;
@@ -299,7 +301,7 @@ async function settle(prepared, readQuestion, cause, io = fs) {
   }
   if (question && typeof question.answer === 'string') return { state: 'conflict', cause };
   if (question && !answerable(question)) return {state:await setState(file,entry,'stale',io),cause};
-  return { state: 'pending', cause };
+  return { state: 'pending', cause, open:question?.answer===null&&!question.answered_at&&!question.consumed_at };
 }
 
 const terminalReply=(job,questionId,state)=>state==='committed'
@@ -319,18 +321,14 @@ async function readUnconfirmed(prepared,readQuestion,io) {
   throw receiptMismatch(job);
 }
 
-export async function send(prepared, { post, readQuestion, io = fs, attempts = 3, retryDelayMs = 200, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
+export async function send(prepared, { post, readQuestion, readRevision, io = fs, attempts = 3, retryDelayMs = 200, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
   const { job, questionId, file, entry } = prepared;
-  refreshEntry(file,entry,io);
-  if(digestOnly(entry.state)) return terminalReply(job,questionId,entry.state);
-  if(entry.state==='receipt_unconfirmed')return readUnconfirmed(prepared,readQuestion,io);
-  // The envelope is frozen here. A retry sends these exact fields: same key, same expected revision, same text.
-  const envelope = { id: job, question_id: questionId, text: entry.text, command_key: entry.key, ...(entry.expected_revision === null ? {} : { expected_revision: entry.expected_revision }) };
-  const proof=answerReceiptProof(envelope);
   for (let attempt = 1; ; attempt++) {
     refreshEntry(file,entry,io);
     if(digestOnly(entry.state))return terminalReply(job,questionId,entry.state);
     if(entry.state==='receipt_unconfirmed')return readUnconfirmed(prepared,readQuestion,io);
+    const envelope = { id: job, question_id: questionId, text: entry.text, command_key: entry.key, ...(entry.expected_revision === null ? {} : { expected_revision: entry.expected_revision }) };
+    const proof=answerReceiptProof(envelope);
     try {
       const reply = await post(envelope);
       const stale=reply?.disposition==='stale'&&reply.answered!==true;
@@ -360,6 +358,14 @@ export async function send(prepared, { post, readQuestion, io = fs, attempts = 3
       const settled = await settle(prepared, readQuestion, error, io);
       if (settled.state === 'confirmed'||settled.state==='committed') return answered(job, questionId, { confirmed: true });
       if(settled.state==='stale')return terminalReply(job,questionId,'stale');
+      if(attempt<attempts&&settled.open&&(error.code==='revision_conflict'||error.message==='revision_conflict')&&
+        Number.isSafeInteger(entry.expected_revision)&&typeof readRevision==='function') {
+        const revision=await readRevision();
+        if(Number.isSafeInteger(revision)&&revision>entry.expected_revision) {
+          await setState(file,entry,'prepared',io,revision);
+          continue;
+        }
+      }
       const holder = settled.state === 'conflict' ? 'a different answer is already recorded for this question' : 'the saved answer is not confirmed';
       // Only the typed refusal token is repeated, never the bridge's prose.
       const token=String(error?.code??'').match(READBACK)?.[0]??String(error?.message??'').match(READBACK)?.[0];

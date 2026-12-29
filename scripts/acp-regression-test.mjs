@@ -259,7 +259,7 @@ try {
       touchSession:()=>state, configOptions:()=>[], lockSession:async()=>({release(){}}),
       currentTurn:(s,ctl)=>s.ctl===ctl, readSession:()=>({completed:[finished]}),
       promptText:value=>value, saveSession:()=>{saves++;},
-      reportPresentPatches:async()=>{}, runTurn:async(s,ctl)=>{newTurns++;ctl.pending={notes:[], terminal:{text:'new'}};return {text:'new'};},
+      currentThread:()=>null, reportPresentPatches:async()=>{}, runTurn:async(s,ctl)=>{newTurns++;ctl.pending={notes:[], terminal:{text:'new'}};return {text:'new'};},
       publishPending:()=>{}, takeIn:async()=>{ taken++; }, log(){},
       restartNotice:{run:(_notice,fn)=>fn()}, createRestartNotice:()=>()=>{},
     });

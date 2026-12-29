@@ -35,6 +35,7 @@ const WORDS = {
   automatic_draft_off: () => 'the owner no longer lets Dalan open drafts by itself here',
   repository_not_published: repo => `the owner has not let Dalan publish to ${repo}`,
   check_failed: () => "the owner's check failed",
+  candidate_root_ancestor_untrusted: () => 'the owner check could not start because a folder above Dalan’s home is writable by others. Run dalan doctor to find and repair it, then submit again',
   check_receipt_absent: () => "the owner's check has not passed",
   github_files_changed: () => 'the change touches files under .github, which Dalan never publishes by itself',
   max_open_drafts_reached: () => 'Dalan waits until one of its open drafts is merged or closed',

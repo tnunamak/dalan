@@ -254,3 +254,24 @@ test('ACP default paths use DALAN_HOME and retain independent explicit overrides
   const realHome=os.homedir();
   assert.deepEqual(paths({}),{socket:adminSocketPath(defaultPath(realHome,'.local/share/dot-bridge')),secretFile:defaultPath(realHome,'.config/dot-bridge/acp-secret'),stateDir:defaultPath(realHome,'.local/state/dot-bridge/acp')});
 });
+
+test('a thread hears about an unread result once, after a successful send',async()=>{
+  const dir=path.join(scratch,'unread'), ids=['fixture_one','fixture_two'];
+  const {acquireLock,LockBusyError}=await import('../integrations/t3/acp-kit/src/lock.mjs');
+  const send=say=>adapter.sendUnreadNotice(dir,ids,say,file=>acquireLock(file).catch(error=>{if(error instanceof LockBusyError) return null;throw error;}));
+  const started=Promise.withResolvers(), finish=Promise.withResolvers();
+  const first=send(async()=>{started.resolve();return finish.promise;});
+  await started.promise;
+  await send(()=>assert.fail('a second adapter sent while the first was sending'));
+  finish.resolve(false);
+  await first;
+  assert.deepEqual(fs.readdirSync(dir),[]);
+  await assert.rejects(send(()=>{throw Error('disconnected');}),/disconnected/);
+  assert.deepEqual(fs.readdirSync(dir),[]);
+  await send(claimed=>{
+    assert.deepEqual(claimed,ids);
+    return true;
+  });
+  assert.deepEqual(fs.readdirSync(dir).sort(),ids);
+  await send(()=>assert.fail('a delivered message was repeated'));
+});

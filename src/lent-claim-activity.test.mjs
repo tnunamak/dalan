@@ -9,6 +9,8 @@ import { createLentRuns } from './lent-run.mjs';
 import { createLentTools } from './lent-tools.mjs';
 import { Store } from './store.mjs';
 import { createToolRegistry } from './tool-registry.mjs';
+import { compileSchema, validateValue } from './schema-subset.mjs';
+import { createSavedTools } from './saved-tools.mjs';
 
 const requestId = 'lent_activity_fixture', worker = 'dot', subject = 'local-principal';
 // The attached lent command acts outside the claim fence, so expiry holds the job (stop_unproved) instead of requeueing it.
@@ -199,4 +201,25 @@ test('a capped claim is held at run end while its lent command keeps working, un
   await f.lent.reconcile(f.run_id);
   assert.equal(f.current().last_successful_work_at, null, 'old activity cannot renew the successor');
   assert.equal(f.starts(), 1);
+});
+
+test('each host tool definition in the guide passes the same check as an attachment', async t => {
+  const guide=fs.readFileSync(new URL('../docs/features/host-tools.md',import.meta.url),'utf8');
+  const definitions=[...guide.matchAll(/^```json\n([\s\S]*?)^```$/gm)].map(match=>JSON.parse(match[1]));
+  assert.ok(definitions.length);
+  const store=new Store(':memory:');
+  t.after(()=>store.db.close());
+  const environments=createLentEnvironments(), lent={systemd:{available:async()=>true}};
+  const tools=createLentTools({store,lent,environments}), registry=createToolRegistry({store,handlers:tools.handlers});
+  for(const spec of definitions)await tools.prepareAttach(registry,[spec],{requestId,worker,validateOnly:true});
+  const calls=[...guide.matchAll(/call_tool_write` with `([^`]+)`/g)].map(match=>JSON.parse(match[1]));
+  assert.ok(calls.length);
+  for(const call of calls) {
+    const spec=definitions.find(tool=>tool.name===call.tool);
+    assert.deepEqual(validateValue(compileSchema(spec.inputSchema),call.arguments),[]);
+  }
+  const saved=createSavedTools({configDir:os.tmpdir()});
+  t.mock.method(Date,'now',()=>Date.UTC(2026,11,1));
+  const limits=guide.match(/^"saved_limits": (.+)$/m);
+  saved.definitionOf({...definitions[0],saved_limits:JSON.parse(limits[1])});
 });

@@ -4,10 +4,11 @@ import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 
 export const SAVED_NAME = /^[a-z][a-z0-9_]{0,63}$/;
+export const SAVED_TOOL_DIR = 'dalan/tools';
 export const SAVE_FIX = 'save it with dalan tool save --file PATH on the bridge computer';
 
 export function createSavedTools({ configDir, uid = process.getuid?.() }) {
-  const dir = path.join(configDir, 'dalan', 'tools');
+  const dir = path.join(configDir, SAVED_TOOL_DIR);
   const file = name => path.join(dir, `${name}.json`);
   const checkName = name => { if (typeof name !== 'string' || !SAVED_NAME.test(name)) throw new Error('saved_tool_invalid: a saved tool name must match [a-z][a-z0-9_]{0,63}'); };
   function ensureDir() {

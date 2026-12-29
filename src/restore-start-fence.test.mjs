@@ -507,7 +507,7 @@ test('forward custody automatic restart does not recreate a moved fallback or hi
   const run=updateSourceSeam('./service-update.mjs','export function recoverService','\n// What the owner','recoverService',{
     path,fs:{existsSync:name=>names.has(name)},present:name=>names.has(name),resolveHome:value=>value,
     acquireUpdateLock:()=>()=>{},readJournal:()=>({tx:{phase:'forward_retaining'}}),
-    beginAutomaticRecovery(){assert.fail('must not manufacture the active fallback directory');},removeStaleSavedReads:()=>{},
+    beginAutomaticRecovery(){assert.fail('must not manufacture the active fallback directory');},removeStaleSavedReads:()=>{},removeStaleRehearsals:()=>{},
     restoreFromJournal(){names.delete(journalFile);throw Object.assign(err(cleanupUnconfirmed),{kept:home+'/verified',journalUnlinked:true});},
     UPDATE_CLEANUP_UNCONFIRMED:cleanupUnconfirmed,uncoveredDataCode:'restore_managed_data_uncovered',
   });

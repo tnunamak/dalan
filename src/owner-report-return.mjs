@@ -50,7 +50,7 @@ export function ownerReportProjection(row, exactOwner = false) {
 export function ownerBuildRead(row,{checking=false,exactOwner=false}={}) {
   if(checking) return {request_id:row.request_id,status:'checking',report:null};
   const out=ownerReportProjection(row,exactOwner);
-  const summary=buildTestSummary(out);
+  const summary=buildTestSummary(out,exactOwner?out.assignment?.scope_excluded:null);
   return summary?{...out,test_summary:summary}:out;
 }
 

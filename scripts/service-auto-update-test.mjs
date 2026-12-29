@@ -29,7 +29,7 @@ test('daily update timer runs without consent and uses the selected package', ()
   assert.match(files[timer], /^Persistent=true$/m);
   const service = files['dalan-123-update.service'];
   assert.match(service, /^Type=oneshot$/m);
-  assert.match(service, /^TimeoutStartSec=18min$/m, 'M-503: the update unit timeout is shortened from the previous 20 minutes');
+  assert.match(service, /^TimeoutStartSec=33min$/m, 'the timer covers preparation, switch and recovery');
   assert.match(service, /ExecStart=\/usr\/bin\/node \/home\/test\/bridge\/current\/bin\/dalan.mjs service update --home \/home\/test\/bridge --json/);
   assert(!service.includes('--yes'));
   assert(!service.includes('Environment=HOME='), 'timer needs operator HOME for systemctl and npm');
@@ -139,19 +139,19 @@ test('new installs default off and retries preserve the saved update choice', as
     const legacyReceipt = JSON.parse(fs.readFileSync(receiptFile));
     for (const key of ['managed_entries', 'manifest_schema', 'operation_id']) delete legacyReceipt[key];
     fs.writeFileSync(receiptFile, JSON.stringify(legacyReceipt));
-    fs.writeFileSync(updateFile, fs.readFileSync(updateFile, 'utf8').replace(/^TimeoutStartSec=\d+min$/m, 'TimeoutStartSec=20min'));
+    fs.writeFileSync(updateFile, fs.readFileSync(updateFile, 'utf8').replace(/^ExecStopPost=.*\n/m, '').replace(/^TimeoutStartSec=\d+min$/m, 'TimeoutStartSec=20min'));
     await installService(options, seams);
-    assert.match(fs.readFileSync(updateFile, 'utf8'), /^TimeoutStartSec=18min$/m, 'install upgrades the known older update unit in place');
+    assert.match(fs.readFileSync(updateFile, 'utf8'), /^TimeoutStartSec=33min$/m, 'install upgrades the known older update unit in place');
     const editedReceipt = JSON.parse(fs.readFileSync(receiptFile));
     for (const key of ['managed_entries', 'manifest_schema', 'operation_id']) delete editedReceipt[key];
     fs.writeFileSync(receiptFile, JSON.stringify(editedReceipt));
-    const handEdited = fs.readFileSync(updateFile, 'utf8').replace('TimeoutStartSec=18min', 'TimeoutStartSec=20min').replace('Nice=19', 'Nice=10');
+    const handEdited = fs.readFileSync(updateFile, 'utf8').replace(/^ExecStopPost=.*\n/m, '').replace('TimeoutStartSec=33min', 'TimeoutStartSec=18min').replace('Nice=19', 'Nice=10');
     fs.writeFileSync(updateFile, handEdited);
     await assert.rejects(installService(options, seams), /different contents; refusing to overwrite/);
     assert.equal(fs.readFileSync(updateFile, 'utf8'), handEdited, 'a hand-edited older unit is refused and left untouched');
     fs.writeFileSync(updateFile, handEdited.replace('Nice=10', 'Nice=19'));
     await installService(options, seams);
-    assert.match(fs.readFileSync(updateFile, 'utf8'), /^TimeoutStartSec=18min$/m);
+    assert.match(fs.readFileSync(updateFile, 'utf8'), /^TimeoutStartSec=33min$/m);
     const oldReceipt = { ...receipt };
     for (const key of ['repo', 'node', 'unit_dir', 'auto_update', 'managed_entries', 'manifest_schema', 'operation_id']) delete oldReceipt[key]; // a legacy receipt has no manifest
     fs.writeFileSync(path.join(f.config, 'service-install.json'), JSON.stringify(oldReceipt));
@@ -194,12 +194,12 @@ test('auto-update upgrades the known older update unit and refuses other differi
     const spawn = (cmd, args) => { calls.push([cmd, ...args]); return { status: 0 }; };
     const { files } = autoUpdateUnits(f.receipt);
     const updateFile = path.join(f.unitDir, 'dalan-123-update.service');
-    const older = files['dalan-123-update.service'].replace(/^TimeoutStartSec=\d+min$/m, 'TimeoutStartSec=20min');
+    const older = files['dalan-123-update.service'].replace(/^ExecStopPost=.*\n/m, '').replace(/^TimeoutStartSec=\d+min$/m, 'TimeoutStartSec=20min');
     fs.writeFileSync(updateFile, older);
     fs.writeFileSync(path.join(f.unitDir, 'dalan-123-update.timer'), files['dalan-123-update.timer']);
     await setAutoUpdate({ home: f.home, enabled: true }, { spawn, platform: 'linux' });
     assert.equal(fs.readFileSync(updateFile, 'utf8'), files['dalan-123-update.service'], 'the known older unit is upgraded in place');
-    assert.match(fs.readFileSync(updateFile, 'utf8'), /^TimeoutStartSec=18min$/m);
+    assert.match(fs.readFileSync(updateFile, 'utf8'), /^TimeoutStartSec=33min$/m);
     const handEdited = older.replace('Nice=19', 'Nice=10');
     fs.writeFileSync(updateFile, handEdited);
     await assert.rejects(setAutoUpdate({ home: f.home, enabled: true }, { spawn, platform: 'linux' }), /different contents; refusing to replace/);
@@ -214,5 +214,5 @@ test('the updater deadline and a return to the old release fit inside the timer 
   const service = autoUpdateUnits({ home: '/home/test/bridge', unit: 'dalan-123', node: '/usr/bin/node' }).files['dalan-123-update.service'];
   const limitMs = Number(service.match(/^TimeoutStartSec=(\d+)min$/m)?.[1]) * 60_000;
   assert.ok(Number.isSafeInteger(update.UPDATE_DEADLINE_MS) && Number.isSafeInteger(update.GO_BACK_RESERVE_MS), 'the updater exports its deadline and go-back reserve');
-  assert.ok(update.UPDATE_DEADLINE_MS + update.GO_BACK_RESERVE_MS <= limitMs, `${update.UPDATE_DEADLINE_MS} + ${update.GO_BACK_RESERVE_MS} must fit in ${limitMs}`);
+  assert.equal(2 * update.UPDATE_DEADLINE_MS + update.GO_BACK_RESERVE_MS, limitMs);
 });

@@ -218,7 +218,9 @@ async function stewardRefusedAlerts(store,steward,send) {
   for(const {object:job,reason} of refused.slice(0,single)) {
     if(told(job))continue;
     const why=reason==='check_failed'?'its owner host checks failed':'no passed owner host check is recorded for it';
-    const text=reason==='github_files_changed'
+    const text=reason==='candidate_root_ancestor_untrusted'
+      ?'a folder above Dalan’s home is writable by its group or others, so the owner check could not start. Run dalan doctor to find the folder and the command to repair it, then submit the work again.'
+      :reason==='github_files_changed'
       ?`its patch changes files under .github or an action.yml, which decide what runs on GitHub. Run dalan get ${job} and review it; then publish it yourself with dalan materialize ${job} --dir DIR, or apply it with dalan apply ${job} --dir DIR.`
       :`${why}. Run dalan get ${job}; ${process.platform==='darwin'?'owner host checks need Linux, so':'turn on owner checks with dalan checks enable OWNER/REPO and submit the work again, or'} apply it yourself with dalan apply ${job} --dir DIR.`;
     const published=await send('Dalan attention',`steward_publication_refused: the steward will not publish job ${job}: ${text}`,`alert:steward-refused:${job}`);
@@ -429,8 +431,12 @@ export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log)
       `dot_pickup_stall: job ${liveness.request_id} remained ready with a free Dot lane in successive samples over ${minutes(liveness.observed_ms)} min. Continuity between samples is unknown. See the requester inbox or dalan status --json.`,
       `alert:dot_liveness:${liveness.id}`,{routine:true});
     accepted=result.ok;
-    // The limit of the day held it back before any send: the next sample tries again.
-    refused=/^suppressed(?::|$)/.test(String(result.disposition));
+    // Retry only a definite non-send. A caller without a delivery receipt can say only 'unconfirmed'.
+    refused=result.disposition!=='unconfirmed'&&classifyDisposition(result)==='retry';
+    // This key cannot send again. Start over only after observing another full wait.
+    if(result.disposition==='refused:retry_attempts_exhausted')
+      store.db.prepare("UPDATE worker_liveness SET alert_state='rejected',closed_ms=?,closure='attempts_exhausted' WHERE id=? AND closed_ms IS NULL AND alert_state='unconfirmed'")
+        .run(store.nowMs(),liveness.id);
   } catch { log({kind:'dot_liveness_alert_unconfirmed'}); }
   finally { settleDotLiveness(store.db,liveness.id,accepted,refused); }
 }

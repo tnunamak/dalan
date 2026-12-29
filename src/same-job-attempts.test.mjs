@@ -1849,7 +1849,7 @@ const EVERY_ATTEMPT={
     ['same-job-attempts','SELECT c.* FROM assignments a JOIN same_job_attempt_ledgers'],
     ['w2-wake-service','SELECT 1 FROM artifacts'],['workspace','SELECT id,request_id,claim_id,check_id,status FROM check_jobs'],
     ['workspace','SELECT id,request_id,claim_id,check_id,stop_evidence FROM check_jobs'],['workspace','SELECT 1 FROM check_jobs WHERE request_id=? AND (status'],
-    ['workspace','SELECT id,stop_evidence FROM check_jobs'],['workspace','SELECT min(started_at) started FROM check_jobs'],['workspace','SELECT 1 FROM check_jobs WHERE id<>?']],
+    ['workspace','SELECT id,request_id,stop_evidence FROM check_jobs'],['workspace','SELECT 1 FROM check_jobs WHERE request_id=? AND stop_verified IS NOT 1'],['workspace','SELECT min(started_at) started FROM check_jobs'],['workspace','SELECT 1 FROM check_jobs WHERE id<>?']],
   'a job does not move while a check runs, so a running check is the current attempt\'s':[
     ['same-job-attempts',"SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'"],
     ['store',"SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'"],['w4-returning-poll','SELECT c.*,a.execution AS __execution'],

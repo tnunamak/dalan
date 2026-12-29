@@ -164,6 +164,7 @@ try {
   // W3-12/-41: no passed owner check, a failed one, and a change outside the job's scope all return the same refusal shape.
   await returned(makeRow('refuse_check_1', regular, { verification: { state: 'failed' } }), regular, 'check_failed');
   await returned(makeRow('refuse_check_2', regular, { verification: null }), regular, 'check_receipt_absent');
+  await returned(makeRow('refuse_folder_1', regular, { verification: { state: 'not_run', reason: 'candidate_root_ancestor_untrusted' } }), regular, 'candidate_root_ancestor_untrusted');
   await returned(makeRow('refuse_scope_1', regular, { scope: ['b.txt'] }), regular, 'patch_outside_scope');
   // W3-12: a passed state is not a receipt. The owner check receipt must be this job's, report's, artifact's, base's and tree's, under the
   // frozen plan id and version, and from a run that passed. Each break below refuses check_receipt_absent with nothing written.

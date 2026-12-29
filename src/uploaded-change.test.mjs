@@ -30,7 +30,7 @@ function fixture(assignment={}) {
   const base=String(git('rev-parse','HEAD')).trim();
   spawnSync('git',['clone','-q',dir,far],{env});
   const work=at(far),notes=[],rows=new Map(),db=new DatabaseSync(':memory:');
-  db.exec("CREATE TABLE progress(request_id,note,created_at,worker);CREATE TABLE lifecycle_events(request_id,claim_id,type,at)");
+  db.exec("CREATE TABLE progress(request_id,note,created_at,worker,source);CREATE TABLE lifecycle_events(request_id,claim_id,type,at)");
   const claimed=(claim,time)=>db.prepare("INSERT INTO lifecycle_events VALUES(?,?,'claimed',?)").run(`req_${count}`,claim,time);
   let now='2001-02-03T04:05:06.000Z';claimed('claim',now);
   const put=(name,body)=>{fs.mkdirSync(path.dirname(path.join(far,name)),{recursive:true});fs.writeFileSync(path.join(far,name),body);};

@@ -224,7 +224,7 @@ test('a refusal that can change is retried when a file changes or after an hour;
   assert.equal(w.calls.materialize.length, 3);
   assert.equal(w.record.get('publish:job-grant-1').state, 'done');
 
-  for (const [reason, terminal] of [['relationship_ended', true], ['patch_outside_scope', true], ['report_not_completed', true], ['check_receipt_absent', true], ['check_failed', true], ['no_work_grant', false], ['per_pr_approval_required', false]]) {
+  for (const [reason, terminal] of [['relationship_ended', true], ['patch_outside_scope', true], ['report_not_completed', true], ['candidate_root_ancestor_untrusted', true], ['check_receipt_absent', true], ['check_failed', true], ['no_work_grant', false], ['per_pr_approval_required', false]]) {
     const v = world({ repos: { [REPO]: repoEntry() } });
     v.addJob(finishedJob(`job-${reason}`));
     v.materializeImpl = async () => ({ published: false, decision: { reason } });
@@ -240,6 +240,9 @@ test('a refusal that can change is retried when a file changes or after an hour;
   u.addJob(finishedJob('job-nocheck-1'));
   u.materializeImpl = async () => ({ published: false, decision: { reason: 'check_receipt_absent' } });
   assert.deepEqual((await u.pass()).refused, [{ object: 'job-nocheck-1', reason: 'check_receipt_absent' }]);
+  u.addJob(finishedJob('job-folder-1'));
+  u.materializeImpl = async () => ({ published: false, decision: { reason: 'candidate_root_ancestor_untrusted' } });
+  assert.deepEqual((await u.pass()).refused, [{ object: 'job-folder-1', reason: 'candidate_root_ancestor_untrusted' }]);
   assert.deepEqual((await u.pass()).refused, [], 'listed once, not every pass');
 });
 
@@ -435,6 +438,20 @@ test('owner states are read 500 at a time, and one unreadable receipt does not h
   // A receipt the bridge does not own comes back with an error row and is dropped.
   const mixed = await ownerStatuses(async (route, method, payload) => ({ states: payload.items.map(item => item.id.endsWith('1') ? { request_id: item.id, error: 'not_owned' } : { request_id: item.id, status: 'queued' }) }), items.slice(0, 20));
   assert.equal(mixed.length, 18);
+});
+
+test('a follow-up that waits for an earlier job does not keep a finished job from being published', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  w.addJob(finishedJob('job-ready'));
+  w.addJob(finishedJob('job-waiting'));
+  w.ops.statuses = (items, options) => ownerStatuses(async () => ({
+    states: items.map(({ id }) => ({ request_id: id, status: id === 'job-waiting' ? 'held' : 'finished' })),
+  }), items, options);
+  const result = await w.pass();
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.counts.published, 1);
+  assert.deepEqual(w.calls.materialize.length, 1, 'only the finished job is published');
+  w.record.close();
 });
 
 // ---------------------------------------------------------------- decide

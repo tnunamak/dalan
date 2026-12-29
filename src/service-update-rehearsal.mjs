@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
-import { historyState } from './restore-witness.mjs';
+import { fileURLToPath } from 'node:url';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 import { readOwnerKey } from './upgrade-snapshot.mjs';
 
 const BASE_TIMEOUT_MS = 120_000, GIB = 1024 ** 3;
@@ -17,20 +18,26 @@ export function rehearsalTimeoutMs(copyBytes, minimumSeconds) {
   return Math.max(scaled, (minimumSeconds ?? 0) * 1000);
 }
 
-// Runs inside the candidate's own node process: open the copy with the candidate's Store (which migrates it), then check it.
-const CHILD = `
-import { pathToFileURL } from 'node:url';
-const [storeEntry, copy, config, witness] = process.argv.slice(2);
-const { Store } = await import(pathToFileURL(storeEntry).href);
-const store = new Store(copy, { upgradeSnapshot: { configDir: config, witnessDir: witness } });
-const check = store.db.prepare('PRAGMA integrity_check').get().integrity_check;
-const schema = store.db.prepare('PRAGMA user_version').get().user_version;
-store.db.close();
-process.stdout.write(JSON.stringify({ schema_to: schema, integrity: check }));
-process.exit(0);
-`;
-
-const userVersion = file => { const db = new DatabaseSync(file, { readOnly: true }); try { return db.prepare('PRAGMA user_version').get().user_version; } finally { db.close(); } };
+// A schema number alone misses changes to the layout. Count pages in use, including
+// committed WAL pages, so a checkpoint or a large free list does not look like growth.
+export function trialDatabase(file) {
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return { identity: null, bytes: 0 };
+  if (!stat.isFile()) throw new Error('The service database must be a regular file.');
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec('BEGIN');
+    const pragma = name => db.prepare('PRAGMA ' + name).get()[name];
+    const layout = db.prepare('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name').all();
+    const bytes = (pragma('page_count') - pragma('freelist_count')) * pragma('page_size');
+    const hash = createHash('sha256').update(JSON.stringify([String(stat.dev), String(stat.ino), pragma('user_version'), layout]));
+    if (fs.lstatSync(file + '.secrets/storage.key', { throwIfNoEntry: false })) {
+      const key = readOwnerKey(file);
+      try { hash.update(key); } finally { key.fill(0); }
+    }
+    return { identity: hash.digest('hex'), bytes };
+  } finally { db.close(); }
+}
 
 // The candidate must never read or write the owner's real home: its home is the rehearsal folder, so os.homedir() and XDG paths
 // resolve inside it. The copy sits outside the default database location, so the default-home migration guard does not apply.
@@ -47,36 +54,34 @@ function childFailure(stderr, error) {
   return "the rehearsal process could not run" + (/^[A-Z0-9_]+$/.test(error.code ?? "") ? " (" + error.code + ")" : "");
 }
 
-function runChild(node, args, timeout, dir, copyBytes, cappedByDeadline) {
+const steps = { copy: 'copying the database', before: 'checking data before opening the copy', open: 'opening the copy', after: 'checking data after opening the copy' };
+const timedOut = detail => Object.assign(new Error(detail), { updateOutcome: 'update_deadline_reached', detail });
+
+function runChild(run, node, args, timeout, dir, copyBytes, cappedByDeadline) {
   return new Promise((resolve, reject) => {
-    execFile(node, args, { timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production', ...privateHome(dir) } },
+    const deadline = process.hrtime.bigint() + BigInt(timeout) * 1_000_000n;
+    run(node, [...args, String(process.pid), String(deadline)], { cwd: dir, timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production', ...privateHome(dir) } },
       (error, stdout, stderr) => {
         if (!error) return resolve(stdout);
-        if (error.killed && error.signal === 'SIGKILL' && !error.code) {
+        const progress = /^trial-step (copy|before|open|after)$/gm;
+        const step = [...String(stderr).matchAll(progress)].at(-1)?.[1] ?? 'copy';
+        if (error.signal === 'SIGKILL' && !error.code && (error.killed || process.hrtime.bigint() >= deadline)) {
           const seconds = timeout / 1000;
-          const size = (copyBytes / GIB).toFixed(2) + ' GiB (' + copyBytes + ' bytes)';
-          const longer = Math.min(MAX_REHEARSAL_TIMEOUT_SECONDS, Math.max(Math.ceil(seconds) + 1, Math.ceil(seconds * 1.5)));
-          const hint = seconds < longer
-            ? 'Retry with dalan service update --retry --rehearsal-timeout-seconds ' + longer + ' for a longer rehearsal limit.'
-            : 'The rehearsal already reached the maximum manual limit; try again when the host has less work.';
-          return reject(new Error('The migration rehearsal reached its ' + seconds + ' second time limit on a ' + size + ' database copy and was stopped. '
-            + (cappedByDeadline ? 'The overall update deadline limited this run; retry earlier on a quieter host. ' : '') + hint));
+          const longer = Math.min(MAX_REHEARSAL_TIMEOUT_SECONDS, Math.ceil(seconds * 1.5));
+          const hint = cappedByDeadline ? 'The overall update deadline limited preparation. Retry when the computer is less busy.' :
+            seconds < longer ? 'Retry with dalan service update --retry --rehearsal-timeout-seconds ' + longer + '.' : 'Retry when the computer is less busy.';
+          return reject(timedOut(`Update preparation reached its ${seconds} second time limit while ${steps[step]}. The database copy was estimated at ${(copyBytes / GIB).toFixed(2)} GiB (${copyBytes} bytes). The service kept running. ${hint}`));
         }
+        stderr = String(stderr).replace(progress, '');
         return reject(new Error('the candidate could not open a copy of your database: ' + childFailure(stderr, error)));
       });
   });
 }
 
-// What the candidate's open of a database (its migrations and anything its Store writes when it opens) does to the rows the rollback guard
-// compares (M-506). `before` is historyState of the copy before the candidate opened it, `after` historyState of the same copy afterwards, taken
-// over before.fact_shape. rewritten_tables names every fact table whose rows the open changed, so a later rollback does not read those changes as
-// owner facts; history_changed says the version-1 history digest moved (a migration rewrote a value it covers), and counts_changed that the row
-// counts it keeps moved as well.
+// Compare both databases over the columns that existed before the migration.
 export function migrationEffect(before, after) {
-  const rewritten_tables = Object.keys(before.fact_shape).filter(table => before.fact_tables[table] !== after.fact_tables[table]).sort();
-  const counts = state => Object.entries(state.high_water).filter(([, n]) => typeof n === 'number');
-  const counts_changed = counts(before).some(([table, n]) => after.high_water[table] !== n);
-  return { history_changed: before.history_digest !== after.history_digest, counts_changed, rewritten_tables };
+  const mark = ({ schema, history_digest, fact_digest }) => ({ schema, history_digest, fact_digest });
+  return { before: mark(before), after: mark(after) };
 }
 
 // Offline migration rehearsal. Copies the live database with VACUUM INTO into a private folder under the home's update-backup/,
@@ -84,53 +89,33 @@ export function migrationEffect(before, after) {
 // Returns null when there is no database to rehearse on; otherwise { schema_from, schema_to, ok: true, migration_ms, migrated }, or throws.
 // `migrated` is the migrationEffect of the candidate's open on the copy, so a rollback can compare the live database with the saved copy taken
 // after the old service stopped without counting the migration's own rewrites as new owner facts (M-506). It is best effort: without it the
-// rollback keeps its version-1 decision. The copy itself is never the reference: it is taken before the drain and the stop, so the old service
+// rollback requires unchanged history and facts. The copy itself is never the reference: it is taken before the drain and the stop, so the old service
 // may still commit rows after it.
-export async function rehearseMigration({ home, candidate, node = process.execPath, timeout, minimumSeconds, remainingMs = () => Infinity }) {
+export async function rehearseMigration({ home, candidate, node = process.execPath, timeout, minimumSeconds, databaseBytes, remainingMs = () => Infinity, run = execFile }) {
   rehearsalTimeoutMs(0, minimumSeconds); // Validate the option even when no database exists.
   const dataDir = defaultPath(home, '.local/share/dot-bridge');
   const live = path.join(dataDir, 'bridge.db');
   if (!fs.existsSync(live)) return null;
   if (!fs.existsSync(path.join(candidate, 'src/store.mjs'))) throw new Error('the candidate package has no database migration entry (src/store.mjs), so its migration cannot be rehearsed');
-  const sourceVersion=userVersion(live);
-  const liveKey=sourceVersion>=52||fs.existsSync(`${live}.secrets/storage.key`)?readOwnerKey(live):null;
+  const copyBytes = databaseBytes ?? fs.statSync(live).size;
+  const requestedTimeout = timeout ?? rehearsalTimeoutMs(copyBytes, minimumSeconds);
   const backup = path.join(home, 'update-backup');
   fs.mkdirSync(backup, { recursive: true, mode: 0o700 });
   const dir = path.join(backup, `rehearsal-${randomBytes(6).toString('hex')}`);
   fs.mkdirSync(dir, { mode: 0o700 });
   try {
-    const copy = path.join(dir, 'bridge.db');
-    const source = new DatabaseSync(live, { readOnly: true });
-    try { source.exec('PRAGMA busy_timeout=30000'); source.prepare('VACUUM INTO ?').run(copy); } finally { source.close(); }
-    fs.chmodSync(copy, 0o600);
-    // The Store reads the storage key from <db>.secrets; the copy gets its own private copy of that key.
-    const copySecrets=`${copy}.secrets`;
-    if(liveKey){
-      fs.mkdirSync(copySecrets,{mode:0o700});
-      fs.writeFileSync(path.join(copySecrets,'storage.key'),liveKey,{mode:0o600,flag:'wx'});
-    }
-    for (const sub of ['config', 'witness']) fs.mkdirSync(path.join(dir, sub), { mode: 0o700 });
-    const schema_from = userVersion(copy);
-    if(schema_from!==sourceVersion)throw new Error('the Store schema changed during rehearsal; no update was selected');
-    let premigration;
-    try { premigration = historyState(copy); } catch { /* version-1 fallback */ }
-    // The time the candidate took to open and migrate the copy: the switch gives the live start at least this long (MIGRATION_HEALTH_FACTOR).
-    const copyBytes = fs.statSync(copy).size;
-    const requestedTimeout = timeout ?? rehearsalTimeoutMs(copyBytes, minimumSeconds);
+    fs.writeFileSync(path.join(dir, 'trial.lock'), '', { flag: 'wx', mode: 0o600 });
     const budget = Math.floor(remainingMs());
-    if (!(budget > 0)) throw new Error('The update deadline expired while preparing the database copy, before the migration rehearsal started. Retry with dalan service update --retry.');
+    if (!(budget > 0)) throw timedOut('Update preparation ran out of time before the trial. The service kept running. Retry when the computer is less busy.');
     const childTimeout = Math.min(requestedTimeout, budget);
-    const childScript = path.join(dir, 'rehearse.mjs');
-    fs.writeFileSync(childScript, CHILD, { mode: 0o600, flag: 'wx' });
-    const started = performance.now();
-    const out = JSON.parse(await runChild(node, [childScript, path.join(candidate, 'src/store.mjs'), copy, path.join(dir, 'config'), path.join(dir, 'witness')], childTimeout, dir, copyBytes, childTimeout < requestedTimeout));
-    const migration_ms = Math.max(0, Math.round(performance.now() - started));
+    const args = [fileURLToPath(new URL('./service-update-trial.mjs', import.meta.url)), live, path.join(candidate, 'src/store.mjs')];
+    const out = JSON.parse(await runChild(run, node, args, childTimeout, dir, copyBytes, budget <= requestedTimeout));
     if (out.integrity !== 'ok') throw new Error(`the migrated copy failed its integrity check (${String(out.integrity).slice(0, 200)})`);
-    if (!Number.isInteger(out.schema_to)) throw new Error('the candidate did not report a schema version');
-    let migrated;
-    try { if (premigration) migrated = migrationEffect(premigration, historyState(copy, { shape: premigration.fact_shape })); } catch { /* version-1 fallback */ }
-    return { schema_from, schema_to: out.schema_to, ok: true, migration_ms, ...(migrated ? { migrated } : {}) };
-  } finally { liveKey?.fill(0);fs.rmSync(dir, { recursive: true, force: true }); }
+    if (!Number.isInteger(out.schema_from) || !Number.isInteger(out.schema_to)) throw new Error('the candidate did not report a schema version');
+    if (!Number.isSafeInteger(out.migration_ms) || out.migration_ms < 0) throw new Error('the trial did not report its duration');
+    const { schema_from, schema_to, migration_ms, migrated } = out;
+    return { schema_from, schema_to, ok: true, migration_ms, ...(migrated ? { migrated } : {}) };
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
 // The plain words after a finished update. The time is that of the new version opening the copy, without the time to make the copy.
@@ -139,16 +124,31 @@ export function rehearsalLines(rehearsal) {
     ? [`Before the switch, the new version opened a copy of your data without a fault. That took ${(rehearsal.migration_ms / 1000).toFixed(1)} seconds.`] : [];
 }
 
-// A crash during a rehearsal leaves its copy of the database and storage key behind. The caller holds the update lock,
-// so no rehearsal is running: every rehearsal-* folder under update-backup/ is stale. The saved copy (snapshot) is left alone.
+// The update lock can be released before an orphan notices its parent is gone.
+// The trial holds a separate SQLite lock until exit. Older folders have no lock.
 export function removeStaleRehearsals(home) {
   const backup = path.join(home, 'update-backup');
   let names;
-  try { names = fs.readdirSync(backup); } catch { return 0; }
+  try {
+    if (!fs.lstatSync(backup).isDirectory()) return 0;
+    names = fs.readdirSync(backup, { withFileTypes: true });
+  } catch { return 0; }
   let removed = 0;
-  for (const name of names) {
-    if (!/^rehearsal-[0-9a-f]+$/.test(name)) continue;
-    try { fs.rmSync(path.join(backup, name), { recursive: true, force: true }); removed++; } catch { /* retried at the next update */ }
+  for (const entry of names) {
+    const { name } = entry;
+    if (!entry.isDirectory() || !/^rehearsal-[0-9a-f]{12}$/.test(name)) continue;
+    const dir = path.join(backup, name), file = path.join(dir, 'trial.lock');
+    let release;
+    try {
+      const info = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (info) {
+        if (info.nlink !== 1) continue;
+        release = acquirePrivateLock(file, 'The trial is still running.', { removable: true });
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+      removed++;
+    } catch { /* busy or unreadable, retry at the next managed start or update */ }
+    finally { release?.(); }
   }
   return removed;
 }

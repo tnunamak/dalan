@@ -146,7 +146,7 @@ import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest 
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
 import { preparationPause, preparationTry, tellPreparationFailed } from './destinations/preparation-wait.mjs';
-import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, refusalWords, startWaitsFor, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
+import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, followupAlertKey, refusedAssignment, refusalWords, startWaitsFor, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
@@ -1000,7 +1000,7 @@ function withJobFacts(response,workerSurface,worker,subject=null,workspaceAllowe
   // What an earlier worker changed is no part of this job's files, so the owner's read lists it apart: the command that
   // fetches it then knows its job.
   const setAside=workerSurface?[]:store.db.prepare("SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='set-aside-patch' ORDER BY created_at,id").all(response.request_id);
-  const checks=store.attemptWork(response.request_id).rows(store.db.prepare("SELECT j.claim_id job_claim,j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id),'job_claim').map(({job_claim,...row})=>row).map(withEvidence).map(withCheckBusy).map(withCheckOutcome);
+  const checks=store.attemptWork(response.request_id).rows(store.db.prepare("SELECT j.claim_id job_claim,j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id),'job_claim').map(({job_claim,...row})=>row).map(withEvidence).map(withCheckBusy).map(c=>withCheckOutcome(c,workerSurface?null:response.assignment?.scope_excluded));
   const blocker=workerSurface?null:queuedRepositoryBlocker(response);
   const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&!store.isProtocolJob(response.request_id)&&(toolNames.has('ask_question')||toolNames.has('list_tools'))
     ? {guidance:[response.guidance,toolNames.has('ask_question')?WORKER_QUESTION_GUIDANCE_DIRECT:WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' '),
@@ -1491,7 +1491,7 @@ function activeBreakWait(row,{includeQuestions=false}={}) {
 }
 // Only the sealed report snapshot can identify the delivered diff. A job's
 // launch or post-run digest cannot stand in for the check phase's actual input.
-function hostCheckSummary(requestId,report) {
+function hostCheckSummary(requestId,report,scope_excluded) {
   const snapshot=report?.workspace_evidence;
   const digest=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
   const delivered=snapshot?.patch_artifact?.kind==='patch'&&snapshot.patch_artifact.sha256===snapshot.diff_sha256
@@ -1499,6 +1499,8 @@ function hostCheckSummary(requestId,report) {
   const rows=store.db.prepare(`SELECT j.check_id,j.claim_id,j.status,r.phase,r.exit_code,r.timed_out,r.duration_ms,r.diff_sha256,
     CASE WHEN r.phase='check' AND json_valid(r.evidence) THEN CASE WHEN json_type(r.evidence,'$.owner_check')='object' THEN json_extract(r.evidence,'$.owner_check') END END AS owner_check,
     CASE WHEN json_valid(r.evidence) THEN json_extract(r.evidence,'$.blocker') END AS blocker,
+    CASE WHEN json_valid(r.evidence) THEN json_extract(r.evidence,'$.inputs_withheld.count') END AS withheld,
+    CASE WHEN json_valid(r.evidence) THEN json_extract(r.evidence,'$.check_summary') END AS skips,
     CASE WHEN r.phase='check' AND json_valid(r.evidence) THEN
       CASE WHEN json_extract(r.evidence,'$.input_phase')='check' THEN json_extract(r.evidence,'$.input_diff_sha256') END
     END AS checked_diff
@@ -1509,12 +1511,13 @@ function hostCheckSummary(requestId,report) {
     const ownerCheck=c.owner_check&&digest(delivered)&&c.diff_sha256===delivered&&report?.claim_id===c.claim_id?
       publicOwnerCheckReceipt(JSON.parse(c.owner_check),{base:snapshot?.base_sha}):null;
     return {check_id:c.check_id,status:c.status,phase:c.phase??null,exit_code:c.exit_code??null,
+    ...(c.withheld?{inputs_withheld:{count:c.withheld},...(c.skips?{check_summary:c.skips}:{})}:{}),
     ...(ownerCheck?{owner_check:ownerCheck}:{}),
     timed_out:c.timed_out==null?null:!!c.timed_out,...(c.blocker?{blocker:c.blocker}:{}),duration_ms:c.duration_ms??null,
     claim_relation:report?.claim_id&&c.claim_id?(report.claim_id===c.claim_id?'report_claim':'prior_claim'):'unavailable',
     diff_relation:digest(delivered)&&digest(c.checked_diff)?(delivered===c.checked_diff?'delivered':'earlier'):'unavailable'};
   });
-  return describeHostCheckObservations(checks,report?.delegated_result);
+  return describeHostCheckObservations(checks,report?.delegated_result,{scope_excluded});
 }
 // Whether the sender still has to say what became of this result. Reading it settles an ordinary answer by itself.
 function needsDecision(requestId) {
@@ -1546,9 +1549,9 @@ function waitSummary(requestId, attention=null) {
   const failure=checking?{failure_type:null,failure_type_source:null}:store.failureFields(requestId);
   const refusal = report?.refusal_notice ? {...(report.outcome===PROVIDER_REFUSAL?{outcome:PROVIDER_REFUSAL}:{}),refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,report,...failure,status,note});
-  const testSummary=report?buildTestSummary(row):null;
+  const testSummary=report?buildTestSummary(row,row.assignment?.scope_excluded):null;
   const patchNote=implementationPatchNote(report);
-  return {status,request_id:requestId,timing:row.timing,...requesterReadyLook(row),...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&(status==='cancelled'||row.continuation_reason)?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...(patchNote?{implementation_patch_note:patchNote}:{}),...missingPullRequest(row),...hostCheckSummary(requestId,report),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  return {status,request_id:requestId,timing:row.timing,...requesterReadyLook(row),...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&(status==='cancelled'||row.continuation_reason)?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...(patchNote?{implementation_patch_note:patchNote}:{}),...missingPullRequest(row),...hostCheckSummary(requestId,report,row.assignment?.scope_excluded),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -2644,7 +2647,7 @@ function lateRefusalCall(name,a,{worker,subject}) {
       reply=store.lateReleaseReply(sent.request_id,sent.claim_id,sent.epoch);
   } else if(call==='finish') {
     reply=store.lateRefusedFinish(sent.request_id,sent.claim_id,
-      {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type},actor);
+      {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type,artifactIds:sent.artifact_ids},actor);
   }
   if(reply) notifyAttachedWaiter(sent.request_id);
   return reply;
@@ -3990,15 +3993,16 @@ const adminServer=http.createServer(async(req,res)=>{
         retry?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(body.assignment.request_id).payload):undefined));
       // Decided here for every way of sending: a correction that names no paths has those of its first job, without the files kept out of
       // it. Only for the sender of that job; checkRetry below refuses anybody else.
-      let kept=null, keptNote=null;
-      const ownsPrior=()=>{ try { store.owner(revises.prior_id,revises.prior_token); return store.hasAssignment(revises.prior_id); } catch { return false; } };
-      const sent=revises&&retry&&!namesPaths(body.assignment)?sentPaths(readAdmissionRecord(store.db,body.assignment.request_id).scope_diff):undefined;
+      let kept=null, keptNote=null, inheritedScope=false;
+      const ownsPrior=revises&&(()=>{ try { store.owner(revises.prior_id,revises.prior_token); return store.hasAssignment(revises.prior_id); } catch { return false; } })();
+      const sent=ownsPrior&&retry&&!namesPaths(body.assignment)?sentPaths(readAdmissionRecord(store.db,body.assignment.request_id).scope_diff):undefined;
       if(sent) { if(sent.length) body.assignment={...body.assignment,scope_paths:sent}; }
-      else if(revises&&ownsPrior()) {
+      else if(ownsPrior) {
         const prior=store.get(revises.prior_id).assignment;
         kept=keptFromCorrected(prior,readAdmissionRecord(store.db,revises.prior_id).scope_diff,body.assignment);
         if(kept?.scope_paths&&!(revises.require_active_prior===true&&prior.paged_read_scope===true)) {
           body.assignment={...body.assignment,scope_paths:kept.scope_paths};
+          inheritedScope=true;
           keptNote=keptPathsNote(revises.prior_id,kept.scope_paths);
         } else if(kept===null&&revises.require_active_prior===true&&body.assignment?.execution_scope==='implementation'&&!namesPaths(body.assignment)&&
           body.assignment.inputs?.some?.(input=>input?.github_repo)) body.assignment={...body.assignment,scope_paths:['.']}; // another repository is new work, and a change job gets it whole
@@ -4278,7 +4282,7 @@ const adminServer=http.createServer(async(req,res)=>{
         // checkRetry has already verified the prior owner's capability and the active worker.
         const priorAssignment=revises?.require_active_prior===true?store.get(revises.prior_id).assignment:null;
         const inheritedExclusions=priorAssignment?priorAssignment.scope_excluded:kept?.left_out;
-        order=await compileWorkOrder({assignment:payload,privateOwnerProse,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
+        order=await compileWorkOrder({assignment:payload,inheritedScope,privateOwnerProse,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
           render:renderAssignment,
           admitExecution:(p,r)=>{
@@ -4559,7 +4563,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // (src/w2-host-receipt.mjs). Called only after adminOwner accepted the caller.
       const noteFetch=()=>{ try { noteResumeFetch(store.db,{requestId,now:store.nowMs()}); } catch(error) { log({kind:'w2_resume_fetch_note_failed',reason:error.message}); } };
       const heldRead=heldOwnerView(store.db,requestId);
-      if(heldRead) { adminOwner(req,requestId); noteFetch(); return json(res,200,heldRead); }
+      if(heldRead) { adminOwner(req,requestId); noteFetch(); return json(res,200,{...heldRead,...refusedAssignment(store,requestId)}); }
       if(serveW2InboxProjection({store,requestId,operation,parameters:url.searchParams,
         owner:req.headers['x-owner-capability'],res,json}))return;
       const offerFingerprint=url.searchParams.get('offer_fingerprint');
@@ -4603,7 +4607,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!operatorPeek) noteFetch();
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
-      let got=projectedOwnerRead(withAvailableChecks(row),!operatorPeek);
+      // An operator peek has no job capability. Omit the names before formatting individual checks too.
+      const visible=operatorPeek&&row.assignment?.scope_excluded?{...row,assignment:{...row.assignment,scope_excluded:undefined}}:row;
+      let got=projectedOwnerRead(withAvailableChecks(visible),!operatorPeek);
       if(!operatorPeek&&row.status==='queued'&&row.work_order_id&&!row.target_worker) {
         const blocker=ownerPolicyQueueBlocker(requestId,req.headers['x-owner-capability']);
         if(blocker)got.queue_blocker=blocker;
@@ -4774,6 +4780,8 @@ const adminServer=http.createServer(async(req,res)=>{
       const stateOf=item=>{
         const requestId=id(item?.id);
         return readOwnedState(store,requestId,item.capability,() => {
+          if(Object.hasOwn(body,'notice_thread')) return {request_id:requestId,
+            ...(workOwner.unreadFromThread(requestId,body.notice_thread)?{notice_thread:body.notice_thread}:{})};
           if(Object.hasOwn(body,'notice_consumer')) {
             if(!sessionNoticeOwnsRequest(store.db,requestId,body.notice_consumer)) return {request_id:requestId,error:'not_owned'};
             return {...ownerStateRow(requestId),notice_consumer:body.notice_consumer};
@@ -5738,7 +5746,7 @@ function deferFollowup(held,code,refusal) {
   if(!endsByItself(code)&&wait.refusals>=TELL_AFTER_REFUSALS)
     void ownerNotices.alert('Dalan attention',
       `followup_start_refused: job ${held.request_id} waits to start after ${held.prior_id}; its start was refused (${refusalWords(code,refusal)}) and Dalan keeps trying with growing pauses. It is not lost; inspect with dalan get ${held.request_id}, or end it with dalan cancel ${held.request_id}.`,
-      `alert:followup_start_refused:${held.request_id}:${code}`,{routine:true,groupKind:'followup_start_refused'})
+      followupAlertKey(held.request_id,code,refusal),{routine:true,groupKind:'followup_start_refused'})
       .catch(error=>log({kind:'followup_alert_error',request_id:held.request_id,reason:String(error?.message).slice(0,200)}));
 }
 async function releaseFollowups() {
@@ -5770,7 +5778,11 @@ async function releaseFollowups() {
       }
       if(reply.status===200) { followupDeferrals.forget(held.request_id); settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
       else if(startWaitsFor(reply)) deferFollowup(held,startWaitsFor(reply),reply.body?.error);
-      else { settle(store,held.request_id,'cancelled',`release_refused: ${String(reply.body?.error??`HTTP ${reply.status}`).slice(0,500)}`); log({kind:'followup_cancelled',request_id:held.request_id,reason:'release_refused'}); }
+      else {
+        try { settle(store,held.request_id,'cancelled',`release_refused: ${String(reply.body?.error??`HTTP ${reply.status}`).slice(0,500)}`); }
+        catch(error) { deferFollowup(held,'start_not_prepared',String(error?.message)); continue; }
+        log({kind:'followup_cancelled',request_id:held.request_id,reason:'release_refused'});
+      }
     }
   } catch(error) { log({kind:'followup_release_error',reason:String(error?.message).slice(0,200)}); }
   finally { releasingFollowups=false; }

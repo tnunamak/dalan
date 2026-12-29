@@ -6,7 +6,10 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate } from 'node:timers/promises';
-import { createLentRuns } from './lent-run.mjs';
+import { createLentRuns, programDirs } from './lent-run.mjs';
+import { isolatedArgv, isolationFailure } from './lent-wrapper.mjs';
+import { spawnSync } from 'node:child_process';
+import { withClosedFds } from './linux-confinement.mjs';
 import { createLentTools } from './lent-tools.mjs';
 import { createLentEnvironments } from './lent-env.mjs';
 import { assertUnverifiedReviewTarget, checkSuppliedLentResume, checkSuppliedLentResumeArgs } from '../scripts/qualify-lent-resume.mjs';
@@ -171,4 +174,102 @@ test('offline CLI rejects malformed options or missing assertion before either e
   assert.equal(checked.state,'caller_assertions_consistent_unverified');
   assert.equal(checked.owner_consent,'unverified');
   assert.equal(checked.authorizes_run,false);
+});
+
+test('a sealed run needs no user-manager namespace support and keeps the unit limits and cancel target', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),'lent-isolation-')), db = new DatabaseSync(':memory:');
+  t.after(() => { db.close(); fs.rmSync(root,{recursive:true,force:true}); });
+  const file = path.join(root,'lent-exec.json'), isolation = {home:'hidden',network:'off'};
+  fs.writeFileSync(file,JSON.stringify({environments:{closed:{isolation,path:'/usr/bin:/home/example/bin'}}}));
+  let spec, stopped;
+  const systemd = { unitName:id=>id+'.service', launch:async plan=>{spec=plan;}, stop:async unit=>{stopped=unit;return true;},
+    show:async()=>({LoadState:'loaded',ActiveState:'active',Result:'success'}) };
+  const lent = createLentRuns({store:{db},root,environments:createLentEnvironments({file}),systemd,source:{record:value=>value}});
+  const {run_id} = lent.start({worker,requestId,tool,schemaHash:'fixture',key:'closed',argsDigest:'fixture',
+    envName:'closed',argv:['/bin/true'],wallMs:2000});
+  for(let i=0;i<20 && lent.row(run_id).state!=='working';i++)await setImmediate();
+  assert.ok(!spec.properties.some(p=>/^(ProtectHome|PrivateNetwork|BindPaths|BindReadOnlyPaths)=/.test(p)));
+  for(const p of ['RuntimeMaxSec=2','MemoryMax=8589934592','KillMode=control-group'])assert.ok(spec.properties.includes(p),p);
+  const launch=JSON.parse(fs.readFileSync(spec.argv.at(-1)));
+  assert.deepEqual(launch.expect.isolation,isolation);
+  assert.ok(launch.expect.programs.includes('/home/example/bin'));
+  await lent.cancel(run_id);
+  assert.equal(stopped,spec.unit);
+});
+
+test('the isolation command has one private process tree, socket filter and publisher cover', t => {
+  const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'lent-box-'))), dir=path.join(home,'run');
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const bin=path.join(home,'bin'), publisher=path.join(home,'publisher');
+  fs.mkdirSync(bin);
+  const options={home,programs:[bin,bin,'relative'],hide:[publisher]};
+  const build=(home,network)=>isolatedArgv({...options,isolation:{home,network}},dir,['command','a b']);
+  const argv=build('hidden','off');
+  assert.deepEqual(argv.slice(-3),['--','command','a b']);
+  assert.ok(!argv.includes('--dev-bind'));
+  for(const option of ['--unshare-net','--unshare-pid','--disable-userns','--unshare-ipc'])assert.ok(argv.includes(option));
+  const has=(...args)=>argv.some((_,i)=>args.every((arg,j)=>argv[i+j]===arg));
+  assert.ok(has('--seccomp','3')&&has('--proc','/proc')&&has('--tmpfs',publisher));
+  assert.ok(has('--ro-bind',bin,bin)&&has('--ro-bind',dir,dir));
+  assert.deepEqual(argv.flatMap((arg,i)=>arg==='--bind'?[argv[i+1]]:[]),['out','src','out.log','exit.json'].map(name=>path.join(dir,name)));
+  assert.ok(!build('hidden','on').includes('--unshare-net'));
+  assert.ok(build('visible','off').includes('--unshare-net'));
+  options.programs=[home];
+  assert.throws(()=>build('hidden','off'),/protected path/);
+  assert.match(isolationFailure({home,isolation:{home:'hidden'}},{statDev:()=>{throw new Error();}}),/could not be checked/);
+});
+
+test('the isolation launcher closes unrelated inherited handles before starting bubblewrap', {skip:process.platform!=='linux'}, () => {
+  const [program,args]=withClosedFds('/usr/bin/bash',['-c','test -e /proc/self/fd/3 && test -e /proc/self/fd/4 && test ! -e /proc/self/fd/17'],{filterAndProof:true});
+  const stdio=Array(18).fill('ignore');
+  stdio[3]=stdio[4]=stdio[17]=1;
+  const result=spawnSync(program,args,{stdio});
+  assert.equal(result.status,0);
+});
+
+test('the isolated wrapper proves the box before exec or refuses without running the command', {skip:process.platform!=='linux'}, t => {
+  const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'lent-wrapper-'))), dir=path.join(home,'run');
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  for(const sub of ['src','out'])fs.mkdirSync(path.join(dir,sub),{recursive:true});
+  for(const name of ['exit.json','out.log'])fs.writeFileSync(path.join(dir,name),'');
+  const wrapper=path.resolve(import.meta.dirname,'lent-wrapper.mjs'), file=path.join(dir,'launch.json');
+  const expect={home,home_dev:fs.statSync(home).dev,isolation:{home:'hidden',network:'off'},variables:['PATH','HOME'],
+    programs:programDirs(process.execPath,wrapper,'/usr/bin:/bin'),hide:[path.join(home,'publisher')]};
+  fs.mkdirSync(expect.hide[0]);
+  fs.writeFileSync(path.join(home,'private'),'private');
+  fs.writeFileSync(path.join(expect.hide[0],'private'),'private');
+  const argv=[process.execPath,'-e',`
+    const fs=require('fs'), home=process.env.HOME;
+    console.log('started');
+    if (fs.existsSync(home+'/private') || fs.readdirSync(home+'/publisher').length || process.env.EXTRA || fs.existsSync('/run/user')) process.exit(9);
+    if (Object.keys(require('os').networkInterfaces()).some(name=>name!=='lo')) process.exit(10);
+    try { fs.writeFileSync('../launch.json','changed'); process.exit(11); } catch {}
+    fs.writeFileSync('../out/proof','done'); fs.writeFileSync('here','done');
+    process.exit(7);`];
+  const run=()=>{
+    fs.writeFileSync(file,JSON.stringify({expect,argv,cwd:path.join(dir,'src')}));
+    const result=spawnSync(process.execPath,[wrapper,file],{env:{HOME:home,PATH:'/usr/bin:/bin',EXTRA:'private'},encoding:'utf8'});
+    const log=fs.readFileSync(path.join(dir,'out.log'),'utf8'), exit=JSON.parse(fs.readFileSync(path.join(dir,'exit.json')));
+    assert.equal(result.status,exit.code,result.stderr+log);
+    return {exit,log};
+  };
+  const saved=expect.home_dev;
+  expect.home_dev=undefined;
+  // An unprovable home must never reach the executable.
+  const refused=run();
+  assert.equal(refused.exit.isolation_unavailable,true,refused.log);
+  assert.equal(refused.exit.code,126);
+  assert.doesNotMatch(refused.log,/started/);
+  if(!fs.existsSync('/usr/bin/bwrap')) {
+    assert.match(refused.log,/bubblewrap/);
+    return t.skip('bubblewrap is not installed');
+  }
+  expect.home_dev=saved;
+  fs.truncateSync(path.join(dir,'out.log'));
+  const {exit,log}=run();
+  if(exit.isolation_unavailable && /bwrap: .*namespace.*(?:not allowed|not permitted|Permission denied)|bwrap: No permissions to create a new namespace/i.test(log))
+    return t.skip('bubblewrap could not create a nested box');
+  assert.equal(exit.code,7,log);
+  assert.match(log,/started/);
+  for(const name of ['out/proof','src/here'])assert.equal(fs.readFileSync(path.join(dir,name),'utf8'),'done');
 });

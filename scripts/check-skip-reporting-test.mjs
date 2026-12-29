@@ -320,3 +320,19 @@ test('P11: clean legacy and explicit-zero modern summaries still pass',()=>{
     assert.equal(store.db.prepare("SELECT type FROM lifecycle_events WHERE request_id=? AND type LIKE 'check_%'").get(row.request_id).type,'check_passed');
   }
 });
+
+test('a withheld exit with skipped work counts only as skipped in the saved statistics',()=>{
+  const totals=()=>{
+    const {passed,failed,skipped}=lifecycleMetrics(store).checks;
+    return [passed.value,failed.value,skipped.value];
+  };
+  const before=totals();
+  for(const exit of [0,1]) {
+    const row=fixture(hostSkip,exit);
+    row.evidence.inputs_withheld={count:1};
+    const result=ws.recordCheckResult(row,Buffer.from(hostSkip));
+    assert.equal(result.outcome,'ran');
+    assert.match(result.check_summary,/1 file was held back.*1 skipped segment/);
+  }
+  assert.deepEqual(totals(),[before[0],before[1],before[2]+2]);
+});

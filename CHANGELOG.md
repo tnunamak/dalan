@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.144
+
+Updates get through on slow computers, and a check that ran with files held back tells you its real result.
+
+- **An update has more time on a slow disk.** Trying the new version on a copy of your data used up the time for the whole update. Now the preparation, with that trial, has up to 15 minutes while your jobs keep running, and the switch can have another 15. A trial that hangs ends by itself, says at which step, and can be tried again. If daily updates are on, run `dalan service auto-update on` once to give an older timer the new limits.
+- **A check that ran tells you its result.** When files had been held back from a check, Dalan said "not run", even when all tests had run. Now you see the exit code and which files were held back. Such a run still never counts as a full pass.
+- **More projects can run their checks.** pnpm projects that patch a package get their dependencies. Tests that ask who is running them get a made-up user instead of a crash. When an install step needs the network, the result says where the download belongs.
+- **The plugin for Claude Code and Codex can follow Dalan's updates.** Run `dalan service plugins on` and register the printed folder once. A new hook, tool or permission waits for your yes, and Dalan never changes your client's settings. `dalan service plugins off` ends it.
+- **T3 Code reminds you of results that nobody has read.** When the thread that sent the job runs again, Dalan can name each such result there once, with the command that shows it.
+- **Commands that you lend to a worker can be closed in.** On Linux with bubblewrap you can hide your home folder from such a command and turn its network off. If Dalan can't enforce that, the command doesn't start.
+- **A backup with saved tools can be restored.** Saving a tool for your workers used to make every later backup fit for reading only. Before a restore, the preview now also counts the jobs that wait for another job.
+- **Going back is more exact.** It allows only the changes that Dalan saw in the trial, so permissions that you took back stay taken back. A damaged plugin folder no longer stops an update or the way back.
+- **Explanations and messages don't get lost.** The reason that a worker gave stays when the job runs out of time afterwards. A follow-up that was refused keeps its text, so you can send it again. A worker sees new messages first, and older unread ones get their turn.
+- **A waiting follow-up no longer stops automatic draft pull requests.** While one job waited for another, Dalan opened no drafts for any finished job.
+- **Small repairs.** Dalan waits until an interrupted preparation has really stopped before it starts another one, and frees the worker's place by itself afterwards. Repeating a patch or an answer whose reply was lost gets a true answer. Dalan's automatic progress notes are marked as Dalan's. When T3 Code can't send a build from your checkout, the message shows how to ask for one of a published commit.
+
+The database keeps its number, 92. The list of tools that workers see stays the same.
+
 ## 0.9.143
 
 Work that you hand over in the newest T3 Code arrives as what it is, and "always" at a held job saves you the next question.

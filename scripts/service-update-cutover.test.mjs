@@ -128,34 +128,25 @@ test('the journal names the release allowed to serve at each phase', async t => 
   assert.deepEqual([restart[2], restart[3]], ['switched', '1.0.1']);
 });
 
-test('G4 service switch repoints requester bundles before its existing restart and restores them on rollback', async t => {
+test('G4 service switch selects both plugins before its existing restart and restores them on rollback', async t => {
   const f = fixture(t);
-  const market=path.join(f.home,'requester-integrations-1.0.0','codex');
-  const files={
-    '.agents/plugins/marketplace.json':{name:'dalan',plugins:[{name:'dalan',source:{source:'local',path:'./dalan'}}]},
-    'dalan/.codex-plugin/plugin.json':{name:'dalan',version:'1.0.0'},
-  };
-  for(const [relative,value] of Object.entries(files)) {
-    const file=path.join(market,relative);fs.mkdirSync(path.dirname(file),{recursive:true});f.writeJson(file,value);
+  for(const repo of [f.oldRepo,f.candidate]) {
+    fs.cpSync(path.join(root,'integrations','harnesses'),path.join(repo,'integrations','harnesses'),{recursive:true});
+    fs.mkdirSync(path.join(repo,'src'));
+    fs.copyFileSync(path.join(root,'src','requester-wait-budget.mjs'),path.join(repo,'src','requester-wait-budget.mjs'));
+    fs.writeFileSync(path.join(repo,'src/mcp-stdio.mjs'),'export const advertisedToolNames=()=>["dalan_wait"];');
   }
-  const local=path.join(f.home,'.codex','config.toml');
-  fs.mkdirSync(path.dirname(local),{recursive:true});
-  fs.writeFileSync(local,`[marketplaces.dalan]\nsource_type = "local"\nsource = ${JSON.stringify(market)}\n`,{mode:0o600});
-  fs.cpSync(path.join(root,'integrations','harnesses'),path.join(f.candidate,'integrations','harnesses'),{recursive:true});
-  fs.mkdirSync(path.join(f.candidate,'src'));
-  fs.copyFileSync(path.join(root,'src','requester-wait-budget.mjs'),path.join(f.candidate,'src','requester-wait-budget.mjs'));
+  await serviceMain(['plugins','on','--home',f.home],{account:f.home,out:()=>{}});
+  const plugins=path.join(f.home,'requester-integrations/local/current');
   const seen=[];
   f.seams.controlService=async(_r,action)=>{
     f.calls.push(action);
     if(action!=='restart') return;
-    seen.push(fs.readFileSync(local,'utf8'));
+    seen.push(['claude','codex'].map(h=>JSON.parse(fs.readFileSync(path.join(plugins,h,'.'+h+'-plugin/plugin.json'))).version));
     if(seen.length===1) throw Error('injected requester cutover failure');
   };
   await assert.rejects(updateService({home:f.home},f.seams),/injected requester cutover failure/);
-  assert.equal(seen.length,2,'one candidate restart, one existing rollback restart');
-  assert.match(seen[0],/requester-integrations\/1\.0\.1\/codex/);
-  assert.ok(seen[1].includes(market));
-  assert.ok(fs.existsSync(market),'the previous marketplace was not removed');
+  assert.deepEqual(seen,[['1.0.1','1.0.1'],['1.0.0','1.0.0']]);
 });
 
 test('a rollback moves the fence back to the old release before the old release restarts', async t => {
@@ -300,9 +291,11 @@ import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 const liveDb = home => path.join(home, '.local/share/dot-bridge/bridge.db');
 // The rehearsal also reports what the candidate's open did to the copy (M-506), for the rollback guard; its contents depend on the Store.
 const assertMigrationEffect = migrated => {
-  assert.equal(typeof migrated?.history_changed, 'boolean', 'the rehearsal reports whether the migration moved the version-1 history');
-  assert.equal(typeof migrated.counts_changed, 'boolean');
-  assert.ok(Array.isArray(migrated.rewritten_tables) && migrated.rewritten_tables.every(table => typeof table === 'string'), 'the rehearsal names the fact tables the open rewrote');
+  for (const mark of [migrated.before, migrated.after]) {
+    assert.ok(Number.isInteger(mark.schema));
+    assert.match(mark.history_digest, /^[a-f0-9]{64}$/);
+    assert.match(mark.fact_digest, /^[a-f0-9]{64}$/);
+  }
 };
 function seedDatabase(home) {
   fs.mkdirSync(path.dirname(liveDb(home)), { recursive: true, mode: 0o700 });

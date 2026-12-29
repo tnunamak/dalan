@@ -151,6 +151,8 @@ try {
   const rawInbox=async(...a)=>{ const r=await cli('inbox','--json',...(a.length?a:['--producer',producer])); assert.equal(r.code,0,r.stderr); await sameList(); return json(r); };
   // Sections 0-9 are about unread work; results the owner read and has not decided yet are the 'undecided' group (section 10).
   const inbox=async(...a)=>{ const box=await rawInbox(...a); const items=box.items.filter(i=>i.group!=='undecided'); return {...box,items,total:items.length}; };
+  // One view only: while a job expires, the two views that sameList compares can fall on both sides of the deadline.
+  const expiryListed=async()=>json(await cli('inbox','--json','--producer',producer)).counts.cancelled_unread===1;
   const ids=(box,group)=>box.items.filter(i=>i.group===group).map(i=>i.request_id).sort();
   const consumed=()=>{ const db=new DatabaseSync(join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true}); try { return db.prepare("SELECT count(*) n FROM lifecycle_events WHERE type='consumed'").get().n; } finally { db.close(); } };
 
@@ -266,7 +268,7 @@ try {
   const soon=new Date(Date.now()+4000).toISOString(), prepared=new Date(Date.now()-60000).toISOString();
   const expiring=await submit(producer,'expiring task',{prepared_at:prepared,valid_until:soon});
   const mine=await submit(); await cli('cancel',mine,'--json');
-  await waitFor(async()=>(await inbox()).counts.cancelled_unread===1,'expiry cancellation to appear');
+  await waitFor(expiryListed,'expiry cancellation to appear');
   box=await inbox(); const ci=box.items.find(i=>i.group==='cancelled_unread');
   assert.equal(ci.request_id,expiring); assert.equal(ci.reason,'expired'); assert.equal(ci.expired,true); assert.equal(ci.failure_type,'expired'); assert.equal(ci.status,'cancelled'); assert(!box.items.some(i=>i.request_id===mine),'owner cancel was listed');
   // 5. Bridge restart between the submit and the inbox: nothing is lost, nothing is consumed.
@@ -327,7 +329,8 @@ try {
   assert.equal(writeDb(db=>db.prepare("SELECT count(*) n FROM assignments WHERE request_id=? AND owner_read_at IS NOT NULL").get(fresh.request_id).n),0);
   // A cancelled-by-expiry row is marked through owner_read_at.
   const exp2=await submit(producer,'expiring two',{prepared_at:new Date(Date.now()-60000).toISOString(),valid_until:new Date(Date.now()+4000).toISOString()});
-  await waitFor(async()=>(await inbox()).counts.cancelled_unread===1,'second expiry');
+  await waitFor(expiryListed,'second expiry');
+  assert.deepEqual(ids(await inbox(),'cancelled_unread'),[exp2]);
   m=await cli('inbox','--mark-read',exp2,'--json'); assert.equal(json(m).marked,1);
   assert.equal((await inbox()).counts.cancelled_unread,0);
   // 10. Read but undecided: the inbox asks for one word; decide (any word) removes it; the old accept alias does too.

@@ -6,16 +6,17 @@ import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { defaultPath } from './paths.mjs';
 import { loadRedeliveryLimits } from './store.mjs';
-import { rehearseMigration as defaultRehearse, rehearsalTimeoutMs, carriedUncertain as defaultCarried, removeStaleRehearsals } from './service-update-rehearsal.mjs';
+import { rehearseMigration as defaultRehearse, trialDatabase, rehearsalTimeoutMs, carriedUncertain as defaultCarried, removeStaleRehearsals } from './service-update-rehearsal.mjs';
 import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
-import { autoUpdateUnits, UPDATE_TIMEOUT_MINUTES } from './service-auto-update.mjs';
+import { autoUpdateUnits, updateUnitLimit } from './service-auto-update.mjs';
 import { pendingUpdate, keptUpdates, updaterRunning, beginAutomaticRecovery, automaticRecoveryHeld, activeFallbackHoldsData, validBackupMigration } from './service-update-gate.mjs';
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
-import { prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
+import { goBackPluginNotice } from './status-summary.mjs';
+import { configureRequesterPlugins, requesterPluginAttention, prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
 import { requireUpgradeCustody } from './service-recovery-custody.mjs';
 import { planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages, CONFIG_MIGRATIONS, compareVersions } from './config-migrations.mjs';
 import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, rebindRestoredServiceHome, verifyManagedServiceOwner } from './service-home-binding.mjs';
@@ -64,6 +65,19 @@ function readReceipt(home) {
     verifyManagedServiceOwner(home,config,readServiceOperatorKey(config),value,data);
   }
   return { file, value };
+}
+export async function setRequesterPlugins({ home, action, token, account }) {
+  home = resolveHome(home);
+  const release = acquireUpdateLock(home);
+  try {
+    if (present(path.join(home, 'update-transaction.json'))) fail('Run dalan service recover before changing plugin updates.');
+    const { value: receipt } = readReceipt(home);
+    const candidate = fs.realpathSync(path.join(home, 'current'));
+    if (candidate !== fs.realpathSync(receipt.repo)) fail('The installed service and its selected release disagree. Run dalan service status.');
+    const { name, version } = JSON.parse(fs.readFileSync(path.join(candidate, 'package.json'), 'utf8'));
+    if (name !== PACKAGE || receipt.version && version !== receipt.version) fail('The selected package differs from the installed service.');
+    return await configureRequesterPlugins({ home, candidate, version, action, token, account });
+  } finally { release(); }
 }
 function canonical(x) {
   if (Array.isArray(x)) return `[${x.map(canonical).join(',')}]`;
@@ -456,16 +470,15 @@ function readJournal(home) {
   }
   return { file, tx };
 }
-// Going back to the saved state must not drop jobs, claims, results or other owner facts committed since the snapshot (docs/design/target-architecture-v3.md,
-// `RollbackPastNewCommit`). The saved copy is taken after the old service stopped, so it is the reference. When the migration rehearsal reported what the
-// candidate's open does to a copy (M-506, rehearseMigration's `migrated`), the live database is compared with the saved copy over both digests `dalan restore`
-// uses: every table of the saved copy's fact_shape that the candidate's open did not rewrite must hold the same rows (fact_digest per table, over that
-// shape), and the version-1 history digest must match (or, when the migration rewrote a value it covers, the row counts it keeps). So an owner decision or a
-// revoked relationship committed during the health window refuses the rollback, while the migration's own rewrites do not. A table the open rewrites is
-// covered by the version-1 history only. With no such report (the rehearsal could not read its copy) the version-1 history_digest must match and
-// every fact table of the saved copy's shape must hold the same rows, so a missing report refuses rather than discards an owner fact. When the live database cannot be inspected, nothing proves what a rollback would discard.
-const validMigrationEffect = m => !!m && typeof m === 'object' && typeof m.history_changed === 'boolean' && typeof m.counts_changed === 'boolean' &&
-  Array.isArray(m.rewritten_tables) && m.rewritten_tables.every(table => typeof table === 'string');
+// Only the exact pair observed on the trial copy can explain changed rows. Older journals
+// named whole tables, which could hide a later revocation in a different row.
+function matchesMigration(tx, before, after) {
+  const matches = (mark, state) => mark?.schema === state.schema &&
+    mark.history_digest === state.history_digest && mark.fact_digest === state.fact_digest;
+  const plan = tx.backup_migration;
+  return validBackupMigration(plan) && plan.schema_from === before.schema && plan.schema_to === after.schema &&
+    matches(tx.migration_proof?.before, before) && matches(tx.migration_proof?.after, after);
+}
 // Reading the saved copy must leave the sealed snapshot as it was. SQLite opens a WAL-mode file, even read-only, by creating its -shm and -wal
 // files beside it or rewriting the ones already there, and the snapshot's integrity check hashes every file. So the database and its sidecars
 // are read from a throwaway copy beside the snapshot; the snapshot itself is never opened.
@@ -533,26 +546,10 @@ function refuseRollbackPastNewRows(home, tx) {
       {code:'rollback_unverified',reason:effectRefusal.code,tables:effectRefusal.tables});
   const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
   if (before&&!effectRefusal) {
-    const effect = validMigrationEffect(tx.migration_effect) ? tx.migration_effect : null;
-    if (!effect) {
-      // No rehearsal report: the version-1 history digest must match, and so must every owner fact of the saved copy's shape. The history digest does
-      // not cover owner decisions, so without this a grant or revocation made during the health window would be undone. A candidate that rewrote a fact
-      // table on open is then refused too: it stays selected and the saved copy is kept, so a missing report never discards owner facts.
-      if (before.history_digest === now.history_digest) {
-        let shaped;
-        try { shaped = historyState(live, { shape: before.fact_shape }); } catch { throw cannotVerify(); }
-        if (Object.keys(before.fact_shape).every(table => shaped.fact_tables[table] === before.fact_tables[table])) return;
-      }
-    }
-    else {
-      let shaped;
-      try { shaped = historyState(live, { shape: before.fact_shape }); } catch { throw cannotVerify(); }
-      const rewritten = new Set(effect.rewritten_tables);
-      const sameCounts = Object.entries(before.high_water).every(([table, n]) => typeof n !== 'number' || now.high_water[table] === n);
-      const sameHistory = effect.history_changed ? effect.counts_changed || sameCounts : before.history_digest === now.history_digest;
-      const sameFacts = Object.keys(before.fact_shape).every(table => rewritten.has(table) || shaped.fact_tables[table] === before.fact_tables[table]);
-      if (sameHistory && sameFacts) return;
-    }
+    let shaped;
+    try { shaped = historyState(live, { shape: before.fact_shape }); } catch { throw cannotVerify(); }
+    if (before.history_digest === shaped.history_digest && before.fact_digest === shaped.fact_digest) return;
+    if (matchesMigration(tx, before, shaped)) return;
   }
   if (before === null && !effectRefusal && rows(now) === 0) return;
   throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}${effectRefusal ? `. Retained effect table(s) that changed since the saved copy: ${effectRefusal.tables.join(', ')}` : ''}. The earlier release cannot take over newer data, so going on means fixing forward: run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\`, where OUT is a new file path outside the bridge data folder. Your current data is ${live}.`), { code: 'rollback_past_new_commit', ...(effectRefusal ? { reason: effectRefusal.code, tables: effectRefusal.tables } : {}) });
@@ -913,8 +910,12 @@ function restoreFiles(home, tx) {
   refuseRollbackPastNewRows(home, tx);
   // A go-back selects the older release last (finishGoBack): until then the newer one, which knows this journal, finishes a go-back that was cut off.
   if (!tx.owner_go_back) select(home, tx.oldRepo);
-  try { switchRequesterPlugins(home, tx.requester_plugins, { rollback: true }); }
-  catch { console.error('dalan: could not restore requester marketplace pointers; check dalan status'); }
+  // A damaged plugin folder must never keep the service from going back.
+  try {
+    if (tx.owner_go_back && tx.go_back_plugins) switchRequesterPlugins(home, tx.go_back_plugins, { goBack: true });
+    else switchRequesterPlugins(home, tx.requester_plugins, { rollback: true, goBack: tx.owner_go_back });
+  }
+  catch (error) { console.error(`dalan: the plugin for Claude Code and Codex did not go back (${error.message}). Run dalan status.`); }
   if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
   // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
   // own home, puts them inside `.local` or `.config`, putting back the saved `.config` or `.local` would delete every checkpoint written since the snapshot: the tail deletion the
@@ -1052,6 +1053,7 @@ export function recoverService({ home, automatic = false }) {
   catch (error) { if (/already running/.test(error.message)) return { outcome: 'update_running' }; throw error; }
   const held = { outcome: 'held', message: 'Automatic update recovery is held; the journal was kept. Inspect service status, then run dalan service recover explicitly once the cause is corrected.' };
   try {
+    removeStaleRehearsals(home);
     const hasJournal=!!present(journalFile);
     let candidate;
     if(hasJournal)try { candidate=readJournal(home); } catch { /* preserve normal validation and automatic retry accounting */ }
@@ -1187,16 +1189,13 @@ function recordResult(file, result, startedAtMs, seenAtStart) {
 // A pre-update probe of the running service waits this long. A loaded bridge took 80 to 89 s to answer /service-check
 // while every /status call ran full-history counts; the old 30 s refused the update meant to fix it. v3 names no figure.
 export const LIVE_PROBE_TIMEOUT_MS = 180_000;
-// The daily timer's unit stops the updater at UPDATE_TIMEOUT_MINUTES. Every step at its cap adds up to more than that (release and
-// install 180 s, these two probes 360 s, candidate 30 s, a size-scaled rehearsal, drain 320 s, stop, reload and restart 90 s, a health window
-// of up to 270 s, then a rollback) plus two copies of the state with no bound. So the updater keeps its own deadline below the limit
-// and switches only while the time left covers the switch, its health window and a rollback (updateService, phase 'switch').
+// Preparation and the switch each have 15 minutes. Both must leave time for recovery.
 // Each systemctl call waits up to 30 s (src/service-update-runtime.mjs controlService).
 const CONTROL_STEP_MS = 30_000;
 // Going back from a stopped but unswitched service: stop, reload and restart at their caps, the 30 s health window, and a minute for
 // the record writes. This gap stays between the deadline and the unit's limit.
 export const GO_BACK_RESERVE_MS = 3 * CONTROL_STEP_MS + HEALTH_TIMEOUT_MS + 60_000;
-export const UPDATE_DEADLINE_MS = UPDATE_TIMEOUT_MINUTES * 60_000 - GO_BACK_RESERVE_MS;
+export const UPDATE_DEADLINE_MS = 900_000;
 // After the switch: reload and restart, the health window, then a rollback (stop, reload, restart, health window) and the restore,
 // which copies what the snapshot copied, so it is given the time the snapshot took.
 const switchReserve = (healthWindowMs, healthTimeoutMs, restoreMs = 0) => 5 * CONTROL_STEP_MS + healthWindowMs + healthTimeoutMs + restoreMs;
@@ -1204,8 +1203,10 @@ function drainCapMs() {
   const budget = Number(process.env.DALAN_UPGRADE_DRAIN_TIMEOUT_MS ?? 300_000);
   return (Number.isSafeInteger(budget) && budget >= 1000 ? budget : 300_000) + 20_000; // sealServiceRestart kills the drain 20 s after its budget
 }
-function outOfTime(leftMs, neededMs, after) {
-  const detail = `there is not enough time left in this run to switch and, if needed, go back before the ${UPDATE_TIMEOUT_MINUTES}-minute limit of the update timer (${Math.max(0, Math.round(leftMs / 1000))} s left, ${Math.round(neededMs / 1000)} s needed). ${after} The release is not marked failed; the next run tries again.`;
+function outOfTime(leftMs, neededMs, after, shared = false) {
+  const reason = neededMs === 0 ? 'Update preparation ran out of time.' :
+    `There is not enough time for the switch and a possible rollback (${Math.max(0, Math.round(leftMs / 1000))} s left, ${Math.round(neededMs / 1000)} s needed).`;
+  const detail = `${reason} ${after} Retry when the computer is less busy.` + (shared ? ' To renew an older timer, run dalan service auto-update on.' : '');
   return Object.assign(new Error(detail), { updateOutcome: 'update_deadline_reached', cutoverOutcome: 'update_deadline_reached', detail });
 }
 // Typed outcomes of an update that stopped before switching. They do not mark the release as failed.
@@ -1279,8 +1280,13 @@ function failedUpdate(error, phase) {
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false, rehearsalTimeoutSeconds }, seams = {}) {
-  const now = seams.now ?? Date.now, startedAtMs = now();
-  const deadline = startedAtMs + UPDATE_DEADLINE_MS;
+  const wall = seams.now ?? Date.now, startedAtMs = wall();
+  // On Linux hrtime shares CLOCK_MONOTONIC with the manager's activation timestamp.
+  const now = seams.now ?? (() => Number(process.hrtime.bigint() / 1_000_000n));
+  const started = now(), prepareBy = started + UPDATE_DEADLINE_MS;
+  const checkPreparation = () => {
+    if (now() >= prepareBy) throw outOfTime(0, 0, 'Nothing was changed, and the service kept running.');
+  };
   rehearsalTimeoutMs(0, rehearsalTimeoutSeconds);
   if (check && rehearsalTimeoutSeconds !== undefined) fail('--check cannot be used with --rehearsal-timeout-seconds');
   if (check && retry) fail('--retry cannot be used with --check');
@@ -1332,7 +1338,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
   privateDir(home);
   const releaseLock = acquireUpdateLock(home);
   const resultFile = path.join(home, 'update-result.json');
-  let result, attempted, recoveryWarning, phase = 'recover';
+  let result, attempted, recoveryWarning, earlyCopy, phase = 'recover';
   const crashRecovery = {};
   try {
     removeStaleRehearsals(home);
@@ -1354,7 +1360,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
       return result;
     }
     let current = path.join(home, 'current');
-    let oldRepo = fs.existsSync(current) ? fs.realpathSync(current) : receipt.repo;
+    const hadSelection = fs.existsSync(current);
+    const oldRepo = hadSelection ? fs.realpathSync(current) : receipt.repo;
     if (!oldRepo || !fs.existsSync(oldRepo)) fail('current service repository is missing');
     const oldVersion = JSON.parse(fs.readFileSync(path.join(oldRepo, 'package.json'), 'utf8')).version;
     const workers = actualWorkers(home);
@@ -1393,16 +1400,42 @@ export async function updateService({ home, check = false, yes = false, retry = 
       pruneVersions(home, oldVersion, r.version, receipt.repo);
       return result;
     }
-    // A catalog difference requires explicit consent; exact parity may proceed without it.
-    const digestBeforeRecheck = configurationDigest(home, receipt);
-    const liveAgain = await probeLive(probe, home, receipt);
-    if (liveAgain.version !== oldVersion || !legacy && !catalogsEqual(base, liveAgain, workers)) fail('live worker catalog changed during update; retry after connector refresh');
-    if (configurationDigest(home, receipt) !== digestBeforeRecheck || digestBeforeRecheck !== configBeforeCandidate) throw incompatible('config','Service configuration changed during update.');
-    // The candidate migrates a private copy of the live database before anything is switched.
+    // A trial belongs to this installed selection and this staged release for this run only.
+    const marker = path.join(versions, r.version, '.dalan-release.json');
+    const integrity = () => present(marker) ? JSON.parse(fs.readFileSync(marker, 'utf8')).integrity : null;
+    const installedIntegrity = integrity();
+    if (installedIntegrity !== null && installedIntegrity !== r.dist.integrity) fail('installed candidate integrity does not match registry release');
+    const recoveryDb=defaultPath(home,'.local/share/dot-bridge/bridge.db');
+    const original = trialDatabase(recoveryDb);
+    const checkTrial = (stopped = false) => {
+      const changed = (reason, message) => {
+        const detail = message + (stopped ? ' Nothing was switched.' : ' The service kept running.') + ' Run the update again.';
+        throw Object.assign(incompatible(reason, detail), { cutoverOutcome: 'update_incompatible' });
+      };
+      let db, config, selected;
+      try {
+        const staged = JSON.parse(fs.readFileSync(path.join(candidate, 'package.json'), 'utf8'));
+        selected = (hadSelection ? fs.realpathSync(current) === oldRepo : !present(current)) &&
+          JSON.parse(fs.readFileSync(path.join(oldRepo,'package.json'),'utf8')).version === oldVersion &&
+          integrity() === installedIntegrity && fs.realpathSync(candidate) === candidate && staged.name === PACKAGE && staged.version === r.version;
+        config = canonical(readReceipt(home).value) === canonical(storedReceipt) && configurationDigest(home, receipt) === configBeforeCandidate;
+        db = trialDatabase(recoveryDb);
+      } catch { changed('config','The settings, package or database could no longer be verified.'); }
+      if (!selected) changed('config','The selected package or the new release changed during preparation.');
+      if (!config) changed('config', stopped ? 'Service configuration changed while stopping.' : 'Service configuration changed during preparation.');
+      if (recoveryDb !== defaultPath(home,'.local/share/dot-bridge/bridge.db') || db.identity !== original.identity) changed('store','The database, its layout or its storage key changed during preparation.');
+      if (db.bytes > 2 * original.bytes) changed('store','The database grew to more than twice its trial size.');
+      return db.bytes > original.bytes ? db.bytes / original.bytes : 1;
+    };
+    checkPreparation();
     phase = 'rehearse_migration';
     let rehearsal;
-    try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node, minimumSeconds: rehearsalTimeoutSeconds, remainingMs: () => deadline - now() }) ?? undefined; }
-    catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
+    try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node, minimumSeconds: rehearsalTimeoutSeconds, databaseBytes: original.bytes, remainingMs: () => prepareBy - now() }) ?? undefined; }
+    catch (error) {
+      if (error.updateOutcome === 'update_deadline_reached') throw error;
+      throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) });
+    }
+    checkPreparation();
     const formatChange = rehearsal?.ok === true && rehearsal.schema_to > rehearsal.schema_from;
     if (formatChange && !yes) {
       result = { outcome: 'data_format_change_requires_yes', current_version: oldVersion, candidate_version: r.version, message: `${formatChangeNote(r.version, oldVersion)} The change worked on a private copy of your data. Nothing was switched. To update, run dalan service update --yes with the same --home.` };
@@ -1417,55 +1450,69 @@ export async function updateService({ home, check = false, yes = false, retry = 
     // Generate from the authenticated candidate before the service stops; enrollment pointers still have not moved.
     phase = 'requester_plugins';
     const requesterRefreshWarnings = [];
-    const requesterPlugins = await prepareRequesterPlugins({ home, candidate, version: r.version, warn: reason => requesterRefreshWarnings.push(reason) });
-    const recoveryDb=defaultPath(home,'.local/share/dot-bridge/bridge.db');
+    let requesterPlugins = [];
+    try { requesterPlugins = await prepareRequesterPlugins({ home, candidate, version: r.version }); }
+    catch (error) { requesterRefreshWarnings.push(`The plugin for Claude Code and Codex was not updated: ${error.message}. Dalan itself was updated. Run dalan service plugins on.`); }
     const verifyUpgradeCustody=()=>{
       try { return requireUpgradeCustody(recoveryDb,rehearsal); }
       catch(error) { throw Object.assign(error,{updateOutcome:error.code,detail:error.message}); }
     };
     const recoverySchema=verifyUpgradeCustody();
+    checkPreparation();
+    backups = backups && leavesBackupsInPlace(candidate) ? finishedBackups(home, backups) : null;
+    requireUpdateDiskSpace(home, seams.freeBytes, backups);
+    const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
+    const txDir = path.join(home, 'update-backup'); privateDir(txDir);
+    earlyCopy = pendingSnapshot(txDir);
+    const aheadStarted = now();
+    const ahead = snapshotAhead(home, txDir, backups), aheadMs = now() - aheadStarted;
+    checkPreparation();
     phase = 'verify_compatibility';
+    requireUpdateDiskSpace(home, seams.freeBytes, backups, ahead.bytes);
+    const liveAgain = await probeLive(probe, home, receipt);
+    if (liveAgain.version !== oldVersion || !legacy && !catalogsEqual(base, liveAgain, workers))
+      throw incompatible('config','The running release or worker catalog changed. The service kept running. Check the connectors and retry.');
+    const healthFor = stopped => {
+      const growth = checkTrial(stopped);
+      const migration_ms = Math.ceil((rehearsal?.migration_ms ?? 0) * growth);
+      const window = switchHealthWindow(healthTimeoutMs, { migration_ms });
+      if (migration_ms > Math.floor((window - healthTimeoutMs) / MIGRATION_HEALTH_FACTOR)) {
+        const state = stopped ? 'Nothing was switched.' : 'The running service was not stopped or switched.';
+        const detail = `The successful migration rehearsal took ${rehearsal.migration_ms} ms. At the current database size, startup does not fit the ${MAX_SWITCH_HEALTH_WINDOW_MS} ms health limit. ${state} Retry when the computer is less busy.`;
+        throw Object.assign(new Error(detail), { updateOutcome: 'migration_health_window_exceeded', cutoverOutcome: 'migration_health_window_exceeded', detail });
+      }
+      return window;
+    };
+    let healthWindow = healthFor(false);
     const configRoot=defaultPath(home,'.config/dot-bridge');
     const storedIssuerPresent=fs.existsSync(path.join(configRoot,'as-jwks.json'));
     const storedIssuer=issuerGeneration(configRoot);
-    if(configurationDigest(home,receipt)!==configBeforeCandidate) throw incompatible('config','Service configuration changed during the migration rehearsal.');
     const expectedIssuer=requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal,
       storedIssuer,storedIssuerPresent});
+    const limit = updateUnitLimit(receipt.unit, started, seams.updateManager ?? (seams.controlService ? { platform: 'test' } : {}));
+    const shared = limit === null || limit.shared;
+    const switchStart = now();
+    checkPreparation();
+    const deadline = Math.min(shared ? prepareBy : switchStart + UPDATE_DEADLINE_MS, (limit?.end ?? Infinity) - GO_BACK_RESERVE_MS);
     phase = 'switch';
-    // Refuse to begin the switch, with nothing changed, unless the time left covers the drain, the stop and the switch's own reserve.
-    const healthWindow = switchHealthWindow(healthTimeoutMs, rehearsal);
-    const migrationMs = rehearsal?.migration_ms;
-    if (Number.isSafeInteger(migrationMs) && migrationMs > 0 &&
-        migrationMs > Math.floor((healthWindow - healthTimeoutMs) / MIGRATION_HEALTH_FACTOR)) {
-      const detail = `The successful migration rehearsal took ${migrationMs} ms, but its live startup allowance does not fit the ${MAX_SWITCH_HEALTH_WINDOW_MS} ms health limit. The running service was not stopped or switched. A longer rehearsal timeout will not raise the live limit; retry when a faster rehearsal is possible or ask the service owner to arrange the upgrade.`;
-      throw Object.assign(new Error(detail), { updateOutcome: 'migration_health_window_exceeded', detail });
-    }
-    const beforeDrain = (liveAgain.restart_drain === true ? drainCapMs() : 0) + CONTROL_STEP_MS + switchReserve(healthWindow, healthTimeoutMs);
-    if (deadline - now() < beforeDrain) throw outOfTime(deadline - now(), beforeDrain, 'Nothing was changed.');
-    // Either release may have to finish going back after a crash, so both must know a saved copy without the backups.
-    backups = backups && leavesBackupsInPlace(candidate) ? finishedBackups(home, backups) : null;
-    requireUpdateDiskSpace(home, seams.freeBytes, backups); // hours of work or the staged package may have used the space since the first look
-    // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
-    const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
-    const txDir = path.join(home, 'update-backup'); privateDir(txDir);
-    // The long part of the saved copy, while the service still runs. Going back writes all of it once more, so an update that has no time
-    // for that ends here, and the service was never stopped.
-    const aheadStarted = now();
-    let ahead, aheadMs;
-    try {
-      ahead = snapshotAhead(home, txDir, backups); aheadMs = now() - aheadStarted;
-      if (deadline - now() < beforeDrain + aheadMs) throw outOfTime(deadline - now(), beforeDrain + aheadMs, 'Nothing was changed, and the service kept running.');
-    } catch (error) { fs.rmSync(pendingSnapshot(txDir), { recursive: true, force: true }); throw error; }
+    const checkSwitch = () => {
+      const beforeDrain = (liveAgain.restart_drain === true ? drainCapMs() : 0) + CONTROL_STEP_MS + switchReserve(healthWindow, healthTimeoutMs, aheadMs);
+      const left = deadline - now();
+      if (left < beforeDrain) throw outOfTime(left, beforeDrain, 'Nothing was changed, and the service kept running.', shared);
+    };
+    checkSwitch();
     const plan={update_id:randomUUID().replaceAll('-',''),schema_from:rehearsal?.schema_from,schema_to:rehearsal?.schema_to};
     const backupMigration=rehearsal?.ok===true&&validBackupMigration(plan)&&
       (!Number.isSafeInteger(liveAgain.schema_version)||liveAgain.schema_version===plan.schema_from)?plan:null;
 
-    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, candidate_version: r.version, backup_migration:backupMigration, ...(requesterPlugins.length ? { requester_plugins: requesterPlugins } : {}), ...(validMigrationEffect(rehearsal?.migrated) ? { migration_effect: rehearsal.migrated } : {}) };
+    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, candidate_version: r.version, backup_migration:backupMigration, ...(requesterPlugins.length ? { requester_plugins: requesterPlugins } : {}), ...(rehearsal?.migrated ? { migration_proof: rehearsal.migrated } : {}) };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
     let stopRequested=false, drain, carried, snapshotMs=0;
     const backupDb=defaultPath(home,'.local/share/dot-bridge','bridge.db');
     try {
+      healthWindow = healthFor(false);
+      checkSwitch();
       // Older bridges still use the complete process stop as their snapshot barrier.
       if(liveAgain.restart_drain===true) {
         phase='drain';
@@ -1474,7 +1521,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       }
       stopRequested=true;
       await control(receipt, 'stop');
-      if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while stopping; update cancelled');
+      healthWindow = healthFor(true);
       // Counted after the old service stopped: nothing can turn a delivery uncertain any more, so the count is final.
       try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
       const snapshotStarted = now();
@@ -1487,7 +1534,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       }
       snapshot(home, txDir, backups, ahead);
       if (formatChange) requireExactSavedCopy(home, tx);
-      if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
+      healthWindow = healthFor(true);
       // The copy has no bound. Switch only if the switch, its health window and a rollback that copies everything back still fit.
       snapshotMs = aheadMs + now() - snapshotStarted;
       const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, snapshotMs);
@@ -1497,15 +1544,16 @@ export async function updateService({ home, check = false, yes = false, retry = 
       atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
       // The old service has stopped and the saved copy holds the files as they were, so a rollback puts them back too.
       let configMigrations = [];
-      if (configPlan.length) { phase = 'config_migrations'; configMigrations = applyConfigMigrations({ home, fromVersion: oldVersion, toVersion: r.version, now: now(), updateLockHeld:true, expectedHome:tx.snapshot }); phase = 'switch'; }
+      if (configPlan.length) { phase = 'config_migrations'; configMigrations = applyConfigMigrations({ home, fromVersion: oldVersion, toVersion: r.version, now: wall(), updateLockHeld:true, expectedHome:tx.snapshot }); phase = 'switch'; }
       const catalogText=JSON.stringify({ version:r.version,catalogs:tested.catalogs });
       recordConfigPostimage(home,tx,path.join('dot-bridge','service-catalog.json'),catalogText);
       atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'),catalogText);
       select(home, candidate);
-      // The selection and rollback plan are durable. Repoint before the one candidate restart; a rollback restores them
-      // without touching unrelated harness settings. Do not move the final update commit before health verification.
-      requesterRefreshWarnings.push(...switchRequesterPlugins(home, tx.requester_plugins).map(({h,name,reason}) =>
-        `requester integration refresh skipped${h ? ': ' + h + '/' + name : ''} (${reason})`));
+      // The journal covers both selections before the candidate restarts.
+      try {
+        for (const {reason} of switchRequesterPlugins(home, tx.requester_plugins))
+          requesterRefreshWarnings.push(`Plugin update held for ${reason}. Run dalan status.`);
+      } catch (error) { requesterRefreshWarnings.push(`The plugin for Claude Code and Codex kept its previous version: ${error.message}. Run dalan status.`); }
       if (unitFile) rewriteUnit(unitFile, current, home);
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       phase = 'health_check';
@@ -1580,7 +1628,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
         }
       }
       try { pruneVersions(home, r.version, oldVersion, receipt.repo); } catch { cleanupWarnings.push('version pruning failed'); }
-      try { pruneRequesterPlugins(home, r.version, oldVersion, tx.requester_plugins); } catch { cleanupWarnings.push('requester integrations pruning failed'); }
+      try {
+        const retained = keptUpdates(home).flatMap(dir => keptJournal(dir)?.requester_plugins ?? []);
+        pruneRequesterPlugins(home, r.version, oldVersion, [...requesterPlugins, ...retained]);
+      } catch { cleanupWarnings.push('requester integrations pruning failed'); }
       if (cleanupWarnings.length) result.cleanup_warning = cleanupWarnings.join('; ');
     } catch (error) {
       if (drain) error.drain = drain;
@@ -1662,6 +1713,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     throw error;
   } finally {
     try {
+      if (earlyCopy && present(earlyCopy)) fs.rmSync(earlyCopy, { recursive: true, force: true });
       if (result) {
         if (crashRecovery.receipt && !result.rollback_receipt) result.rollback_receipt = crashRecovery.receipt;
         if (recoveryWarning) result.cleanup_warning = [recoveryWarning, result.cleanup_warning].filter(Boolean).join('; ');
@@ -1763,6 +1815,16 @@ export async function goBackService({ home, yes = false }, seams = {}) {
     try { savedRelease = JSON.parse(fs.readFileSync(path.join(tx.oldRepo, 'package.json'), 'utf8')); }
     catch { fail('cannot verify the saved release version'); }
     if (typeof tx.oldVersion !== 'string' || !tx.oldVersion || savedRelease?.version !== tx.oldVersion) fail('saved release version does not match its update record');
+    // A plugin first enabled after this update has no previous selection.
+    // Stage the saved release before stopping and journal the ordinary comparison
+    // so recovery cannot treat a new permission as previously approved.
+    const priorPlugin = tx.requester_plugins?.[0];
+    if ((!priorPlugin?.old || priorPlugin.h) && !tx.go_back_plugins && tx.phase !== 'committed') {
+      try {
+        const plan = await prepareRequesterPlugins({home,candidate:tx.oldRepo,version:tx.oldVersion});
+        if (plan.length) tx.go_back_plugins = plan;
+      } catch { /* Keep the current pair. Report the selection after the service is back. */ }
+    }
     await control(tx.oldReceipt, 'stop');
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
     restoreFromJournal(home, tx);
@@ -1771,6 +1833,8 @@ export async function goBackService({ home, yes = false }, seams = {}) {
     if (live.version !== tx.oldVersion) fail(`the running service answers as ${live.version}, not ${tx.oldVersion}`);
     const kept = keptUpdates(home).filter(dir => formatChanged(keptJournal(dir))).at(-1);
     result = { outcome: 'went_back', version: tx.oldVersion, kept, message: `Release ${tx.oldVersion} runs again with your settings and data from before the update. The saved copy is still in ${kept}; delete that folder when you no longer need it.` };
+    const notice = goBackPluginNotice(requesterPluginAttention(home,tx.oldVersion),tx.oldVersion);
+    if (notice) result.message += ' ' + notice;
     return result;
   } catch (error) {
     result = { outcome: 'go_back_failed', message: `${String(error.message).replace(/\.$/, '')}. Run dalan service go-back --yes again, or dalan service status --home ${home} to see what is left to do.` };

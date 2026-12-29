@@ -360,7 +360,7 @@ function retireHeldCharge(store,hold,actor) {
   const basis=retirementDecisionInTransaction(store,hold,`${actor}: retired_risk_accepted`);
   const id=hold.request_id;
   if(!jobEnded(jobOf(store,id))) {
-    store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,
+    store.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,
       `[bridge] retired_risk_accepted: the owner retired held epoch ${hold.epoch} without proof that its run stopped. The job has ended and will not run again; submit a new job for any further work.`,
       store.stamp(),hold.worker);
     // The hold is still open, so the cancel keeps the lane charged; the resolution below frees exactly that one lane.

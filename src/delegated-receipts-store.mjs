@@ -1,3 +1,4 @@
+import { fullWorkspacePass } from './delegated-result-fields.mjs';
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
 // Additive report receipts. Nothing in this module launches an external effect.
 import { decodeRequesterLocalContext } from './requester-local-context.mjs';
@@ -71,7 +72,7 @@ function checkFacts(db,requestId,claimId,candidate,binding={}) {
   // run of another check (or a failed run) never lends its receipt to the result.
   const frozenChecks=Array.isArray(binding.frozen?.plan?.checks)
     ? new Set([...binding.frozen.plan.checks,...(binding.frozen.acceptance??[])]) : null;
-  const ownerRows=candidate&&binding.base?db.prepare(`SELECT r.id,r.check_id,r.evidence FROM check_runs r
+  const ownerRows=candidate&&binding.base?db.prepare(`SELECT r.id,r.check_id,r.evidence,j.status,j.error,r.phase,r.exit_code,r.timed_out FROM check_runs r
     JOIN check_jobs j ON j.id=r.id AND j.request_id=r.request_id AND j.claim_id=r.claim_id AND j.check_id=r.check_id
     WHERE r.request_id=? AND r.claim_id=? AND r.diff_sha256=? AND j.diff_sha256=? AND r.phase='check'
       AND j.status='completed' AND r.exit_code=0 AND r.timed_out=0
@@ -79,6 +80,7 @@ function checkFacts(db,requestId,claimId,candidate,binding={}) {
     ORDER BY j.started_at DESC,r.id DESC LIMIT 32`).all(requestId,claimId,candidate.sha256,candidate.sha256):[];
   let ownerRun=null,ownerCheck=null;
   for(const row of ownerRows) {
+    if(!fullWorkspacePass(row)) continue;
     if(frozenChecks&&!frozenChecks.has(row.check_id)) continue;
     const plan=binding.frozen?.checkDigests?.[row.check_id];
     if(frozenChecks&&!digest(plan)) continue;

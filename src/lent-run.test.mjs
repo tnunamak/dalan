@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createLentRuns, createSystemd, runId, TERMINAL, isolationProperties, programDirs, credentialMaskProperties, maskedCredentials, PUBLISHER_CREDENTIAL_ENV, systemdRunInvocation, wrapperArgv } from './lent-run.mjs';
+import { createLentRuns, createSystemd, runId, TERMINAL, programDirs, credentialMaskProperties, maskedCredentials, PUBLISHER_CREDENTIAL_ENV, systemdRunInvocation, wrapperArgv } from './lent-run.mjs';
 import { createLentEnvironments } from './lent-env.mjs';
 
 import { ensureFixtureHostUnitSuffix } from './test-support/fixture-host-unit.mjs';
@@ -271,19 +271,7 @@ test('a cancel marker on a unit that becomes observable later is acted on by rec
   } finally { f.cleanup(); }
 });
 
-test('isolation maps to systemd properties; the default adds none', () => {
-  assert.deepEqual(isolationProperties(undefined, '/runs/abc'), []);
-  assert.deepEqual(isolationProperties({ home: 'visible', network: 'on' }, '/runs/abc'), []);
-  // Under a hidden home the run directory is read-only; only out/, src/, out.log and exit.json are writable, each its own mount.
-  const sealed = ['ProtectHome=tmpfs', 'BindReadOnlyPaths=/runs/abc', 'BindPaths=/runs/abc/out', 'BindPaths=/runs/abc/src', 'BindPaths=/runs/abc/out.log', 'BindPaths=/runs/abc/exit.json'];
-  assert.deepEqual(isolationProperties({ home: 'hidden', network: 'on' }, '/runs/abc'), sealed);
-  assert.ok(!sealed.includes('BindPaths=/runs/abc'), 'the run directory itself is never bound writable (manifest.json, launch.json stay out of reach)');
-  assert.deepEqual(isolationProperties({ home: 'visible', network: 'off' }, '/runs/abc'), ['PrivateNetwork=yes']);
-  assert.deepEqual(isolationProperties({ home: 'hidden', network: 'off' }, '/runs/abc'), [...sealed, 'PrivateNetwork=yes']);
-  // Programs under a hidden home are bound back read-only, deduplicated, and only for absolute paths without spaces.
-  assert.deepEqual(isolationProperties({ home: 'hidden', network: 'on' }, '/runs/abc', ['/home/o/.mise/node', '/home/o/.mise/node', 'rel/bin', '/home/o/my bin', '/usr/bin']),
-    [...sealed, 'BindReadOnlyPaths=-/home/o/.mise/node', 'BindReadOnlyPaths=-/usr/bin']);
-  assert.deepEqual(isolationProperties({ home: 'visible', network: 'on' }, '/runs/abc', ['/home/o/.mise/node']), [], 'a visible home binds nothing');
+test('a hidden home keeps the program directories', () => {
   const dirs = programDirs('/opt/node/bin/node', '/opt/dalan/src/lent-wrapper.mjs', '/home/o/.local/bin:/usr/bin');
   assert.deepEqual(dirs, ['/opt/node', '/opt/dalan', '/home/o/.local/bin', '/usr/bin']);
 });
@@ -305,13 +293,10 @@ test('a run record and its manifest show the isolation it launched with', async 
     const live = await until(lent, run_id, r => r.state === 'working');
     assert.deepEqual(JSON.parse(live.isolation), { home: 'hidden', network: 'off' });
     assert.equal(launched.length, 1);
-    assert.ok(launched[0].properties.includes('ProtectHome=tmpfs'));
-    assert.ok(launched[0].properties.includes(`BindReadOnlyPaths=${live.dir}`) && !launched[0].properties.includes(`BindPaths=${live.dir}`), 'the run directory is read-only under a hidden home');
-    for (const name of ['out', 'src', 'out.log', 'exit.json']) {
-      assert.ok(launched[0].properties.includes(`BindPaths=${path.join(live.dir, name)}`), `${name} stays writable`);
+    const launch = JSON.parse(fs.readFileSync(path.join(live.dir, 'launch.json')));
+    assert.deepEqual(launch.expect.isolation, JSON.parse(live.isolation));
+    for (const name of ['out', 'src', 'out.log', 'exit.json'])
       assert.ok(fs.existsSync(path.join(live.dir, name)), `${name} exists before launch, so it can be bound`);
-    }
-    assert.ok(launched[0].properties.includes('PrivateNetwork=yes'));
     fs.writeFileSync(path.join(live.dir, 'exit.json'), JSON.stringify({ code: 0, signal: null, ended_at: new Date().toISOString() }));
     unitActive = false;
     const done = await terminal(lent, run_id);

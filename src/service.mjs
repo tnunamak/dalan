@@ -338,7 +338,7 @@ function validateWorkspaceRuntime(home) {
 // What may sit at the top of a service home. `update-backup.kept-*` is what a refused rollback leaves (src/service-update.mjs `keepForward`): the saved copy
 // of the data from before the update. It is Dalan's own, so a reinstall over the home must not refuse it.
 // `.bridge-restore-open.sqlite` is the lock that keeps a Store open and a restore apart (src/restore-start-fence.mjs); it is kept, never deleted.
-const SERVICE_HOME_ENTRIES = ['.bridge-restore-open.sqlite', '.config', '.local', '.tmp', 'resource-url', 'logs', 'current', 'versions', 'update-result.json', 'update-failed.json', 'update-transaction.json', 'update-backup', 'update-lock.sqlite', 'update-lock.sqlite-journal'];
+const SERVICE_HOME_ENTRIES = ['.bridge-restore-open.sqlite', '.config', '.local', '.tmp', 'resource-url', 'logs', 'current', 'versions', 'requester-integrations', 'update-result.json', 'update-failed.json', 'update-transaction.json', 'update-backup', 'update-lock.sqlite', 'update-lock.sqlite-journal'];
 export const isServiceHomeEntry = name => SERVICE_HOME_ENTRIES.includes(name) || /^update-backup\.kept-[0-9TZ]+-[0-9]+$/.test(name);
 function checkHomeScope(home, configDir, o, workers) {
   if (!fs.existsSync(home)) return { receiptFile: path.join(configDir, 'service-install.json'), hasReceipt: false };
@@ -761,11 +761,11 @@ async function installServiceLocked(o, seams) {
       // Only an exact generated unit can be enrolled or retried after interruption: a former form, or today's form with the
       // path of a Node or a package that has moved since.
       else if (expected) replaceLegacyUnit = true;
-      // M-503: the exact update unit the previous release generated (old TimeoutStartSec) upgrades in place; any
+      // M-503: the exact update unit an earlier release generated (old TimeoutStartSec) upgrades in place; any
       // other differing text, including a hand edit of that older unit, is still refused.
-      else if (actual === previousAutoUpdateFiles({ home: o.home, unit: name, node })[filename]) replaceableUnits[filename] = actual;
+      else if (previousAutoUpdateFiles({ home: o.home, unit: name, node }).some(former => actual === former[filename])) replaceableUnits[filename] = actual;
       // The update unit names the package only through `current`, so in a generated one only the Node path can differ.
-      else if (previous && usable(oldNode) && [autoUpdateUnits({ home: o.home, unit: name, node: oldNode }).files, previousAutoUpdateFiles({ home: o.home, unit: name, node: oldNode })]
+      else if (previous && usable(oldNode) && [autoUpdateUnits({ home: o.home, unit: name, node: oldNode }).files, ...previousAutoUpdateFiles({ home: o.home, unit: name, node: oldNode })]
         .some(former => actual === former[filename])) replaceableUnits[filename] = actual;
       else fail(`${file} already exists with different contents; refusing to overwrite it`);
     }
@@ -1167,6 +1167,17 @@ export async function serviceMain(argv, seams = {}) {
     const env = seams.env ?? process.env, home = path.resolve(parsed['--home'] ?? serviceHomeFor(env));
     return withRouteInstallLock(env, home, () => openServiceAddress({ home }, seams));
   }
+  if (action === 'plugins') {
+    const parsed = parseArgs(args, { values: ['--home'], flags: ['--help'] });
+    if (parsed['--help']) return serviceMain(['help'], seams);
+    const [choice, token] = parsed._;
+    if (!(parsed._.length === 1 && ['on', 'off'].includes(choice) || parsed._.length === 2 && choice === 'accept' && /^[a-f0-9]{12}$/.test(token)))
+      fail('use dalan service plugins on|off|accept CODE [--home DIR]');
+    const { setRequesterPlugins } = await import('./service-update.mjs');
+    const message = await setRequesterPlugins({ home: parsed['--home'] ?? serviceHomeFor(seams.env ?? process.env), action: choice, token, account: seams.account });
+    (seams.out ?? console.log)(message);
+    return { message };
+  }
   if (action === 'workspace') {
     const parsed = parseArgs(args, { values: ['--home'], flags: ['--json', '--help'] });
     if (parsed['--help']) return serviceMain(['help'], seams);
@@ -1212,7 +1223,7 @@ export async function serviceMain(argv, seams = {}) {
     return result;
   }
   if (action === 'help' || action === '--help' || !action) {
-    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--accept-same-uid] [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR] [--revoke workers|requesters ...]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--rehearsal-timeout-seconds N] [--home DIR] [--json]\n       dalan service go-back [--yes] [--home DIR] [--json]   (after an update that changed the format of your data)\n       dalan service auto-update on|off [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service steward on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service open-address [--home DIR]   (after somebody closed the public address; asks you in the terminal)\n       dalan service recover --home DIR [--quiet]\nInstall first asks you to accept that tools running as your user can reach the bridge owner key (--accept-same-uid accepts it without a terminal). New installs leave automatic updates off unless you pass --auto-update. Enabled checks run daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
+    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--accept-same-uid] [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR] [--revoke workers|requesters ...]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--rehearsal-timeout-seconds N] [--home DIR] [--json]\n       dalan service go-back [--yes] [--home DIR] [--json]   (after an update that changed the format of your data)\n       dalan service auto-update on|off [--home DIR]\n       dalan service plugins on|off|accept CODE [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service steward on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service open-address [--home DIR]   (after somebody closed the public address; asks you in the terminal)\n       dalan service recover --home DIR [--quiet]\nInstall first asks you to accept that tools running as your user can reach the bridge owner key (--accept-same-uid accepts it without a terminal). New installs leave automatic updates off unless you pass --auto-update. Enabled checks run daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
     return null;
   }
   if (action === 'uninstall') {
@@ -1330,6 +1341,7 @@ export async function serviceMain(argv, seams = {}) {
     for (const warning of result.warnings ?? []) out(`Warning: ${warning}`);
     if (result.started) {
       out(result.auto_update ? 'Updates: automatic, once a day' : `Dalan does not update itself. To turn that on: ${dalan} service auto-update on`);
+      print(`For a Claude Code or Codex plugin that follows Dalan updates, run ${dalan} service plugins on instead of adding a separate MCP entry.`);
       const worker = o.workers?.[0] ?? result.workers?.[0] ?? 'WORKER';
       if (result.local) {
         for (const line of localNextLines({ worker, home: result.home, env })) print(line);

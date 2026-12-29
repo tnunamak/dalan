@@ -82,6 +82,7 @@
   "node scripts/took-none-e2e.mjs",
   "node scripts/unread-in-repository-e2e.mjs",
   "node scripts/result-owner-e2e.mjs",
+  "node --test scripts/acp-unread-result.test.mjs",
   "timeout --kill-after=5s 300s node --test scripts/helper-messages-model-test.mjs",
   "timeout --kill-after=5s 300s node --test scripts/thread-messages-model-test.mjs",
   "timeout --kill-after=5s 300s node --test scripts/result-owner-model-test.mjs",
@@ -979,7 +980,9 @@
   "node --test scripts/service-prestart-recovery-test.mjs",
   "node --test scripts/service-recovery-point.test.mjs",
   "node --test scripts/recovery-point-reasons.test.mjs",
+  "node --test scripts/service-update-budget.test.mjs",
   "node --test scripts/service-update-rehearsal-timeout-test.mjs",
+  "node --test scripts/service-update-unit.test.mjs",
   "node --test scripts/short-acceptance.test.mjs",
   "node --test scripts/t3-result-live-proof.test.mjs",
   "node --test scripts/w2-wake-shim-test.mjs",
@@ -1118,5 +1121,9 @@
   "node --test scripts/owner-use-window.test.mjs",
   "node --test scripts/start-reads.test.mjs",
   "node --test src/restore-witness-blocks.test.mjs",
-  "node --test src/reused-statements.test.mjs"
+  "node --test src/reused-statements.test.mjs",
+  "node --test scripts/correction-admission.test.mjs",
+  "node --test scripts/restore-waiting-jobs.test.mjs",
+  "node --test scripts/install-network-note.test.mjs",
+  "node --test scripts/acp-download-deadline.test.mjs"
 ]
