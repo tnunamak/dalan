@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import {applySubmitAttemptFlags} from '../src/assignment-attempt-controls.mjs';
 import {assertBridgeDatabaseOpen,openBridgeDatabaseIfPresent,provisionEmptyBridgeDatabase} from '../src/restore-start-fence.mjs';
-import {parsedCommandOptions,SUBMIT_OPTIONS} from '../src/cli-options.mjs';
+import {parsedCommandOptions,SUBMIT_OPTIONS,unknownOptionMessage} from '../src/cli-options.mjs';
 import {submitIntent,senderIsDone,alreadySentNote} from '../src/submit-intent.mjs';
 import { ownerQuestionCommands, ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
 import {INVALID_SUBMIT_CONTROLS,validateSubmitCliEarly,validateSubmitControls} from '../src/submit-controls.mjs';
@@ -273,8 +273,9 @@ function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleI
   }
   return id;
 }
+// The first unknown option of NAME, with the right spelling when it is a plain slip on a first-job option.
 function refuseParsedUnknown(name) {
-  if(parsedArgs.unknown.length) throw new Error(`${name}: unknown option ${JSON.stringify(parsedArgs.unknown[0])}. See the options with: dalan ${name} --help`);
+  if(parsedArgs.unknown.length) throw new Error(unknownOptionMessage(name,parsedArgs.unknown[0]));
 }
 // Whether a bridge listens on the admin socket. Only connects; sends nothing.
 function socketListening(file) {
@@ -1148,7 +1149,7 @@ async function main() {
       break;
     }
     case 'submit': {
-      if(submitOptions.unknown.length) throw new Error(`submit: unknown option ${JSON.stringify(submitOptions.unknown[0])}. See the options with: dalan submit --help`);
+      if(submitOptions.unknown.length) throw new Error(unknownOptionMessage('submit',submitOptions.unknown[0]));
       if(submitOptions.positionals.length) throw new Error(submitOptions.has('--brief') ? 'put the whole text in quotes after --brief; nothing was sent' : 'submit takes job input with --file, --stdin or --brief; nothing was sent');
       validateSubmitCliEarly(submitOptions);
       let activeW2=null;

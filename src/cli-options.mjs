@@ -17,6 +17,50 @@ const commands={
   decide:[[],['--note','--actor-kind','--expected-result-digest']],
 };
 const positionalId=/^-[\w-]{7,127}$/;
+// The options of a first job, as the short help shows them (dalan submit -h), and --timeout, each with the form of its
+// value. Only these are offered for a mistyped option, and only when no other option of the same command is as close.
+const EVERYDAY={
+  submit:{'--brief':'TEXT','--file':'PATH','--repo':'OWNER/REPO','--worker':'NAME','--wait':'','--json':'','--timeout':'SECONDS'},
+  wait:{'--timeout':'SECONDS','--json':''},
+};
+
+// Edits from A to B; swapping two neighbouring letters is one edit.
+function editDistance(a,b) {
+  const d=Array.from({length:a.length+1},(_,i)=>[i,...Array(b.length).fill(0)]);
+  for(let j=1;j<=b.length;j++) d[0][j]=j;
+  for(let i=1;i<=a.length;i++) for(let j=1;j<=b.length;j++) {
+    d[i][j]=Math.min(d[i-1][j]+1,d[i][j-1]+1,d[i-1][j-1]+(a[i-1]===b[j-1]?0:1));
+    if(i>1&&j>1&&a[i-1]===b[j-2]&&a[i-2]===b[j-1]) d[i][j]=Math.min(d[i][j],d[i-2][j-2]+1);
+  }
+  return d[a.length][b.length];
+}
+
+// The everyday option that the rejected TOKEN of COMMAND plainly means, written with the form of its value, or null when
+// no option is close, two are as close, the closest is not an everyday one, or the name is right and only "=" is wrong.
+// A value after "=" is never repeated.
+export function suggestedOption(command, token) {
+  const everyday=EVERYDAY[command];
+  if(!everyday||typeof token!=='string'||!token.startsWith('--')) return null;
+  const eq=token.indexOf('='), name=eq>0?token.slice(0,eq):token, [flags,valued]=commands[command];
+  const [best,next]=[...new Set([...flags,...valued,'--json','--help'])]
+    .map(option=>({option,d:editDistance(name,option)})).sort((x,y)=>x.d-y.d);
+  if(best.d===0||best.d>Math.max(1,Math.min(2,Math.floor((name.length-2)/3)))||next?.d===best.d||!Object.hasOwn(everyday,best.option)) return null;
+  const form=everyday[best.option];
+  return form?`${best.option}${eq>0?'=':' '}${form}`:best.option;
+}
+
+// The error for an option COMMAND does not know: the existing pointer to its help, with the right spelling when one fits.
+export function unknownOptionMessage(command, token) {
+  const hint=suggestedOption(command,token);
+  return hint?`${command}: unknown option ${JSON.stringify(token.split('=')[0])}. Did you mean ${hint}? See the options with: dalan ${command} --help`
+    :`${command}: unknown option ${JSON.stringify(token)}. See the options with: dalan ${command} --help`;
+}
+
+// A whole number of seconds within 1..MAX for the retry: the rejected VALUE rounded, or ten minutes.
+function timeoutExample(value,max) {
+  const number=/^[+-]?(\d+\.?\d*|\.\d+)$/.test(String(value).trim())?Number(value):NaN;
+  return Number.isFinite(number)?Math.min(max,Math.max(1,Math.round(number))):Math.min(600,max);
+}
 
 export function parsedCommandOptions(command, argv) {
   if(!Object.hasOwn(commands,command)) return null;
@@ -51,8 +95,9 @@ export function parsedCommandOptions(command, argv) {
           {local_code:'missing_option_value',option:missingValue});
       if(command==='submit'||command==='wait') {
         const max=command==='wait'&&seen.has('--drained')?86400:3600;
-        if(seen.get('--timeout')?.some(value=>!/^\d+$/.test(value)||Number(value)<1||Number(value)>max))
-          throw Object.assign(new Error(`${command}: --timeout must be a whole number from 1 to ${max} seconds`),
+        const bad=seen.get('--timeout')?.find(value=>!/^\d+$/.test(value)||Number(value)<1||Number(value)>max);
+        if(bad!==undefined)
+          throw Object.assign(new Error(`${command}: --timeout must be a whole number from 1 to ${max} seconds, for example --timeout ${timeoutExample(bad,max)}`),
             {local_code:'invalid_timeout',option:'--timeout'});
       }
     }};
