@@ -1412,7 +1412,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     checkPreparation();
     phase = 'rehearse_migration';
     let rehearsal;
-    try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node, timeoutSeconds: rehearsalTimeoutSeconds, databaseBytes: original.bytes, remainingMs: () => prepareBy - now() }) ?? undefined; }
+    try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node, minimumSeconds: rehearsalTimeoutSeconds, databaseBytes: original.bytes, remainingMs: () => prepareBy - now() }) ?? undefined; }
     catch (error) {
       if (error.updateOutcome === 'update_deadline_reached') throw error;
       throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) });

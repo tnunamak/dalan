@@ -22,13 +22,13 @@ function fixture(t, body) {
   return {home,candidate,node};
 }
 
-test('a large copy gets a longer rehearsal and an explicit limit overrides the default',()=>{
+test('a large copy gets a longer rehearsal and an explicit limit only makes it longer',()=>{
   const GiB = 1024 ** 3;
   assert.equal(rehearsal.rehearsalTimeoutMs(0),120_000);
   assert.equal(rehearsal.rehearsalTimeoutMs(2*GiB),360_000);
   assert.equal(rehearsal.rehearsalTimeoutMs(50*GiB),1_800_000);
   assert.equal(rehearsal.rehearsalTimeoutMs(2*GiB,600),600_000);
-  assert.equal(rehearsal.rehearsalTimeoutMs(2*GiB,200),200_000);
+  assert.equal(rehearsal.rehearsalTimeoutMs(2*GiB,200),360_000);
   assert.throws(()=>rehearsal.rehearsalTimeoutMs(0,Infinity),/whole number/);
 });
 
@@ -72,7 +72,7 @@ test('the updater option is documented and rejects misuse without touching a ser
 
 test('the actual updater deadline caps a raised child budget and tells the operator why',async t=>{
   const f=fixture(t,'while :; do :; done');
-  await assert.rejects(rehearsal.rehearseMigration({...f,timeoutSeconds:600,remainingMs:()=>40}),
+  await assert.rejects(rehearsal.rehearseMigration({...f,minimumSeconds:600,remainingMs:()=>40}),
     /0\.04 second time limit.*overall update deadline/);
 });
 

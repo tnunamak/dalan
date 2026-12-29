@@ -185,7 +185,7 @@ test('a hung copy, digest or open stops the whole trial without marking the rele
       fs.mkdirSync(src);
       fs.writeFileSync(path.join(src,'store.mjs'), "import { DatabaseSync } from 'node:sqlite'; export class Store { constructor(file) { this.db = new DatabaseSync(file); } }");
       f.advance(850_001);
-      return rehearseMigration({ ...options, timeoutSeconds: step === 'open' ? 7 : undefined, run(node,args,settings,done) {
+      return rehearseMigration({ ...options, timeout: step === 'open' ? 7000 : undefined, run(node,args,settings,done) {
         assert.equal(settings.timeout,step === 'open' ? 7000 : 49_999);
         assert.equal(settings.killSignal,'SIGKILL');
         const copy = path.join(settings.env.HOME,'bridge.db');

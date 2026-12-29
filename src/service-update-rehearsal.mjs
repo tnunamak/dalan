@@ -10,11 +10,11 @@ import { readOwnerKey } from './upgrade-snapshot.mjs';
 const BASE_TIMEOUT_MS = 120_000, GIB = 1024 ** 3;
 const MAX_SCALED_TIMEOUT_MS = 1_800_000;
 export const MAX_REHEARSAL_TIMEOUT_SECONDS = 3600;
-export function rehearsalTimeoutMs(copyBytes, timeoutSeconds) {
-  if (timeoutSeconds !== undefined && (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > MAX_REHEARSAL_TIMEOUT_SECONDS))
+export function rehearsalTimeoutMs(copyBytes, minimumSeconds) {
+  if (minimumSeconds !== undefined && (!Number.isSafeInteger(minimumSeconds) || minimumSeconds < 1 || minimumSeconds > MAX_REHEARSAL_TIMEOUT_SECONDS))
     throw new Error("rehearsal timeout must be a whole number of seconds from 1 to " + MAX_REHEARSAL_TIMEOUT_SECONDS);
   const scaled = Math.min(MAX_SCALED_TIMEOUT_MS, BASE_TIMEOUT_MS + Math.ceil(BASE_TIMEOUT_MS * copyBytes / GIB));
-  return timeoutSeconds === undefined ? scaled : timeoutSeconds * 1000;
+  return Math.max(scaled, (minimumSeconds ?? 0) * 1000);
 }
 
 // A schema number alone misses changes to the layout. Count pages in use, including
@@ -89,14 +89,14 @@ export function migrationEffect(before, after) {
 // after the old service stopped without counting the migration's own rewrites as new owner facts (M-506). It is best effort: without it the
 // rollback requires unchanged history and facts. The copy itself is never the reference: it is taken before the drain and the stop, so the old service
 // may still commit rows after it.
-export async function rehearseMigration({ home, candidate, node = process.execPath, timeout, timeoutSeconds, databaseBytes, remainingMs = () => Infinity, run = execFile }) {
-  rehearsalTimeoutMs(0, timeoutSeconds); // Validate the option even when no database exists.
+export async function rehearseMigration({ home, candidate, node = process.execPath, timeout, minimumSeconds, databaseBytes, remainingMs = () => Infinity, run = execFile }) {
+  rehearsalTimeoutMs(0, minimumSeconds); // Validate the option even when no database exists.
   const dataDir = defaultPath(home, '.local/share/dot-bridge');
   const live = path.join(dataDir, 'bridge.db');
   if (!fs.existsSync(live)) return null;
   if (!fs.existsSync(path.join(candidate, 'src/store.mjs'))) throw new Error('the candidate package has no database migration entry (src/store.mjs), so its migration cannot be rehearsed');
   const copyBytes = databaseBytes ?? fs.statSync(live).size;
-  const requestedTimeout = timeout ?? rehearsalTimeoutMs(copyBytes, timeoutSeconds);
+  const requestedTimeout = timeout ?? rehearsalTimeoutMs(copyBytes, minimumSeconds);
   const backup = path.join(home, 'update-backup');
   fs.mkdirSync(backup, { recursive: true, mode: 0o700 });
   const dir = path.join(backup, `rehearsal-${randomBytes(6).toString('hex')}`);
