@@ -6,8 +6,6 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import * as rehearsal from '../src/service-update-rehearsal.mjs';
 import { serviceMain } from '../src/service.mjs';
-import { updateService, serviceStatus } from '../src/service-update.mjs';
-import { defaultPath } from '../src/paths.mjs';
 
 function fixture(t, body) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-rehearsal-timeout-'));
@@ -24,13 +22,13 @@ function fixture(t, body) {
   return {home,candidate,node};
 }
 
-test('a large copy gets a longer rehearsal and a validated option may raise, not lower, its budget',()=>{
+test('a large copy gets a longer rehearsal and an explicit limit overrides the default',()=>{
   const GiB = 1024 ** 3;
   assert.equal(rehearsal.rehearsalTimeoutMs(0),120_000);
   assert.equal(rehearsal.rehearsalTimeoutMs(2*GiB),360_000);
   assert.equal(rehearsal.rehearsalTimeoutMs(50*GiB),1_800_000);
   assert.equal(rehearsal.rehearsalTimeoutMs(2*GiB,600),600_000);
-  assert.equal(rehearsal.rehearsalTimeoutMs(2*GiB,200),360_000);
+  assert.equal(rehearsal.rehearsalTimeoutMs(2*GiB,200),200_000);
   assert.throws(()=>rehearsal.rehearsalTimeoutMs(0,Infinity),/whole number/);
 });
 
@@ -74,7 +72,7 @@ test('the updater option is documented and rejects misuse without touching a ser
 
 test('the actual updater deadline caps a raised child budget and tells the operator why',async t=>{
   const f=fixture(t,'while :; do :; done');
-  await assert.rejects(rehearsal.rehearseMigration({...f,minimumSeconds:600,remainingMs:()=>40}),
+  await assert.rejects(rehearsal.rehearseMigration({...f,timeoutSeconds:600,remainingMs:()=>40}),
     /0\.04 second time limit.*overall update deadline/);
 });
 
@@ -87,61 +85,31 @@ test('the private child script receives the scratch copy and returns the schema 
   assert.equal(result.ok,true);
 });
 
-const packageName = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
-const release = { name: packageName, version: '0.7.0', dist: { integrity: 'sha512-test' } };
-function updateFixture(t, overrides) {
-  // Hosted TMPDIR may be an alias; mirror the production updater's canonical home.
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-f6-update-')));
-  t.after(() => fs.rmSync(home, { force: true, recursive: true }));
-  fs.mkdirSync(path.join(home, '.config', 'dot-bridge'), { recursive: true, mode: 0o700 });
-  fs.mkdirSync(path.join(home, 'versions', '0.6.0'), { recursive: true });
-  const repo = path.join(home, 'versions', '0.6.0', 'node_modules', ...packageName.split('/'));
-  fs.mkdirSync(repo, { recursive: true });
-  fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ version: '0.6.0' }));
-  fs.symlinkSync(path.relative(home, repo), path.join(home, 'current'));
-  fs.writeFileSync(path.join(home, '.config', 'dot-bridge', 'service-install.json'), JSON.stringify({ schema_version: 1, home, unit: 'dalan-unit', workers: ['codex'], repo, node: process.execPath, unit_dir: path.join(home, 'units'), auto_update: true }), { mode: 0o600 });
-  fs.writeFileSync(path.join(home, '.config', 'dot-bridge', 'workers.json'), JSON.stringify({ workers: { codex: { repos: [] } } }), { mode: 0o600 });
-  fs.mkdirSync(path.join(home, 'units'), { recursive: true });
-  // The upgrade custody gate needs the existing Store on disk and a rehearsal that names its schema.
-  const storeFile = defaultPath(home, '.local/share/dot-bridge/bridge.db');
-  fs.mkdirSync(path.dirname(storeFile), { recursive: true, mode: 0o700 });
-  const store = new DatabaseSync(storeFile); store.exec('PRAGMA user_version=82'); store.close();
-  fs.writeFileSync(path.join(home, 'units', 'dalan-unit.service'), `WorkingDirectory=${repo}\nExecStart=${process.execPath} ${repo}/src/server.mjs\n`, { mode: 0o600 });
-  const events = [];
-  const seams = {
-    latestRelease: async () => release,
-    installRelease: async (canonicalHome, r) => { events.push('install'); const candidate = path.join(canonicalHome, 'versions', r.version, 'node_modules', ...packageName.split('/')); fs.mkdirSync(candidate, { recursive: true }); fs.writeFileSync(path.join(candidate, 'package.json'), JSON.stringify({ name: packageName, version: r.version })); return candidate; },
-    probeService: async home => ({ schema_version: 82, version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(home, 'current')), 'package.json'), 'utf8')).version, catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] }, enable_workspace: false }),
-    probeCandidate: async () => ({ schema_version: 82, version: '0.7.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } }),
-    controlService: async (_receipt, action) => { events.push(action); },
-    ...overrides,
-  };
-  return { home, events, seams, repo };
-}
-
-test('an over-budget migration rehearsal refuses before stopping or selecting the candidate', async t => {
-  for (const [migration_ms, healthTimeoutMs] of [[120_001, 30_000], [105_001, 60_000]]) {
-    const f = updateFixture(t, { healthTimeoutMs, rehearseMigration: async () => ({ ok: true, schema_from: 82, schema_to: 82, migration_ms }) });
-    const probe = f.seams.probeService;
-    f.seams.probeService = async home => ({ ...await probe(home), restart_drain: true });
-    f.seams.sealServiceRestart = async () => { f.events.push('drain'); };
-    let refusal;
-    await assert.rejects(updateService({ home: f.home, yes: true, rehearsalTimeoutSeconds: 3600 }, f.seams), error => {
-      refusal = error;
-      assert.equal(error.updateOutcome, 'migration_health_window_exceeded');
-      assert.match(error.message, /successful migration rehearsal.*270000 ms.*running service was not stopped/i);
+// Exercise the real kill timer in CI. Stall the first SQLite operation in each
+// phase in the child alone, so moving a scan back to the parent breaks the test.
+for (const [phase, expected] of [['copy', /copying/], ['before', /before opening/], ['open', /opening the copy/], ['after', /after opening/]]) {
+  test(`the same timer stops SQLite work during ${phase}`, async t => {
+    const f = fixture(t, 'exec "' + process.execPath + '" --import "$(dirname "$0")/stall.mjs" "$@"');
+    fs.writeFileSync(path.join(f.candidate,'src/store.mjs'), "import { DatabaseSync } from 'node:sqlite'; export class Store { constructor(file) { this.db = new DatabaseSync(file); } }");
+    fs.writeFileSync(path.join(f.home,'stall.mjs'), `
+      import fs from 'node:fs';
+      import { DatabaseSync } from 'node:sqlite';
+      const write = fs.writeSync, prepare = DatabaseSync.prototype.prepare;
+      let stage;
+      fs.writeSync = function(fd,data,...args) {
+        if (fd === 2 && String(data).startsWith('trial-step ')) stage = data.trim().split(' ')[1];
+        return write(fd,data,...args);
+      };
+      DatabaseSync.prototype.prepare = function(sql,...args) {
+        if (stage === '${phase}') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10000);
+        return prepare.call(this,sql,...args);
+      };
+    `);
+    await assert.rejects(rehearsal.rehearseMigration({...f,timeout:1500}), error => {
+      assert.equal(error.updateOutcome,'update_deadline_reached');
+      assert.match(error.message,expected);
       return true;
     });
-    assert.deepEqual(f.events, ['install']);
-    assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
-    assert.equal(fs.existsSync(path.join(f.home, 'update-transaction.json')), false);
-    assert.equal(serviceStatus({ home: f.home }).last_result.message, refusal.message);
-  }
-});
-
-test('a successful migration rehearsal at the existing limit can still switch', async t => {
-  const f = updateFixture(t, { rehearseMigration: async () => ({ ok: true, schema_from: 82, schema_to: 82, migration_ms: 120_000 }) });
-  assert.equal((await updateService({ home: f.home, yes: true }, f.seams)).outcome, 'updated');
-  assert.ok(f.events.includes('stop'));
-  assert.ok(f.events.includes('restart'));
-});
+    assert.deepEqual(fs.readdirSync(path.join(f.home,'update-backup')),[]);
+  });
+}

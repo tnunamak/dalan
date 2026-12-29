@@ -6,6 +6,7 @@ import test from 'node:test';
 import { recoverService, snapshotMarker } from '../src/service-update.mjs';
 import { checkUpdateFence } from '../src/update-fence.mjs';
 import { updateWindowOpen } from '../src/service-update-gate.mjs';
+import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { serviceMain } from '../src/service.mjs';
 
 function fixture(t) {
@@ -212,4 +213,35 @@ test('recovery cleans only recognizable private saved-read scratch under the upd
   assert.equal(recoverService({ home }).outcome, 'nothing_pending');
   assert.equal(fs.existsSync(scratch), false);
   assert.equal(fs.readFileSync(path.join(kept, 'unrecognized'), 'utf8'), 'leave this alone');
+});
+
+test('a managed start removes abandoned trial copies and keys only with the lock and never follows links', t => {
+  const home = fixture(t), backup = path.join(home,'update-backup');
+  const trial = path.join(backup,'rehearsal-0123456789ab'), other = path.join(home,'other');
+  const key = path.join(trial,'bridge.db.secrets/storage.key');
+  fs.mkdirSync(path.dirname(key),{recursive:true,mode:0o700});
+  fs.writeFileSync(key,'private');
+  fs.writeFileSync(path.join(trial,'bridge.db'),'copy');
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other,'keep'),'original');
+  fs.symlinkSync(other,path.join(trial,'linked-inside'));
+  const link = path.join(backup,'rehearsal-abcdef012345');
+  fs.symlinkSync(other,link);
+  for (const name of ['rehearsal-a','rehearsal-abcdef0123456','notes']) fs.mkdirSync(path.join(backup,name));
+  const start = () => recoverService({home,automatic:true});
+  const release = acquireUpdateLock(home);
+  try {
+    assert.equal(start().outcome,'update_running');
+    assert.ok(fs.existsSync(key));
+  } finally { release(); }
+  assert.equal(start().outcome,'nothing_pending');
+  assert.equal(fs.existsSync(trial),false);
+  assert.ok(fs.lstatSync(link).isSymbolicLink());
+  assert.equal(fs.readFileSync(path.join(other,'keep'),'utf8'),'original');
+  assert.equal(fs.readdirSync(backup).length,4);
+  fs.renameSync(backup,backup+'.kept');
+  fs.mkdirSync(path.join(other,'rehearsal-000000000000'));
+  fs.symlinkSync(other,backup);
+  assert.equal(start().outcome,'held');
+  assert.ok(fs.existsSync(path.join(other,'rehearsal-000000000000')));
 });
