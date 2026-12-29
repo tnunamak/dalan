@@ -55,3 +55,5 @@ dalan checks disable OWNER/REPO [ID]
 - On Linux, a systemd drop-in for the bridge service (`20-dalan-checks.conf`, mode 0600) that sets `DALAN_HOST_CHECKS=1` and `DALAN_TOOL_PATH`, your current PATH reduced to safe directories, so the service finds tools such as `uv` and `cargo`. Dalan prints the restart command, or runs it when you pass `--yes`.
 
 See [execution setup](../operations.md#execution-capability-and-check-evidence) for the sandbox and prerequisites, and run `dalan doctor` to check this computer.
+
+When a job is back, see [reading and deciding a result](reading-results.md).

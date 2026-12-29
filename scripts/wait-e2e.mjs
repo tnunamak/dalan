@@ -51,7 +51,7 @@ try {
   const secret=(await readFile(join(home,'.config','dot-bridge','env'),'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   async function rpc(name,arguments_) { const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:arguments_}})});const body=await response.json();assert(!body.result.isError,body.result.content[0].text);return JSON.parse(body.result.content[0].text); }
   async function submit() { const request_id=`req_${randomUUID()}`,payload={schema_version:1,request_id,brief:'wait test',inputs:[],expected_output:'wait outcome',execution_scope:'read-only'};const result=await run([process.execPath,'bin/dalan.mjs','submit','--thread',threadId,'--stdin','--json'],JSON.stringify(payload));assert.equal(result.code,0,result.stderr);const claim=await rpc('claim',{request_id,claimant:'wait-test'});return {request_id,claim_id:claim.claim_id}; }
-  async function finish(item,summary='done',result='done') { return rpc('finish',{...item,outcome:'completed',summary,result}); }
+  async function finish(item,summary='done',result='done',outcome='completed') { return rpc('finish',{...item,outcome,summary,result}); }
   async function sentPayloads() {
     let text;
     try { text=await readFile(join(home,'sent.jsonl'),'utf8'); }
@@ -74,6 +74,13 @@ try {
 
   const completed=await submit(),completeWait=start([process.execPath,'bin/dalan.mjs','wait',completed.request_id,'--timeout','5']);await waitAttached();const exact='Original owner text ☕\r\n';const sealed=await finish(completed,'done',exact);const complete=await completeWait.done;assert.equal(complete.code,0,complete.stderr);const completedBody=JSON.parse(complete.stdout);assert.equal(completedBody.status,'finished');assert.equal(completedBody.request_id,completed.request_id);assert.ok(sealed.receipt_id);assert.equal(completedBody.receipt_id,sealed.receipt_id);assert.equal(completedBody.report_result,exact);assert.equal(await sentCount(),0,'finished waiter also sent T3 message');
 
+  const ownerGet = await run([process.execPath, 'bin/dalan.mjs', 'get', completed.request_id, '--json']);
+  assert.equal(ownerGet.code, 0, ownerGet.stderr);
+  const getBody = JSON.parse(ownerGet.stdout);
+  assert.match(getBody.result_cost ?? '', /^Cost: waited .*; worked .*; tokens not reported; allowance not reported\.$/);
+  assert.equal(completedBody.result_cost, getBody.result_cost);
+  assert.equal(completedBody.decide_command, undefined, 'ordinary answers are settled on reading');
+
   const blocked=await submit(),blockWait=start([process.execPath,'bin/dalan.mjs','wait',blocked.request_id,'--timeout','5']);await waitAttached();await rpc('progress',{...blocked,note:'QUESTION: choose a format',blocker:true});const blocker=await blockWait.done;assert.equal(blocker.code,3,blocker.stderr);assert.equal(JSON.parse(blocker.stdout).status,'question');assert.equal(await sentCount(),0,'blocker waiter also sent T3 message');
   await run([process.execPath,'bin/dalan.mjs','cancel',blocked.request_id,'--json']);
 
@@ -87,6 +94,19 @@ try {
   assert.equal(originalBody.request_id,timedOut.request_id);
   assert.equal(originalBody.receipt_id,later.receipt_id);
   assert.equal(originalBody.report_result,exact);
+
+  const failed = await submit();
+  await finish(failed, 'Could not finish', 'No result', 'failed');
+  const failedWait = await run([process.execPath, 'bin/dalan.mjs', 'wait', failed.request_id, '--timeout', '1']);
+  assert.equal(failedWait.code, 0, failedWait.stderr);
+  const failedBody = JSON.parse(failedWait.stdout);
+  assert.match(failedBody.decide_command, new RegExp(`decide ${failed.request_id} WORD`));
+  assert.match(failedWait.stderr, /Decision on the failed job:/);
+  const decided = await run([process.execPath, 'bin/dalan.mjs', 'decide', failed.request_id, 'useful_negative', '--json']);
+  assert.equal(decided.code, 0, decided.stderr);
+  const decidedGet = await run([process.execPath, 'bin/dalan.mjs', 'get', failed.request_id, '--json']);
+  assert.equal(decidedGet.code, 0, decidedGet.stderr);
+  assert.equal(JSON.parse(decidedGet.stdout).decide_command, undefined);
 
   const baseline=await sentPayloads();
   const raced=await submit(),raceWait=start([process.execPath,'bin/dalan.mjs','wait',raced.request_id,'--timeout','5']);
