@@ -8,12 +8,48 @@ import {DatabaseSync} from 'node:sqlite';
 import {Store,SUPPORTED_SCHEMA_VERSION} from '../src/store.mjs';
 import {createToolRegistry} from '../src/tool-registry.mjs';
 import {backupDatabase,restoreDatabase} from '../src/db-backup.mjs';
+import {createSavedTools} from '../src/saved-tools.mjs';
+import {recoveryConfigGeneration} from '../src/service-recovery-custody.mjs';
 import * as ack from '../src/ack-ledger.mjs';
 import {updateService} from '../src/service-update.mjs';
 
 const tmp=t=>{const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'backup-compat-')));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));return dir;};
 const write=(file,value)=>fs.writeFileSync(file,JSON.stringify(value),{mode:0o600});
 const hash=value=>createHash('sha256').update(value).digest('hex');
+
+test('a backup binds saved tool bytes and stays usable after the last tool is removed',t=>{
+  const dir=tmp(t), file=path.join(dir,'bridge.db'), configRoot=path.join(dir,'.config/dalan'), witnessRoot=path.join(dir,'witness');
+  fs.mkdirSync(configRoot,{recursive:true,mode:0o700});
+  new Store(file).db.close();
+  const tools=createSavedTools({configDir:configRoot}), proof=version=>recoveryConfigGeneration(configRoot,'fixture',{version});
+  const backup=name=>backupDatabase(file,{configRoot,witnessRoot,out:path.join(dir,name)});
+  const preview=copy=>restoreDatabase(file,copy.path,{configRoot,witnessRoot,supported:SUPPORTED_SCHEMA_VERSION}).witness;
+  const empty=proof(), original=backup('before.bak');
+  tools.save({name:'example',class:'write',description:'one'});
+  const saved=backup('saved.bak'), tool=path.join(tools.dir,'example.json'), bytes=fs.readFileSync(tool);
+  assert.equal(saved.warnings,undefined);
+  assert.equal(preview(saved).ok,true);
+  assert.equal(proof(3),null,'the historical rule does not cover nested tools');
+  fs.writeFileSync(tool,bytes.toString().replace('one','two'));
+  assert.equal(preview(saved).code,'restore_config_unverified');
+  fs.writeFileSync(tool,bytes);
+  assert.equal(preview(saved).ok,true,'the original bytes are enough');
+  tools.unsave('example');
+  assert.equal(proof(),empty);
+  assert.equal(preview(original).ok,true);
+  assert.equal(preview(saved).code,'restore_config_unverified');
+  assert.equal(preview(backup('after.bak')).ok,true);
+  for(const unknown of [path.join(tools.dir,'nested'),path.join(tools.dir,'../unknown')]) {
+    fs.mkdirSync(unknown,{mode:0o700});
+    assert.equal(proof(),null);
+    fs.rmdirSync(unknown);
+  }
+  fs.symlinkSync(original.path,tool);
+  assert.equal(proof(),null);
+  fs.unlinkSync(tool);
+  write(path.join(tools.dir,'hosts.yml'),{});
+  assert.equal(proof(),null);
+});
 
 test('restoring one snapshot keeps exact external identities and holds unknown notices without sending',t=>{
   const dir=tmp(t), file=path.join(dir,'bridge.db'), witnessRoot=path.join(dir,'witness'), ackPath=path.join(dir,'delivery-acks.db');

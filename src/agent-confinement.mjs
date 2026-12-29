@@ -4,12 +4,13 @@
 // agent's files after it (confined-reading.mjs) is shut in the same way, without the network.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { readEnv } from './env.mjs';
 import { sandboxRefusal } from './host-sandbox-probe.mjs';
 import { BWRAP } from './lent-wrapper.mjs';
 import { registerSecret } from './redaction.mjs';
+import { socketFilter } from './linux-confinement.mjs';
+export { socketFilter };
 
 const real = file => { try { return fs.realpathSync(file); } catch { return null; } };
 // The path of a folder that an agent may be allowed to write in: its real parent plus its own name. A link in its place is refused, so
@@ -80,27 +81,6 @@ export function agentSignIn(program, env, userHome, { platform = process.platfor
   if (pass.expiresAt < now + needsMs) return { missing: true, ends: pass.expiresAt };
   registerSecret(pass.accessToken);
   return { env: { CLAUDE_CODE_OAUTH_TOKEN: pass.accessToken } };
-}
-
-// Linux: no Unix sockets. A folder that is not shown hides those with a file name only; the others belong to the screen and to
-// background programs, and who reaches those can act as you. Nor the kernel's own store of keys, which no folder hides. A filter of
-// the kernel, by processor: [its number, socket, add_key (request_key and keyctl follow), x32 calls].
-const PROCESSORS = { x64: [0xc000003e, 41, 248, true], arm64: [0xc00000b7, 198, 217, false] };
-export function socketFilter(arch = process.arch) {
-  if (!PROCESSORS[arch]) throw new Error(`Dalan does not know how to shut an agent in on this processor (${arch})`);
-  const [audit, socket, keys, x32] = PROCESSORS[arch];
-  const LOAD = 0x20, EQUAL = 0x15, AT_LEAST = 0x35, RETURN = 0x06, ALLOW = 0x7fff0000, REFUSE = 0x00050000 | os.constants.errno.EPERM, UNKNOWN = 0x00050000 | os.constants.errno.ENOSYS;
-  const rows = [
-    [LOAD, 0, 0, 4], [EQUAL, 1, 0, audit], [RETURN, 0, 0, REFUSE], // calls of another processor type
-    [LOAD, 0, 0, 0], [AT_LEAST, 0, 1, x32 ? 0x40000000 : 0xffffffff], [RETURN, 0, 0, UNKNOWN],
-    [EQUAL, 0, 1, 425], [RETURN, 0, 0, UNKNOWN], // io_uring_setup, which opens sockets past this filter
-    ...[keys, keys + 1, keys + 2].flatMap(call => [[EQUAL, 0, 1, call], [RETURN, 0, 0, REFUSE]]),
-    [EQUAL, 0, 3, socket], [LOAD, 0, 0, 16], [EQUAL, 0, 1, 1], [RETURN, 0, 0, REFUSE], // AF_UNIX
-    [RETURN, 0, 0, ALLOW],
-  ];
-  const bytes = Buffer.alloc(rows.length * 8);
-  rows.forEach(([code, yes, no, value], at) => { bytes.writeUInt16LE(code, at * 8); bytes[at * 8 + 2] = yes; bytes[at * 8 + 3] = no; bytes.writeUInt32LE(value >>> 0, at * 8 + 4); });
-  return bytes;
 }
 
 // A program that makes a user namespace of its own reaches more of the kernel. Only bubblewrap from 0.8 on can forbid that, so it is

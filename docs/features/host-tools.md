@@ -20,7 +20,7 @@ Save this as `preview-tool.json`. Replace the path with a command that exists on
   "class": "write",
   "inputSchema": {
     "type": "object",
-    "properties": { "branch": { "type": "string", "pattern": "^[A-Za-z0-9._/-]{1,100}$" } },
+    "properties": { "branch": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,100}$" } },
     "required": ["branch"],
     "additionalProperties": false
   },
@@ -40,15 +40,21 @@ Save this as `preview-tool.json`. Replace the path with a command that exists on
 Attach it when you submit:
 
 ```sh
-dalan submit --worker assistant --consumer owner-digest --tool preview-tool.json --brief "Build a preview of branch feature/login with build_preview and report whether it succeeded, quoting the last 20 log lines."
+dalan submit --worker assistant --consumer owner-digest --tool preview-tool.json --brief "Build a preview of branch feature-login with build_preview and report whether it succeeded, quoting the last 20 log lines."
 ```
 
 Repeat `--tool` to attach more than one tool.
 
+## Limit what a command can reach
+
+By default the command can read your home folder and use the network. To restrict both, put `"isolation": { "home": "hidden", "network": "off" }` in its environment in `lent-exec.json`. Install bubblewrap 0.8 or later on the Linux bridge and allow user namespaces for `bwrap`. If Dalan cannot verify the restrictions, the command stays stopped. Read the reason with `dalan run tail RUN_ID`.
+
+The command can still read the Node installation, Dalan package, system programs and settings, and program folders on PATH. Keep secrets out of those folders. The command gets the variables you lend it and can write its checkouts, output and log. Network off leaves only loopback. Either restriction also hides the host's process list and blocks direct connections to the user service manager and message bus through their Unix sockets.
+
 ## What the worker does
 
 1. `list_tools` shows `build_preview` with its schema and `schema_hash`.
-2. `call_tool_write` with `{ "tool": "build_preview", "arguments": { "branch": "feature/login" }, "schema_hash": "...", "idempotency_key": "..." }` starts a run and returns a `run_id` in under 2 seconds.
+2. `call_tool_write` with `{ "tool": "build_preview", "arguments": { "branch": "feature-login" }, "schema_hash": "...", "idempotency_key": "..." }` starts a run and returns a `run_id` in under 2 seconds.
 3. `run_follow` (through `call_tool_read`) returns new output from a byte offset and waits up to 12 seconds for more. The worker calls it again until the run ends.
 4. `run_files` lists and reads what the command wrote to its output directory. `run_cancel` stops the run.
 

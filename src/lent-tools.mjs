@@ -510,7 +510,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
       if(Object.hasOwn(raw.handler,'saved_generation')) throw new LentError('invalid_tool','saved_generation is recorded only by the bridge');
       const generation=savedGenerations.get(raw.name);
       const command = raw.handler.kind === 'command';
-      if (command && !await lent.systemd.available()) throw new LentError('systemd_unavailable', process.platform === 'linux' ? 'this computer has no user systemd manager, so it cannot run lent commands; host tools need Linux with a systemd user manager (check `systemctl --user status`)' : `not supported on this platform (${process.platform}): host tools need Linux with a systemd user manager`);
+      if (command && !await lent.systemd.available()) throw new LentError('systemd_unavailable', process.platform === 'linux' ? 'this computer has no user systemd manager, so it cannot run lent commands; host tools need Linux with a systemd user manager (check `systemctl --user status`)' : `Host commands are not supported on this platform (${process.platform}). Run the bridge on Linux with a systemd user manager.`);
       if (!command && raw.inputSchema !== undefined) throw new LentError('invalid_tool', 'omit inputSchema for snapshots; the bridge supplies it');
       const spec = { ...raw, ...(!command ? { inputSchema: snapshotSchema } : {}),
         handler: { ...raw.handler, attached_request: requestId, ...(generation?{saved_generation:generation}:{}) } };

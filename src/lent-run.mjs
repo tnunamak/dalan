@@ -39,24 +39,6 @@ const canonical = value => {
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`;
   return JSON.stringify(value) ?? 'null';
 };
-// Maps an environment's isolation choice to systemd-run properties. The defaults add nothing, so existing setups launch
-// exactly as before. ProtectHome=tmpfs hides the owner's home directories behind an empty tmpfs; the run's own directory
-// (which usually lives under that home) is bound back in read-only, and only what the run writes is bound writable: out/ (its
-// files), src/ (its checkouts), and the two files the wrapper writes (out.log, exit.json). So the command cannot plant a
-// manifest.json or edit launch.json, and each writable path is its own mount, which cannot be renamed, removed or swapped for a link.
-// Programs the run needs (the node that starts the wrapper, Dalan's own code, and the environment's PATH entries) often
-// live under the home too (nvm, mise, a user npm prefix), so they are bound back read-only; "-" skips a missing path.
-export const RUN_WRITABLE = Object.freeze(['out', 'src', 'out.log', 'exit.json']);
-export function isolationProperties(isolation, runDir, readOnly = []) {
-  const { home, network } = { ...DEFAULT_ISOLATION, ...(isolation ?? {}) };
-  const properties = [];
-  if (home === 'hidden') {
-    properties.push('ProtectHome=tmpfs', `BindReadOnlyPaths=${runDir}`, ...RUN_WRITABLE.map(name => `BindPaths=${path.join(runDir, name)}`));
-    for (const dir of [...new Set(readOnly.filter(d => typeof d === 'string' && path.isAbsolute(d) && !/\s/.test(d)))]) properties.push(`BindReadOnlyPaths=-${dir}`);
-  }
-  if (network === 'off') properties.push('PrivateNetwork=yes');
-  return properties;
-}
 // Credentials only the owner's publisher holds (v3:467: workers never get them). The user service manager passes its own environment
 // to every unit, and that environment can carry an ssh agent socket or a GitHub token, so a lent run unsets these whatever its
 // isolation. An owner who names one in the environment's own variables or env files chose to lend it, and keeps it.
@@ -483,17 +465,17 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     // What was actually measured (repository, commit, tree, patch digest) goes into the record the manifest copies.
     db.prepare('UPDATE lent_runs SET sources=? WHERE id=?').run(JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(row(id).sources)).map(([name, frozen]) => [name, { ...frozen, measured: measured[name] ?? null }]))), id);
     const argv = plan.argv.map(item => typeof item === 'string' ? item : item.checkout ? path.join(dir, 'src', item.checkout) : item.out ? path.join(dir, 'out') : '');
-    // The wrapper refuses to run the command if the requested isolation did not take effect inside the unit (fail closed):
-    // a user service manager without user-namespace rights logs "proceeding without" and runs the unit unconfined.
+    // The wrapper applies isolation itself. Some user managers silently ignore namespace properties.
     const isolation = { ...DEFAULT_ISOLATION, ...(env.isolation ?? {}) };
     // The publisher credential folders that exist here are covered whatever the isolation (v3:571): the command never reads them.
     let hide;
     try { hide = inspectPublisherCredentialDirs(publisherCredentialDirs()); }
     catch (error) { return fail('credential_isolation_unavailable', error); }
     const expect = { ...(isolation.home === 'hidden' || isolation.network === 'off'
-      ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev } : {}), unset: maskedCredentials(env.env, managerEnv), ...(hide.length ? { hide } : {}) };
+      ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev,
+          programs: programDirs(nodePath, wrapper, env.env?.PATH), variables: Object.keys(env.env) } : {}), unset: maskedCredentials(env.env, managerEnv), ...(hide.length ? { hide } : {}) };
     fs.writeFileSync(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: path.join(dir, 'src'), ...(expect ? { expect } : {}) }), { mode: 0o600 });
-    // Both exist before the unit starts, so a hidden-home run can bind each as its own writable mount (isolationProperties).
+    // Both exist before the unit starts, so a hidden-home run can bind each as its own writable mount.
     for (const name of ['out.log', 'exit.json']) fs.closeSync(fs.openSync(path.join(dir, name), 'a', 0o600));
     const unit = systemd.unitName(id);
     // Intent first, guarded: only a run that is still preparing and not cancelled may take the launch.
@@ -502,7 +484,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     const limits = env.limits;
     const properties = ['Type=exec', `RuntimeMaxSec=${Math.ceil(r.wall_ms / 1000)}`, `MemoryMax=${limits.memory_bytes}`, `TasksMax=${limits.tasks}`, `CPUWeight=${limits.cpu_weight}`,
       `Nice=${limits.nice}`, 'KillMode=control-group', 'TimeoutStopSec=10s', 'UMask=0077', 'OOMPolicy=continue',
-      ...isolationProperties(env.isolation, dir, programDirs(nodePath, wrapper, env.env?.PATH)), ...credentialMaskProperties(env.env, managerEnv)];
+      ...credentialMaskProperties(env.env, managerEnv)];
     try {
       await systemd.launch({ unit, properties, env: { ...env.env, DALAN_RUN_OUT: path.join(dir, 'out'), DALAN_RUN_ID: id }, envFile: path.join(dir, 'unit.env'), cwd: path.join(dir, 'src'), argv: wrapperArgv(expect.unset, nodePath, wrapper, path.join(dir, 'launch.json')) });
     } catch (error) {

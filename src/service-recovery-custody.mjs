@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readOwnerKey } from './upgrade-snapshot.mjs';
 import { SubscriptionCodec } from './subscription-storage.mjs';
 import { PUBLISHER_CREDENTIAL_DIR } from './publisher-credential.mjs';
+import { SAVED_NAME, SAVED_TOOL_DIR } from './saved-tools.mjs';
 import { TOKEN_STORE_FILE, tokenStoreBinding } from './as-snapshot.mjs';
 import { asOwnerLockNames } from './as-files.mjs';
 import { EXPIRED_ARTIFACT_CONDITION, EXPIRED_WITHOUT_PATCH_RULE, expiredArtifactParams, expiredWithoutPatchRuleParams } from './artifact-expiry.mjs';
@@ -46,7 +47,8 @@ const sameStat=(a,b)=>a?.dev===b?.dev&&a?.ino===b?.ino&&a?.ctimeNs===b?.ctimeNs
 // operator.key, AS keys/databases and signal tokens), and unclassified flat files,
 // contribute identity without being opened. Do not guess what arbitrary gh files
 // contain: the documented hosts.yml is credential-only and config.yml is policy;
-// any other nested layout is unsupported and cannot qualify for in-place restore.
+// saved tools are policy too. No other nested layout qualifies for in-place restore.
+const toolParent=path.posix.dirname(SAVED_TOOL_DIR);
 const byteBoundConfig = new Set([
   'checks.json','limits.json','lent-exec.json','materialize.json','publisher.json',
   'route-reference.json','service-catalog.json','service-install.json',
@@ -75,30 +77,36 @@ export function recoveryConfigProof(config, key, {version=RECOVERY_CONFIG_MANIFE
     const same=(a,b)=>current&&a?.dev===root.dev&&a?.ino===root.ino?sameDirStat(a,b):sameStat(a,b);
     const stable=()=>seen.every(([file,before])=>same(before,stat(file)));
     function cover(dir, relative, initial) {
-      record('directory',relative,String(initial.mode&0o7777n));
+      // Reuse v4 content records. Older readers refuse the tree, or get a different
+      // generation if it was removed. Empty scaffolding left by unsave adds no policy.
+      const tools=relative===SAVED_TOOL_DIR;
       seen.push([dir,initial]);
       const entries=fs.readdirSync(dir,{encoding:'buffer'});
       if(!same(initial,stat(dir)))throw unreadable();
       const names=entries.map(entry=>entry.toString('utf8'));
       if(entries.some((entry,i)=>!Buffer.from(names[i],'utf8').equals(entry)))return incomplete(relative||'.');
+      if(relative!==toolParent&&(!tools||names.length))record('directory',relative,String(initial.mode&0o7777n));
       for(const name of names.sort()) {
         const file=path.join(dir,name), rel=relative?relative+'/'+name:name, expected=stat(file);
         if(!expected)throw unreadable();
         if(expected.uid!==owner)return incomplete(rel);
         // The token database and its lock are bound by the token store's own mark below, never by file times or bytes.
         if(current&&!relative&&TOKEN_FILES.has(name)) { if(!expected.isFile())return incomplete(rel); continue; }
-        if(rel===PUBLISHER_CREDENTIAL_DIR) {
+        if(rel===PUBLISHER_CREDENTIAL_DIR||(current&&expected.isDirectory()&&(rel===toolParent||rel===SAVED_TOOL_DIR))) {
           if(!expected.isDirectory())return incomplete(rel);
+          if(rel!==PUBLISHER_CREDENTIAL_DIR&&(expected.mode&0o077n))return incomplete(rel);
           if(!cover(file,rel,expected))return false;
           continue;
         }
         // gh keeps its running state here (a device ID), never a setting. A link with this name stays refused.
         if(current&&relative===PUBLISHER_CREDENTIAL_DIR&&name==='.local') { if(!expected.isDirectory())return incomplete(rel); continue; }
         if(!expected.isFile()||expected.nlink!==1n)return incomplete(rel);
-        if(relative&&name!=='hosts.yml'&&!byteBoundConfig.has(rel))return incomplete(rel);
+        if(tools) {
+          if(!name.endsWith('.json')||!SAVED_NAME.test(name.slice(0,-5))||(expected.mode&0o077n))return incomplete(rel);
+        } else if(relative&&!(relative===PUBLISHER_CREDENTIAL_DIR&&name==='hosts.yml')&&!byteBoundConfig.has(rel))return incomplete(rel);
         seen.push([file,expected]);
         const mode=String(expected.mode&0o7777n), size=String(expected.size);
-        if(!byteBoundConfig.has(rel)) {
+        if(!tools&&!byteBoundConfig.has(rel)) {
           record('identity',rel,size,mode,...[expected.dev,expected.ino,expected.ctimeNs,expected.mtimeNs].map(String));
           continue;
         }
