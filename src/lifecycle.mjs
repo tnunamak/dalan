@@ -2,7 +2,7 @@ import {CONTINUING_LIFECYCLE_DDL} from './continuing-lifecycle-ddl.mjs';
 // Append-only lifecycle events: one row per state change, written in the same transaction as the change.
 // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
 import {blockedReportReason} from './finish-result.mjs';
-import { checkRunOutcome, withCheckOutcome } from './delegated-result-fields.mjs';
+import { fullWorkspacePass, withheldCount, checkRunOutcome, withCheckOutcome } from './delegated-result-fields.mjs';
 export { checkRunOutcome, withCheckOutcome };
 import {routeShareReport} from './requester-route.mjs';
 import {workerStarvationReport} from './worker-starvation.mjs';
@@ -154,9 +154,11 @@ export const checkOutcome=(job,run)=>{
   const detail=job.check_summary??run?.check_summary??(skipped?`skipped_segments=${skipped}`:null);
   const suffix=detail?`;${detail}`:'';
   if(['completed','skipped','failed'].includes(job.status)&&run) {
+    const check={...run,status:job.status};
+    if(withheldCount(check)&&checkRunOutcome(check)==='ran') return ['check_skipped',`${base};inputs_withheld;exit=${run.exit_code}`];
     const clean=job.status!=='failed'&&run.phase==='check'&&[0,77].includes(run.exit_code)&&!run.timed_out&&!run.cancelled;
     if(clean&&(skipped||job.status==='skipped')) return ['check_skipped',base+suffix];
-    return clean&&run.exit_code===0?['check_passed',base]:['check_failed',`${base};phase=${run.phase};exit=${run.exit_code}${run.timed_out?';timed_out':''}${run.cancelled?';cancelled':''}${suffix}`];
+    return clean&&fullWorkspacePass(check)?['check_passed',base]:['check_failed',`${base};phase=${run.phase};exit=${run.exit_code}${run.timed_out?';timed_out':''}${run.cancelled?';cancelled':''}${suffix}`];
   }
   if(job.status==='failed') return ['check_failed',`${base};error${suffix}`];
   if(job.status==='interrupted') return ['check_failed',`${base};interrupted`];

@@ -166,11 +166,11 @@ try {
   assert.deepEqual(got.available_checks, ['default'], `get must advertise the check: ${got.host_execution_unavailable_reason}`);
   assert.equal(got.host_execution_available, true);
   // The advertised check really runs, and the sensitive file is absent from what it sees.
-  // A run on a tree missing a withheld file is not a test result: it reports not run (inputs_withheld).
+  // A completed check reports its exit and the missing input together.
   const ran = await call('run_check', { request_id: one.id, claim_id: claim.claim_id, check_id: 'default' });
-  assert.equal(ran.status, 'failed', JSON.stringify(ran));
-  assert.equal(ran.blocker, 'inputs_withheld', JSON.stringify(ran));
-  assert.equal(ran.outcome, 'not_run', JSON.stringify(ran));
+  assert.equal(ran.status, 'completed', JSON.stringify(ran));
+  assert.equal(ran.check_summary, 'ran, exit 0; 1 file was held back');
+  assert.equal(ran.outcome, 'ran', JSON.stringify(ran));
   assert.equal(ran.exit_code, 0, JSON.stringify(ran));
   assert.match(ran.output_preview, /WITHHELD_ABSENT_OK/);
   // Claim and get can still advertise from the pinned tree after the checkout changes.
@@ -240,8 +240,8 @@ try {
     const withheldClaim = await call('claim', { request_id: withheld.id, claimant: 'dot' });
     assert.deepEqual(withheldClaim.available_checks, ['default'], `opted-in narrowed build advertises the check: ${withheldClaim.host_execution_unavailable_reason}`);
     const withheldRan = await call('run_check', { request_id: withheld.id, claim_id: withheldClaim.claim_id, check_id: 'default' });
-    assert.equal(withheldRan.blocker, 'inputs_withheld', JSON.stringify(withheldRan));
-    assert.equal(withheldRan.outcome, 'not_run', JSON.stringify(withheldRan));
+    assert.deepEqual(withheldRan.evidence.inputs_withheld, {count:1});
+    assert.equal(withheldRan.outcome, 'ran', JSON.stringify(withheldRan));
     assert.match(withheldRan.output_preview, /WITHHELD_ABSENT_OK/);
     assert.match(withheldRan.output_preview, /OUTSIDE_SCOPE_READ_OK/);
     assert.ok(!withheldRan.output_preview.includes('SECRET_A'));

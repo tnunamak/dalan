@@ -153,12 +153,12 @@ test('workspace_check binds to the delivered frozen check, its base and a comple
       store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?')
         .run(JSON.stringify({...payload,execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:f.base}]}),id);
       if(frozen) store.db.prepare('INSERT INTO frozen_requirements(request_id,fields) VALUES(?,?)').run(id,JSON.stringify(f.frozen));
-      for(const [runId,checkId,status,started,exit,owner] of rows) {
+      for(const [runId,checkId,status,started,exit,owner,inputs_withheld] of rows) {
         store.db.prepare(`INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at)
           VALUES(?,?,?,?,?,?,?)`).run(runId,id,claim.claim_id,checkId,diff,status,started);
         store.db.prepare(`INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,
           output_sha256,duration_ms,created_at,diff_sha256,phase,evidence) VALUES(?,?,?,?,?,0,'art_fixture',?,1,?,?,?,?)`)
-          .run(runId,id,claim.claim_id,checkId,exit,diff,started,diff,'check',JSON.stringify({owner_check:owner}));
+          .run(runId,id,claim.claim_id,checkId,exit,diff,started,diff,'check',JSON.stringify({owner_check:owner,inputs_withheld}));
       }
       store.db.prepare(`INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at)
         VALUES(?,?,'completed','Fixture','Result','report_fixture',?)`).run(id,claim.claim_id,store.stamp());
@@ -181,6 +181,7 @@ test('workspace_check binds to the delivered frozen check, its base and a comple
     ['run-correct',check,'failed','2026-01-01T00:00:01Z',1,expected],
     ['run-other','other','completed','2026-01-01T00:00:02Z',0,other],
   ]),undefined);
+  assert.equal(scenario([['run-incomplete',check,'completed','2026-01-01T00:00:01Z',0,expected,{count:1}]]),undefined);
   // A receipt minted for another base does not pass.
   const wrongBase={...expected,base_sha:'f'.repeat(40),companion:{...expected.companion,base_sha:'f'.repeat(40)}};
   assert.equal(scenario([['run-correct',check,'completed','2026-01-01T00:00:01Z',0,wrongBase]]),undefined);
