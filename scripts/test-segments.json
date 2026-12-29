@@ -1120,5 +1120,6 @@
   "node --test src/restore-witness-blocks.test.mjs",
   "node --test src/reused-statements.test.mjs",
   "node --test scripts/correction-admission.test.mjs",
-  "node --test scripts/restore-waiting-jobs.test.mjs"
+  "node --test scripts/restore-waiting-jobs.test.mjs",
+  "node --test scripts/acp-download-deadline.test.mjs"
 ]

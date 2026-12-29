@@ -300,13 +300,14 @@ async function acquire(s, parsed, ctl, say = async () => {}) {
   // Keep the request and its deadline fixed while the first download proceeds.
   const downloadCall = (route, body, subagentOwner, until, dryRun) => {
     const left = () => until - Date.now();
+    const deadline = AbortSignal.timeout(Math.max(1,left()));
     const guard = () => {
       ctl.abort.signal.throwIfAborted();
       if (!currentTurn(s, ctl)) throw new Error('Cannot submit outside the active ACP turn.');
-      if (left() <= 0) throw new Refusal('The admission window ended before the download finished.', 'deferred');
+      if (deadline.aborted||left()<=0) throw new Refusal('The admission window ended before the download finished.', 'deferred');
     };
     guard();
-    const signal = AbortSignal.any([ctl.abort.signal, AbortSignal.timeout(Math.max(1, left()))]);
+    const signal = AbortSignal.any([ctl.abort.signal,deadline]);
     return sendThroughDownload(async () => {
       guard();
       try {
@@ -322,7 +323,11 @@ async function acquire(s, parsed, ctl, say = async () => {}) {
       }
     }, {
       dryRun, limitMs:Math.max(0, left()),
-      pause: async ms => { await delay(Math.min(ms, Math.max(1, left())), undefined, {signal}); guard(); },
+      pause: async ms => {
+        try { await delay(Math.min(ms, Math.max(1, left())), undefined, {signal}); }
+        catch(error) { guard(); throw error; }
+        guard();
+      },
       tell: text => {
         if (Date.now() - lastDownloadNotice < 30_000 || !currentTurn(s, ctl) || signal.aborted) return;
         lastDownloadNotice = Date.now();
