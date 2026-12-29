@@ -252,6 +252,7 @@ export function switchRequesterPlugins(home,plan,{rollback=false,goBack=false,ac
     if(old&&active!==old&&(active===next||goBack)) {verified(dir,old);select(dir,old);}
     return [];
   }
+  if(goBack&&active===next) return []; // recovery after the selection was already made
   const version=next.split('-')[0], review=reviewFile(home,version);
   if(active!==old) throw Error('the selected plugin changed during the update');
   let files, reason;
@@ -289,6 +290,18 @@ function reviewAt(home,version) {
   if(typeof review?.next!=='string'||!generation.test(review.next)||!review.next.startsWith(version+'-')||typeof review.reason!=='string') return null;
   try { if(selection(local(home))===review.next) return null; } catch { /* a damaged selection still needs attention */ }
   return {reason:review.reason,token:review.next.slice(-12)};
+}
+
+// The fixed folder can be in use even when neither client reports an install.
+// Read the selection itself so the warning clears as soon as it is repaired.
+export function requesterPluginAttention(home,version) {
+  const review=reviewAt(home,version);
+  if(review) return {review};
+  if(!versionOK(version)||!enabled(home)) return {};
+  try {
+    const selected=selection(local(home))?.split('-')[0];
+    return selected&&compareVersions(selected,version)>0?{newer_marketplace:selected}:{};
+  } catch { return {selection_unreadable:true}; }
 }
 
 // Called under the service update lock, with the installed package selected by the service receipt.
@@ -416,7 +429,5 @@ export function requesterPluginStatus(home,bridgeVersion,{account=accountHome(ho
     }
     return [h,{...nothing,state:'none'}];
   }));
-  const review=reviewAt(home,bridgeVersion);
-  if(review) result.review=review;
-  return result;
+  return {...result,...requesterPluginAttention(home,bridgeVersion)};
 }

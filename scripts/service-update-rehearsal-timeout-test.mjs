@@ -113,3 +113,42 @@ for (const [phase, expected] of [['copy', /copying/], ['before', /before opening
     assert.deepEqual(fs.readdirSync(path.join(f.home,'update-backup')),[]);
   });
 }
+
+// No execFile timeout here. Only the trial can stop itself while SQLite waits
+// for a read lock. A wrapper exiting after 'copy' leaves the same pipe open in
+// the trial, so close also witnesses the orphan's exit without looking up PIDs.
+for (const orphan of [false,true]) {
+  test('a blocked trial stops itself at ' + (orphan ? 'parent exit' : 'its deadline'), {skip:process.env.GITHUB_ACTIONS!=='true'}, async t => {
+    const { spawn } = await import('node:child_process');
+    const { once } = await import('node:events');
+    const { fileURLToPath } = await import('node:url');
+    const { home } = fixture(t,'');
+    const live = path.join(home,'.local/share/dot-bridge/bridge.db');
+    const db = new DatabaseSync(live);
+    t.after(()=>db.close());
+    db.exec('BEGIN EXCLUSIVE');
+    const trial = fileURLToPath(new URL('../src/service-update-trial.mjs',import.meta.url));
+    const wrapper = `
+      const { spawn } = require('node:child_process');
+      const end = process.hrtime.bigint() + ${orphan?'20000':'2000'}n * 1000000n;
+      const child = spawn(process.execPath,[...process.argv.slice(1),String(process.pid),String(end)],{stdio:['ignore','inherit','pipe']});
+      child.stderr.on('data',data=>{
+        process.stderr.write(data,()=>{
+          if (${orphan} && data.includes('trial-step copy')) process.exit(0);
+        });
+      });
+      child.on('exit',(_,signal)=>process.exit(signal==='SIGKILL'?0:1));
+    `;
+    const start = performance.now();
+    const updater = spawn(process.execPath,['-e',wrapper,trial,live,'unused'],{env:{HOME:home}});
+    let log = '';
+    updater.stderr.on('data',data=>{log+=data;});
+    const [code] = await once(updater,'close');
+    assert.equal(code,0,log);
+    assert.match(log,/trial-step copy/);
+    assert.ok(performance.now()-start < 10000,'trial still held the pipe');
+    if (!orphan) assert.ok(performance.now()-start >= 1900);
+    const lock = new DatabaseSync(path.join(home,'trial.lock'));
+    try { lock.exec('BEGIN EXCLUSIVE'); } finally { lock.close(); }
+  });
+}

@@ -14,6 +14,9 @@ process.env.HOME=home;
 process.env.DOT_BRIDGE_WORKSPACE_ROOT=path.join(home,'work');
 const {hostCheckBlocker}=await import('../src/workspace.mjs');
 const {checkRunOutcome,explainUnrunVerification}=await import('../src/delegated-result-fields.mjs');
+const {messageFor}=await import('../src/destinations/t3.mjs');
+const {legacyPromptFor}=await import('../src/destinations/resume.mjs');
+const {ownerBuildRead}=await import('../src/owner-report-return.mjs');
 const {buildTestSummary,completionFacts}=await import('../src/build-test-summary.mjs');
 const {describeHostCheckObservations,withCheckOutcome}=await import('../src/delegated-result-fields.mjs');
 const {checkOutcome,isTestFailureReason}=await import('../src/lifecycle.mjs');
@@ -36,7 +39,17 @@ test('a withheld input qualifies an observed exit without proving the delivered 
     const expected=`ran, exit ${code}; 1 file was held back: suite.env${code?'; the failure may come from that file':''}`;
     assert.equal(checkRunOutcome(c),'ran');
     assert.equal(withCheckOutcome(c).check_summary,expected.replace(': suite.env',''));
-    assert.ok(buildTestSummary(job).includes(expected));
+    Object.assign(job,{request_id:'fixture_result',status:'finished'});
+    job.report.summary='Finished';
+    const item={kind:'t3',id:'fixture_notice',request_id:job.request_id};
+    function checkAudience() {
+      for(const text of [messageFor(item,job),legacyPromptFor(item,job),buildTestSummary(job),ownerBuildRead(job).test_summary]) {
+        assert.ok(text.includes(expected.replace(': suite.env','')));
+        assert.doesNotMatch(text,/suite\.env/);
+      }
+      assert.ok(ownerBuildRead(job,{exactOwner:true}).test_summary.includes(expected));
+    }
+    checkAudience();
     assert.equal(completionFacts(job).tests,'unconfirmed');
     assert.equal(workerCheckedDelivered(job),false);
     assert.equal(checkOutcome(c,c)[0],'check_skipped');
@@ -44,7 +57,7 @@ test('a withheld input qualifies an observed exit without proving the delivered 
     for(const delegated of [null,job.report.delegated_result])
       assert.ok(describeHostCheckObservations([c],delegated,{scope_excluded}).checks_summary.includes(expected));
     c.evidence.input_diff_sha256=null;
-    assert.ok(buildTestSummary(job).includes(expected),'an unbound exit after setup is still reported');
+    checkAudience(); // an unbound exit after setup is still reported
     assert.equal(completionFacts(job).tests,'unconfirmed');
     c.evidence.input_diff_sha256=digest;
     delete c.evidence.inputs_withheld;
@@ -110,3 +123,28 @@ test('this repository tracks no link', t => {
 });
 
 process.on('exit',()=>fs.rmSync(home,{recursive:true,force:true}));
+
+test('coverage gaps preserve a withheld exit without adding a test pass or failure',async()=>{
+  const {withCheckCoverage}=await import('../src/check-coverage.mjs');
+  const {withEvidence}=await import('../src/execution.mjs');
+  const digest='c'.repeat(64), scope_excluded=[{path:'suite.env'}];
+  for(const exit of [1,0,77]) {
+    const saved=withCheckCoverage({...row(exit),check_id:'spec',diff_sha256:digest,
+      evidence:{inputs_withheld:{count:1},input_phase:'check',input_diff_sha256:digest}},
+      'SKIP #1/2: scripts/small.mjs\nSKIPPED CHECK #2/2 count=2: optional — unavailable\n');
+    const check=withEvidence({...saved,evidence:JSON.stringify(saved.evidence)});
+    const job={assignment:{execution_scope:'implementation',scope_excluded},report:{outcome:'completed',
+      delegated_result:{verification:{state:'not_run',reason:'owner_plan_not_recorded'}},
+      workspace_evidence:{diff_sha256:digest,patch_artifact:{kind:'patch',sha256:digest},checks:[check]}}};
+    assert.equal(checkOutcome(saved,saved)[0],'check_skipped');
+    assert.equal(checkRunOutcome(check),'ran');
+    assert.equal(completionFacts(job).tests,'unconfirmed');
+    assert.equal(workerCheckedDelivered(job),false);
+    for(const text of [buildTestSummary(job),ownerBuildRead(job,{exactOwner:true}).test_summary,
+      withCheckOutcome(check).check_summary,describeHostCheckObservations([check],null,{scope_excluded}).checks_summary]) {
+      assert.ok(text.includes('ran, exit '+exit+'; 1 file was held back'),text);
+      assert.match(text,/1 skipped segment.*2 skipped checks/);
+    }
+    assert.match(ownerBuildRead(job,{exactOwner:true}).test_summary,/small\.mjs.*optional/);
+  }
+});

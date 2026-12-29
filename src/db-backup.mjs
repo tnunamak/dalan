@@ -198,15 +198,19 @@ export function schemaRefusalFix(dbFile, supported) {
   return 'Fix: stop the service, then run `dalan restore --list` to see the copies this Dalan can open, or install the Dalan version that upgraded this database, or a newer one.';
 }
 
-function countJobs(file, newerThan) {
+function countJobs(file, newerThan, waitingInCopy=[]) {
   let db;
   try {
     db = new DatabaseSync(file, { readOnly: true });
     const waiting = db.prepare("SELECT 1 FROM sqlite_master WHERE name='held_followups' AND type='table'").get()
       ? db.prepare(`SELECT request_id FROM held_followups h WHERE state='held'
           AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.request_id=h.request_id) ORDER BY request_id`).all().map(row=>row.request_id) : [];
-    const row = db.prepare('SELECT COUNT(*) AS jobs, MAX(created_at) AS newest, COUNT(*) FILTER (WHERE created_at > ?) AS newer FROM assignments').get(newerThan??null);
-    return { jobs: row.jobs+waiting.length, newest: row.newest, waiting, newer: newerThan ? row.newer : row.jobs };
+    // When a follow-up starts it gets a fresh assignment date, but restoring
+    // its waiting row brings the same job back.
+    const row = db.prepare(`SELECT COUNT(*) AS jobs, MAX(created_at) AS newest,
+      COUNT(*) FILTER (WHERE created_at > ? AND request_id NOT IN (SELECT value FROM json_each(?))) AS newer
+      FROM assignments`).get(newerThan??'',JSON.stringify(waitingInCopy));
+    return { jobs: row.jobs+waiting.length, newest: row.newest, waiting, newer: row.newer };
   } catch { return null; } finally { db?.close(); }
 }
 
@@ -324,7 +328,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
     const backup = { path: file, schema: found.schema, size: fs.statSync(file).size, encrypted: !!header, jobs: copyJobs?.jobs??candidate.high_water.assignments, newest: candidate.high_water.newest_created_at };
     if (archive) return archiveCopy(stage, backup, path.resolve(archive), dir, now);
     const hasCurrent=fs.existsSync(dbFile);
-    const liveJobs=hasCurrent?countJobs(dbFile,backup.newest):null;
+    const liveJobs=hasCurrent?countJobs(dbFile,backup.newest,copyJobs?.waiting):null;
     const current=hasCurrent?{path:dbFile,...(liveJobs?{jobs:liveJobs.jobs,newest:liveJobs.newest}:{})}:null;
     const waitingInCopy=new Set(copyJobs?.waiting);
     const waiting=liveJobs&&copyJobs?liveJobs.waiting.filter(id=>!waitingInCopy.has(id)):null;

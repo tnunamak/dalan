@@ -6,7 +6,7 @@ import path from 'node:path';
 import { Store } from '../src/store.mjs';
 import { backupDatabase } from '../src/db-backup.mjs';
 import { dbBackupCommand } from '../src/db-backup-cli.mjs';
-import { submitAfter } from '../src/held-followups.mjs';
+import { settle, submitAfter } from '../src/held-followups.mjs';
 
 test('restore counts and identifies jobs still waiting for another job',t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-restore-held-'));
@@ -35,4 +35,14 @@ test('restore counts and identifies jobs still waiting for another job',t=>{
   assert.deepEqual(plan.waiting_jobs_not_in_backup,[missing]);
   const {result:text}=dbBackupCommand('restore',[copy],options);
   assert.match(text,/waiting for another job.*fixture-waiting-after-copy/);
+
+  // The same job has a later assignment date once its turn comes.
+  store=new Store(dbFile);
+  store.submit(job(inCopy),{mode:'none'},null,token);
+  settle(store,inCopy,'released');
+  store.db.close();
+  const {result:released}=dbBackupCommand('restore',[copy],{...options,json:true});
+  assert.equal(released.current.jobs,3);
+  assert.equal(released.jobs_not_in_backup,1);
+  assert.deepEqual(released.waiting_jobs_not_in_backup,[missing]);
 });

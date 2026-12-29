@@ -27,7 +27,11 @@ const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
 const PLUGIN_CLIENTS = [['claude_code', 'Claude Code'], ['codex', 'Codex']];
 const plainVersion = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value) ? value : null;
-function pluginReview(plugins,cli) {
+export function pluginReview(plugins,cli='dalan') {
+  if(plainVersion(plugins?.newer_marketplace))
+    return `The local plugin stayed at ${plugins.newer_marketplace}, newer than Dalan — to rebuild it with a release that supports plugins, run ${cli} service plugins on.`;
+  if(plugins?.selection_unreadable)
+    return `Dalan could not read the local plugin selection — to rebuild it, run ${cli} service plugins on.`;
   const review=plugins?.review;
   if(!review||!/^[a-f0-9]{12}$/.test(review.token)) return null;
   return `Dalan kept the previous plugin because of ${terminalSafeLine(review.reason)} — to accept it, run ${cli} service plugins accept ${review.token}.`;
