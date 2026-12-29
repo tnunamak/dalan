@@ -67,7 +67,7 @@ test('same timestamp uses the same descending message id tie-break in both lists
   assert.deepEqual(store.listMessages(worker).map(r=>r.message_id),ids(3,1));
 });
 
-test('reserve one visible message when jobs fill all fifty slots; keep job-only listings unchanged',t=>{
+test('reserve the newest and oldest unseen messages when jobs fill all fifty slots; keep job-only listings unchanged',t=>{
   const {store,add,submit,poll}=fixture(t);
   for(let n=1;n<=60;n++)add(n);
   for(let n=1;n<=51;n++)submit(`fixture-job-${String(n).padStart(3,'0')}`);
@@ -75,10 +75,10 @@ test('reserve one visible message when jobs fill all fifty slots; keep job-only 
   assert.equal(jobsOnly.length,50,'fixture has fifty visible jobs');
   const page=poll();
   assert.equal(page.rows.length,50);
-  assert.deepEqual(page.rows.slice(0,49),jobsOnly.slice(0,49));
-  assert.deepEqual(page.ids,[id(60)]);
+  assert.deepEqual(page.rows.slice(0,48),jobsOnly.slice(0,48));
+  assert.deepEqual(page.ids,[id(60),id(1)]);
   assert.equal(page.total,60);
-  assert.equal(page.total-page.ids.length,59);
+  assert.equal(page.total-page.ids.length,58);
 });
 
 test('a message told again with the same words comes back to the first place',t=>{
@@ -116,14 +116,30 @@ test('completed polls reach the whole inbox even before acknowledgements, with n
   assert.equal(store.unreadByKind(worker).message,121,'a listing is not a read');
 });
 
-test('one space beside jobs rotates through unread messages, and a repeat comes first',t=>{
+test('the two spaces beside jobs rotate through unread messages, and a repeat comes first',t=>{
   const {store,submit,poll}=fixture(t);
   for(let n=1;n<=50;n++)submit('fixture-job-'+n);
   const sent=[1,2,3].map(n=>store.tell('new order '+n,worker).message_id);
-  const ask=()=>{const page=poll();store.recordListed(page.rows,0,worker);return page.ids[0];};
+  const ask=()=>{const page=poll();store.recordListed(page.rows,0,worker);return page.ids;};
   const first=ask(), second=ask();
-  assert.notEqual(first,second);
-  store.tell('new order '+(sent.indexOf(first)+1),worker);
-  assert.equal(ask(),first);
-  assert.deepEqual(new Set([first,second,ask()]),new Set(sent));
+  assert.deepEqual(new Set([...first,...second]),new Set(sent));
+  store.tell('new order '+(sent.indexOf(first[0])+1),worker);
+  assert.equal(ask()[0],first[0]);
+});
+
+test('new instructions lead each full poll while older unseen ones get a bounded turn',t=>{
+  const {store,add,submit,poll}=fixture(t);
+  for(let n=1;n<=50;n++)submit('fixture-busy-'+n);
+  for(let n=1;n<=5;n++)add(n);
+  const seen=new Set();
+  for(let n=6;n<=10;n++) {
+    add(n);
+    const page=poll();
+    assert.equal(page.rows.length,50);
+    assert.equal(page.ids[0],id(n));
+    page.ids.forEach(value=>seen.add(value));
+    store.recordListed(page.rows,0,worker);
+  }
+  assert.equal(seen.size,10);
+  assert.equal(store.unreadByKind(worker).message,10);
 });

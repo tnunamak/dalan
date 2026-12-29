@@ -6738,7 +6738,7 @@ export class Store {
     const rows=page(oldest?'m.created_at,m.message_id':'m.inbox_listings,COALESCE(m.last_told_at,m.created_at) DESC,m.told_count DESC,m.message_id DESC',limit);
     // While new messages keep coming, the oldest would never be on the page: when not all fit, it has the last place.
     if(!oldest&&limit>1&&rows[0]?.total>limit) {
-      const first=page('m.inbox_listings,COALESCE(m.last_told_at,m.created_at),m.message_id',1)[0];
+      const first=page('m.inbox_listings,COALESCE(m.last_told_at,m.created_at),m.rowid',2).find(row=>row.message_id!==rows[0].message_id);
       if(first&&!rows.some(r=>r.message_id===first.message_id))rows[limit-1]=first;
     }
     return {total:rows[0]?.total??0,messages:rows.map(({bound_request_id,bound_target_worker,total,told_count,last_told_at,in_reply_to,...r})=>{const m={...r,...Store.repeatFields(told_count,last_told_at),...(in_reply_to?{in_reply_to}:{})};return bound_request_id&&bound_target_worker===worker?{...m,bound_request_id,stale:false}:m;})};
@@ -7746,7 +7746,7 @@ export class Store {
   }
   // generation: the credential generation of the poll this listing answers (W4 returning poll); undefined for internal callers.
   // assignmentsOnly: every queued assignment in listing order, with no resume offers or inbox messages and no 50-entry cap. The
-  // plain listing puts pending messages ahead of the queue and cuts at 50, so with 50 messages waiting it holds no assignment;
+  // plain listing reserves room for unread messages and cuts at 50, so it can omit claimable jobs;
   // a reader that needs the queue's order (the pass-over count) must not read that page.
   // withMessages:false: the plain page as it is with an empty inbox (resume offers and the 50-entry cut kept, no messages), for a reader
   // that counts or suggests jobs and must not have its answer changed by how many messages are waiting. list_pending keeps the default.
@@ -7833,29 +7833,24 @@ export class Store {
     };
     if(batch) return offer(false,{batch:true});
     if(assignmentsOnly) return offer(false);
-    // inbox: optional sink for the unread total from this listing's own projection, so the
-    // list_pending reply does not scan the pending messages again for unread_by_kind. It stays
-    // unset on the early-return paths above, where the caller falls back to unreadByKind.
-    const inboxPage=withMessages?this.unreadInbox(worker):{messages:[],total:0};
-    if(inbox&&withMessages) inbox.unread=inboxPage.total;
-    const messages=inboxPage.messages.map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m}));
     const resumes=this.pendingResumeOffers(worker,generation,blocked).filter(row=>!workerPoll||!row.blocked);
     if(handoffExclusions!==null) {
       const eligible=resumes.filter(row=>!row.blocked&&row.request_id!==reservedId&&
         !handoffExclusions.has(row.request_id)&&!this.handoffLapsed(row.request_id,worker));
       return [...eligible,...offer(true)].slice(0,50);
     }
-    // rel91: claimable jobs come ahead of inbox messages, so a crowded inbox never pushes them off the first page; blocked rows last.
-    const pageRank=row=>row.blocked?2:row.kind==='message'?1:0;
-    const page=[...(scoped?resumes.filter(row=>!row.blocked):resumes),...messages,...offer(false)].sort((a,b)=>pageRank(a)-pageRank(b)||
-      // Stable sort retains the inbox's SQL order, independent of job pickup priorities.
-      (a.kind==='message'&&b.kind==='message'?0:reserveOrder(a,b)||
-      (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0))).slice(0,50);
-    // If ready jobs occupy all fifty places, keep the first 49 in their exact order
-    // and reserve the last place for the newest unread message. Job-only paths above
-    // keep all their places; a poll's unread total still counts every eligible row.
-    if(messages.length&&page.length===50&&!page.some(row=>row.kind==='message')) page[49]=messages[0];
-    return page;
+    // Keep the job order, with blocked rows last. Size the inbox query for the places that will actually
+    // be shown, so its oldest unseen message survives the page cut even when new instructions never stop.
+    const jobs=[...(scoped?resumes.filter(row=>!row.blocked):resumes),...offer(false)].sort((a,b)=>
+      Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)||
+      (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0));
+    if(!withMessages)return jobs.slice(0,50);
+    const ready=jobs.filter(row=>!row.blocked).length;
+    const inboxPage=this.unreadInbox(worker,Math.max(2,50-ready));
+    if(inbox)inbox.unread=inboxPage.total;
+    const messages=inboxPage.messages.map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m}));
+    jobs.splice(Math.min(ready,50-messages.length),0,...messages);
+    return jobs.slice(0,50);
   }
   pendingResumeOffers(worker,generation,blocked=this.destinationBlockRecheck()) {
     // A poll's scan is bounded by its indexed query, so the held population is loaded only for an
