@@ -55,9 +55,11 @@ export function keptFromCorrected(prior,diff,assignment) {
   if(!listed(prior?.scope_paths)||!sameRepository(prior,assignment)) return null;
   const asked=askedPaths(prior,diff);
   if(namesPaths(assignment)&&!same(assignment.scope_paths,asked)&&!same(assignment.scope_paths,prior.scope_paths)) return null;
+  const proofs=diff?.paged_secret_path_digests;
   return {...(namesPaths(assignment)?{}:{scope_paths:[...asked]}),
     left_out:Array.isArray(prior.scope_excluded)?prior.scope_excluded:[],
-    paged:prior.paged_read_scope===true?{input:prior.inputs[0],files:prior.scope_paths,asked}:null};
+    paged:prior.paged_read_scope===true?{input:prior.inputs[0],files:prior.scope_paths,asked,
+      ...(Array.isArray(proofs)&&proofs.length<=100&&proofs.every(p=>typeof p==='string'&&/^[a-f0-9]{64}$/.test(p))?{secretPathDigests:proofs}:{})}:null};
 }
 /** The sentence for the sender, when the correction reads less than the whole repository. */
 export const keptPathsNote=(id,paths)=>paths.length===1&&paths[0]==='.'?null

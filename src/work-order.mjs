@@ -385,6 +385,7 @@ function admissionDraft(request, effective, verdict, reasons, policy, now) {
     reasons:reasons.map(r=>({verdict:r.verdict,...publicReason(r)})),
     requested_scope:requested,effective_scope:eff,
     scope_diff:{requested,effective:eff,added,removed:removed.map(r=>r.path),rewritten,by_role:byRole,
+      ...(effective?.paged_read_scope&&policy?.paged_secret_path_digests?{paged_secret_path_digests:policy.paged_secret_path_digests}:{}),
       unchanged_count:[...reqSet].filter(p=>effSet.has(p)).length,
       omitted:{requested:omitted(requestedShapes),effective:omitted(effectiveShapes),
         added:allAdded.length-added.length,removed:allRemoved.length-removed.length}},

@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { validateSubmission } from './submission-policy.mjs';
+import { keptFromCorrected } from './correction-repository.mjs';
+import { compileWorkOrder } from './work-order.mjs';
 
 const oneListLimit = 1024 * 1024;
 const withheldFixture = 'safe/not-in-this-fixture-grant.txt';
@@ -104,4 +106,41 @@ test('a correction of a job in a large project never gets what that job did not 
   const small = text => validateSubmission(job('implementation'),{ worker: 'dot', inheritedExclusions, scanInput: () => ({ files: ['docs/config.md','private/p.md','a.mjs'], regularFiles: [], diffFiles: [], diff: '', symlinks: [], ...(text === null ? {} : { read: () => text }) }) }).scope_excluded.map(entry => entry.path).sort();
   assert.deepEqual(small('key: from the environment\n'),['private/p.md']);
   for (const text of [null,'key: ' + 'sk_' + 'live_' + '4eC39HqLyjWDarjtT1zdp7dcAbCdEf\n']) assert.deepEqual(small(text),['docs/config.md','private/p.md']);
+});
+
+test('a later paged correction can recheck a file omitted solely for secret content',async t=>{
+  const home=mkdtempSync(join(tmpdir(),'dalan-paged-secret-reason-'));
+  const before={HOME:process.env.HOME,DALAN_HOME:process.env.DALAN_HOME};
+  Object.assign(process.env,{HOME:home,DALAN_HOME:home});
+  t.after(()=>{for(const [key,value] of Object.entries(before)) if(value===undefined)delete process.env[key];else process.env[key]=value;rmSync(home,{recursive:true,force:true});});
+  const restored='docs/config.md', keptOut='private/review.md';
+  const publicFiles=Array.from({length:260},(_,i)=>`packages/m${i}/a.mjs`);
+  const files=[...publicFiles,...publicFiles.map(file=>file.replace('a.mjs','.env')),restored,keptOut];
+  const pinned=sha=>({github_repo:'example/fixture',base_sha:sha.repeat(40)});
+  const first={...pinned('a'),head_sha:'b'.repeat(40)};
+  const marker='-----'+'BEGIN PRIVATE '+'KEY'+'-----';
+  const scans={
+    [first.base_sha]:{diff:`diff --git a/${restored} b/${restored}\n--- a/${restored}\n+++ b/${restored}\n@@ -1 +1 @@\n-inert\n+${marker}\n`,diffFiles:[restored,publicFiles[0]]},
+    [pinned('c').base_sha]:{read:()=>marker},
+    [pinned('d').base_sha]:{read:()=> 'public notes'},
+  };
+  const scanInput=input=>({files,regularFiles:files,diff:'',diffFiles:[],symlinks:[],...scans[input.base_sha]});
+  const earlier={...task(['.']),inputs:[first],scope_paths:publicFiles,paged_read_scope:true};
+  const firstDiff={requested:{scope_paths:['.']},omitted:{requested:0}};
+  const assignment={...task(['.']),inputs:[pinned('c')]};
+  const {paged}=keptFromCorrected(earlier,firstDiff,assignment);
+  const order=await compileWorkOrder({assignment},{render:p=>p,admitExecution(){},admitReadiness(){},
+    validate:(p,{onPolicy})=>validateSubmission(p,{onPolicy,scanInput,pagedCorrected:paged,allowPagedReadScope:true}),state:()=>({}),kind:()=> 'read'});
+  assert.equal(order.verdict,'admissible',JSON.stringify(order.reasons));
+  assert.equal(order.payload.paged_read_scope,true);
+  assert.deepEqual(order.payload.scope_paths.slice().sort(),publicFiles.slice().sort());
+  const diff=JSON.parse(JSON.stringify(order.admission.scope_diff));
+  const next={...assignment,inputs:[pinned('d')]};
+  const admit=(evidence,scan=scanInput)=>validateSubmission(next,{allowPagedReadScope:true,scanInput:scan,
+    pagedCorrected:keptFromCorrected(order.payload,evidence,next).paged});
+  const result=admit(diff);
+  assert.ok(result.scope_paths.includes(restored),'a verified clean file returns to scope');
+  assert.ok(!result.scope_paths.includes(keptOut),'a file withheld for an unproven reason stays out');
+  assert.ok(!admit({...diff,paged_secret_path_digests:undefined}).scope_paths.includes(restored),'an old record with no proof stays closed');
+  assert.ok(!admit(diff,pin=>({...scanInput(pin),read:()=>{throw new Error('unreadable');}})).scope_paths.includes(restored));
 });
