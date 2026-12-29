@@ -11757,9 +11757,11 @@ export class Store {
       const eligibleJobs=this.deadlineEligibleJobs(worker,blocked),eligibleIds=new Set(eligibleJobs.map(row=>row.request_id));
       const oldestEligible=eligibleJobs.reduce((oldest,row)=>!oldest||row.created_at<oldest?row.created_at:oldest,null);
       stallEligibleByWorker.set(worker,{count:eligibleJobs.length,oldest:oldestEligible});
-      // Not while Dalan or this worker is paused: then no worker takes a job, and the wait says nothing about this one.
+      // Not while Dalan or this worker is paused: then no worker takes a job, and the wait says nothing about this one. The rest is
+      // the rule of the pickup alert (late() in src/adaptive-pickup-alert.mjs): a worker is late only with a free place.
       if(!pause&&!hold&&eligibleJobs.length) {
-        const named=namedJobWait(this.db,worker,eligibleJobs,pickupReads[worker]?.usual??null,statusNow);
+        const seen=this.deadlineCapacity(worker), canTake=seen.state==='known'&&seen.free_lanes>0&&!this.allDeadlineLanesStarted(worker,seen)&&!this.capacityHoldUntil(worker);
+        const named=namedJobWait(this.db,worker,eligibleJobs,pickupReads[worker]?.usual??null,statusNow,canTake);
         if(named) namedJobWaits.push(named);
       }
       const deadlines=this.deadlines.view(worker,eligibleJobs,workerCapacity,statusNow,

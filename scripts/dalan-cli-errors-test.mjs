@@ -443,7 +443,8 @@ test('get takes one ID: a second ID or an extra word is refused before anything 
       const refused=JSON.parse(result.stderr.trim());
       assert.equal(refused.kind,'local');
       assert.equal(refused.error,says(extra,{twice}),args.join(' '));
-      assert.deepEqual(refused.fix,fix.map(each=>`dalan get ${each}`),args.join(' '));
+      const at=args.indexOf('--consumer'), readAs=`${args.includes('--peek')?' --peek':''}${at>0?` --consumer ${args[at+1]}`:''}`;
+      assert.deepEqual(refused.fix,fix.map(each=>`dalan get ${each}${readAs}`),`the offered command reads the same way: ${args.join(' ')}`);
     }
     // The special forms keep their own wording.
     const w2=await run(['get',first,second,'--w2-inbox','--json']);

@@ -419,10 +419,10 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
     ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),
     ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' not sent yet, because the agent that asked is stopped or could not be started'] : []),
   ];
-  // Preserve the ordinary inbox hint, but do not imply that old results mean a queued job is underway. A job sent less than
-  // two minutes ago is not worth a word: a worker that listens takes it within that time.
+  // Preserve the ordinary inbox hint, but do not imply that old results mean a queued job is underway. A job known to be
+  // younger than two minutes is not worth a word: a worker that listens takes it within that time.
   if (state === 'Dalan is working.' && waiting.length && workers.every(w => w.claimed === 0) && !(oldestMs !== null && oldestMs < 120_000)) {
-    state = 'Dalan is running. No worker has taken the waiting work yet.';
+    state = 'Dalan is running. No worker has the waiting work now.';
     if (forYou.length) todo = `look at what waits for you: ${cli} inbox --all. Meanwhile, ${todo}`;
   } else if (state === 'Dalan is working.' && forYou.length) todo = `look at what waits for you: ${cli} inbox --all`;
 

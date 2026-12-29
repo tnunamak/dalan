@@ -14,7 +14,8 @@ export function hasSqliteBuiltin() {
 
 // Whether the option that turns node:sqlite off is in this process's options or in NODE_OPTIONS.
 function sqliteTurnedOff(execArgv, nodeOptions) {
-  return (execArgv || []).includes(SQLITE_OFF) || String(nodeOptions || '').split(/\s+/).includes(SQLITE_OFF);
+  // Node takes the option with any value (=true, =false) as the option itself.
+  return (execArgv || []).concat(String(nodeOptions || '').split(/\s+/)).some(option => option.split('=')[0] === SQLITE_OFF);
 }
 
 // A one-line reason the `dalan` command cannot run here, or null when it can.
@@ -43,5 +44,11 @@ export function unsupportedRuntime({
 // The local error object a status or doctor call that asks for JSON gets in place of the one-line refusal.
 // Only these two top-level commands, and only a --json among their own options: no other argument is read as a flag.
 export function runtimeRefusalAsJson(argv) {
-  return ['status', 'doctor'].includes(argv[0]) && argv.slice(1).includes('--json');
+  const valued = { status: ['--request'], doctor: ['--worker'] }[argv[0]];
+  if (!valued) return false;
+  for (let i = 1; i < argv.length && argv[i] !== '--'; i++) {
+    if (valued.includes(argv[i])) i++;
+    else if (argv[i] === '--json') return true;
+  }
+  return false;
 }

@@ -9,24 +9,34 @@ import { Store } from './store.mjs';
 import { parseWorkers } from './workers.mjs';
 import { formatStatusScreen, formatStatusSummary } from './status-summary.mjs';
 import { pickupAlertTime } from './adaptive-pickup-alert.mjs';
+import { namedWaitUsual } from './named-wait.mjs';
 
 const MIN = 60_000, origin = Date.parse('2026-12-10T08:00:00Z');
 function fixture(t, names = ['fern', 'muse']) {
   const root = mkdtempSync(join(tmpdir(), 'dalan-named-wait-'));
-  let now = origin;
+  let now = origin, full = false;
   const identity = worker => ({ issuer: 'inert', subject: worker + '_subject', client_id: 'fixture' });
   const workers = parseWorkers({ workers: Object.fromEntries(names.map(worker => [worker, { connections: [identity(worker)] }])), default_execution: 'none' });
   const store = new Store(join(root, 'bridge.db'), { now: () => now, workers });
+  // Each worker calls for work by itself, so Dalan knows its free places and records since when it could have had a job.
+  store.signalPollSubject = worker => worker + '_subject';
+  const look = () => { for (const worker of names) store.recordPickupPoll({ worker, freeSlots: 2 }); store.sweepDispatchDeadlines(); };
+  // Every place of the worker is taken: the bridge's own answer to that question.
+  const placesTaken = store.allDeadlineLanesStarted.bind(store);
+  store.allDeadlineLanesStarted = (worker, capacity) => full || placesTaken(worker, capacity);
   t.after(() => { store.db.close(); rmSync(root, { recursive: true, force: true }); });
   const pickup = store.db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,closed_at,closed_reason) VALUES(?,?,'fixture','known',?,1200000,?,'claimed')");
   let n = 0;
   return {
     store, root,
-    advance: minutes => { now += minutes * MIN; },
+    // Dalan's own look, once a minute, as the service does.
+    advance: minutes => { for (let i = 0; i < minutes; i++) { now += MIN; look(); } },
+    full: value => { full = value; },
     at: () => now,
     submit(id, worker) {
       const job = { schema_version: 1, request_id: id, brief: 'fixture waiting job', inputs: [], expected_output: 'fixture', execution_scope: 'read-only' };
       store.submit(job, { mode: 'none' }, null, 'owner', false, null, 'normal', null, job, null, worker);
+      look();
     },
     // Past pickups of this worker that waited `minutes`, taken over the last days.
     pickups(worker, minutes, count) {
@@ -58,11 +68,11 @@ test('many quick pickups and one long one: the long one is not usual, and a job 
   assert.doesNotMatch(screen(f, status), /much longer than usual/);
   f.advance(10);
   status = f.store.status();
-  assert.deepEqual({ ...entry(status, 'fern') }, { worker: 'fern', waiting: 1, oldest_request_id: 'waits-long', oldest_since: new Date(origin).toISOString(),
-    oldest_wait_ms: 20 * MIN, usual_ms: 2 * MIN, late_after_ms: 15 * MIN, pickups: 41, late: true });
+  assert.deepEqual({ ...entry(status, 'fern') }, { worker: 'fern', waiting: 1, longest_request_id: 'waits-long',
+    longest_wait_ms: 20 * MIN, usual_ms: 2 * MIN, late_after_ms: 15 * MIN, pickups: 41, late: true });
   const line = screen(f, status).split('\n').find(l => /much longer than usual/.test(l));
-  assert.equal(line, '1 job waits for fern alone much longer than usual: the oldest, waits-long, since 2026-12-10 08:00 UTC (20 min); fern usually takes a job within 2 min. '
-    + 'Dalan does not pass these on. For another worker: dalan cancel waits-long, then send it again with --worker NAME, or --also-worker NAME to let either take it.');
+  assert.equal(line, '1 job waits for fern alone much longer than usual: waits-long for 20 min in which fern could have taken it; fern usually takes a job within 2 min. '
+    + 'Dalan does not pass these on. For another worker: dalan cancel-if-queued waits-long, then send it again with --worker NAME, or with --worker fern --also-worker NAME to let either take it.');
   assert.ok(formatStatusSummary(status, { home: f.root, now: f.at() }).includes(line), 'dalan status --all has the same line');
 });
 
@@ -72,8 +82,8 @@ test('a new worker with too little history: counted in JSON, never called late',
   f.submit('for-new', 'muse');
   f.advance(24 * 60);
   const status = f.store.status();
-  assert.deepEqual({ ...entry(status, 'muse') }, { worker: 'muse', waiting: 1, oldest_request_id: 'for-new', oldest_since: new Date(origin).toISOString(),
-    oldest_wait_ms: 24 * 60 * MIN, usual_ms: null, late_after_ms: null, pickups: null, late: false });
+  assert.deepEqual({ ...entry(status, 'muse') }, { worker: 'muse', waiting: 1, longest_request_id: 'for-new',
+    longest_wait_ms: 24 * 60 * MIN, usual_ms: null, late_after_ms: null, pickups: null, late: false });
   assert.doesNotMatch(screen(f, status), /much longer than usual/);
 });
 
@@ -90,7 +100,7 @@ test('an hourly worker is not late after 40 minutes, also when its last pickups 
   f.advance(90);
   status = f.store.status();
   assert.equal(entry(status, 'fern').late, true);
-  assert.match(screen(f, status), /hourly, since 2026-12-10 08:00 UTC \(2 h\); fern usually takes a job within 58 min/);
+  assert.match(screen(f, status), /hourly for 2 h in which fern could have taken it; fern usually takes a job within 58 min/);
 });
 
 test('two workers, one late: one line, for that one; a job Dalan may pass on is not counted', t => {
@@ -111,7 +121,7 @@ test('two workers, one late: one line, for that one; a job Dalan may pass on is 
   assert.equal(entry(status, 'muse').late, false);
   const lines = screen(f, status).split('\n').filter(l => /much longer than usual/.test(l));
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /^2 jobs wait for fern alone much longer than usual: the oldest, fern-1, since 2026-12-10 08:00 UTC \(32 min\);/);
+  assert.match(lines[0], /^2 jobs wait for fern alone much longer than usual: fern-1 for 32 min in which fern could have taken it;/);
 });
 
 test('paused: no line, and nothing counted', t => {
@@ -125,6 +135,49 @@ test('paused: no line, and nothing counted', t => {
   assert.deepEqual(status.named_job_waits, []);
   assert.doesNotMatch(screen(f, status), /much longer than usual/);
   assert.doesNotMatch(formatStatusSummary(status, { home: f.root, now: f.at() }), /much longer than usual/);
+});
+
+test('time in which the worker could not take the job is no wait: after a pause, and with every place taken', t => {
+  const f = fixture(t);
+  f.pickups('fern', 2, 30);
+  f.submit('held-back', 'fern');
+  f.store.setPause('fixture pause');
+  f.advance(60);
+  f.store.setPause(null);
+  f.advance(1);
+  let status = f.store.status();
+  assert.ok(entry(status, 'fern').longest_wait_ms <= 3 * MIN, `the pause does not count: ${entry(status, 'fern').longest_wait_ms}`);
+  assert.equal(entry(status, 'fern').late, false);
+  assert.doesNotMatch(screen(f, status), /much longer than usual/);
+  f.full(true);
+  f.advance(60);
+  status = f.store.status();
+  assert.equal(entry(status, 'fern').late, false, 'a worker with no free place is not late');
+  f.full(false);
+  f.advance(1);
+  status = f.store.status();
+  assert.equal(entry(status, 'fern').late, false, 'nor does the time with no free place count afterwards');
+  f.advance(20);
+  assert.equal(entry(f.store.status(), 'fern').late, true, 'its own time counts');
+});
+
+test('a job without a record of its wait is counted and never called late', t => {
+  const f = fixture(t);
+  f.pickups('fern', 2, 30);
+  f.submit('no-record', 'fern');
+  f.advance(60);
+  f.store.db.prepare("DELETE FROM pickup_deadlines WHERE request_id='no-record'").run();
+  const row = entry(f.store.status(), 'fern');
+  assert.equal(row.waiting, 1);
+  assert.equal(row.longest_wait_ms, null);
+  assert.equal(row.late, false);
+});
+
+test('a worker that comes twice a day is not late between its visits', t => {
+  const f = fixture(t);
+  f.pickups('fern', 1, 30);
+  f.pauses('fern', 720, 26);
+  assert.equal(namedWaitUsual(f.store.db, 'fern', f.at(), Array(30).fill(MIN)).usual_ms, 720 * MIN);
 });
 
 test('the status JSON gains named_job_waits and keeps every other field as it was', t => {

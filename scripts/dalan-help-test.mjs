@@ -431,6 +431,11 @@ test('only a top-level status or doctor with its own --json gets the JSON refusa
   assert.equal(runtimeRefusalAsJson(['--json', 'status']), false);
   assert.equal(runtimeRefusalAsJson(['submit', '--brief', '--json']), false, 'submitted text is not an output flag');
   assert.equal(runtimeRefusalAsJson(['submit', '--brief', 'run status --json']), false);
+  assert.equal(runtimeRefusalAsJson(['status', '--', '--json']), false);
+  assert.equal(runtimeRefusalAsJson(['status', '--request', '--json']), false, 'a value is not a flag');
+  assert.equal(runtimeRefusalAsJson(['doctor', '--auth', '--worker', '--json']), false);
+  assert.equal(runtimeRefusalAsJson(['status', '--request', 'job', '--json']), true);
+  assert.match(unsupportedRuntime({ sqliteAvailable: false, execArgv: [], nodeOptions: '--no-experimental-sqlite=false', nodeVersion: '24.1.0', platform: 'linux' }), /option turns it off here/);
   assert.equal(runtimeRefusalAsJson([]), false);
 });
 

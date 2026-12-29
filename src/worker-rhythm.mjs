@@ -39,13 +39,19 @@ export function pruneWorkerPauses(db, nowMs) {
   db.prepare('DELETE FROM worker_pauses WHERE started_minute<?').run(minuteOf(nowMs) - KEEP_MIN);
 }
 
-// {usual, limit} in minutes, or null for a worker without a rhythm: too few pauses, too short a record, or pauses so long that
-// silence says nothing within a day. The longest pause never counts as usual: it happened once, and it may have been a stop.
-export function workerRhythm(db, worker, nowMs) {
+// The worker's usual pause in minutes, or null with too few pauses or too short a record. The longest pause never counts as usual:
+// it happened once, and it may have been a stop.
+export function usualPauseMin(db, worker, nowMs) {
   const now = minuteOf(nowMs);
   const rows = db.prepare('SELECT started_minute,minutes FROM worker_pauses WHERE worker=? AND started_minute>=? ORDER BY minutes').all(worker, now - KEEP_MIN);
   if (rows.length < MIN_PAUSES || now - Math.min(...rows.map(r => r.started_minute)) < MIN_RECORD_MIN) return null;
-  const usual = rows[Math.min(Math.ceil(USUAL * rows.length), rows.length - 1) - 1].minutes;
+  return rows[Math.min(Math.ceil(USUAL * rows.length), rows.length - 1) - 1].minutes;
+}
+
+// {usual, limit} in minutes, or null for a worker without a rhythm, or with pauses so long that silence says nothing within a day.
+export function workerRhythm(db, worker, nowMs) {
+  const usual = usualPauseMin(db, worker, nowMs);
+  if (usual === null) return null;
   const limit = Math.max(LEAST_MIN, 2 * usual + GRACE_MIN);
   return limit <= MOST_MIN ? { usual, limit } : null;
 }

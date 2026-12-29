@@ -1,7 +1,8 @@
 // Jobs that stay with their worker and wait for it much longer than that worker usually lets a job wait. Dalan never passes such a
 // job on, so only the owner can let another worker take it. Read-only: it reads what the bridge already records (the worker's own
 // pickups in pickup_deadlines, its own pauses in worker_pauses, and the job's ledger and history) and changes nothing.
-import { workerRhythm } from './worker-rhythm.mjs';
+import { usualPauseMin } from './worker-rhythm.mjs';
+import { eligibleWaitMs } from './pickup-evidence.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 
 const MIN = 60_000;
@@ -19,9 +20,8 @@ const GRACE_MS = 10 * MIN, LEAST_MS = 15 * MIN;
 export function namedWaitUsual(db, worker, nowMs, waits) {
   if (!(waits?.length >= MIN_PICKUPS)) return null;
   const pickups = waits[Math.ceil(waits.length * 0.95) - 1];
-  let rhythm = null;
-  try { rhythm = workerRhythm(db, worker, nowMs); } catch {}
-  const pause = rhythm ? rhythm.usual * MIN : 0;
+  let pause = 0;
+  try { pause = (usualPauseMin(db, worker, nowMs) ?? 0) * MIN; } catch {}
   const usual = Math.max(pickups, pause);
   return { usual_ms: usual, late_after_ms: Math.max(LEAST_MS, 2 * usual + GRACE_MS), pickups: waits.length, basis: pause > pickups ? 'pauses' : 'pickups' };
 }
@@ -35,20 +35,25 @@ function passesOn(body) {
  * The entry of /status named_job_waits for one worker, or null when no job waits for it alone. jobs: the queued jobs that this
  * worker's claim would be given now (Store.deadlineEligibleJobs), so a job that waits for an answer, a parked question, a pull request
  * block or a copy of its repository is not counted, nor a job still held back (--after), which is not queued yet. usual: namedWaitUsual.
+ * The wait is the one that the pickup alert uses (eligibleWaitMs): time in which Dalan was paused, or the worker had no free place or
+ * could not have had the job, does not count. It is null when Dalan has no such record; then nothing is called late.
+ * canTake: the worker has a free place now, as far as Dalan knows. A worker without one is not late.
  */
-export function namedJobWait(db, worker, jobs, usual, nowMs) {
+export function namedJobWait(db, worker, jobs, usual, nowMs, canTake) {
   const ledger = db.prepare('SELECT body FROM same_job_attempt_ledgers WHERE job=?');
-  // Since when it waits for this worker: its last arrival in the queue (sent, given back, or passed to this worker).
-  const queuedAt = db.prepare("SELECT max(at) at FROM lifecycle_events INDEXED BY lifecycle_events_request WHERE request_id=? AND type='queued'");
+  const open = db.prepare("SELECT * FROM pickup_deadlines WHERE request_id=? AND closed_at IS NULL");
+  const waited = id => {
+    const row = open.get(id);
+    return row?.worker === worker && row.capacity_state === 'known' ? eligibleWaitMs(row, nowMs) : null;
+  };
   const staying = jobs.filter(row => { const held = ledger.get(row.request_id); return !held || !passesOn(held.body); })
-    .map(row => ({ id: row.request_id, since: [queuedAt.get(row.request_id)?.at, row.created_at].filter(Boolean).sort().at(-1) }))
-    .filter(row => Number.isFinite(Date.parse(row.since)))
-    .sort((a, b) => a.since.localeCompare(b.since) || a.id.localeCompare(b.id));
+    .map(row => ({ id: row.request_id, at: row.created_at, waited: waited(row.request_id) }))
+    .sort((a, b) => (b.waited ?? -1) - (a.waited ?? -1) || a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
   if (!staying.length) return null;
-  const oldest = staying[0], waited = Math.max(0, nowMs - Date.parse(oldest.since));
-  return { worker, waiting: staying.length, oldest_request_id: oldest.id, oldest_since: oldest.since, oldest_wait_ms: waited,
+  const longest = staying[0];
+  return { worker, waiting: staying.length, longest_request_id: longest.id, longest_wait_ms: longest.waited,
     usual_ms: usual?.usual_ms ?? null, late_after_ms: usual?.late_after_ms ?? null, pickups: usual?.pickups ?? null,
-    late: usual !== null && usual !== undefined && waited > usual.late_after_ms };
+    late: canTake && !!usual && longest.waited !== null && longest.waited > usual.late_after_ms };
 }
 
 const minutes = ms => {
@@ -61,10 +66,9 @@ const shellWord = value => /^[A-Za-z0-9_.:@%+=,\/-]+$/.test(value) ? value : `'$
 export function namedWaitLines(status, { cli = 'dalan' } = {}) {
   if (status?.paused === true) return [];
   return (Array.isArray(status?.named_job_waits) ? status.named_job_waits : []).filter(row => row?.late === true).map(row => {
-    const at = new Date(Date.parse(row.oldest_since)).toISOString().slice(0, 16).replace('T', ' ');
     const jobs = row.waiting === 1 ? '1 job waits' : `${row.waiting} jobs wait`;
-    return terminalSafeLine(`${jobs} for ${row.worker} alone much longer than usual: the oldest, ${row.oldest_request_id}, since ${at} UTC (${minutes(row.oldest_wait_ms)}); `
-      + `${row.worker} usually takes a job within ${minutes(row.usual_ms)}. Dalan does not pass these on. For another worker: ${cli} cancel ${shellWord(row.oldest_request_id)}, `
-      + `then send it again with --worker NAME, or --also-worker NAME to let either take it.`);
+    return terminalSafeLine(`${jobs} for ${row.worker} alone much longer than usual: ${row.longest_request_id} for ${minutes(row.longest_wait_ms)} in which ${row.worker} could have taken it; `
+      + `${row.worker} usually takes a job within ${minutes(row.usual_ms)}. Dalan does not pass these on. For another worker: ${cli} cancel-if-queued ${shellWord(row.longest_request_id)}, `
+      + `then send it again with --worker NAME, or with --worker ${shellWord(row.worker)} --also-worker NAME to let either take it.`);
   });
 }

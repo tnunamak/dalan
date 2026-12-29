@@ -1597,9 +1597,12 @@ async function main() {
       const w2=args.includes('--w2-inbox'), w2Report=args.includes('--w2-report'), w2Admission=args.includes('--w2-admission');
       // get reads one ID. A second ID, or any extra word, is refused before anything is read, so a person who pasted two
       // IDs does not take the first job's result for both. The --w2-* forms keep their own wording.
+      // The commands it offers read as this one would have: --peek leaves a result unread.
+      const named=args.indexOf('--consumer');
+      const readAs=['--peek','--record-forge'].filter(flag=>args.includes(flag)).map(flag=>` ${flag}`).join('')+(named>=0&&args[named+1]?` --consumer ${quotePath(args[named+1])}`:'');
       const oneId=(extra,first)=>Object.assign(new Error(`get takes one ID; ${JSON.stringify(extra)} is an extra argument${extra===first?' (the same ID twice)':''}. `+
         `To read more than one job, run get once for each ID. See the options with: ${cli} get --help`),
-        {fix:(extra!==first&&(existingRequestId.test(extra)||isAgentMessageId(extra))?[first,extra]:[first]).map(each=>`${cli} get ${quotePath(each)}`)});
+        {fix:(extra!==first&&(existingRequestId.test(extra)||isAgentMessageId(extra))?[first,extra]:[first]).map(each=>`${cli} get ${quotePath(each)}${readAs}`)});
       const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report','--w2-admission','--record-forge'],values:['--consumer'],requestId:true,strictPositionals:true,
         extraPositional:w2||w2Report||w2Admission?undefined:oneId});
       if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]});

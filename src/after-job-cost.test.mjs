@@ -24,6 +24,10 @@ test('timing is elapsed observed work, never a guessed duration or bill',()=>{
   ]},worker_usage:{source:'worker_reported',input_tokens:1200,output_tokens:300}};
   assert.equal(afterJobCost(job),'Cost: waited 2 s; worked 10 s; tokens (worker reported): input 1200, output 300; allowance not reported.');
   assert.match(afterJobCost({...job,timing:{...job.timing,attempts:[{first_substantive_at:t(12)}]}}),/worked not reported/);
+  const attempts=list=>afterJobCost({...job,timing:{...job.timing,attempts:list}});
+  assert.match(attempts([{first_substantive_at:null,ended_at:t(5)},{first_substantive_at:t(10),ended_at:t(20)}]),/worked 10 s/,'a claim given up before any work');
+  assert.match(attempts([{first_substantive_at:t(20),ended_at:t(100)},{first_substantive_at:t(10),ended_at:t(90)}]),/worked 90 s/,'overlapping time counts once');
+  assert.match(attempts([{first_substantive_at:null,ended_at:t(5)}]),/worked not reported/);
   assert.match(afterJobCost({...job,created_at:t(5)}),/waited not reported/);
   assert.match(afterJobCost({...job,timing:{attempts:[null]}}),/worked not reported/);
 });

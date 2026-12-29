@@ -12,9 +12,12 @@ export function afterJobCost(job) {
   const waited=duration(job.created_at,timing.first_substantive_at);
   let worked=null;
   if(Array.isArray(attempts)&&attempts.length) {
-    const spans=attempts.map(a=>duration(a?.first_substantive_at,a?.ended_at));
-    if(spans.every(n=>n!==null)) {
-      const total=spans.reduce((sum,n)=>sum+n,0);
+    // An attempt that ended before any work adds nothing. Two attempts may overlap when a claim was taken over: that time counts once.
+    const began=attempts.filter(a=>a?.first_substantive_at!==null||!a?.ended_at);
+    if(began.length&&began.every(a=>duration(a?.first_substantive_at,a?.ended_at)!==null)) {
+      const spans=began.map(a=>[ms(a.first_substantive_at),ms(a.ended_at)]).sort((a,b)=>a[0]-b[0]);
+      let total=0, until=-Infinity;
+      for(const [from,to] of spans) { total+=Math.max(0,to-Math.max(from,until)); until=Math.max(until,to); }
       if(Number.isSafeInteger(total))worked=total;
     }
   } else worked=duration(timing.first_substantive_at,timing.ended_at);

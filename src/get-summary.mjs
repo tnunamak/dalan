@@ -207,7 +207,8 @@ export function afterJobNote(job) {
 export function formatGetEndNote(job, options) {
   const base = formatGetBaseNote(job, options);
   const decision = job?.decide_command && !base?.includes(job.decide_command) ? decisionNote(job) : null;
-  return [base, decision, job?.result_cost].filter(Boolean).join('\n') || null;
+  // What to do comes last, where the eye is.
+  return [job?.result_cost, base, decision].filter(Boolean).join('\n') || null;
 }
 
 function formatGetBaseNote(job, { id, cli }) {

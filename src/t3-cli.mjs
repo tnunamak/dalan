@@ -181,6 +181,7 @@ async function readThread(s, threadId, flags) {
   const projection = await bounded(s, threadId);
   if (!projection||flags['expected-environment']!==undefined&&projection.thread?.id!==threadId) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
   const first = flags['first-turn'] === true;
+  if (flags.turns !== undefined && !(Number.isInteger(count(flags.turns)) && count(flags.turns) > 0)) throw new T3CliError('T3_USAGE', 'threads read: --turns must be a whole number of 1 or more');
   const turns = count(flags.turns) ?? (first || flags['last-turn'] === true ? 1 : undefined);
   const messages = threadMessages(projection, { detail: flags.detail, turns, maxChars: count(flags['max-chars']), first });
   const shownRuns = new Set(messages.map(message => message.runId));

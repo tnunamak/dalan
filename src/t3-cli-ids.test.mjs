@@ -359,6 +359,10 @@ test('threads read --first-turn reads the first turn and --last-turn the last; b
   assert.deepEqual(await texts(['--first-turn']), ['turn 1']);
   assert.deepEqual(await texts(['--last-turn']), ['turn 3']);
   assert.deepEqual(await texts([]), ['turn 3']);
+  for (const turns of ['0', '-1', '1.5', 'many']) {
+    const refused = await t3cli(['threads', 'read', '--thread', multi, '--first-turn', '--turns', turns]);
+    assert.match(refused.body.error.message, /--turns must be a whole number of 1 or more/, turns);
+  }
   const both = await t3cli(['threads', 'read', '--thread', multi, '--first-turn', '--last-turn']);
   assert.equal(both.body?.error?.code, 'T3_USAGE');
   assert.match(both.body.error.message, /--first-turn.*--last-turn|--last-turn.*--first-turn/);

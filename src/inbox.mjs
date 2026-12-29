@@ -80,7 +80,8 @@ export function inboxItem(state) {
 }
 function ownerItem(state,v) {
   const base={request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),...(v.moved_notice?{moved_notice:v.moved_notice}:{})};
-  const failure=v.failure_type?{failure_type:v.failure_type,failure_type_source:v.failure_type_source}:{};
+  // `done` is the success word of old records; its inferred failure type says nothing.
+  const failure=v.failure_type&&v.outcome!=='done'?{failure_type:v.failure_type,failure_type_source:v.failure_type_source}:{};
   const get=`dalan get ${state.request_id}`;
   // A known decision already cleared a noticed result; preserve that and the old never-notified unread accounting.
   if(state.status==='finished'&&v.consumed!==true&&!(v.delivered_t3===true&&v.decision!=null)) return {group:'finished_unread',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[get]};
