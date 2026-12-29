@@ -5,6 +5,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {dotLivenessPolicy,migrateDotLiveness,observeDotLiveness,dotLivenessInbox,beginDotLivenessAlert,settleDotLiveness} from './dot-liveness.mjs';
+import {migrateDispatchDeadlines} from './dispatch-deadlines.mjs';
 import {Store} from './store.mjs';
 import {parseWorkers} from './workers.mjs';
 import {routingPolicy} from './pull-queue.mjs';
@@ -15,7 +16,7 @@ const policy=dotLivenessPolicy({alternate_ms:60_000,requester_ms:120_000,owner_m
 const start=Date.parse('2026-12-15T12:00:00Z');
 const capacity={state:'known',free_lanes:1};
 const setup=(t,path=':memory:')=>{
-  let db=new DatabaseSync(path);migrateDotLiveness(db);t.after(()=>db.close());
+  let db=new DatabaseSync(path);migrateDispatchDeadlines(db);migrateDotLiveness(db);t.after(()=>db.close());
   const fixture={db,now:start,ready:true,alternate:'muse',capacity};
   fixture.restart=()=>{db.close(); fixture.db=db=new DatabaseSync(path);};
   fixture.run=(ms=0,options={})=>{
@@ -222,4 +223,47 @@ test('an invalid fresh observation closes an unsent reservation without changing
   assert.equal(f.last().id,page.id);
   assert.equal(f.last().alert_state,'not_attempted');
   assert.equal(f.last().closure,'queue_changed_before_rung');
+});
+
+test('a job claimed and handed back between samples starts a new wait',t=>{
+  const f=setup(t);
+  f.run();f.run(60_000);f.run(60_000);
+  f.db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,closed_at,closed_reason) VALUES(?,'dot','fixture','known',?,1200000,?,'claimed')")
+    .run('req_dot_alpha',new Date(start).toISOString(),new Date(f.now+1000).toISOString());
+  assert.equal(f.run(60_000),null,'no page about the wait that just ended');
+  assert.equal(f.last().opened_ms,f.now);
+  f.run(60_000);f.run(60_000);
+  assert.equal(f.run(60_000).observed_ms,180_000);
+});
+
+test('a definite refusal retries the alert, an uncertain answer never does',async t=>{
+  const {sendDotLivenessAlert}=await import('./alerts.mjs');
+  const f=setup(t);
+  f.run();f.run(60_000);f.run(60_000);
+  let page=f.run(60_000);
+  const store={db:f.db,nowMs:()=>f.now,inTransaction:fn=>fn(),deadlineEligibility:()=>null,
+    dotLivenessSnapshot:()=>({capacity,ready:new Set(['req_dot_alpha'])})};
+  const keys=[];
+  for(const disposition of ['rejected_before_accept','refused:retry_backoff','rejected_before_accept','uncertain']) {
+    assert.ok(page,disposition);
+    await sendDotLivenessAlert(store,page,policy,async(_title,_text,key)=>{keys.push(key);return {ok:false,disposition};},()=>{});
+    page=f.run(60_000);
+  }
+  assert.equal(page,null);
+  assert.equal(new Set(keys).size,1);
+  assert.equal(f.last().alert_state,'unconfirmed');
+});
+
+test('when the receiver refused every try a fresh sequence of observations can alert again',async t=>{
+  const {sendDotLivenessAlert}=await import('./alerts.mjs');
+  const f=setup(t);
+  f.run();f.run(60_000);f.run(60_000);
+  const page=f.run(60_000);
+  const store={db:f.db,nowMs:()=>f.now,inTransaction:fn=>fn(),deadlineEligibility:()=>null,
+    dotLivenessSnapshot:()=>({capacity,ready:new Set([page.request_id])})};
+  await sendDotLivenessAlert(store,page,policy,async()=>({ok:false,disposition:'refused:retry_attempts_exhausted'}),()=>{});
+  for(let i=0;i<3;i++)assert.equal(f.run(60_000),null);
+  const next=f.run(60_000);
+  assert.ok(next);
+  assert.notEqual(next.id,page.id);
 });

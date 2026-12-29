@@ -90,6 +90,7 @@ const reasonHelp = {
   patch_outside_scope: ['the patch changes files outside what the job was allowed to change, so it is kept and not pushed', id => 'review it and apply it with dalan apply ' + id + ' --dir DIR'],
   private_content: ['a line or file name that the patch adds holds the home folder or the name of this computer, so nothing was pushed', id => 'take it out: apply the patch yourself with dalan apply ' + id + ' --dir DIR, or send the work back with that request'],
   report_not_completed: ['the worker did not report a completed result', id => 'read the result with dalan result ' + id],
+  candidate_root_ancestor_untrusted: ['a folder above Dalan’s home is writable by its group or others, so the owner check could not start', () => 'run dalan doctor to find the folder and the command to repair it, then submit the work again'],
   check_receipt_absent: ['no passed owner host check is recorded for this result, so nothing was pushed', id => process.platform === 'darwin' ? 'owner host checks need Linux, so on a Mac apply it yourself with dalan apply ' + id + ' --dir DIR' : 'turn on owner checks for the repository with dalan checks enable OWNER/REPO, then submit the work again; or apply it yourself with dalan apply ' + id + ' --dir DIR'],
   check_failed: ['the owner host checks of this result failed, so nothing was pushed', id => 'read the failure with dalan get ' + id + ', then apply and fix it yourself with dalan apply ' + id + ' --dir DIR'],
   draft_route_unfenced: ['no publication route is qualified for draft pull requests yet, so a request that needs a draft is refused before any write', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
@@ -340,7 +341,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   const proved=couldWrite&&automatic&&byOwnerSetting&&checkState==='not_run'?w4DisclosureGate(got,{inputRepo:repo,destinations:[repo],verify:verifyW4}):null;
   const untested=proved?.untested===true;
   const receiptProblem=row=>(untested?untestedResultProblem:checkReceiptProblem)(row,{id,sha256:art.sha256,baseSha:base_sha});
-  if(checkState!=='passed' && couldWrite && !untested) return refused(result,decision,checkState==='failed'?'check_failed':'check_receipt_absent');
+  if(checkState!=='passed' && couldWrite && !untested) {
+    if(checkState==='not_run'&&got.report.delegated_result.verification.reason==='candidate_root_ancestor_untrusted')
+      return refused(result,decision,'candidate_root_ancestor_untrusted');
+    return refused(result,decision,checkState==='failed'?'check_failed':'check_receipt_absent');
+  }
   if(couldWrite && receiptProblem(got)) return refused(result,decision,'check_receipt_absent');
   // W3-09: publish only what the requester declared at admission and the bridge froze with the check plan (v3:551).
   // Nothing declared publishes nothing, unless the owner's auto_draft setting was frozen with the job (publication_by); patch_only never pushes; branch never opens a pull request; draft needs a draft.
