@@ -8,6 +8,7 @@ import {isThreadId,returnThread} from './requester-thread.mjs';
 import {correctedSql} from './open-results.mjs';
 import {hasHeldFollowup} from './held-followups.mjs';
 import {migrateUnreadReturn,moreThanYesterday} from './unread-return.mjs';
+import {verificationOpen} from './w2-return-journal.mjs';
 
 /** When the next one in the line hears of something unread. In the last days before this, 98.7 % of results were read within 18 minutes. */
 export const HAND_ON_MS=30*60_000;
@@ -160,6 +161,12 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
   }
   /** Every result that nobody of its line has read, whoever it is with now. */
   const unread=()=>ready(open().filter(row=>row.question_id===''&&!row.read));
+  // A caller must prove this job's read capability first. Use the recorded sender, since a return address or a parent is another thread.
+  function unreadFromThread(requestId,thread) {
+    if(!isThreadId(thread)) return false;
+    const row=db.prepare(`${RESULT} r.request_id=? AND s.thread=?`).get(requestId,thread);
+    return !!row&&(row.read_at===null||Date.parse(row.read_at)>store.nowMs())&&!verificationOpen(db,requestId);
+  }
   /** T3 knows which thread started another one, and never changes it. It is asked once for each thread whose result was not read in time.
    *  Until it has answered nobody is known above the sender, so the person comes next. A thread that T3 cannot tell about is asked again after
    *  a minute, then ever more rarely, and holds up no other thread. */
@@ -188,5 +195,5 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
   const mark=requestId=>db.prepare('INSERT INTO work_reads VALUES(?,?,1) ON CONFLICT(request_id) DO UPDATE SET closed=1').run(requestId,store.stamp());
   /** A deleted job leaves nothing here; job_deletions closes it. */
   const forget=requestId=>{ for(const table of ['job_senders','work_reads','unread_returns']) db.prepare(`DELETE FROM ${table} WHERE request_id=?`).run(requestId); };
-  return {turnLine,replyLine,forPerson,unread,learnParents,took,taken,mark,forget};
+  return {turnLine,replyLine,forPerson,unread,unreadFromThread,learnParents,took,taken,mark,forget};
 }

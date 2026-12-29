@@ -259,6 +259,7 @@
     "node scripts/took-none-e2e.mjs",
     "node scripts/unread-in-repository-e2e.mjs",
     "node scripts/result-owner-e2e.mjs",
+    "node --test scripts/acp-unread-result.test.mjs",
     "node --test src/worker-release-instructions.test.mjs",
     "node --test src/durable-outcomes.test.mjs",
     "node --test src/worker-status-read.test.mjs",
