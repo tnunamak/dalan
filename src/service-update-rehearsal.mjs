@@ -126,11 +126,15 @@ export function rehearsalLines(rehearsal) {
 export function removeStaleRehearsals(home) {
   const backup = path.join(home, 'update-backup');
   let names;
-  try { names = fs.readdirSync(backup); } catch { return 0; }
+  try {
+    if (!fs.lstatSync(backup).isDirectory()) return 0;
+    names = fs.readdirSync(backup, { withFileTypes: true });
+  } catch { return 0; }
   let removed = 0;
-  for (const name of names) {
-    if (!/^rehearsal-[0-9a-f]+$/.test(name)) continue;
-    try { fs.rmSync(path.join(backup, name), { recursive: true, force: true }); removed++; } catch { /* retried at the next update */ }
+  for (const entry of names) {
+    const { name } = entry;
+    if (!entry.isDirectory() || !/^rehearsal-[0-9a-f]{12}$/.test(name)) continue;
+    try { fs.rmSync(path.join(backup, name), { recursive: true, force: true }); removed++; } catch { /* retried at the next managed start or update */ }
   }
   return removed;
 }

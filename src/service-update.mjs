@@ -1035,6 +1035,7 @@ export function recoverService({ home, automatic = false }) {
   catch (error) { if (/already running/.test(error.message)) return { outcome: 'update_running' }; throw error; }
   const held = { outcome: 'held', message: 'Automatic update recovery is held; the journal was kept. Inspect service status, then run dalan service recover explicitly once the cause is corrected.' };
   try {
+    removeStaleRehearsals(home);
     const hasJournal=!!present(journalFile);
     let candidate;
     if(hasJournal)try { candidate=readJournal(home); } catch { /* preserve normal validation and automatic retry accounting */ }
