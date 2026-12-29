@@ -354,3 +354,15 @@ test('a release that files the saved reason tells the worker the job ended, incl
   f.reopen();
   assert.deepEqual(f.release(),{...first,duplicate:true});
 });
+
+for(const later of ['another release','a late blocked finish']) test('queue expiry keeps the first reason after '+later,t=>{
+  const f=fixture(t), first=f.claim.claim_id;
+  f.finish();f.checkpoint('saved');f.release();
+  if(later==='another release') {f.reclaim();f.release();}
+  f.store.db.prepare("UPDATE assignments SET valid_until=?,valid_until_source='requester' WHERE request_id=?").run(f.store.stamp(),f.id);
+  if(later==='a late blocked finish') f.finish();
+  f.store.sweepExpired();f.reopen();
+  assert.equal(f.count(),1);
+  assert.equal(f.get().report.result,'First exact reason.');
+  assert.equal(f.store.db.prepare('SELECT claim_id FROM reports WHERE request_id=?').get(f.id).claim_id,first);
+});

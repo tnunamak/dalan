@@ -372,6 +372,12 @@ export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=f
     ||db.prepare("SELECT 1 FROM voluntary_release_receipts WHERE request_id=? AND claim_id=? AND json_extract(end_context_json,'$.detail')='refused'").get(id,claimId)) return false;
   const run=claimedBy(db,id,claimId,actor);
   if(!run||a.status==='cancelled'&&!again) return false;
+  // A late time-limit report can arrive before the expiry sweep. Keep the already validated report.
+  // An explicit refusal for safety or denied permission still takes precedence.
+  if(!release&&why==='unclear'&&a.status==='queued'&&store.deadlinePassed(id)&&store.fileExpiredContinuation(id)) {
+    store.deadlines.closePickup(id,'expired',store.stamp());
+    return true;
+  }
   const {worker}=actor, at=store.stamp(), reason=theirWords(words), safety=why==='safety';
   const said=`${worker} ${SAID[why]}`, told=why==='unclear'&&!reason?`${said} and gave no clear reason`:said;
   store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,`late_${why}`,{claim_id:claimId,epoch:run.epoch,worker});

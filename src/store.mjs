@@ -9945,6 +9945,19 @@ export class Store {
       noteAcks,canAck,workerPublished,subject,evidence,sealedCandidate,materialization,submittedOutcome,replayArtifactIds,completionWarning,unclear});
   }
 
+  // A later turn can replace the claim row without making a report. Its predecessor's release receipt
+  // still identifies the exact worker, subject and epoch that supplied the saved explanation.
+  fileExpiredContinuation(id) {
+    const saved=continuationRow(this.db,id);
+    if(saved?.state!=='continued'||this.stopUnprovedHold(id,saved.claim_id)||openPark(this.db,id))return false;
+    const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=? AND claim_id=?').get(id,saved.claim_id)??
+      this.db.prepare(`SELECT request_id,claim_id,epoch,subject,worker FROM voluntary_release_receipts
+        WHERE request_id=? AND claim_id=? AND epoch=? AND worker=?`).get(id,saved.claim_id,saved.epoch,saved.worker);
+    const filed=claim&&this.fileSavedFinish(id,claim,saved);
+    if(!filed)return false;
+    this.afterCommit(()=>this.onSystemTerminal?.(id,filed.receipt_id,'kept_blocked_finish'));
+    return true;
+  }
   fileSavedFinish(id,claim,saved) {
     if(!this.db.isTransaction)throw new Error('saved finish requires a transaction');
     const a=this.db.prepare("SELECT status,cancelled_reason,payload,json_extract(payload,'$.execution_scope') execution_scope FROM assignments WHERE request_id=?").get(id);
@@ -10345,16 +10358,7 @@ export class Store {
           continue;
         }
       }
-      // A final queue deadline can end a turn the worker saved. Only its own last grant can file that report.
-      const saved=continuationRow(this.db,row.request_id);
-      if(saved?.state==='continued') {
-        const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=? AND claim_id=?').get(row.request_id,saved.claim_id);
-        const filed=claim&&!this.stopUnprovedHold(row.request_id,claim.claim_id)&&this.fileSavedFinish(row.request_id,claim,saved);
-        if(filed) {
-          this.afterCommit(()=>this.onSystemTerminal?.(row.request_id,filed.receipt_id,'kept_blocked_finish'));
-          continue;
-        }
-      }
+      if(this.fileExpiredContinuation(row.request_id))continue;
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='expired' WHERE request_id=? AND status='queued'").run(at,row.request_id);
       dropFinishContinuations(this.db,row.request_id);
       this.lifecycle(row.request_id,'cancelled','system','expired',null);
