@@ -78,7 +78,10 @@ function framesInSrc() {
 }
 function record(db, sql, started, cpuStart, rows) {
   const at = request.getStore(), ms = performance.now() - started;
-  if (at) { log.push({ request: at.id, path: at.path, db, sql, cache: cacheKeys.at(-1) ?? null, ms, rows }); return; }
+  if (at) {
+    const cpu = process.threadCpuUsage(cpuStart);
+    log.push({ request: at.id, path: at.path, db, sql, cache: cacheKeys.at(-1) ?? null, ms, cpuMs: (cpu.user + cpu.system) / 1000, rows }); return;
+  }
   if (!idleOn) return;
   const frames = framesInSrc(), cache = cacheKeys.at(-1) ?? null, key = `${sql}\u0000${frames.join('|')}\u0000${db}\u0000${cache}`;
   const row = idle.get(key) ?? { sql, frames, db, cache, count: 0, ms: 0, cpuMs: 0 };
@@ -97,7 +100,7 @@ function record(db, sql, started, cpuStart, rows) {
 for (const name of ['all', 'get', 'run', 'iterate']) {
   const original = StatementSync.prototype[name];
   StatementSync.prototype[name] = function (...args) {
-    const started = performance.now(), cpu = idleOn ? process.threadCpuUsage() : undefined;
+    const started = performance.now(), cpu = idleOn || request.getStore() ? process.threadCpuUsage() : undefined;
     let rows = name === 'iterate' ? null : 0;
     try {
       const result = original.apply(this, args);
@@ -110,7 +113,7 @@ for (const name of ['all', 'get', 'run', 'iterate']) {
 // db.exec runs text with no statement object, so the database file is the connection's own.
 const exec = DatabaseSync.prototype.exec;
 DatabaseSync.prototype.exec = function (sql) {
-  const started = performance.now(), cpu = idleOn ? process.threadCpuUsage() : undefined;
+  const started = performance.now(), cpu = idleOn || request.getStore() ? process.threadCpuUsage() : undefined;
   try { return exec.call(this, sql); } finally { record(locationOf(this), sql, started, cpu, 0); }
 };
 // Stores are remembered at construction so a cold request can empty their caches even before the first status read.

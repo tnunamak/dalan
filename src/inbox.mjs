@@ -20,6 +20,34 @@ export const decideWordList=decideWords.replaceAll('|',', ').replace(/, (\w+)$/,
 export const decideLine=(id,cli='dalan')=>`${cli} decide ${id} WORD  # WORD: ${decideWordList}`;
 const firstLine=text=>{ const line=String(text??'').split('\n').find(l=>l.trim())?.trim()??''; return line.length>100?line.slice(0,97)+'...':line; };
 
+// A narrow terminal. Width is counted in terminal columns: a wide East Asian character or an emoji takes two, a mark none.
+const WIDE=/[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1f64f}\u{1f900}-\u{1faff}\u{20000}-\u{3fffd}]/u;
+const ZERO_WIDTH=/[\p{M}\u200b-\u200f\u2060\ufeff]/u;
+export const displayWidth=text=>{ let n=0; for(const ch of String(text)) n+=ZERO_WIDTH.test(ch)?0:WIDE.test(ch)?2:1; return n; };
+// Words, each kept whole, on lines of at most `width` columns, `indent` included. A word longer than a line has a line to itself.
+export function wrapWords(text,width,indent='') {
+  const room=Math.max(1,width-displayWidth(indent)), out=[];
+  let line='';
+  for(const word of String(text).split(/\s+/).filter(Boolean)) {
+    if(line&&displayWidth(line)+1+displayWidth(word)<=room) line+=` ${word}`;
+    else { if(line) out.push(line); line=word; }
+  }
+  if(line) out.push(line);
+  return out.map(each=>indent+each);
+}
+// The first line of an item in the narrow form: what it is and its ID together, or the ID on its own line when both do not fit.
+const headLines=(label,id,width)=>{ const one=terminalSafeLine(`${label}  ${id}`); return displayWidth(one)<=width?[one]:[terminalSafeLine(label),terminalSafeLine(`  ${id}`)]; };
+// One action of an item on lines of its own. A command is never wrapped, so a paste has all of it; words that lead up to it wrap.
+function actionLines(entry,own,width) {
+  const shown=own(entry), lead=/^(.*?: )dalan /s.exec(entry)?.[1];
+  if(/^dalan /.test(entry)) return [terminalSafeLine(`  -> ${shown}`)];
+  if(lead&&shown.startsWith(lead)) return [
+    ...wrapWords(terminalSafeLine(lead.trimEnd()),width,'  -> ').map((line,index)=>index?`     ${line.slice(5)}`:line),
+    terminalSafeLine(`     ${shown.slice(lead.length)}`),
+  ];
+  return wrapWords(terminalSafeLine(shown),width,'     ').map((line,index)=>index?line:`  -> ${line.slice(5)}`);
+}
+
 // One owner-states row to an inbox item, or null when the owner has nothing to do for it. A wake held because the parent
 // stopped is not owner work: it marks the item the request already has, and only a request with no other item gets its own
 // held_wake line, so the owner can see why a result or question did not reach the parent.
@@ -121,6 +149,9 @@ export function listedState(state) {
 export function buildInbox(states,scope,{cutoff=null,streamIds=new Set()}={}) {
   const all=states.map(inboxItem).filter(Boolean).sort((a,b)=>String(a.updated_at).localeCompare(String(b.updated_at)));
   const items=all.filter(i=>streamIds.has(i.request_id)||!stale(i,cutoff)), hidden_older=all.length-items.length;
+  // Keep the actual outcome for terminal presentation without changing the JSON item.
+  const failed=new Set(states.filter(s=>s.status==='finished'&&['failed','refused_by_provider'].includes(s.inbox?.outcome)).map(s=>s.request_id));
+  for(const item of items) if(failed.has(item.request_id)) Object.defineProperty(item,'humanFailed',{value:true});
   const delivered_t3=states.filter(s=>!s.error&&s.status==='finished'&&s.inbox&&!s.inbox.consumed&&s.inbox.delivered_t3).length;
   const unknown=states.filter(s=>s.error).map(s=>s.request_id);
   const counts=Object.fromEntries(inboxGroups.map(g=>[g,items.filter(i=>i.group===g).length]));
@@ -252,22 +283,35 @@ export async function readAgentMessagePages(readPage,{all=false}={}) {
   }
 }
 
-function agentMessageLines(found,own) {
+function agentMessageLines(found,own,width) {
   if(!found) return [];
   if(found.error) return [terminalSafeLine(`messages from agents could not be read: ${found.error}`)];
-  const lines=found.items.map(m=>`${terminalSafeLine(`message  ${m.message_id}  ${m.worker}  ${m.state}  ${m.written_at}  ${quoted(firstLine(m.text))}`)}  read: ${own(m.next[0])}  answer: ${own(m.next[1])}`);
+  const lines=found.items.map(m=>{
+    const wide=`${terminalSafeLine(`message  ${m.message_id}  ${m.worker}  ${m.state}  ${m.written_at}  ${quoted(firstLine(m.text))}`)}  read: ${own(m.next[0])}  answer: ${own(m.next[1])}`;
+    if(!width||displayWidth(wide)<=width) return wide;
+    // Narrow: the ID, then each of the two commands on a line of its own, then who wrote it and the preview.
+    return [...headLines('message',m.message_id,width),`  read: ${own(m.next[0])}`,`  answer: ${own(m.next[1])}`,
+      ...wrapWords(terminalSafeLine(`${m.worker}  ${m.state}  ${m.written_at}  ${quoted(firstLine(m.text))}`),width,'    ')].join('\n');
+  });
   if(found.partial_read) lines.push(terminalSafeLine(`messages from agents partially read: ${found.partial_read}`));
   else if(found.listing_changed) lines.push(`Unread messages changed while listing; ${found.total} unread at the last page. Run ${own('dalan inbox --all')} again for the latest list.`);
   else if(found.total>found.items.length) lines.push(`and ${found.total-found.items.length} older unread messages from agents (${found.older_bridge?'older bridge; update it to use ':''}${own('dalan inbox --all')})`);
   return lines;
 }
 
-export function formatInbox(inbox,own=text=>text) {
+// `width` is the terminal's width in columns, for an interactive read. Without it every item keeps its one line, as piped
+// text always has. With it, a line that fits keeps that form and a wider item is laid out over a few lines.
+export function formatInbox(inbox,own=text=>text,{width}={}) {
+  width=Number.isSafeInteger(width)&&width>0?width:undefined;
   const hidden=inbox.hidden_older?`${inbox.older_unread_continuation?'at least ':''}${inbox.hidden_older} older item${inbox.hidden_older===1?'':'s'} hidden (--since all to show)`:'';
   const continuation=inbox.older_unread_continuation?
     `older unread results outside this window, and jobs that this Dalan does not know, were not checked and may exist; run ${own(inbox.older_unread_continuation.next)} to list them (nothing was marked read)`:'';
   const partial=inbox.partial_read?`Inbox partially read: could not check ${inbox.partial_read.unresolved_receipts} receipt(s) on ${inbox.partial_read.failed_pages.length} page(s). Try again for the full inbox.`:'';
   const gaps=(inbox.inbox_gaps??[]).map(g=>terminalSafeLine(`gap  ${g.requestId??'-'}  ${g.reason}  (an item the bridge could not show; it is not lost)`));
+  if(inbox.inbox_more) gaps.push('More results wait: run the same command again.');
+  if(inbox.inbox_stream_error) gaps.push('Could not read all results: run the same command again.');
+  // The line about older results names the same command; one is enough.
+  if(inbox.inbox_recent_more&&!continuation) gaps.push(`Older jobs were not checked: ${own('dalan inbox --all --since all')}`);
   // A finished job whose owner check is still open is waiting, not lost: the result shows here when the check settles.
   const byPending=new Map((inbox.verification_pending??[]).map(h=>[h.request_id,h.verification_evidence]));
   const waiting=(inbox.inbox_held??[]).map(h=>terminalSafeLine(`held  ${h.request_id??'-'}  ${byPending.has(h.request_id)?verificationSummary(byPending.get(h.request_id)):h.reason}  (result unavailable until verification settles)`));
@@ -276,14 +320,14 @@ export function formatInbox(inbox,own=text=>text) {
   // A wake or alert the bridge could not send stays parked with the reason it recorded; the result itself is still listed.
   gaps.push(...(inbox.inbox_parked_effects??[]).map(p=>terminalSafeLine(`parked  ${p.requestId??'-'}  ${p.state}  ${p.reason}  (a ${p.kind} the bridge did not send; the result is not lost)`)));
   if(Number.isSafeInteger(inbox.inbox_parked_more)&&inbox.inbox_parked_more>0) gaps.push(`and ${inbox.inbox_parked_more} more parked`);
-  gaps.push(...agentMessageLines(inbox.agent_messages,own));
+  gaps.push(...agentMessageLines(inbox.agent_messages,own,width));
   // The whole computer's number, the same as in `dalan status`; the list below may be a part of it.
   const notRead=notReadWords(inbox.not_read);
   if(notRead) gaps.push(`On this computer: ${notRead} (waiting for the person)${inbox.not_read.items_omitted>0?`; ${inbox.not_read.items_omitted} not shown here. All of them: ${own('dalan status --all --json')}`:''}`);
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
   const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
   const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';
-  if(!inbox.total) return [partial||(gaps.length||unrecognised?'':'inbox empty'),...gaps,unrecognised,hidden,continuation].filter(Boolean).join('\n');
+  if(!inbox.total) return [partial||(gaps.length||unrecognised||inbox.inbox_recent_more?'':'inbox empty'),...gaps,unrecognised,hidden,continuation].filter(Boolean).join('\n');
   const lines=partial?[partial]:[];
   lines.push(...gaps);
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
@@ -315,10 +359,22 @@ export function formatInbox(inbox,own=text=>text) {
     const moved=i.moved_notice?` [${i.moved_notice}]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text_is&&!i.waiting_on_answer?quoted(i.text):i.text}`:i.group==='dot_pickup_stall'?
       ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+patchNote+delivered+superseded+held+verification+moved;
-    const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.status}  ${i.updated_at??''}`;
-    lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker?i.worker+'  ':''}${state}${i.title?'  '+i.title:''}${why}  -> ${i.next.map(own).join(' | ')}`));
+    const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.humanFailed?'failed':i.status}  ${i.updated_at??''}`;
+    const detail=`${i.worker?i.worker+'  ':''}${state}${i.title?'  '+i.title:''}${why}`;
+    const wide=terminalSafeLine(`${g}  ${i.request_id}  ${detail}  -> ${i.next.map(own).join(' | ')}`);
+    if(!width||displayWidth(wide)<=width) { lines.push(wide); continue; }
+    // Narrow: what it is and its ID, then each thing to do on its own line, then the rest, wrapped at words.
+    lines.push(...headLines(g,i.request_id,width),...i.next.flatMap(entry=>actionLines(entry,own,width)),...wrapWords(terminalSafeLine(detail),width,'    '));
   }
-  lines.push(`This inbox window: ${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${continuation?`; ${continuation}`:''}${unrecognised?`; ${unrecognised}`:''}`);
+  const counts=`This inbox window: ${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${continuation?`; ${continuation}`:''}${unrecognised?`; ${unrecognised}`:''}`;
+  if(!width||displayWidth(counts)<=width) lines.push(counts);
+  else {
+    // Narrow: only the groups that hold something, wrapped; the notes after them each start a line, and a command stays whole.
+    lines.push(...wrapWords(`This inbox window: ${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.filter(g=>inbox.counts[g]).map(g=>`${inbox.counts[g]} ${g}`).join(', ')}`,width));
+    if(hidden) lines.push(...wrapWords(hidden,width,'  '));
+    if(continuation) lines.push(`  ${continuation}`);
+    if(unrecognised) lines.push(...wrapWords(unrecognised,width,'  '));
+  }
   return lines.join('\n');
 }
 

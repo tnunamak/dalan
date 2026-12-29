@@ -179,7 +179,7 @@ export function verdictRefusal(order) {
   const lines = (order.reasons ?? []).map(r => `${r.message}${r.candidates?.length ? ` (did you mean ${r.candidates.join(' or ')}?)` : ''}. Fix: ${r.fix}`);
   const retry = order.verdict === 'defer' && order.retry_after_seconds ? ` Retry in about ${Math.round(order.retry_after_seconds / 60) || 1} min.` : '';
   const failure_type=order.verdict==='defer'?'deferred':order.verdict==='clarify'?'clarification_required':'admission_refused';
-  return new Refusal(`${lines.join(' | ')}${retry}`, failure_type, { verdict: order.verdict, reasons: order.reasons, bytes: order.bytes, ...(advice.length?{requester_advice:advice}:{}), failure_type_source:'bridge_work_order_verdict' });
+  return new Refusal(`${lines.join(' | ')}${retry}`, failure_type, { verdict: order.verdict, reasons: order.reasons, bytes: order.bytes, request_certainty:'declined', ...(advice.length?{requester_advice:advice}:{}), failure_type_source:'bridge_work_order_verdict' });
 }
 
 // Resolve from the bridge's roster, never by assuming a particular worker name.

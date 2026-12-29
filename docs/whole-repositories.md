@@ -31,7 +31,7 @@ dalan connect pending
 dalan connect approve CODE --worker muse
 ```
 
-**Let it take jobs by itself.** The approval prints a text. Paste it into Muse once: from then on, Muse looks for jobs every 15 minutes. [More, and how to stop it](workers/muse.md#let-muse-check-by-itself). ChatGPT takes a job when you tell it: "Take the next Dalan job."
+**Let it take jobs by itself.** The approval prints a text. Paste it into Muse once to request a check every 15 minutes. A check can run late or skip a turn; a queued job does not prove a worker has claimed it. [More, and how to stop it](workers/muse.md#let-muse-check-by-itself). For manual ChatGPT pickup, tell it: "Take the next Dalan job."
 
 **4. Allow a repository.** Write its name as on GitHub, for example `you/shop`. A fix starts from code that is on GitHub, so commit and push first. You need Git and Python 3.8 or newer. A private repository also needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
 
@@ -49,7 +49,7 @@ The command needs Claude Code 2.1.292 or newer. Now start a new Claude Code sess
 
 <a id="remove-dalan"></a>
 
-To remove Dalan, run these, and remove Dalan from Muse or ChatGPT. The first command asks whether to remove the public address; answer `y`. It also moves your jobs and private keys to a folder and prints its name. Delete that folder if you no longer want them.
+Before removing Dalan, review the parts you actually use: worker schedules, client integrations, bridge service and saved job history. They have separate lifetimes. The commands below cover the installed service, Claude Code plugin and npm CLI, not every external schedule or client connection. Review the service’s questions and the printed location of preserved jobs and private keys before deciding what to retain. See the relevant [worker guide](workers/README.md), [client guide](clients/README.md) and [service guide](service-setup.md) for other installed pieces.
 
 ```sh
 dalan service uninstall
@@ -69,7 +69,9 @@ This works with the installed version. Leave out `--change` to ask for an answer
 dalan submit --worker muse --repo you/shop --change --brief "Fix the failing cart test"
 ```
 
-A worker that looks for jobs by itself takes it. If yours does not, tell it: "Take the next Dalan job." `dalan inbox` lists what came back in the last 72 hours (older ones: `dalan inbox --all --since all`), `dalan get ID` shows it, and `dalan apply ID --dir /path/to/your-copy` puts the patch into your copy of the repository.
+The job now waits until a worker takes it. A worker that looks for jobs by itself does that. If yours does not, tell it: "Take the next Dalan job." `dalan inbox` lists what came back in the last 72 hours (older ones: `dalan inbox --all --since all`), `dalan get ID` shows it, and `dalan apply ID --dir /path/to/your-copy` puts the patch into your copy of the repository. Review the diff and run your usual tests before treating the change as done.
+
+In `dalan get ID --json`, a progress item with `source: "dalan"` was recorded by the bridge, not written as a worker note. Ordinary worker notes remain in the same progress history. Older items may not have a source marker; identical wording is not evidence that a note came from Dalan.
 
 [Codex CLI, Cursor, Gemini CLI, VS Code, Zed and others](clients/README.md) work as well. To take a trial out of Codex CLI again, run `codex mcp remove dalan`.
 
@@ -87,4 +89,4 @@ A worker that looks for jobs by itself takes it. If yours does not, tell it: "Ta
 
 Treat a result like a pull request from someone you don't know: once it is applied, its code runs with your rights when the tests run. And every program that runs as you can use your Dalan as you.
 
-**On a Mac,** Dalan does not run its own checks on a patch, though the worker may have run tests, so run your tests after you apply one. On Linux, Dalan can [run them first](features/tested-results.md).
+**On a Mac,** Dalan does not run owner-host checks on a patch. No owner-host check does not mean no tests ran: a worker may report tests it ran on its own computer. Review that evidence and run your own tests before relying on the patch. On Linux, Dalan can [run checks first](features/tested-results.md).

@@ -37,7 +37,7 @@ test('Get surfaces a retained partial artifact without turning a blocked build i
 test('a zero-byte snapshot is not promoted as a partial patch or an acceptance', () => {
   const record = job({ artifact_id: 'art_empty', size: 0 });
   assert.doesNotMatch(formatGetSummary(record, display), /Partial patch:|decide .* accepted/);
-  assert.equal(formatGetEndNote(record, display), null);
+  assert.match(formatGetEndNote(record, display), /^To try again: .*\nTo clear this result: .* not_useful$/);
 });
 
 test('draft guidance requires proof against the named branch and keeps the branch-only fallback', () => {

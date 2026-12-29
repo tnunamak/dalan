@@ -141,9 +141,9 @@ export async function runT3Tool(name, a, context = {}, {callT3:call=callT3,monot
     case 't3_thread_read':
       return withIds(await call(readArgs({thread:a.threadId,detail:a.detail??'messages',turns:a.turns??20,first_turn:a.firstTurn,max_chars:a.maxChars??12000})));
     case 't3_thread_create':
-      return withIds(await call(createArgs({cwd:await cwdForProject(a,call),workspace_mode:a.workspaceMode,project_policy:a.projectPolicy,open:a.open,provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,env_mode:a.environmentMode,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wait:false,detail:'answers',max_chars:4000}),a.prompt));
+      return withIds(await call(createArgs({cwd:await cwdForProject(a,call),workspace_mode:a.workspaceMode,project_policy:a.projectPolicy,open:a.open,provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,env_mode:a.environmentMode,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wait:false}),a.prompt));
     case 't3_thread_send': {
-      const argv=threadSendArgs({thread:a.threadId,if_busy:a.mode??'queue',provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wake_settled:a.wakeSettled,wait:false,detail:'answers',max_chars:4000,idempotency_key:scopedIdempotencyKey(a.idempotency_key,context)});
+      const argv=threadSendArgs({thread:a.threadId,if_busy:a.mode??'queue',provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wake_settled:a.wakeSettled,wait:false,idempotency_key:scopedIdempotencyKey(a.idempotency_key,context)});
       if(context.expectedEnvironment) argv.push('--expected-environment',context.expectedEnvironment);
       return withIds(await call(argv,a.message));
     }

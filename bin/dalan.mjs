@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { unsupportedRuntime } from '../src/runtime-check.mjs';
+import { runtimeRefusalAsJson, unsupportedRuntime } from '../src/runtime-check.mjs';
 import { contractDiscovery, workContractVersionRefusal } from '../src/contract-versions.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
 import { onlyThroughNpx } from '../src/cli-name.mjs';
@@ -29,11 +29,16 @@ const printVersion = () => {
   process.stdout.write(process.argv.slice(3).includes('--json') ? `${JSON.stringify(discovery)}\n` : `${discovery.version}\n`);
   process.exit(0);
 };
-// Before any import that needs Node 24 (node:sqlite): an unsupported Node or platform gets one line, not a stack trace.
-// The version is still printed there: somebody asks for it to report the problem.
+// Before any import that needs Node 24 (node:sqlite): an unsupported Node or platform, or a Node without its
+// SQLite builtin, gets one line, not a stack trace. The version is still printed there: somebody asks for it to
+// report the problem. A status or doctor call that asks for JSON gets one local error object on stderr instead.
 const unsupported = unsupportedRuntime();
 if (unsupported && versionAsked) printVersion();
-if (unsupported) { process.stderr.write(`dalan: ${unsupported}\n`); process.exit(1); }
+if (unsupported) {
+  process.stderr.write(runtimeRefusalAsJson(process.argv.slice(2))
+    ? `${JSON.stringify({ error: unsupported, kind: 'local' })}\n` : `dalan: ${unsupported}\n`);
+  process.exit(1);
+}
 const { READ_API_COMMANDS, READ_API_SCHEMA_VERSION } = await import('../src/read-api.mjs');
 const { followTarget, handOver } = await import('../src/follow-current.mjs');
 const { readDefaultHome } = await import('../src/default-home.mjs');

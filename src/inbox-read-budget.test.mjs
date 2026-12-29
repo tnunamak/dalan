@@ -285,3 +285,21 @@ test('inbox tells how many unread results are not named and gives the complete-l
   const text=inbox.formatInbox({total:0,items:[],not_read:{count:120,items_omitted:70}});
   assert.match(text,/120 finished results not read \(waiting for the person\); 70 not shown here\. All of them: dalan status --all --json/);
 });
+
+test('presentation: incomplete inbox is not empty and explains each limit',()=>{
+  const box={total:0,items:[],inbox_more:true,inbox_recent_more:true,inbox_stream_error:'fixture'};
+  const text=inbox.formatInbox(box);
+  assert.doesNotMatch(text,/inbox empty/);
+  assert.match(text,/More results wait: run the same command again/);
+  assert.match(text,/Older jobs were not checked: dalan inbox --all --since all/);
+  assert.match(text,/Could not read all results: run the same command again/);
+  assert.doesNotMatch(inbox.formatInbox({total:0,items:[],inbox_recent_more:true,older_unread_continuation:{next:'dalan inbox --all --since all'}}),/inbox empty/);
+  const both=inbox.formatInbox({...box,older_unread_continuation:{next:'dalan inbox --all --since all'}});
+  assert.equal(both.split('dalan inbox --all --since all').length,2,'the way to older results is named once');
+});
+test('presentation: failure outcome prints failed without changing JSON status',()=>{
+  const row={request_id:'failed-fixture',status:'finished',inbox:{outcome:'failed',finished_at:'2026-01-01'}};
+  const box=inbox.buildInbox([row],'owner');
+  assert.equal(JSON.parse(JSON.stringify(box)).items[0].status,'finished');
+  assert.match(inbox.formatInbox(box),/failed-fixture  failed/);
+});

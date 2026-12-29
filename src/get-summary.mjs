@@ -6,6 +6,7 @@ import { quoted, REPORT_NOTICE_LINE, workerLines } from './owner-report-return.m
 import { shellId } from './answer-owner-receipt.mjs';
 import { decideLine } from './inbox.mjs';
 import { implementationPatchNote } from './implementation-completion-words.mjs';
+import { afterJobCost, showDecisionPrompt } from './after-job-cost.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -65,6 +66,7 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   if (report?.retention?.retain_until) lines.push('', `Result kept until: ${report.retention.retain_until} (${report.retention.days}-day floor after completion)`);
   // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
   const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));
+  if (waiting.length) lines.push('', `Read the question: ${cli} questions ${id} --json`);
   if (!waiting.length && asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${quoted(n.trim())}`), `Answer with: ${cli} note ${id} "TEXT"`);
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
@@ -91,8 +93,16 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
     // Waiting alone does not move a job that Dalan has a word on: that word says what does.
     : state === 'cancelled' || state === 'queued' && job.dalan_notice ? null
     : `${cli} wait ${id} --timeout 3600, then ${cli} get ${id}`);
+  if (next?.startsWith(`${cli} apply `)) {
+    const pin = job.assignment?.inputs?.find(input => input.github_repo);
+    if (pin) lines.push('', `Repository for patch: ${pin.github_repo}${pin.base_ref ? ` (${pin.base_ref})` : ''}`);
+  }
   if (next) lines.push('', `Next: ${next}`);
+  const failed = failedNext(job, {id, cli});
+  if (failed) lines.push('', failed);
+  if (job.decide_command && next !== job.decide_command) lines.push(decisionNote(job));
   lines.push(`Full record: ${cli} get ${id} --json`);
+  if (state === 'finished' && job.result_cost) lines.push(job.result_cost);
   return lines.join('\n');
 }
 
@@ -148,7 +158,7 @@ export function checkEvidenceLines(verification, receipts, cli = 'dalan') {
 function partialPatch(job) {
   const report = job?.report, artifact = report?.workspace_evidence?.patch_artifact;
   return job?.status === 'finished' && report?.outcome === 'blocked' &&
-    !job.superseded_by && job.review !== true && artifact?.artifact_id && Number.isSafeInteger(artifact.size) && artifact.size > 0 ? artifact : null;
+    !job.superseded_by && job.review !== true && job.decision?.decision !== 'not_useful' && artifact?.artifact_id && Number.isSafeInteger(artifact.size) && artifact.size > 0 ? artifact : null;
 }
 
 const correctionAction = (job, cli) => job?.revised_by?.request_id ? `${cli} get ${job.revised_by.request_id}` : null;
@@ -161,28 +171,75 @@ function completedUnappliedPatch(job) {
   return job?.status === 'finished' && hasSuccessfulReport(job) &&
     !job.superseded_by && job.review !== true && artifact?.artifact_id && Number.isSafeInteger(artifact.size) && artifact.size > 0 &&
     !job.use_states?.landed?.value && !job.use_states?.used?.value && !job.use_states?.stale?.value &&
-    !['applied', 'stale', 'rejected'].includes(job.decision?.decision);
+    !['applied', 'stale', 'rejected', 'not_useful'].includes(job.decision?.decision);
 }
 
 // What the owner's `get` adds to a successful result nobody has decided yet. WORD stands for the reader's own choice:
 // no decision is suggested, and the line run as it is records nothing.
-export function decisionCommand(job, { id, cli }) {
-  if (job?.status !== 'finished' || !hasSuccessfulReport(job) || job.decision || job.superseded_by || job.revised_by) return null;
+export function decisionCommand(job, { id, cli, terminalFeedback = false }) {
+  if (!showDecisionPrompt(job, terminalFeedback)) return null;
   return decideLine(shellId(id), cli);
 }
 
+// Called with the result of an owner-capability read.
+export function afterJobFields(job, { id, cli, offerDecision = true }) {
+  if (job?.status !== 'finished' || job.request_id !== id || !job.report) return {};
+  const command = offerDecision ? decisionCommand(job, {id, cli, terminalFeedback: true}) : null;
+  const cost = afterJobCost(job);
+  return {
+    ...(cost ? { result_cost: cost } : {}),
+    ...(hasSuccessfulReport(job) ? {} : {result_outcome: job.report.outcome}),
+    ...(command ? {decide_command: command} : {}),
+  };
+}
+
+function decisionNote(job) {
+  if (!job.decide_command) return null;
+  const label = job.result_outcome === 'blocked' ? 'Decision on the blocked job'
+    : job.result_outcome === 'failed' || job.result_outcome === 'refused_by_provider' ? 'Decision on the failed job'
+    : 'Decision';
+  return `${label}: ${job.decide_command}`;
+}
+
+export function afterJobNote(job) {
+  if (job?.status !== 'finished') return null;
+  return [job.result_cost, decisionNote(job)].filter(Boolean).join('\n') || null;
+}
+
 // Piped human output retains the full JSON record and adds only this stderr guidance.
-export function formatGetEndNote(job, { id, cli }) {
+export function formatGetEndNote(job, options) {
+  const base = formatGetBaseNote(job, options);
+  const decision = job?.decide_command && !base?.includes(job.decide_command) ? decisionNote(job) : null;
+  // What to do comes last, where the eye is.
+  return [job?.result_cost, base, decision].filter(Boolean).join('\n') || null;
+}
+
+function failedNext(job, {id, cli}) {
+  if (job?.status !== 'finished' || job.decision || job.superseded_by || job.revised_by || partialPatch(job) || !['failed','blocked','refused_by_provider'].includes(job.report?.outcome)) return null;
+  const repo = job.assignment?.inputs?.find(input => input.github_repo)?.github_repo;
+  const same = repo ? ` --repo ${repo}${job.assignment.execution_scope === 'implementation' ? ' --change' : ''}` : '';
+  const paths = job.assignment?.scope_paths, more = repo && (Array.isArray(paths) && paths.some(p => p !== '.') || job.assignment.inputs.some(input => input.base_ref));
+  // With a decide line of its own the job already says how to close it, with every word that fits.
+  return `To try again: ${cli} submit --follows ${shellId(id)}${same} --brief "TEXT"${more ? '\n  (it takes the whole repository from its default branch; name the paths and the branch again)' : ''}${job.decide_command ? '' : `\nTo clear this result: ${cli} decide ${shellId(id)} not_useful`}`;
+}
+
+function formatGetBaseNote(job, { id, cli }) {
   const correction = correctionAction(job, cli);
   if (correction) return `Next: ${correction}`;
-  if (partialPatch(job)) return `Partial patch (build still blocked): ${cli} apply ${id} --dir CHECKOUT`;
-  const decide = job?.decision || job?.superseded_by ? null : `decide: ${decideLine(shellId(id), cli)}`;
-  if (completedUnappliedPatch(job)) return `Next: ${cli} apply ${id}${decide ? `\nor ${decide}` : ''}`;
-  return job?.status === 'finished' && hasSuccessfulReport(job) ? decide : null;
+  const pin = job.assignment?.inputs?.find(input => input.github_repo);
+  const destination = pin ? `Repository for patch: ${pin.github_repo}${pin.base_ref ? ` (${pin.base_ref})` : ''}\n` : '';
+  if (partialPatch(job)) return `${destination}Partial patch (build still blocked): ${cli} apply ${id} --dir CHECKOUT`;
+  const decide = job?.decision || job?.superseded_by || job?.revised_by ? null : `decide: ${decideLine(shellId(id), cli)}`;
+  if (completedUnappliedPatch(job)) return `${destination}Next: ${cli} apply ${id}${decide ? `\nor ${decide}` : ''}`;
+  return job?.status === 'finished' && hasSuccessfulReport(job) ? decide : failedNext(job, {id, cli});
 }
 
 // `dalan wait` on a terminal: one line, in place of the JSON status document.
-export function formatWaitLine(result, { id, cli, seconds }) {
+export function formatWaitLine(result, options) {
+  return [formatWaitBase(result, options), afterJobNote(result)].filter(Boolean).join('\n');
+}
+
+function formatWaitBase(result, { id, cli, seconds }) {
   const state = result?.status ?? 'unknown';
   if (state === 'timeout' && result.verification_evidence?.state==='pending') return `Job ${id}: ${verificationSummary(result.verification_evidence)}. Check with: ${cli} get ${id}`;
   if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600${result.how_it_starts ? `\n${result.how_it_starts}` : ''}${result.worker_unclaimed_ready_look?.message ? `\n${result.worker_unclaimed_ready_look.message}` : ''}${result.dalan_notice ? `\n${result.dalan_notice}` : ''}`;

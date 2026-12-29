@@ -22,7 +22,7 @@ function test_H0338() {
     const line=formatGetSummary(job,opts);
     assert.match(line,/Why it stopped/);
     assert.doesNotMatch(line,/decide.*accepted/);
-    assert.equal(formatGetEndNote(job,opts),null);
+    assert.match(formatGetEndNote(job,opts),/^To try again: .*\nTo clear this result: .* not_useful$/);
   }
   const done={status:'finished',report:{outcome:'completed'}};
   assert.match(formatGetSummary(done,opts),/decide fixture WORD /);

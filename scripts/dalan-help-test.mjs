@@ -9,6 +9,7 @@ import { docsUrl } from '../src/docs-url.mjs';
 import { handleFrame } from '../src/mcp-stdio.mjs';
 import { SHORT_LIST } from '../src/mcp-short-list.mjs';
 import { READ_API_COMMANDS } from '../src/read-api.mjs';
+import { runtimeRefusalAsJson, unsupportedRuntime } from '../src/runtime-check.mjs';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-help-'));
 process.on('exit', () => fs.rmSync(home, { recursive: true, force: true }));
@@ -149,6 +150,38 @@ test('submit help starts with six existing options and offers the complete help'
   assert.equal(dalan('help', 'submit', '--all').stdout, all.stdout);
 });
 
+test('submit, wait and get help show one first job, and short submit help keeps it on one screen', () => {
+  const short = dalan('submit', '--help').stdout, all = dalan('submit', '--help', '--all').stdout;
+  const lines = short.split('\n');
+  const from = lines.findIndex(line => line.startsWith('First job: a question that needs no repository or job file.'));
+  const to = lines.findIndex(line => line.startsWith('If a wait times out (exit 124), the job is still open'));
+  assert.ok(from > 0 && to > from && to - from < 12, short);
+  assert.ok(lines.length < 30, `the short submit help stays one screen: ${lines.length} lines`);
+  for (const line of lines) assert.ok(line.length <= 100, `line too long: ${line}`);
+  const block = lines.slice(from, to + 1).join('\n');
+  assert.match(block, /assumes a worker that is\nconnected and listening for jobs/);
+  assert.match(block, /With more than one worker, add --worker NAME/);
+  let at = 0;
+  for (const part of ['  dalan submit --wait --brief "What does a database index do?"\n', 'prints the Request ID, then the answer when it arrives',
+    'To come back later instead, send it once without --wait', '  dalan submit --consumer owner-digest --brief "What does a database index do?"\n',
+    'Copy REQUEST_ID from the Request ID line it prints', '  dalan wait REQUEST_ID\n  dalan get REQUEST_ID\n', 'do not send it again']) {
+    const i = block.indexOf(part, at); assert.ok(i >= at, part); at = i + part.length;
+  }
+  assert.ok(all.includes(block), 'the complete submit help shows the same first job');
+  for (const name of ['wait', 'get']) {
+    const help = dalan(name, '--help').stdout;
+    assert.equal(help.split('\n').find(line => line.startsWith('Example: ')), 'Example: dalan wait REQUEST_ID, then dalan get REQUEST_ID', name);
+    assert.ok(help.includes('REQUEST_ID is the ID on the Request ID line that dalan submit prints.'), name);
+    assert.equal(dalan('help', name).stdout, help, `help ${name}`);
+  }
+  // The advanced flags stay documented, after the ordinary example.
+  const get = dalan('get', '--help').stdout, wait = dalan('wait', '--help').stdout;
+  assert.ok(get.indexOf('Example: dalan wait') < get.indexOf('Example (after an uncertain W2 submission): dalan get REQUEST_ID --w2-admission'), get);
+  assert.match(get, /^Usage: dalan get ID \[--peek \| --w2-inbox \| --w2-report \| --w2-admission\] \[--json\]$/m);
+  assert.match(wait, /^To wait up to an hour: dalan wait REQUEST_ID --timeout 3600$/m);
+  assert.match(wait, /^Usage: dalan wait ID \[--timeout S\] \| wait --drained --producer-thread ID/m);
+});
+
 
 test('mcp help matches both tools/list profiles and documents the delegation requirement', async () => {
   const run = dalan('mcp', '--help');
@@ -272,7 +305,7 @@ test('submit help lists --brief with an example, and inbox help explains "produc
   assert.match(submit, /^ {2}--repo OWNER\/REPO +with --brief/m);
   assert.match(submit, /^Usage: dalan submit \(--file PATH \| --stdin \| --brief TEXT\) \[options\]$/m);
   assert.match(submit, /^ {2}--file PATH \| --stdin \| --brief TEXT\n +where the job comes from \(exactly one\)/m);
-  assert.match(submit, /^ {2}dalan submit --worker local --consumer owner-digest --wait --brief "What does a database index do\?"$/m);
+  assert.match(submit, /^ {2}dalan submit --wait --brief "What does a database index do\?"$/m);
   const inbox = dalan('inbox', '--help').stdout;
   assert.equal(inbox.split('the shell or agent session that submitted the job').length, 2, 'explained once');
   assert.match(inbox, /--producer ID/);
@@ -359,4 +392,108 @@ test('service help names every service command, and delete help does not promise
   assert.match(service,/dalan service recover \[--home DIR\][^\n]*Stop the service first and start it again afterwards/);
   assert.doesNotMatch(remove,/removed at once/);
   assert.match(remove,/can finish later/);
+});
+
+// A supported Node with its SQLite builtin turned off, or a build without it, must get one plain line, not the
+// ERR_UNKNOWN_BUILTIN_MODULE stack trace from loading a module that imports node:sqlite.
+const SQLITE_OFF = '--no-experimental-sqlite';
+const oneSentence = text => !/\.\s/.test(text.replace(/\.$/, ''));
+
+test('a supported Node without node:sqlite gets one sentence that says how to fix it', () => {
+  const base = { nodeVersion: '24.1.0', platform: 'linux', execArgv: [], nodeOptions: '' };
+  // Changed line: the `sqliteAvailable` check in unsupportedRuntime.
+  const missing = unsupportedRuntime({ ...base, sqliteAvailable: false });
+  assert.match(missing, /^dalan needs the SQLite support built into Node\.js \(node:sqlite\), and this Node\.js 24\.1\.0 does not have it; use a normal build of Node\.js 24 or newer/);
+  assert.ok(!missing.includes(SQLITE_OFF), 'no option to remove when none was given');
+  for (const where of [{ execArgv: [SQLITE_OFF] }, { nodeOptions: `--max-old-space-size=64 ${SQLITE_OFF}` }]) {
+    const off = unsupportedRuntime({ ...base, ...where, sqliteAvailable: false });
+    assert.match(off, /the --no-experimental-sqlite option turns it off here; remove that option and run the command again\.$/, JSON.stringify(where));
+  }
+  assert.equal(unsupportedRuntime({ ...base, sqliteAvailable: true }), null, 'a normal Node 24 runs');
+  assert.equal(unsupportedRuntime({ ...base, platform: 'darwin', sqliteAvailable: true }), null);
+  // The earlier diagnoses still come first.
+  assert.match(unsupportedRuntime({ ...base, platform: 'win32', sqliteAvailable: false }), /On Windows, use WSL/);
+  assert.match(unsupportedRuntime({ ...base, platform: 'freebsd', sqliteAvailable: false }), /^dalan runs on Linux and macOS only\.$/);
+  assert.match(unsupportedRuntime({ ...base, nodeVersion: '22.11.0', sqliteAvailable: false }), /needs Node\.js 24 or newer; this is Node\.js 22\.11\.0/);
+  for (const text of [missing, unsupportedRuntime({ ...base, execArgv: [SQLITE_OFF], sqliteAvailable: false })]) {
+    assert.ok(oneSentence(text), `one sentence: ${text}`);
+    assert.ok(!text.includes('\n'));
+  }
+});
+
+test('only a top-level status or doctor with its own --json gets the JSON refusal', () => {
+  // Changed line: runtimeRefusalAsJson.
+  assert.equal(runtimeRefusalAsJson(['status', '--json']), true);
+  assert.equal(runtimeRefusalAsJson(['doctor', '--json']), true);
+  assert.equal(runtimeRefusalAsJson(['doctor', '--readiness', '--json']), true);
+  assert.equal(runtimeRefusalAsJson(['status']), false);
+  assert.equal(runtimeRefusalAsJson(['doctor']), false);
+  assert.equal(runtimeRefusalAsJson(['--json', 'status']), false);
+  assert.equal(runtimeRefusalAsJson(['submit', '--brief', '--json']), false, 'submitted text is not an output flag');
+  assert.equal(runtimeRefusalAsJson(['submit', '--brief', 'run status --json']), false);
+  assert.equal(runtimeRefusalAsJson(['status', '--', '--json']), false);
+  assert.equal(runtimeRefusalAsJson(['status', '--request', '--json']), false, 'a value is not a flag');
+  assert.equal(runtimeRefusalAsJson(['doctor', '--auth', '--worker', '--json']), false);
+  assert.equal(runtimeRefusalAsJson(['status', '--request', 'job', '--json']), true);
+  assert.match(unsupportedRuntime({ sqliteAvailable: false, execArgv: [], nodeOptions: '--no-experimental-sqlite=false', nodeVersion: '24.1.0', platform: 'linux' }), /option turns it off here/);
+  assert.equal(runtimeRefusalAsJson([]), false);
+});
+
+test('the runtime check loads on its own, needs nothing but node:module, and the launcher refuses before SQLite', () => {
+  const check = fs.readFileSync('src/runtime-check.mjs', 'utf8');
+  const imports = [...check.matchAll(/^import[^\n]*from '([^']+)'/gm)].map(match => match[1]);
+  assert.deepEqual(imports, ['node:module'], 'no import that a Node older than 24 lacks');
+  assert.doesNotMatch(check, /from 'node:sqlite'|import\('node:sqlite'\)|require\('node:sqlite'\)/, 'asks whether the builtin exists, never loads it');
+  const launcher = fs.readFileSync('bin/dalan.mjs', 'utf8');
+  const refusal = launcher.indexOf('if (unsupported) {');
+  assert.ok(refusal > 0);
+  for (const later of ["import('../src/read-api.mjs')", "import('./dot-worker.mjs')", "import('../src/follow-current.mjs')"]) {
+    assert.ok(launcher.indexOf(later) > refusal, `${later} is loaded only after the runtime refusal`);
+  }
+});
+
+const sqliteSwitch = spawnSync(process.execPath, [SQLITE_OFF, '-e', "process.exit(require('node:module').isBuiltin('node:sqlite') ? 3 : 0)"], { encoding: 'utf8' });
+const canTurnSqliteOff = sqliteSwitch.status === 0;
+
+test('the public launcher with node:sqlite turned off refuses in one line, keeps --version, and sets up nothing', { skip: canTurnSqliteOff ? false : `this Node (${process.versions.node}) has no ${SQLITE_OFF} switch; the injected case above covers the check, and the launcher case still needs a Node that has it` }, () => {
+  const fake = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-no-sqlite-'));
+  try {
+    const run = (...args) => spawnSync(process.execPath, [SQLITE_OFF, 'bin/dalan.mjs', ...args], { env: { ...process.env, HOME: fake, DALAN_HOME: '', NODE_OPTIONS: '' }, encoding: 'utf8' });
+    const status = run('status');
+    assert.equal(status.status, 1, status.stderr);
+    assert.equal(status.stdout, '');
+    assert.match(status.stderr, /^dalan: dalan needs the SQLite support built into Node\.js \(node:sqlite\), and the --no-experimental-sqlite option turns it off here; remove that option and run the command again\.\n$/);
+    assert.doesNotMatch(status.stderr, /ERR_UNKNOWN_BUILTIN_MODULE|\n\s+at /);
+
+    const doctor = run('doctor', '--json');
+    assert.equal(doctor.status, 1, doctor.stderr);
+    assert.equal(doctor.stdout, '', 'stdout stays empty for a script');
+    const lines = doctor.stderr.trim().split('\n');
+    assert.equal(lines.length, 1);
+    const body = JSON.parse(lines[0]);
+    assert.deepEqual(Object.keys(body).sort(), ['error', 'kind']);
+    assert.equal(body.kind, 'local');
+    assert.match(body.error, /^dalan needs the SQLite support built into Node\.js/);
+
+    const version = run('--version');
+    assert.equal(version.status, 0, version.stderr);
+    assert.equal(version.stdout.trim(), JSON.parse(fs.readFileSync('package.json', 'utf8')).version);
+    assert.deepEqual(fs.readdirSync(fake), [], 'no bridge home or trial was set up');
+  } finally { fs.rmSync(fake, { recursive: true, force: true }); }
+});
+
+test('a normal Node control: the same launcher calls do not report missing SQLite', () => {
+  const fake = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-with-sqlite-'));
+  try {
+    const run = (...args) => spawnSync(process.execPath, ['bin/dalan.mjs', ...args], { env: { ...process.env, HOME: fake, DALAN_HOME: '', NODE_OPTIONS: '' }, encoding: 'utf8' });
+    const version = run('--version');
+    assert.equal(version.status, 0, version.stderr);
+    assert.equal(version.stdout.trim(), JSON.parse(fs.readFileSync('package.json', 'utf8')).version);
+    for (const args of [['status'], ['doctor', '--json']]) {
+      const result = run(...args);
+      assert.doesNotMatch(result.stderr, /node:sqlite|ERR_UNKNOWN_BUILTIN_MODULE/, args.join(' '));
+    }
+    const doctor = run('doctor', '--json');
+    assert.ok(doctor.stdout.trim().startsWith('{'), 'doctor --json reports on stdout as before');
+  } finally { fs.rmSync(fake, { recursive: true, force: true }); }
 });

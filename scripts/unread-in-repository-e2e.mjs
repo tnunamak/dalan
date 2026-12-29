@@ -18,12 +18,14 @@ try {
   const submit=async more=>{const request_id=`req_${randomUUID()}`;
     const sent=await a.admin('POST','/submit',{assignment:{schema_version:1,request_id,brief:'say one word',inputs:[],expected_output:'answer',execution_scope:'read-only'},
       execution:'none',delivery:'none',consumer:'owner-digest',action:'Read the fixture result.',owner_token:'a'.repeat(64),...more});assert(sent.value,JSON.stringify(sent));return request_id;};
+  const answer=async id=>{const claimed=await a.mcp('W1','claim',{request_id:id,claimant:'fixture'});assert(claimed.value?.claim_id,JSON.stringify(claimed));
+    const done=await a.mcp('W1','finish',{request_id:id,claim_id:claimed.value.claim_id,outcome:'completed',summary:'word',result:'word'});assert(done.value?.receipt_id,JSON.stringify(done));};
   const ids={};for(const [name,more] of Object.entries({one:{},two:{},background:{background:true},young:{},old:{},read:{},decided:{},elsewhere:{}})) ids[name]=await submit(more);
+  await answer(ids.read);
   // The bridge's own clock is the fixture's; the jobs are given their age and their repository here.
-  const db=new DatabaseSync(a.dbFile),age=(name,days,repository='Fixture/Work')=>db.prepare("UPDATE assignments SET status='finished',created_at=?,payload=json_set(payload,'$.inputs',json(?)) WHERE request_id=?")
+  const db=new DatabaseSync(a.dbFile,{timeout:10000}),age=(name,days,repository='Fixture/Work')=>db.prepare("UPDATE assignments SET status='finished',created_at=?,payload=json_set(payload,'$.inputs',json(?)) WHERE request_id=?")
     .run(new Date(a.baseMs-days*DAY).toISOString(),JSON.stringify([{github_repo:repository}]),ids[name]);
   for(const [name,days,repository] of [['one',2],['two',6.5],['background',2],['young',0.5],['old',8],['read',2],['decided',2],['elsewhere',2,'fixture/other']]) age(name,days,repository);
-  db.prepare('UPDATE assignments SET owner_read_at=? WHERE request_id=?').run(new Date(a.baseMs).toISOString(),ids.read);
   db.prepare("INSERT INTO decisions(request_id,decision,actor,via,at,actor_kind) VALUES(?,'accepted','owner','cli',?,'person')").run(ids.decided,new Date(a.baseMs).toISOString());
   const readBefore=db.prepare('SELECT count(*) n FROM assignments WHERE owner_read_at IS NOT NULL').get().n;
 
@@ -38,6 +40,9 @@ try {
   const env=(more={})=>{const base={...process.env,HOME:a.home,DALAN_HOME:a.home,PATH:`${bin}:${process.env.PATH}`,...more};for(const name of ['CODEX_THREAD_ID','DALAN_CONSUMER',...(more.T3CODE_THREAD_ID?[]:['T3CODE_THREAD_ID'])])delete base[name];return base;};
   const run=(file,args,{cwd=work,as={},input=''}={})=>new Promise(done=>{const child=spawn(file,args,{cwd,env:env({CLAUDE_CODE_SESSION_ID:randomUUID(),...as}),stdio:['pipe','pipe','pipe']});
     let out='',err='';child.stdout.on('data',b=>out+=b);child.stderr.on('data',b=>err+=b);child.on('close',code=>done({code,out,err}));child.stdin.on('error',()=>{});child.stdin.end(input);});
+  // Another session than the one that asked reads one of them, over the same call as `dalan get`.
+  const got=await a.admin('GET',`/get?id=${ids.read}&consumer=another-session`,undefined,'a'.repeat(64));assert.equal(got.value?.report?.result,'word',JSON.stringify(got));
+  assert.equal(db.prepare('SELECT owner_read_at FROM assignments WHERE request_id=?').get(ids.read).owner_read_at,null,'the old column says nothing about a finished job');
   const notice=async options=>JSON.parse((await run(path.join(bin,'dalan'),['inbox','--notice','--json'],options)).out).notice;
 
   assert.equal(await notice({cwd:bare}),null);

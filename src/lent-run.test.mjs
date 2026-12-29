@@ -590,6 +590,27 @@ test('R-175: wrapper_terminated in exit.json counts only for a recorded cancel o
   } finally { s.cleanup(); }
 });
 
+test('a command stopped at its memory limit says so instead of only exit 137', async () => {
+  const s = scripted();
+  try {
+    const ends = async (record, status) => {
+      s.manager.shown = { LoadState: 'loaded', ActiveState: 'active', Result: 'success' };
+      const run = await working(s); writeExit(run.dir, record);
+      s.manager.shown = { LoadState: 'loaded', ActiveState: status ? 'failed' : 'inactive', Result: status ? 'exit-code' : 'success', ExecMainCode: '1', ExecMainStatus: String(status) };
+      const { state, cause, exit_code } = await terminal(s.lent, run.id); return { state, cause, exit_code };
+    };
+    assert.deepEqual(await ends({ code: 137, signal: null, out_of_memory: true }, 137), { state: 'failed', cause: 'oom', exit_code: 137 });
+    assert.deepEqual(await ends({ code: 2, signal: null, out_of_memory: true }, 2), { state: 'failed', cause: 'oom', exit_code: 2 }, 'a build whose compiler was stopped');
+    assert.deepEqual(await ends({ code: 137, signal: null }, 137), { state: 'failed', cause: null, exit_code: 137 });
+    assert.deepEqual(await ends({ code: 0, signal: null, out_of_memory: true }, 0), { state: 'succeeded', cause: null, exit_code: 0 });
+  } finally { s.cleanup(); }
+  const { memoryStops } = await import('./lent-wrapper.mjs');
+  const read = file => file === '/proc/self/cgroup' ? '0::/user.slice/dalan-run-x.service\n'
+    : file === '/sys/fs/cgroup/user.slice/dalan-run-x.service/memory.events' ? 'low 0\noom 3\noom_kill 2\noom_group_kill 0\n' : assert.fail(file);
+  assert.equal(memoryStops({ read }), 2);
+  assert.equal(memoryStops({ read: () => { throw new Error('not here'); } }), 0);
+});
+
 test('R-176: an ended_at the command wrote is not stored unless it is a real, current ISO time', async () => {
   const s = scripted();
   try {

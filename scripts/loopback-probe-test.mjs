@@ -63,12 +63,35 @@ const listen = handler => new Promise(resolve => { const server = http.createSer
 
 // start() and stop() own one unref'd timer.
 {
-  const probe = createLoopbackProbe({ url: 'x', log() {}, intervalMs: 20, request: async () => ({ status: 200 }) });
-  probe.start(); probe.start();
-  await new Promise(resolve => setTimeout(resolve, 100));
-  probe.stop();
-  const n = probe.snapshot().samples; assert(n >= 2 && n <= 6, `samples ${n}`);
-  await new Promise(resolve => setTimeout(resolve, 60));
-  assert.equal(probe.snapshot().samples, n, 'stop() ends the timer');
+  const realSetInterval = globalThis.setInterval, realClearInterval = globalThis.clearInterval;
+  const scheduled = new Map();
+  let unrefs = 0, starts = 0;
+  globalThis.setInterval = (callback, ms) => {
+    starts++;
+    assert.equal(ms, 20);
+    const handle = { unref() { unrefs++; } };
+    scheduled.set(handle, callback);
+    return handle;
+  };
+  globalThis.clearInterval = handle => { assert(scheduled.delete(handle), 'the scheduled timer is cleared'); };
+  try {
+    const probe = createLoopbackProbe({ url: 'x', log() {}, intervalMs: 20, request: async () => ({ status: 200 }) });
+    probe.start(); probe.start();
+    assert.equal(starts, 1, 'start() schedules exactly one timer');
+    assert.equal(unrefs, 1, 'the timer is unref’d');
+    assert.equal(scheduled.size, 1);
+    for (let i = 0; i < 2; i++) {
+      for (const callback of scheduled.values()) callback();
+      await Promise.resolve(); // tick() finishes its immediately resolved request.
+    }
+    const n = probe.snapshot().samples;
+    assert.equal(n, 2, 'the scheduled callback samples on each tick');
+    probe.stop(); probe.stop();
+    assert.equal(scheduled.size, 0, 'stop() ends the timer');
+    assert.equal(probe.snapshot().samples, n);
+  } finally {
+    globalThis.setInterval = realSetInterval;
+    globalThis.clearInterval = realClearInterval;
+  }
   pass('start() is idempotent and stop() ends the timer');
 }

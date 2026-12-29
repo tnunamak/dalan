@@ -1057,7 +1057,7 @@ test('without python3 one check is skipped with the fix, not as an error, and th
   const exit = await run.exitsWithin(60_000, 'try without python3');
   assert.equal(exit.code, 0, run.stderr);
   assert.match(run.stdout, /Self-check passed in [\d.]+ s: a demo worker, approved by this command, finished a job\./);
-  assert.match(run.stdout, /Self-check passed.*\nSkipped one check: python3 is not installed, or does not start\. Questions work without it\. For jobs about code, install Python 3\.8 or newer, then start the trial again\.\n/);
+  assert.match(run.stdout, /Self-check passed.*\nSkipped the example repository: could not run python3 --version\. Questions without a repository still work\. For repository jobs, install Python 3\.8 or newer if needed and make sure python3 is on your PATH, then try again\.\n/);
   // Every trial names its log once, on the line that says it is up. Nothing after that sends the person there.
   assert.doesNotMatch(run.stdout.replace(/^✔ Bridge up on \S+ Loopback only\. Log: \S+\n/m, ''), /dalan: |server\.log|error/i);
   assertNoLooseCommands(run.stdout);

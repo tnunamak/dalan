@@ -713,6 +713,14 @@ try {
   r = await run('apply', RID, '--dir', looked, '--dry-run'); assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /would apply 3 files in .*nothing was written or recorded/); assert.match(r.stdout, /can run code on your computer later: \.husky\/pre-commit/);
   assert.ok(r.stdout.includes(`dalan artifact ${ART} --output NEW_FILE`), r.stdout);
+  // It says which branch is checked out there, and names both repositories when the folder is another one than the job's.
+  assert.match(r.stdout, /would apply 3 files in \S*preview \(branch main\);/); assert.doesNotMatch(r.stderr, /Note: this job was for/, 'a folder whose remotes are not on GitHub gets no note');
+  git(looked, 'remote', 'add', 'other', 'https://someone:not-shown@github.com/fixture/elsewhere.git');
+  r = await run('apply', RID, '--dir', looked, '--dry-run'); assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stderr, /^Note: this job was for example-owner\/example-repo, but the folder belongs to fixture\/elsewhere\./); assert.doesNotMatch(r.stdout + r.stderr, /not-shown/);
+  git(looked, 'remote', 'add', 'third', 'git@github.com:Example-Owner/example-repo.git'); git(looked, 'checkout', '-q', '--detach');
+  r = await run('apply', RID, '--dir', looked, '--dry-run'); assert.equal(r.code, 0, r.stderr); assert.doesNotMatch(r.stderr, /Note: this job was for/); assert.match(r.stdout, /preview \(no branch checked out\);/);
+  git(looked, 'checkout', '-q', 'main'); for (const name of ['other', 'third']) git(looked, 'remote', 'remove', name);
   assert.deepEqual(worktreeSnapshot(looked), before); assert.deepEqual(phases(at), []); assert.equal(reservation, null, 'a preview reserves nothing'); assert.equal(takenReads, 0, 'a preview does not mark the result as read');
   write(looked, 'a.txt', 'changed\ntwo\n');
   r = await run('apply', RID, '--dir', looked, '--dry-run'); assert.notEqual(r.code, 0); assert.match(r.stderr, /git apply --check failed/, 'a patch that does not fit is said before the write');

@@ -170,6 +170,53 @@ const deadPid = async () => {
 };
 const plant = (file, record) => fs.writeFileSync(file, JSON.stringify({ token: 'ab'.repeat(8), host: 'x', ...record }), { mode: 0o600 });
 
+// Wait until `read()` returns a value (it throws or returns undefined while the
+// fixture file is not there yet). A child that exits first, or a deadline that
+// runs out, fails the wait with that diagnosis instead of hanging the suite.
+const waitForChildFile = (child, read, what, timeoutMs = 10000) => new Promise((resolve, reject) => {
+  const cleanup = () => { clearInterval(poll); clearTimeout(deadline); child.off('exit', onExit); child.off('error', onError); };
+  const attempt = () => { try { return read(); } catch { return undefined; } };
+  const onExit = (code, signal) => {
+    const value = attempt(); // the child may have written the file and then exited
+    cleanup();
+    if (value !== undefined) resolve(value);
+    else reject(new Error(`${what}: the child exited (code ${code}, signal ${signal}) before writing it`));
+  };
+  const onError = error => { cleanup(); reject(new Error(`${what}: the child could not be spawned: ${error.message}`)); };
+  const poll = setInterval(() => {
+    const value = attempt();
+    if (value !== undefined) { cleanup(); resolve(value); }
+  }, 20);
+  const deadline = setTimeout(() => {
+    cleanup();
+    reject(new Error(`${what}: not written within ${timeoutMs}ms (child pid ${child.pid} still running)`));
+  }, timeoutMs);
+  child.once('exit', onExit);
+  child.once('error', onError);
+  if (child.exitCode !== null || child.signalCode !== null) onExit(child.exitCode, child.signalCode);
+});
+
+test('waiting for a child fixture file fails with the exit, or at the deadline, instead of hanging', async () => {
+  const dir = tmp();
+  try {
+    const exited = spawn(process.execPath, ['-e', 'process.exit(3)']);
+    await assert.rejects(
+      waitForChildFile(exited, () => JSON.parse(fs.readFileSync(path.join(dir, 'probe'), 'utf8')), 'probe file'),
+      /probe file.*exited.*code 3/);
+    const silent = spawn(process.execPath, ['-e', 'setTimeout(()=>{},30000)']);
+    try {
+      await assert.rejects(
+        waitForChildFile(silent, () => fs.existsSync(path.join(dir, 'log')) || undefined, 'entry log', 150),
+        /entry log.*not written within 150ms/);
+    } finally { silent.kill('SIGKILL'); }
+    const writer = spawn(process.execPath, ['-e',
+      `setTimeout(()=>require('node:fs').writeFileSync(${JSON.stringify(path.join(dir, 'log'))},'enter\\n'),30)`]);
+    assert.equal(await waitForChildFile(writer,
+      () => fs.existsSync(path.join(dir, 'log')) || undefined, 'entry log'), true);
+    writer.kill('SIGKILL');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('busy lock names a known synthetic owner without echoing its metadata', () => {
   const error = new LockBusyError({ pid: 314, token: 'fixture-token', start_time: 'fixture-start' });
   assert.equal(error.name, 'LockBusyError');
@@ -381,10 +428,12 @@ test('pid reuse: a live pid with a different start_time is stale; the same start
     (await acquireLock(file)).release();
     // The true start time of the live holder: busy.
     const probeFile = path.join(dir, 'holder-probe');
-    const rec = await new Promise(resolve => { // ask the holder's start time through a lock it takes itself
-      const c = spawn(process.execPath, ['-e', `import('${path.join(import.meta.dirname, '../src/lock.mjs')}').then(async m=>{await m.acquireLock(${JSON.stringify(probeFile)});setTimeout(()=>{},30000)})`]);
-      const poll = setInterval(() => { try { const r = JSON.parse(fs.readFileSync(probeFile, 'utf8')); clearInterval(poll); resolve({ r, c }); } catch {} }, 20);
-    });
+    // Ask the holder's start time through a lock it takes itself.
+    const c = spawn(process.execPath, ['-e', `import('${path.join(import.meta.dirname, '../src/lock.mjs')}').then(async m=>{await m.acquireLock(${JSON.stringify(probeFile)});setTimeout(()=>{},30000)})`]);
+    let rec;
+    try {
+      rec = { r: await waitForChildFile(c, () => JSON.parse(fs.readFileSync(probeFile, 'utf8')), 'holder probe file'), c };
+    } catch (error) { c.kill('SIGKILL'); throw error; }
     plant(file, { pid: rec.r.pid, start_time: rec.r.start_time });
     await assert.rejects(acquireLock(file), LockBusyError);
     rec.c.kill();
@@ -565,7 +614,9 @@ test('RACE: concurrent fresh acquire (no lock file) admits exactly one', async t
 test('SIGKILL of the owner leaves a lock that the next acquirer takes over', async () => {
   const dir = tmp(), file = path.join(dir, 's.lock'), log = path.join(dir, 'log');
   const c = spawn(process.execPath, [worker, file, log, '0', '30000']);
-  await new Promise(r => { const t = setInterval(() => { if (fs.existsSync(log)) { clearInterval(t); r(); } }, 20); });
+  try {
+    await waitForChildFile(c, () => fs.existsSync(log) || undefined, 'lock worker entry log');
+  } catch (error) { c.kill('SIGKILL'); throw error; }
   await assert.rejects(acquireLock(file), LockBusyError);
   c.kill('SIGKILL'); await new Promise(r => c.once('exit', r));
   (await acquireLock(file)).release();

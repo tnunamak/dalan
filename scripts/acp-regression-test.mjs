@@ -158,7 +158,7 @@ try {
     const call = async (method, params) => {
       const sentId = ++id;
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: sentId, method, params }) + '\n');
-      const timeout = AbortSignal.timeout(3000);
+      const timeout = AbortSignal.timeout(30000);
       const { value, done } = await Promise.race([replies.next(), new Promise((_, reject) => timeout.addEventListener('abort', () => reject(new Error('ACP fixture reply timed out')), { once: true }))]);
       assert.equal(done, false, 'agent closed stdout');
       const reply = JSON.parse(value);

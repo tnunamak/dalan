@@ -84,7 +84,20 @@ try {
     await ok('finish', { request_id: id, claim_id: c.claim_id, outcome, summary: `Summary ${CANARY}`, result: `Report body ${CANARY} ${SECRET_LOOKING}`, session }).catch(e => { throw e; });
   }
   await ok('finish', { request_id: 'canary_job_one', claim_id: 'stale_claim', outcome: 'completed', summary: CANARY, result: CANARY }).catch(() => {}); // a refused finish
-  await sleep(300);
+  // Some spans (cleanup) are written after the replies. So the file counts as complete when it holds the reported runs and has not grown for 300 ms.
+  const spanDeadline = performance.now() + 30000;
+  let size = -1, steadySince = 0;
+  while (performance.now() < spanDeadline) {
+    if (fs.existsSync(telemetryFile)) {
+      const contents = fs.readFileSync(telemetryFile, 'utf8');
+      // A final partially written line is not an exported span yet.
+      const complete = contents.slice(0, contents.lastIndexOf('\n') + 1);
+      const observed = complete.split('\n').filter(Boolean).map(l => JSON.parse(l));
+      if (contents.length !== size || contents.length !== complete.length) { size = contents.length; steadySince = performance.now(); }
+      else if (performance.now() - steadySince >= 300 && observed.length >= 4 && observed.some(s => s.name === 'invoke_agent dalan worker')) break;
+    }
+    await sleep(20);
+  }
   assert.ok(fs.existsSync(telemetryFile), 'the bridge wrote no telemetry file');
   const lines = fs.readFileSync(telemetryFile, 'utf8').split('\n').filter(Boolean);
   const spans = lines.map(l => JSON.parse(l));

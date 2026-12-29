@@ -403,6 +403,69 @@ test('submit --wait on a terminal prints the answer, or what stands in its way, 
   } finally { await bridge.close(); }
 });
 
+// A command as a person copies it from help: its words, with a double-quoted part kept whole.
+const typed = line => [...line.trim().matchAll(/"([^"]*)"|(\S+)/g)].map(m => m[1] ?? m[2]);
+const sentId = body => /"request_id":"(req_[^"]+)"/.exec(JSON.stringify(body))?.[1];
+
+test('the first job in submit help runs as printed: the stand-in gives its ID and answer, and wait and get read a later one', async () => {
+  const home = fresh('first-job'), answer = 'An index lets the database find rows without reading every row.';
+  const sent = [], seen = { done: false };
+  // Like a bridge with a listening worker: the job is queued until the wait sees it finish.
+  const bridge = await standIn(home, body => { sent.push(body); seen.done = false; return [200, { request_id: sentId(body), status: 'queued', duplicate: false, execution: 'none' }]; }, {
+    status: () => ({ ...sampleStatus, by_worker: { local: { wake_mode: { evidenced_mode: 'poll' }, subscriptions_active: 0, last_call_at: new Date().toISOString() } } }),
+    get: () => ({ request_id: sentId(sent.at(-1)), target_worker: 'local', ...(seen.done ? { status: 'finished', report: { outcome: 'completed', summary: 'answered', result: answer } } : { status: 'queued' }) }),
+    wait: () => { seen.done = true; return { request_id: sentId(sent.at(-1)), status: 'finished' }; },
+  });
+  const help = dalan(['submit', '--help'], fresh('help'), onPath).stdout.split('\n');
+  const command = start => { const line = help.find(l => l.startsWith(`  ${start}`)); assert.ok(line, start); return typed(line).slice(1); };
+  const terminal = { DALAN_HOME: home, ...onPath, NODE_OPTIONS: '--import=data:text/javascript,process.stdout.isTTY=true' };
+  try {
+    const now = await run(command('dalan submit --wait '), fresh('first-job-real'), terminal);
+    assert.equal(now.code, 0, now.stderr);
+    const id = /^Request ID: (req_\S+)$/m.exec(now.stdout)?.[1];
+    assert.ok(id && id === sentId(sent[0]), now.stdout);
+    assert.ok(JSON.stringify(sent[0]).includes('What does a database index do?'), JSON.stringify(sent[0]));
+    assert.match(now.stdout, new RegExp(`^Job ${escape(id)}: finished$`, 'm'));
+    assert.match(now.stdout, new RegExp(`^ {2}\\| ${escape(answer)}$`, 'm'));
+    assert.equal(sent.length, 1, 'the question is sent once');
+
+    const later = await run(command('dalan submit --consumer '), fresh('first-job-real'), terminal);
+    assert.equal(later.code, 0, later.stderr);
+    const laterId = /^Request ID: (req_\S+)$/m.exec(later.stdout)?.[1];
+    assert.ok(laterId && laterId !== id && laterId === sentId(sent[1]), later.stdout);
+    assert.equal(seen.done, false, 'a submit without --wait returns before the answer');
+    const [wait, get] = ['dalan wait ', 'dalan get '].map(start => command(start).map(arg => arg === 'REQUEST_ID' ? laterId : arg));
+    const waited = await run(wait, fresh('first-job-real'), { DALAN_HOME: home, ...onPath });
+    assert.equal(waited.code, 0, waited.stderr);
+    assert.equal(JSON.parse(waited.stdout).status, 'finished');
+    const read = await run(get, fresh('first-job-real'), { DALAN_HOME: home, ...onPath });
+    assert.equal(read.code, 0, read.stderr);
+    assert.equal(JSON.parse(read.stdout).report.result, answer);
+    assert.equal(sent.length, 2, 'coming back later sends nothing again');
+  } finally { await bridge.close(); }
+});
+
+test('the first-job help names commands as the person can type them, under npx too, and ends before it opens a socket', () => {
+  const guard = `--import=data:text/javascript,${encodeURIComponent('import { Socket } from "node:net"; Socket.prototype.connect = function () { process.exit(89); };')}`;
+  // Only the system folders besides npx's own: a computer with Dalan installed would rightly be told `dalan`.
+  const npxOnly = { PATH: `${npxBin}${path.delimiter}/usr/bin${path.delimiter}/bin`, npm_command: 'exec' };
+  for (const [cli, spelling] of [['dalan', onPath], ['npx @tnunamak/dalan', npxOnly]]) {
+    const shown = args => {
+      const out = dalan(args, fresh('first-job-help'), { ...spelling, NODE_OPTIONS: guard });
+      assert.equal(out.status, 0, `${cli} ${args.join(' ')}: ${out.stderr}`);
+      assert.equal(out.stderr, '');
+      return out.stdout;
+    };
+    for (const args of [['submit', '--help'], ['submit', '-h'], ['help', 'submit'], ['submit', '--help', '--all'], ['help', 'submit', '--all']]) {
+      const text = shown(args);
+      for (const line of [`  ${cli} submit --wait --brief "What does a database index do?"\n`, `  ${cli} submit --consumer owner-digest --brief "What does a database index do?"\n`,
+        `  ${cli} wait REQUEST_ID\n  ${cli} get REQUEST_ID\n`]) assert.ok(text.includes(line), `${cli} ${args.join(' ')}: ${line}${text}`);
+    }
+    for (const args of [['wait', '--help'], ['help', 'wait'], ['get', '--help'], ['help', 'get']])
+      assert.ok(shown(args).split('\n').includes(`Example: ${cli} wait REQUEST_ID, then ${cli} get REQUEST_ID`), `${cli} ${args.join(' ')}`);
+  }
+});
+
 test('a wait that ends while no worker calls says how to start the worker, with a command that works for a trial under npx', async () => {
   const home = fresh('wait-nobody'), id = 'req_first_run_nobody_01';
   const ago = seconds => new Date(Date.now() - seconds * 1000).toISOString();
@@ -489,9 +552,9 @@ test('help --all marks accept and reject as decide shorthands; command help poin
 });
 
 // Each example must pass the real argument parser: run against a home with no bridge, it fails only for want of a bridge.
-test('status, get, inbox and decide help each show an example that the parser accepts', () => {
+test('status, get, wait, inbox and decide help each show an example that the parser accepts', () => {
   const home = fresh('examples');
-  for (const name of ['status', 'get', 'inbox', 'decide']) {
+  for (const name of ['status', 'get', 'wait', 'inbox', 'decide']) {
     const text = dalan([name, '--help'], fresh('help')).stdout;
     const line = text.split('\n').find(l => l.startsWith('Example: '));
     assert.ok(line, `${name} help has an Example line`);
@@ -544,7 +607,8 @@ test('the default trial home is started with plain dalan try; another home needs
 
 test('wait help gives the job example and what exit 124 means; inbox help gives the default window and how to see older jobs', () => {
   const wait = dalan(['wait', '--help'], fresh('help')).stdout;
-  assert.ok(wait.includes('Example: dalan wait REQUEST_ID --timeout 3600, then dalan get REQUEST_ID.'), wait);
+  assert.ok(wait.includes('Example: dalan wait REQUEST_ID, then dalan get REQUEST_ID\n'), wait);
+  assert.ok(wait.includes('To wait up to an hour: dalan wait REQUEST_ID --timeout 3600\n'), wait);
   assert.ok(wait.includes('Exit 124 leaves the job open; inspect it with dalan get before waiting again.'), wait);
   const inbox = dalan(['inbox', '--help'], fresh('help')).stdout;
   assert.ok(inbox.includes('Default window: jobs updated in the last 72 hours. Questions are always listed. To see older results: dalan inbox --all --since all'), inbox);

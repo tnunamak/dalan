@@ -4,6 +4,25 @@ import {parsedCommandOptions} from './cli-options.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { requesterClientIds } from './requester-client-profile.mjs';
 
+// The ordinary first job: one question that needs no repository or job file. Submit, wait and get help show these
+// same lines, so the screens cannot drift apart. The question stands in double quotes: ownCommands leaves text in
+// single quotes as it is, and someone who opened help through npx must read npx commands.
+const FIRST_QUESTION = '"What does a database index do?"';
+const LATER = ['dalan wait REQUEST_ID', 'dalan get REQUEST_ID'];
+const FIRST_JOB = [
+  'First job: a question that needs no repository or job file. This assumes a worker that is',
+  'connected and listening for jobs. With more than one worker, add --worker NAME to pick one.',
+  `  dalan submit --wait --brief ${FIRST_QUESTION}`,
+  'On a terminal it prints the Request ID, then the answer when it arrives.', '',
+  'To come back later instead, send it once without --wait; owner-digest keeps the result for you:',
+  `  dalan submit --consumer owner-digest --brief ${FIRST_QUESTION}`,
+  'Copy REQUEST_ID from the Request ID line it prints. When you are back, run in order:',
+  ...LATER.map(command => `  ${command}`),
+  'If a wait times out (exit 124), the job is still open: wait again; do not send it again.',
+];
+// The same two steps as one example line, for wait and get help.
+const LATER_EXAMPLE = [`Example: ${LATER.join(', then ')}`, 'REQUEST_ID is the ID on the Request ID line that dalan submit prints.'];
+
 // Order matters: it is the order of the help screens. `group` is where a command shows on the short screen;
 // commands without a group only appear under `dalan help --all`, and internal maintenance commands only under
 // `dalan help --internal`. Every command runs and has its own help either way.
@@ -109,9 +128,9 @@ export const COMMANDS = [
       '  --on-failure run|cancel   with --after: when the earlier job did not complete, run this job anyway or cancel it (default cancel)',
       '  --revises REQUEST_ID      this job corrects that job (one you submitted). It cancels nothing: a worker still on it is told, and its result can no longer be accepted or applied. Send a new --revision',
       '                            A job that ended with no patch gets one replacement in total; a second is refused (replacement_limit), and one with unsettled effects waits (replacement_prior_effects_unknown).', '  --json                    print JSON', '',
-      'Examples (the first job):',
+      ...FIRST_JOB, '', 'Examples (a job from a JSON file):',
       '  dalan submit --worker local --execution none --consumer owner-digest --file first-job.json --json', '  dalan wait REQUEST_ID', '  dalan get REQUEST_ID', '  dalan decide REQUEST_ID accepted',
-      '', 'Example (a question that needs no files):', '  dalan submit --worker local --consumer owner-digest --wait --brief "What does a database index do?"', '',
+      '',
       'Replace REQUEST_ID with the request_id that submit prints. Read the report before you accept it.', `first-job.json and the full walk-through: ${docsUrl('docs/manual-setup.md', 'submit-finish-and-read-the-result')}`] },
   { name: 'forecast', summary: 'Preview a job’s admission without queuing it', usage: 'dalan forecast (--file PATH | --stdin | --brief TEXT) [options]',
     detail: ['Runs the same admission checks as dalan submit --dry-run. Nothing is queued or reserved.', 'Use submit input and worker options. --json prints the admission report.'] },
@@ -121,12 +140,13 @@ export const COMMANDS = [
   { name: 'status', group: 'everyday', summary: 'Show the bridge, queue and worker state', usage: 'dalan status [--all | --explain | --request ID] [--json]',
     detail: ['Prints one screen: whether Dalan is working, what is waiting and what you must do.', '', 'Options:', '  --all         every line: routes, declarations, backup, plugins and trust; with --json, the full unread list', '  --explain     describe the bridge state and recent metrics', '  --request ID  show one job’s state and timing without consuming its result', '  --json        print JSON', '  --support --json  print a short record for a support question; use the two together, alone', '', 'Example: dalan status --request REQUEST_ID --json'] },
   { name: 'get', group: 'everyday', summary: 'Show one job (or message) by ID', usage: 'dalan get ID [--peek | --w2-inbox | --w2-report | --w2-admission] [--json]',
-    detail: ['Prints the job\'s state, progress, report and artifacts. A named reader or terminal marks a finished result as read; an unnamed piped read only peeks. Use --consumer to name the reader.', 'On a terminal it prints a short view; piped, or with --json, it prints the full JSON record.', '', 'Use --w2-inbox to check the original request’s durable return status without marking it read, acknowledging it, or downloading a report. It uses the original owner receipt.', '', 'Use --w2-report to read the exact archived report while its W2 promise still holds. It never marks the request read or falls back to legacy delivery.', '', 'If the original receipt saved W2 consent, both commands require the bridge to confirm that exact lifetime.', '', 'After an uncertain W2 submission, use --w2-admission to check the original saved receipt without resubmitting or reading a result.', '', 'Example: dalan get REQUEST_ID --w2-admission'] },
+    detail: ['Prints the job\'s state, progress, report and artifacts. A named reader or terminal marks a finished result as read; an unnamed piped read only peeks. Use --consumer to name the reader.', 'On a terminal it prints a short view; piped, or with --json, it prints the full JSON record.', '', ...LATER_EXAMPLE, '', 'Use --w2-inbox to check the original request’s durable return status without marking it read, acknowledging it, or downloading a report. It uses the original owner receipt.', '', 'Use --w2-report to read the exact archived report while its W2 promise still holds. It never marks the request read or falls back to legacy delivery.', '', 'If the original receipt saved W2 consent, both commands require the bridge to confirm that exact lifetime.', '', 'After an uncertain W2 submission, use --w2-admission to check the original saved receipt without resubmitting or reading a result.', '', 'Example (after an uncertain W2 submission): dalan get REQUEST_ID --w2-admission'] },
   { name: 'wait', group: 'everyday', summary: 'Wait for a job to finish', usage: 'dalan wait ID [--timeout S] | wait --drained --producer-thread ID [--max-claimed N] [--max-queued N] [--timeout S]',
     detail: ['Waits until job ID reaches a final state, or until the timeout. With --drained, waits until your queue has drained.', '',
+      'A job can wait silently before a worker takes it. The default five minutes can expire before a worker that checks every 15 minutes comes back.',
       'Options:', '  --timeout S  seconds to wait: 1 to 3600 for a job (default: 300); 1 to 86400 with --drained (default: 1740)', 'A named reader or terminal marks a finished job read; an unnamed piped wait only peeks.', '',
       '--drained needs --producer-thread ID unless the command runs inside a Claude Code or Codex session, which supplies it.', '',
-      'Exit status for a job: 0 finished, 3 blocker or question, 4 cancelled, 5 the worker is on a usage break, 124 timeout (the job is still open), 1 error.', '', 'Example: dalan wait REQUEST_ID --timeout 3600, then dalan get REQUEST_ID.', 'Exit 124 leaves the job open; inspect it with dalan get before waiting again.'] },
+      'Exit status for a job: 0 finished, 3 blocker or question, 4 cancelled, 5 the worker is on a usage break, 124 timeout (the job is still open), 1 error.', '', ...LATER_EXAMPLE, 'To wait up to an hour: dalan wait REQUEST_ID --timeout 3600', 'Exit 124 leaves the job open; inspect it with dalan get before waiting again.'] },
   { name: 'inbox', group: 'everyday', summary: 'List jobs and messages that need you', usage: 'dalan inbox [--all | --producer ID] [--since RFC3339] [--json] | dalan inbox --mark-read [ID...] [--before RFC3339] | dalan inbox --repository OWNER/NAME [--json] | dalan inbox --notice [--json] | dalan inbox --turn [--all] [--json]',
     detail: ['Lists what needs you. A producer is the shell or agent session that submitted the job. Inside a Claude Code or Codex session, plain dalan inbox lists that session\'s jobs.', 'Outside a Claude Code or Codex session, plain dalan inbox lists every producer\'s jobs on this bridge home.', '--all lists every producer anywhere; --producer ID lists one.', 'The owner’s unread agent messages show the newest 20 by default; --all lists all of them, independent of the result age window. Listing marks no agent message read.', '', 'Options:', '  --since, --before  an RFC3339 time or a duration such as 72h or 3d', '', 'Default window: jobs updated in the last 72 hours. Questions are always listed. To see older results: dalan inbox --all --since all', '', 'A line marked "wake held: parent_stopped" is a result or question that did not reach your T3 thread because the thread\'s latest run was stopped. It stays queued and sends when the thread runs again; read it now with dalan get.', '', '--notice prints one line about this session’s finished jobs that no notice or list has shown yet, then never repeats them; with none it prints nothing. It looks back 7 days, marks nothing read and never fails, so a client can run it at session start.', 'Once a day for each repository, it adds one line when finished results there were never read, whichever session sent them.', '', '--repository OWNER/NAME lists those: finished one to seven days ago, not background work, never read, no decision. It marks nothing read.', '', 'Example: dalan inbox --all, then dalan get REQUEST_ID'] },
   { name: 'acknowledge-result', summary: 'Acknowledge a T3 result you received', usage: 'dalan acknowledge-result ID --event EVENT_ID --receipt REPORT_RECEIPT_ID [--json]',
@@ -287,6 +307,7 @@ function submitShortHelp() {
     '  --worker NAME      choose the worker when there is more than one',
     '  --wait             wait for the result',
     '  --json             print JSON', '',
+    ...FIRST_JOB, '',
     'Example: dalan submit --repo OWNER/REPO --brief "Why does the login test fail?"',
     '', 'All options: dalan submit --help --all'].join('\n');
 }

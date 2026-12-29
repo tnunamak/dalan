@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { gitEnv } from './git-env.mjs';
-import { decidedSql } from './consumption.mjs';
+import { READ_AT, SETTLED } from './work-owner.mjs';
 
 const DAY_MS = 86400000;
 /** Sent between seven days and one day ago: younger ones may still be read by the session that asked. */
@@ -14,23 +14,28 @@ export const UNREAD_FROM_MS = 7 * DAY_MS, UNREAD_UNTIL_MS = DAY_MS;
 const LISTED = 50;
 export const isRepository = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/.test(name);
 
-/** Finished, not background work, never read by its owner and without a decision. Newest first; `count` is the whole number. */
+/** Finished, not background work, read by nobody and not closed. Newest first; `count` is the whole number. */
 export function unreadInRepository(db, { repository, nowMs, limit = LISTED }) {
   if (!isRepository(repository)) throw new Error('repository must be OWNER/NAME');
   const iso = ms => new Date(ms).toISOString();
   const rows = db.prepare(`SELECT a.request_id,a.target_worker worker,a.created_at sent_at FROM assignments a
-    WHERE a.status='finished' AND a.priority='normal' AND a.created_at>=? AND a.created_at<? AND a.owner_read_at IS NULL
+    WHERE a.status='finished' AND a.priority='normal' AND a.created_at>=? AND a.created_at<? AND ${READ_AT} IS NULL
+      AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND +e.type='consumed') -- anybody's reading, also that of a later session
       AND json_extract(a.payload,'$.inputs[0].github_repo')=? COLLATE NOCASE
-      AND NOT ${decidedSql('a.request_id')}
+      AND NOT ${SETTLED}
     ORDER BY a.created_at DESC,a.request_id`).all(iso(nowMs - UNREAD_FROM_MS), iso(nowMs - UNREAD_UNTIL_MS), repository);
   return { repository, count: rows.length, items: rows.slice(0, limit) };
 }
 
+/** OWNER/NAME of a GitHub address, or null. */
+export function githubName(url) {
+  const found = /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(url);
+  return found && isRepository(found[1]) ? found[1] : null;
+}
 /** The GitHub repository of a folder, from its `origin`, or null. Reads the git configuration only; nothing is contacted. */
 export function repositoryOf(directory, { run = spawnSync, timeout = 1500 } = {}) {
   const read = run('git', ['-C', directory, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', timeout: Math.max(1, Math.min(1500, Math.ceil(timeout))), env: gitEnv(), stdio: ['ignore', 'pipe', 'ignore'] });
-  const found = /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(read.status === 0 ? read.stdout.trim() : '');
-  return found && isRepository(found[1]) ? found[1] : null;
+  return read.status === 0 ? githubName(read.stdout.trim()) : null;
 }
 
 // One mark for each repository and day (UTC). Its name holds the day, so a new day needs no removal first, and of two sessions that

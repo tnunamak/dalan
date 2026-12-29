@@ -113,7 +113,8 @@ test('wait check provenance uses the sealed diff and observed check input, not a
 test('local MCP wait verifies the requested job and bounded owner receipt before rendering a report',async t=>{
   const request_id='req_owner_wait_fixture',receipt_id='report_123e4567-e89b-42d3-a456-426614174000';
   const exact='An inert owner report ☕\r\n'.repeat(1500);
-  const finished={status:'finished',request_id,receipt_id,owner_report_exact:true,report_summary:'fixture',report_result:exact};
+  const result_cost='Cost: waited 2 s; worked 10 s.';
+  const finished={status:'finished',request_id,receipt_id,owner_report_exact:true,report_summary:'fixture',report_result:exact,result_cost};
   const spawn=childProcess.spawn;
   let child,invocations=0;
   childProcess.spawn=(file,args)=>{
@@ -140,6 +141,7 @@ test('local MCP wait verifies the requested job and bounded owner receipt before
   assert.equal(done.isError,undefined);
   assert.equal(done.structuredContent.request_id,request_id);
   assert.equal(done.structuredContent.receipt_id,receipt_id);
+  assert.equal(done.structuredContent.result_cost,result_cost);
   assert.equal(done.structuredContent.report_result,exact,'qualified exact report exceeds the ordinary cap without truncation');
 
   const {request_id:_id,receipt_id:_receipt,...anonymous}=finished;

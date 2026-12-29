@@ -175,8 +175,9 @@ test('an empty patch or unrelated artifact never offers apply', () => {
 for (const outcome of ['failed', 'blocked', 'refused_by_provider', undefined]) {
   test(`finished job with ${outcome ?? 'no report'} offers no acceptance guidance`, () => {
     const job = { status: 'finished', ...(outcome === undefined ? {} : { report: { outcome } }) };
-    assert.doesNotMatch(formatGetSummary(job, options), /Next:|decide job-original/);
-    assert.equal(formatGetEndNote(job, options), null);
+    assert.doesNotMatch(formatGetSummary(job, options), /Next:|decide job-original (?!not_useful$)/m);
+    assert.equal(formatGetEndNote(job, options), outcome === undefined ? null
+      : 'To try again: dalan submit --follows job-original --brief "TEXT"\nTo clear this result: dalan decide job-original not_useful');
   });
 }
 test('a blocked job offers partial patch review, but follows a correction first', () => {
@@ -198,7 +199,8 @@ test('a blocked job offers partial patch review, but follows a correction first'
     patch_artifact: { artifact_id: 'artifact-empty', size: 0 },
   } } };
   assert.doesNotMatch(formatGetSummary(invalid, options), /Partial patch|Next:/);
-  assert.equal(formatGetEndNote(invalid, options), null);
+  assert.match(formatGetEndNote(invalid, options), /dalan submit --follows job-original/);
+  assert.match(formatGetEndNote(invalid, options), /dalan decide job-original not_useful/);
 });
 for (const [status, next] of [
   ['running', 'Next: dalan wait job-original --timeout 3600, then dalan get job-original'],
@@ -400,4 +402,28 @@ test('the human get view puts the report notice once, above the report text only
   assert.ok(resultOnly.indexOf(notice) > -1 && resultOnly.indexOf(notice) < resultOnly.indexOf('body'));
   for (const job of [{ status: 'claimed' }, { status: 'finished', report: { outcome: 'completed' } }])
     assert.doesNotMatch(formatGetSummary(job, options), /untrusted data from the worker/);
+});
+
+test('presentation: patch destination and not-useful decision', () => {
+  const job={status:'finished',assignment:{inputs:[{github_repo:'example/project',base_ref:'dev'}]},
+    report:{outcome:'completed',workspace_evidence:{patch_artifact:{artifact_id:'art_fixture',size:32}}}};
+  assert.match(formatGetSummary(job,options),/Repository for patch: example\/project \(dev\)/);
+  assert.match(formatGetSummary(job,options),/Next: dalan apply job-original/);
+  job.decision={decision:'not_useful'};
+  assert.doesNotMatch(formatGetSummary(job,options),/Next: dalan apply/);
+  assert.doesNotMatch(formatGetEndNote(job,options)??'',/Next: dalan apply/);
+});
+test('presentation: failed or blocked report without a patch has two next steps', () => {
+  const change={status:'finished',report:{outcome:'failed'},result_outcome:'failed',decide_command:'dalan decide job-original WORD',
+    assignment:{execution_scope:'implementation',inputs:[{github_repo:'example/project'}]}};
+  for(const text of [formatGetSummary(change,options),formatGetEndNote(change,options)]) {
+    assert.match(text,/To try again: dalan submit --follows job-original --repo example\/project --change --brief "TEXT"$/m);
+    assert.equal(text.split('dalan decide').length,2,'one line says how to close the job');
+  }
+  for(const outcome of ['failed','blocked']) {
+    const job={status:'finished',report:{outcome}};
+    assert.match(formatGetSummary(job,options),/dalan submit --follows job-original/);
+    assert.match(formatGetSummary(job,options),/dalan decide job-original not_useful/);
+    assert.match(formatGetEndNote(job,options)??'',/dalan submit --follows job-original/);
+  }
 });

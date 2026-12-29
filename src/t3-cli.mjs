@@ -112,10 +112,11 @@ export function threadMetadata(projection) {
   };
 }
 
-// Messages of the last `turns` runs, newest last. `answers` keeps the agent's replies only. Text over maxChars is cut and marked.
-export function threadMessages(projection, { detail = 'messages', turns, maxChars } = {}) {
+// Messages of the last `turns` runs (the first `turns` with `first`), newest last. `answers` keeps the agent's replies only. Text over maxChars is cut and marked.
+export function threadMessages(projection, { detail = 'messages', turns, maxChars, first = false } = {}) {
   const runs = byOrdinal(projection.runs);
-  const keep = Number.isInteger(turns) && turns > 0 ? new Set(runs.slice(-turns).map(run => run.id)) : null;
+  const keep = Number.isInteger(turns) && turns > 0
+    ? new Set((first ? runs.slice(0, turns) : runs.slice(-turns)).map(run => run.id)) : null;
   let messages = (projection.messages ?? []).filter(message => !keep || keep.has(message.runId));
   if (detail === 'answers') messages = messages.filter(message => message.role === 'assistant');
   return messages.map(message => {
@@ -179,7 +180,10 @@ async function t3Json(command, args, input) {
 async function readThread(s, threadId, flags) {
   const projection = await bounded(s, threadId);
   if (!projection||flags['expected-environment']!==undefined&&projection.thread?.id!==threadId) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
-  const messages = threadMessages(projection, { detail: flags.detail, turns: count(flags.turns), maxChars: count(flags['max-chars']) });
+  const first = flags['first-turn'] === true;
+  if (flags.turns !== undefined && !(Number.isInteger(count(flags.turns)) && count(flags.turns) > 0)) throw new T3CliError('T3_USAGE', 'threads read: --turns must be a whole number of 1 or more');
+  const turns = count(flags.turns) ?? (first || flags['last-turn'] === true ? 1 : undefined);
+  const messages = threadMessages(projection, { detail: flags.detail, turns, maxChars: count(flags['max-chars']), first });
   const shownRuns = new Set(messages.map(message => message.runId));
   return { thread: { ...threadMetadata(projection), messages, view: { omittedTurns: Math.max(0, byOrdinal(projection.runs).length - shownRuns.size) } }, runtime: { environmentId: s.environmentId } };
 }
@@ -241,10 +245,45 @@ const waitSeconds = value => {
   return Number.isSafeInteger(seconds) && seconds <= MAX_WAIT_SECONDS ? seconds : null;
 };
 
+// Every option each verb takes. Anything else is refused by name before T3 is
+// read or written, instead of being silently ignored and answering a different
+// question than the caller asked. The lists cover every option Dalan itself
+// passes to this command (callT3's --json/--origin prefix, the arg builders in
+// src/t3.mjs, and src/t3-control.mjs appending --expected-environment), plus the
+// names a verb refuses as unsupported, so those keep their specific refusal.
+const VERB_OPTIONS = {
+  'projects list': [],
+  'threads inspect': ['thread', 'expected-environment'],
+  'threads read': ['thread', 'detail', 'turns', 'max-chars', 'first-turn', 'last-turn', 'expected-environment'],
+  'threads send': ['thread', 'stdin', 'prompt', 'if-busy', 'provider', 'model', 'option', 'wake-settled',
+    'idempotency-key', 'expected-environment',
+    'speed-mode', 'thinking-effort', 'permission', 'interaction-mode', 'wait', 'timeout', 'detail', 'max-chars'],
+  'threads create': ['stdin', 'open', 'cwd', 'workspace-mode', 'provider', 'model', 'option', 'expected-environment',
+    'project-policy', 'speed-mode', 'thinking-effort', 'env-mode', 'permission', 'interaction-mode',
+    'wait', 'timeout', 'detail', 'max-chars'],
+  'threads wait': ['thread', 'timeout', 'detail', 'turns', 'max-chars', 'expected-environment'],
+  'threads list': ['cwd', 'project', 'status', 'workspace-mode', 'limit', 'expected-environment'],
+  'threads set': ['thread', 'provider', 'model', 'thinking-effort', 'permission', 'interaction-mode', 'speed-mode', 'option'],
+};
+
 export async function run(argv, stdin = readStdin) {
-  const { positional: [group, verb], flags } = parse(argv.filter(arg => arg !== '--json'));
+  const { positional, flags } = parse(argv.filter(arg => arg !== '--json'));
+  const [group, verb] = positional;
   if (flags.origin !== undefined) delete flags.origin; // The adapter passes the loopback origin; the runtime record decides it.
   const key = `${group} ${verb}`;
+  const options = VERB_OPTIONS[key];
+  if (options) {
+    const unknown = Object.keys(flags).filter(name => !options.includes(name));
+    if (unknown.length)
+      throw new T3CliError('T3_UNSUPPORTED', `${key}: ${unknown.map(name => `--${name}`).join(', ')} is not an option this command takes`);
+    if (positional.length > 2)
+      throw new T3CliError('T3_USAGE', `${key}: unexpected argument ${positional[2]}`);
+  }
+  if (key === 'threads read' && flags['first-turn'] === true && flags['last-turn'] === true)
+    throw new T3CliError('T3_USAGE', 'threads read: --first-turn and --last-turn cannot be combined');
+  if (key === 'threads list' && flags['workspace-mode'] !== undefined
+      && !['local', 'worktree'].includes(flags['workspace-mode']))
+    throw new T3CliError('T3_UNSUPPORTED', `threads list: --workspace-mode ${flags['workspace-mode']} has no equivalent on the supported T3 surface`);
   if (key === 'projects list') return withSession(async s => ({ projects: await projects(s), runtime: { environmentId: s.environmentId } }));
   if (key === 'threads inspect') {
     return withSession(async s => {
@@ -252,10 +291,11 @@ export async function run(argv, stdin = readStdin) {
       // The development T3 answers only while the main one does not. That it does not know a thread says nothing about the main one.
       if (!projection && s.name === 'dev') throw new T3CliError('T3_PRE_DISPATCH', 'only the development T3 answers, and it does not know this thread; start the main T3');
       return { thread: projection ? threadMetadata(projection) : null, runtime: { environmentId: s.environmentId } };
-    });
+    }, flags['expected-environment']);
   }
   if (key === 'threads read') return withSession(s => readThread(s, flags.thread, flags),flags['expected-environment']);
   if (key === 'threads send') {
+    unsupported(flags, ['wait', 'timeout', 'detail', 'max-chars'], 'threads send');
     const selection = modelSelection(flags, 'threads send');
     const idempotencyKey = flags['idempotency-key'];
     if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !idempotencyKey)) throw new T3CliError('T3_USAGE', 'threads send: --idempotency-key needs a value');
@@ -306,7 +346,7 @@ export async function run(argv, stdin = readStdin) {
     },flags['expected-environment']).catch(error=>{throw mayHaveArrived?error:Object.assign(error,{notSent:true});});
   }
   if (key === 'threads create') {
-    unsupported(flags, ['env-mode', 'project-policy', 'wait', 'timeout'], 'threads create');
+    unsupported(flags, ['env-mode', 'project-policy', 'wait', 'timeout', 'detail', 'max-chars'], 'threads create');
     if (flags.open && flags.open !== 'none') throw new T3CliError('T3_UNSUPPORTED', 'threads create: --open has no equivalent on the supported T3 surface');
     const selection = modelSelection(flags, 'threads create');
     if (!flags.cwd) throw new T3CliError('T3_USAGE', 'threads create: --cwd is required');
@@ -327,7 +367,7 @@ export async function run(argv, stdin = readStdin) {
       const id = started?.threadId ?? started?.thread?.threadId ?? started?.id;
       if (typeof id !== 'string') throw new T3CliError('T3_COMMAND', 't3 thread start did not return a thread id');
       return { thread: { id, projectId: started?.projectId ?? started?.thread?.projectId ?? null }, runtime: { environmentId: s.environmentId } };
-    });
+    }, flags['expected-environment']);
   }
   if (key === 'threads wait') {
     // A non-numeric or out-of-range timeout would make the deadline NaN or Infinity, and such a deadline is never reached.
@@ -358,8 +398,11 @@ export async function run(argv, stdin = readStdin) {
         projectIds = new Set(chosen.map(project => project.id));
       }
       const status = flags.status ?? 'active';
+      // A worktree thread carries its worktree path in the shell snapshot; a local one does not.
+      const workspaceMode = flags['workspace-mode'];
       const rows = [...(shell?.threads ?? []), ...(shell?.archivedThreads ?? [])]
-        .filter(t => !t.deletedAt && (!projectIds || projectIds.has(t.projectId)) && (status === 'all' || lifecycle(t) === status))
+        .filter(t => !t.deletedAt && (!projectIds || projectIds.has(t.projectId)) && (status === 'all' || lifecycle(t) === status)
+          && (workspaceMode === undefined || (workspaceMode === 'worktree') === Boolean(t.worktreePath)))
         .sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')));
       const limit = count(flags.limit) ?? 2000;
       const threads = rows.slice(0, limit).map(t => ({

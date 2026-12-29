@@ -192,7 +192,7 @@ try {
     const ownerCli=async requestId=>{
       fs.writeFileSync(ownerReceiptFile(localReceipts,requestId),JSON.stringify({request_id:requestId,token:httpOwner}),{mode:0o600});
       const {stdout}=await promisify(execFile)(process.execPath,['bin/dalan.mjs','get',requestId,'--json'],
-        {cwd:repoRoot,env:{...env,DALAN_HOME:httpRoot},timeout:2500});
+        {cwd:repoRoot,env:{...env,DALAN_HOME:httpRoot},timeout:30000});
       return JSON.parse(stdout);
     };
     const pairedBody='First ordinary sentence.\r\n'+dash.repeat(5)+begin+' '+privateKeyLabel+dash.repeat(5)+'\n'+

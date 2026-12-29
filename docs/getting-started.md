@@ -188,13 +188,13 @@ Send a first job that needs no repository:
 dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief "Explain what a database index does. Do not read files, run commands or call external services."
 ```
 
-`--execution none` means that Dalan runs nothing on your computer for this job. It does not stop the worker from running commands on a computer of its own; the brief above does. `--consumer owner-digest` says you read the result yourself. In a terminal that is the default. Inside a Claude Code or Codex session, leave it out and that session takes the result. `--wait` keeps the command running and prints the result here when the worker finishes. It waits up to 300 seconds by default; add `--timeout 3600` to wait up to an hour. A timeout does not cancel the job: run `dalan wait REQUEST_ID` to wait again. Dalan first prints a request ID.
+`--execution none` means that Dalan runs nothing on your computer for this job. It does not stop the worker from running commands on a computer of its own; the brief above does. `--consumer owner-digest` says you read the result yourself. In a terminal that is the default. Inside a Claude Code or Codex session, leave it out and that session takes the result. `--wait` keeps the command running and prints the result here when the worker finishes. It waits up to 300 seconds by default; add `--timeout 3600` to wait up to an hour. A timeout only stops the terminal from waiting; five minutes is less than the nominal 15-minute Muse interval. It does not cancel the job. Dalan first prints a request ID; check that same ID before waiting again.
 
-If `dalan worker run` is running, it takes the job by itself. Otherwise paste the line that starts with `Send your worker:` into the worker's chat. This is the one thing you tell the worker: a hosted chat agent acts only when someone messages it, so Dalan cannot start it from outside. You can also [ask Muse to look for jobs by itself](workers/muse.md#let-muse-check-by-itself). If your worker runs on a schedule, skip it; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](pull-workers.md).
+If `dalan worker run` is running, it takes the job by itself. Otherwise paste the line that starts with `Send your worker:` into the worker's chat. For manual ChatGPT pickup, tell it "Take the next Dalan job." A submitted job can stay queued until a worker checks and claims it. You can also [ask Muse to look for jobs by itself](workers/muse.md#let-muse-check-by-itself), but a scheduled check may run late. If your worker is already checking on a schedule, you need not send the manual prompt; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](pull-workers.md).
 
 ### 5. Get the result
 
-`dalan submit --wait` ends with the answer. For a program (the output is no terminal, or `--json`) it is one line of JSON with the answer in `report_result`. If you stopped waiting, or to read it again, run:
+`dalan submit --wait` prints the answer if the job finishes before the wait ends. For a program (the output is no terminal, or `--json`) it is one line of JSON with the answer in `report_result`. If you stopped waiting, or to read it again, run:
 
 ```sh
 dalan wait REQUEST_ID
@@ -324,10 +324,11 @@ You need:
 npx @tnunamak/dalan try --local
 ```
 
-**2. In a second terminal, let opencode wait for jobs.** The first line installs it.
+**2. In a second terminal, let opencode wait for jobs.** The first line installs it. An older executable may still be first on your PATH, even after a successful global install. Check `opencode --version` before using the worker command below: it is for opencode 2; for opencode 1, leave out `--standalone`.
 
 ```sh
 npm install -g --allow-scripts=@opencode/cli @opencode/cli
+opencode --version
 DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker run local -- opencode run --standalone --auto
 ```
 
@@ -361,7 +362,7 @@ Then say:
 - **The folder.** The first line of step 1 names the trial's folder. If it is not `~/.local/share/dalan-trial`, use yours in the commands.
 - **The tests pass before the fix.** The example is from an earlier trial. Remove that trial as described above, and start again.
 - **The first terminal shows a line for Claude Code.** It did not find opencode yet. Use the lines of step 2.
-- **The installation stops with `EEXIST`.** You have opencode 1. Remove it with `npm uninstall -g opencode-ai` and run the line again. Or keep it, and run only the second line, without `--standalone`.
+- **The installation stops with `EEXIST`.** Another executable may already own that path. Check the version your shell finds before choosing which installed binary to keep. For opencode 1, use the worker command without `--standalone`; for opencode 2, keep that flag.
 - **The free model has reached its limit.** Everyone behind the same internet address shares it. The second terminal says so, and shows the line that lets another agent do the job. After you run that line, tell Claude Code: "The runner is back. Wait for the job again." If the job had already come back as blocked, ask for the fix again.
 - **Claude Code asks before it uses Dalan.** Allow it. To see the fix first, add to your request: "Show me the fix before you put it in."
 
