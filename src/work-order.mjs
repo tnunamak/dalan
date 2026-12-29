@@ -258,8 +258,16 @@ export async function compileWorkOrder(request, deps) {
   };
   const fail = error => {
     if (error?.code === 'DOT_BRIDGE_INFRASTRUCTURE') throw error;
+    const found=reasonsFromError(error);
+    if(request.inheritedScope) for(const reason of found) {
+      if(reason.field!=='scope_paths'||!['sensitive_path','sensitive_path_hard'].includes(reason.code)) continue;
+      const file=safeExcludedScopePath(error.sensitive_path)??'the protected path';
+      reason.message=`The correction took ${file} from the earlier job. The current rules keep it out.`;
+      reason.fix=`Name the files or directories the correction should read, leaving out ${file}.`;
+      error.message=`${reason.message} ${reason.fix}`;
+    }
     refusal ??= error;
-    reasons.push(...reasonsFromError(error));
+    reasons.push(...found);
   };
   try { payload = deps.render(request.assignment); } catch (error) { fail(error); }
   checkDeadline(payload);

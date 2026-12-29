@@ -3990,7 +3990,7 @@ const adminServer=http.createServer(async(req,res)=>{
         retry?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(body.assignment.request_id).payload):undefined));
       // Decided here for every way of sending: a correction that names no paths has those of its first job, without the files kept out of
       // it. Only for the sender of that job; checkRetry below refuses anybody else.
-      let kept=null, keptNote=null;
+      let kept=null, keptNote=null, inheritedScope=false;
       const ownsPrior=revises&&(()=>{ try { store.owner(revises.prior_id,revises.prior_token); return store.hasAssignment(revises.prior_id); } catch { return false; } })();
       const sent=ownsPrior&&retry&&!namesPaths(body.assignment)?sentPaths(readAdmissionRecord(store.db,body.assignment.request_id).scope_diff):undefined;
       if(sent) { if(sent.length) body.assignment={...body.assignment,scope_paths:sent}; }
@@ -3999,6 +3999,7 @@ const adminServer=http.createServer(async(req,res)=>{
         kept=keptFromCorrected(prior,readAdmissionRecord(store.db,revises.prior_id).scope_diff,body.assignment);
         if(kept?.scope_paths&&!(revises.require_active_prior===true&&prior.paged_read_scope===true)) {
           body.assignment={...body.assignment,scope_paths:kept.scope_paths};
+          inheritedScope=true;
           keptNote=keptPathsNote(revises.prior_id,kept.scope_paths);
         } else if(kept===null&&revises.require_active_prior===true&&body.assignment?.execution_scope==='implementation'&&!namesPaths(body.assignment)&&
           body.assignment.inputs?.some?.(input=>input?.github_repo)) body.assignment={...body.assignment,scope_paths:['.']}; // another repository is new work, and a change job gets it whole
@@ -4278,7 +4279,7 @@ const adminServer=http.createServer(async(req,res)=>{
         // checkRetry has already verified the prior owner's capability and the active worker.
         const priorAssignment=revises?.require_active_prior===true?store.get(revises.prior_id).assignment:null;
         const inheritedExclusions=priorAssignment?priorAssignment.scope_excluded:kept?.left_out;
-        order=await compileWorkOrder({assignment:payload,privateOwnerProse,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
+        order=await compileWorkOrder({assignment:payload,inheritedScope,privateOwnerProse,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
           render:renderAssignment,
           admitExecution:(p,r)=>{

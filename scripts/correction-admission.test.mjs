@@ -11,7 +11,7 @@ import { recordSubmitAdmission } from '../src/admission-accuracy.mjs';
 import { ownerReceiptFile } from '../src/paths.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 
-test('a correction with a bad prior token gets the same refusal for either request ID', async t => {
+test('correction admission keeps retries and refusals tied to the earlier job', async t => {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-correction-admission-'));
   const data=path.join(home,'.local/share/dot-bridge');
   fs.mkdirSync(data,{recursive:true,mode:0o700});
@@ -39,8 +39,9 @@ test('a correction with a bad prior token gets the same refusal for either reque
   fs.mkdirSync(config,{recursive:true});
   fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{dot:{
     connections:[{issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}],repos:['example/fixture']}}}),{mode:0o600});
-  const child=spawn(process.execPath,['--input-type=module','-e',
-    "process.on('disconnect',()=>process.exit(0)); await (await import('./src/server.mjs')).main({loopbackOnly:true});"],{
+  fs.writeFileSync(path.join(config,'submission-policy.json'),JSON.stringify({version:1,sensitive_paths:['docs']}),{mode:0o600});
+  const child=spawn(process.execPath,['-e',
+    "process.on('disconnect',()=>process.exit(0)); import('./src/server.mjs').then(({main})=>main({loopbackOnly:true}));"],{
     cwd:path.resolve(import.meta.dirname,'..'),
     env:{...process.env,HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1'},
     stdio:['ignore','pipe','pipe','ipc'],
@@ -53,17 +54,27 @@ test('a correction with a bad prior token gets the same refusal for either reque
     child.stdout.on('data',collect);child.stderr.on('data',collect);
     exited.then(()=>reject(new Error(output)));
   });
-  const submit=request_id=>new Promise((resolve,reject)=>{
-    const body=withConsumer('/submit',{assignment:{...assignment,request_id},owner_token:token,execution:'none',
-      revises:{prior_id:prior,prior_token:'fixture-wrong-token'}});
+  const submit=(job,prior_token)=>new Promise((resolve,reject)=>{
+    const body=withConsumer('/submit',{assignment:job,owner_token:token,execution:'none',
+      revises:{prior_id:prior,prior_token}});
     const req=http.request({socketPath:path.join(data,'admin.sock'),path:'/submit',method:'POST',headers:{'content-type':'application/json'}},res=>{
-      let raw='';res.on('data',chunk=>raw+=chunk);res.on('end',()=>resolve({status:res.statusCode,error:JSON.parse(raw).error}));
+      let raw='';res.on('data',chunk=>raw+=chunk);res.on('end',()=>resolve({status:res.statusCode,...JSON.parse(raw)}));
     });
     req.on('error',reject);req.end(JSON.stringify(body));
   });
-  const stored=await submit(id), fresh=await submit('fixture-free-id');
+  const stored=await submit(assignment,'fixture-wrong-token');
+  const fresh=await submit({...assignment,request_id:'fixture-free-id'},'fixture-wrong-token');
   assert.equal(fresh.status,400);
-  assert.deepEqual(stored,fresh);
+  assert.equal(stored.status,400);
+  assert.equal(stored.error,fresh.error);
+
+  const {scope_paths:originalScope,...readCorrection}=first;
+  const rejected=await submit({...readCorrection,request_id:'fixture-protected-correction'},token);
+  assert.equal(rejected.status,400,JSON.stringify({error:rejected.error,reason:rejected.reason,detail:rejected.detail,keys:Object.keys(rejected)}));
+  assert.match(rejected.error,/earlier job/);
+  assert.equal(rejected.reasons[0].code,'sensitive_path');
+  assert.match(rejected.reasons[0].fix,/name the files or directories the correction should read/i);
+  assert.doesNotMatch(rejected.error+' '+rejected.reasons[0].fix,/scope_paths/);
 
   const {scope_paths,...omitted}=legacy;
   const retry=async body=>{
