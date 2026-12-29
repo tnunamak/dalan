@@ -1,15 +1,38 @@
 // The updater runs this file once under one timeout. Only this helper reads the
 // source. Remove its argument and close the database before loading the candidate.
 import fs from 'node:fs';
+import { once } from 'node:events';
+import { Worker } from 'node:worker_threads';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { readOwnerKey } from './upgrade-snapshot.mjs';
 import { historyState } from './restore-witness.mjs';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 import { migrationEffect } from './service-update-rehearsal.mjs';
 
-const [live, storeEntry] = process.argv.splice(2);
+const [live, storeEntry, updater, deadline] = process.argv.splice(2);
 const dir = process.env.HOME, copy = path.join(dir, 'bridge.db');
+// Hold the directory before checking parentage. If cleanup won the race, the
+// updater is already gone and we must never start reading the live database.
+const release = acquirePrivateLock(path.join(dir, 'trial.lock'), 'The trial folder is being removed.', { removable: true });
+process.once('exit', release);
+
+// The main thread can be inside VACUUM for the entire remaining budget.
+// Only signal this process, never the updater or a PID read from disk.
+const watch = new Worker(`
+  const { parentPort, workerData: { parent, end } } = require('node:worker_threads');
+  function check() {
+    const left = end - process.hrtime.bigint();
+    if (process.ppid !== parent || left <= 0n) process.kill(process.pid, 'SIGKILL');
+    else setTimeout(check, Math.min(100, Math.ceil(Number(left) / 1e6)));
+  }
+  check();
+  parentPort.postMessage('ready');
+`, { eval: true, execArgv: [], workerData: { parent: Number(updater), end: BigInt(deadline) } });
+await once(watch, 'message');
+watch.unref();
+
 const step = name => fs.writeSync(2, 'trial-step ' + name + '\n');
 step('copy');
 const source = new DatabaseSync(live, { readOnly: true });

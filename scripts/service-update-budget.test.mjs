@@ -225,3 +225,23 @@ test('the trial worker migrates only the keyed copy and reports both comparisons
   assert.deepEqual(fs.readFileSync(live),before);
   assert.deepEqual(fs.readdirSync(path.join(f.home,'update-backup')),[]);
 });
+
+test('a retry leaves the trial directory alone until the trial releases it', async t => {
+  const { removeStaleRehearsals } = await import('../src/service-update-rehearsal.mjs');
+  const f = timed(t, 0);
+  fs.mkdirSync(path.join(f.repo,'src'));
+  fs.writeFileSync(path.join(f.repo,'src/store.mjs'),'');
+  await rehearseMigration({home:f.home,candidate:f.repo,run(node,args,settings,done) {
+    const dir = settings.cwd;
+    const lock = new DatabaseSync(path.join(dir,'trial.lock'));
+    try {
+      lock.exec('BEGIN EXCLUSIVE');
+      assert.equal(removeStaleRehearsals(f.home),0);
+      assert.ok(fs.existsSync(dir));
+    } finally { lock.close(); }
+    assert.equal(removeStaleRehearsals(f.home),1);
+    assert.equal(args[3],String(process.pid));
+    assert.ok(BigInt(args[4]) > process.hrtime.bigint());
+    done(null,JSON.stringify({schema_from:1,schema_to:1,integrity:'ok',migration_ms:1}));
+  }});
+});

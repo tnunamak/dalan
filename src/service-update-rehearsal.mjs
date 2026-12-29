@@ -5,6 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { fileURLToPath } from 'node:url';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 import { readOwnerKey } from './upgrade-snapshot.mjs';
 
 const BASE_TIMEOUT_MS = 120_000, GIB = 1024 ** 3;
@@ -58,12 +59,13 @@ const timedOut = detail => Object.assign(new Error(detail), { updateOutcome: 'up
 
 function runChild(run, node, args, timeout, dir, copyBytes, cappedByDeadline) {
   return new Promise((resolve, reject) => {
-    run(node, args, { cwd: dir, timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production', ...privateHome(dir) } },
+    const deadline = process.hrtime.bigint() + BigInt(timeout) * 1_000_000n;
+    run(node, [...args, String(process.pid), String(deadline)], { cwd: dir, timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production', ...privateHome(dir) } },
       (error, stdout, stderr) => {
         if (!error) return resolve(stdout);
         const progress = /^trial-step (copy|before|open|after)$/gm;
         const step = [...String(stderr).matchAll(progress)].at(-1)?.[1] ?? 'copy';
-        if (error.killed && error.signal === 'SIGKILL' && !error.code) {
+        if (error.signal === 'SIGKILL' && !error.code && (error.killed || process.hrtime.bigint() >= deadline)) {
           const seconds = timeout / 1000;
           const longer = Math.min(MAX_REHEARSAL_TIMEOUT_SECONDS, Math.ceil(seconds * 1.5));
           const hint = cappedByDeadline ? 'The overall update deadline limited preparation. Retry when the computer is less busy.' :
@@ -102,6 +104,7 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
   const dir = path.join(backup, `rehearsal-${randomBytes(6).toString('hex')}`);
   fs.mkdirSync(dir, { mode: 0o700 });
   try {
+    fs.writeFileSync(path.join(dir, 'trial.lock'), '', { flag: 'wx', mode: 0o600 });
     const budget = Math.floor(remainingMs());
     if (!(budget > 0)) throw timedOut('Update preparation ran out of time before the trial. The service kept running. Retry when the computer is less busy.');
     const childTimeout = Math.min(requestedTimeout, budget);
@@ -121,8 +124,8 @@ export function rehearsalLines(rehearsal) {
     ? [`Before the switch, the new version opened a copy of your data without a fault. That took ${(rehearsal.migration_ms / 1000).toFixed(1)} seconds.`] : [];
 }
 
-// A crash during a rehearsal leaves its copy of the database and storage key behind. The caller holds the update lock,
-// so no rehearsal is running: every rehearsal-* folder under update-backup/ is stale. The saved copy (snapshot) is left alone.
+// The update lock can be released before an orphan notices its parent is gone.
+// The trial holds a separate SQLite lock until exit. Older folders have no lock.
 export function removeStaleRehearsals(home) {
   const backup = path.join(home, 'update-backup');
   let names;
@@ -134,7 +137,18 @@ export function removeStaleRehearsals(home) {
   for (const entry of names) {
     const { name } = entry;
     if (!entry.isDirectory() || !/^rehearsal-[0-9a-f]{12}$/.test(name)) continue;
-    try { fs.rmSync(path.join(backup, name), { recursive: true, force: true }); removed++; } catch { /* retried at the next managed start or update */ }
+    const dir = path.join(backup, name), file = path.join(dir, 'trial.lock');
+    let release;
+    try {
+      const info = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (info) {
+        if (info.nlink !== 1) continue;
+        release = acquirePrivateLock(file, 'The trial is still running.', { removable: true });
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+      removed++;
+    } catch { /* busy or unreadable, retry at the next managed start or update */ }
+    finally { release?.(); }
   }
   return removed;
 }
