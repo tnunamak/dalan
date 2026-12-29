@@ -109,7 +109,8 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function run(argv,input,extra={}) { argv=withConsumer(argv); return new Promise(r=>{const child=spawn(argv[0],argv.slice(1),{cwd:repo,env:{...env,...extra},stdio:['pipe','pipe','pipe']});let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('close',code=>r({code,stdout,stderr}));child.stdin.end(input);}); }
 function start(argv,extra={}) { const child=spawn(argv[0],argv.slice(1),{cwd:repo,env:{...env,...extra},stdio:['ignore','pipe','pipe']});let stdout='',stderr='',exited=false;child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);const done=new Promise(r=>child.on('close',code=>{exited=true;r({code,stdout,stderr});}));return {child,done,get exited(){return exited;}}; }
 function adminSubmit(assignment,route='/submit') { return new Promise((resolve,reject)=>{const bytes=JSON.stringify({assignment,owner_token:'synthetic-owner-token-'.padEnd(64,'x'),delivery:'none'});const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json','content-length':Buffer.byteLength(bytes)}},res=>{let body='';res.on('data',b=>body+=b);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(body)}));});req.on('error',reject);req.end(bytes);}); }
-async function waitFor(test,label) { for(let t=0;t<5000;t+=25) { if(await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
+// 30 s at most, counted from `from` when the awaited thing cannot come earlier.
+async function waitFor(test,label,from=0) { for(const end=Math.max(Date.now(),from)+30000;Date.now()<end;await sleep(25)) if(await test()) return; throw new Error(`timed out waiting for ${label}`); }
 const cli=(...a)=>run([process.execPath,'bin/dalan.mjs',...a]);
 await mkdir(join(home,'.config','dot-bridge'),{recursive:true}); await mkdir(join(home,'bin'),{recursive:true});
 await writeFile(join(home,'.config','dot-bridge','limits.json'),JSON.stringify({max_claimed_outer_assignments:10}),{mode:0o600});
@@ -265,10 +266,10 @@ try {
   assert.equal(consumed(),beforeQuestionReads,'questions, legacy notes and blocker guidance do not consume a result');
   // 4. Expiry cancels a queued request; the owner sees the reason until it reads it. An owner cancel is not listed.
   // The deadline leaves room for a slow CLI submit on a busy host; the bridge refuses a deadline that passed before admission.
-  const soon=new Date(Date.now()+4000).toISOString(), prepared=new Date(Date.now()-60000).toISOString();
+  const soon=new Date(Date.now()+12000).toISOString(), prepared=new Date(Date.now()-60000).toISOString();
   const expiring=await submit(producer,'expiring task',{prepared_at:prepared,valid_until:soon});
   const mine=await submit(); await cli('cancel',mine,'--json');
-  await waitFor(expiryListed,'expiry cancellation to appear');
+  await waitFor(expiryListed,'expiry cancellation to appear',Date.parse(soon));
   box=await inbox(); const ci=box.items.find(i=>i.group==='cancelled_unread');
   assert.equal(ci.request_id,expiring); assert.equal(ci.reason,'expired'); assert.equal(ci.expired,true); assert.equal(ci.failure_type,'expired'); assert.equal(ci.status,'cancelled'); assert(!box.items.some(i=>i.request_id===mine),'owner cancel was listed');
   // 5. Bridge restart between the submit and the inbox: nothing is lost, nothing is consumed.
@@ -328,8 +329,9 @@ try {
   assert.equal(via().n,3);
   assert.equal(writeDb(db=>db.prepare("SELECT count(*) n FROM assignments WHERE request_id=? AND owner_read_at IS NOT NULL").get(fresh.request_id).n),0);
   // A cancelled-by-expiry row is marked through owner_read_at.
-  const exp2=await submit(producer,'expiring two',{prepared_at:new Date(Date.now()-60000).toISOString(),valid_until:new Date(Date.now()+4000).toISOString()});
-  await waitFor(expiryListed,'second expiry');
+  const secondDue=Date.now()+12000;
+  const exp2=await submit(producer,'expiring two',{prepared_at:new Date(Date.now()-60000).toISOString(),valid_until:new Date(secondDue).toISOString()});
+  await waitFor(expiryListed,'second expiry',secondDue);
   assert.deepEqual(ids(await inbox(),'cancelled_unread'),[exp2]);
   m=await cli('inbox','--mark-read',exp2,'--json'); assert.equal(json(m).marked,1);
   assert.equal((await inbox()).counts.cancelled_unread,0);

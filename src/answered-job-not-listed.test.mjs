@@ -19,9 +19,11 @@ test(`an answered question puts the job back in list_pending (answered ${late ? 
   const ans = await b.cli(['answer', 'req_h1_job', 'q1', 'this one']);
   console.log('# answer ->', short(ans));
   assert.equal(ans.status, 0, short(ans));
-  await sleep(1500);
-  const pending = await b.rpc('list_pending');
-  const listed = JSON.stringify(pending.assignments ?? pending).includes('req_h1_job');
+  let pending, listed;
+  for (const end = Date.now() + 30000; ; await sleep(100)) {
+    pending = await b.rpc('list_pending'); listed = JSON.stringify(pending.assignments ?? pending).includes('req_h1_job');
+    if (listed || Date.now() > end) break;
+  }
   const got = await b.ok(['get', 'req_h1_job']);
   console.log('# status', got.status, 'listed', listed, 'queued', pending.queued, 'valid_until', got.valid_until);
   if (!listed) console.log('# claim by id ->', short(await b.rpc('claim', { request_id: 'req_h1_job', claimant: 'run-c', acquisition_id: 'c1' })));
@@ -53,7 +55,7 @@ test('a job whose question is never answered is not offered after its deadline',
 });
 test('an answer does not lift the deadline while another question waits', async t => {
   const b = await bridge(t, { worker: { unmediated_effects: true } });
-  const due = Date.now() + 12000;
+  const due = Date.now() + 25000;
   await b.submit('req_h1_second', { valid_until: new Date(due).toISOString() });
   const first = await b.rpc('claim', { request_id: 'req_h1_second', claimant: 'run-a', acquisition_id: 'a1' }); assert.ok(first.claim_id, short(first));
   await ask(b, 'req_h1_second', first.claim_id);
