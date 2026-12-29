@@ -5,14 +5,7 @@ import { fileURLToPath } from 'node:url';
 // Test-only process-tree supervision helpers. Production host checks use the
 // systemd control-group stop receipt instead of this namespace and PID scan.
 
-// bwrap and pasta inherit every fd the bridge process leaves open without close-on-exec. Node's spawn only wires fds 0..2, so this
-// launcher closes every other fd it was handed, then execs the real command. It lists /proc/self/fd (so a sparse fd such as 700 is
-// found as surely as fd 3) and uses bash because only bash can close a multi-digit fd (`exec 700>&-`); dash cannot. The glob is
-// expanded before the loop starts, so closing the directory fd it used is harmless. No redirection wraps the loop: a saved copy of
-// stderr would itself be one of the fds in the list.
-export const LAUNCHER = '/usr/bin/bash';
-const CLOSE_FDS = 'for f in /proc/self/fd/*; do n=${f##*/}; case $n in 0|1|2) ;; *) eval "exec $n>&-" ;; esac; done; exec "$@"';
-export const withClosedFds = (command, args) => [LAUNCHER, ['-c', CLOSE_FDS, 'dot-launcher', command, ...args]];
+export { LAUNCHER, withClosedFds } from './linux-confinement.mjs';
 
 // bwrap --info-fd 3 reports the sandbox's pid-namespace inode and its child pid once the namespace exists. The launcher script that
 // execs bwrap opens the fd on a bridge-owned file (pasta closes inherited fds, so a pipe cannot cross it).

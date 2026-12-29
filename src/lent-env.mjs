@@ -20,7 +20,7 @@ const GIB = 1024 ** 3;
 // Generous values for a lent run; nice 10 keeps the owner's machine usable.
 export const DEFAULT_LIMITS = Object.freeze({ wall_ms: 4 * 3600_000, memory_bytes: 8 * GIB, tasks: 2048, cpu_weight: 100, nice: 10 });
 // Isolation defaults to today's behavior: the owner's home is visible and the network is on. An owner opts a lent
-// environment into hiding home and/or cutting the network; lent-run maps the choice to systemd-run properties.
+// environment into hiding home and/or cutting the network; the wrapper applies the choice with bubblewrap.
 export const DEFAULT_ISOLATION = Object.freeze({ home: 'visible', network: 'on' });
 const ISOLATION_VALUES = { home: ['hidden', 'visible'], network: ['on', 'off'] };
 const LIMIT_RANGES = { wall_ms: [1000, 24 * 3600_000], memory_bytes: [64 * 1024 ** 2, 256 * GIB], tasks: [1, 65536], cpu_weight: [1, 10000], nice: [-20, 19] };

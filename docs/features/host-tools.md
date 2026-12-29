@@ -45,6 +45,12 @@ dalan submit --worker assistant --consumer owner-digest --tool preview-tool.json
 
 Repeat `--tool` to attach more than one tool.
 
+## Limit what a command can reach
+
+By default the command can read your home folder and use the network. To restrict both, put `"isolation": { "home": "hidden", "network": "off" }` in its environment in `lent-exec.json`. Install bubblewrap 0.8 or later on the Linux bridge and allow user namespaces for `bwrap`. If Dalan cannot verify the restrictions, the command stays stopped. Read the reason with `dalan run tail RUN_ID`.
+
+The command can still read the Node installation, Dalan package, system programs and settings, and program folders on PATH. Keep secrets out of those folders. The command gets the variables you lend it and can write its checkouts, output and log. Network off leaves only loopback. Either restriction also hides the host's process list and blocks direct connections to the user service manager and message bus through their Unix sockets.
+
 ## What the worker does
 
 1. `list_tools` shows `build_preview` with its schema and `schema_hash`.
