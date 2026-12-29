@@ -1373,10 +1373,11 @@ export class Workspace {
     if(this.restarting) return;
     // An interrupted setup has no queued successor. Watch for its late receipt even after the last resume.
     // Retry the more expensive unit check at most once a minute per unresolved setup.
-    for(const [id,{requestId,recheckAt}] of this.pendingSetupStops??[]) {
-      if(Date.now()<recheckAt&&!readVerifiedHostStop({receiptDir:path.join(root,'host-receipts'),checkRunId:'setup_'+id}))continue;
-      this.pendingSetupStops.delete(id);
-      this.reconcileHostStops(requestId);
+    for(const [id,watch] of this.pendingSetupStops??[]) {
+      if(Date.now()<watch.recheckAt&&!readVerifiedHostStop({receiptDir:path.join(root,'host-receipts'),checkRunId:'setup_'+id}))continue;
+      // A failed write leaves this watch for the next tick. Missing proof schedules a fresh watch below.
+      this.reconcileHostStops(watch.requestId);
+      if(this.pendingSetupStops.get(id)===watch)this.pendingSetupStops.delete(id);
       break;
     }
     if(!this.resumeDue) return;
@@ -1450,7 +1451,6 @@ export class Workspace {
           (this.pendingSetupStops??=new Map()).set(job.id,{requestId:job.request_id,recheckAt:Date.now()+60_000});
           results.push({check_run_id:job.id,verified:false});continue;
         }
-        this.pendingSetupStops?.delete(job.id);
         this.store.recordSandboxStop(job.id,'setup',{verified:true,reason:stopped.notStarted?'setup_not_started':'setup_stopped',invocation_id:stopped.invocationId});
       }
       // An unverified or missing stop is re-checked against fresh evidence: a changed boot id, or an inactive unit with an empty cgroup.

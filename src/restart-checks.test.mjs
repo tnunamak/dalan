@@ -134,6 +134,14 @@ test('a durable preparation start holds checks and hand-ins through a restart un
   workspace.resumeInterruptedChecks();
   assert.equal(f.store.chargesWithoutStopProof('dot').length,1);
   writeHostStop({...receipt,verified:true,remaining_pids:[]});
+  // Fail first the setup write, then the final write that frees the slot.
+  for(const verified of [0,1]) {
+    f.store.db.exec(`CREATE TEMP TRIGGER refuse_stop BEFORE UPDATE OF stop_verified ON check_jobs
+      WHEN NEW.stop_verified=${verified} BEGIN SELECT RAISE(ABORT,'stop write failed'); END`);
+    assert.throws(()=>workspace.resumeInterruptedChecks(),/stop write failed/);
+    f.store.db.exec('DROP TRIGGER refuse_stop');
+    assert.equal(f.store.chargesWithoutStopProof('dot').length,1);
+  }
   workspace.resumeInterruptedChecks();
   assert.equal(f.store.chargesWithoutStopProof('dot').length,0,'a late receipt frees the slot without manual verification');
   assert.equal(f.rows()[0].stop_verified,1);
