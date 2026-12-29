@@ -108,7 +108,7 @@ export function adminArtifact(socket, artifactId, token, timeoutMs = 5000, wallC
 // (and none); parseIdentity strips it, because otherwise the token line and a [dot-build] line are no longer first.
 export function parsePrompt(prompt, { worker = null } = {}) {
   if (unknownEnvelope(prompt)) {
-    throw new Refusal("T3 Code sent this task in a form that this version of Dalan does not know, so Dalan cannot tell the task from T3 Code's own rules. Nothing was sent. Update Dalan, or send the job with dalan submit.");
+    throw new Refusal("Dalan cannot tell the task from T3 Code's own rules. Nothing was sent. If the task quotes those rules, put the quote in a code block and try again, or send the job with dalan submit.");
   }
   const legacy = parseIdentity(prompt, { prefix: 'dot-decision', idPattern });
   const { id: root, text, brief } = worker === 'muse' && legacy.text.startsWith('[muse-decision:')

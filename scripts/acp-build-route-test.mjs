@@ -43,6 +43,8 @@ test('a task in a T3 envelope of an unknown order is refused, never sent as anot
     assert.throws(() => parsePrompt(promptText([{ type: 'text', text: order(task) }])), /cannot tell the task from T3 Code's own rules\. Nothing was sent/, order(task));
   const quoted = `Explain:\n${rules}\nWhat is it for?`;
   assert.equal(parsePrompt(quoted).brief, quoted, 'a question about the rules is a question');
+  assert.throws(()=>parsePrompt(`Explain this quoted text:\n${rules}`),error=>
+    /Nothing was sent.*dalan submit/.test(error.message)&&!/Update Dalan/.test(error.message));
 });
 
 test('whole-repository links are counted; links into a repository are not', () => {
