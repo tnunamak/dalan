@@ -25,7 +25,11 @@ const repositories=assignment=>Array.isArray(assignment?.inputs)?assignment.inpu
 export const sameRepository=(prior,assignment)=>{const known=repositories(prior);return repositories(assignment).some(name=>known.includes(name));};
 const listed=value=>Array.isArray(value)&&value.length>0;
 /** Does the sender name paths? If not, the correction has those of the first job. `scope_text` is prose and gives no access. */
-export const namesPaths=assignment=>listed(assignment?.scope_paths)||['read_paths','read_list'].some(field=>assignment?.[field]!==undefined);
+export const namesPaths=assignment=>{
+  const scope=assignment?.scope_paths;
+  return (scope!==undefined&&(!Array.isArray(scope)||scope.length>0))||
+    ['read_paths','read_list'].some(field=>assignment?.[field]!==undefined);
+};
 
 // "./src/" and "src" are one path, as they are for the check of a job.
 const plainPath=value=>typeof value==='string'?path.posix.normalize(value).replace(/(.)\/$/,'$1'):value;
