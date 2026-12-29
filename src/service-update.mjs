@@ -15,7 +15,7 @@ import { pendingUpdate, keptUpdates, updaterRunning, beginAutomaticRecovery, aut
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
-import { prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
+import { configureRequesterPlugins, prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
 import { requireUpgradeCustody } from './service-recovery-custody.mjs';
 import { planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages, CONFIG_MIGRATIONS, compareVersions } from './config-migrations.mjs';
 import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, rebindRestoredServiceHome, verifyManagedServiceOwner } from './service-home-binding.mjs';
@@ -64,6 +64,19 @@ function readReceipt(home) {
     verifyManagedServiceOwner(home,config,readServiceOperatorKey(config),value,data);
   }
   return { file, value };
+}
+export async function setRequesterPlugins({ home, action, token, account }) {
+  home = resolveHome(home);
+  const release = acquireUpdateLock(home);
+  try {
+    if (present(path.join(home, 'update-transaction.json'))) fail('Run dalan service recover before changing plugin updates.');
+    const { value: receipt } = readReceipt(home);
+    const candidate = fs.realpathSync(path.join(home, 'current'));
+    if (candidate !== fs.realpathSync(receipt.repo)) fail('The installed service and its selected release disagree. Run dalan service status.');
+    const { name, version } = JSON.parse(fs.readFileSync(path.join(candidate, 'package.json'), 'utf8'));
+    if (name !== PACKAGE || receipt.version && version !== receipt.version) fail('The selected package differs from the installed service.');
+    return await configureRequesterPlugins({ home, candidate, version, action, token, account });
+  } finally { release(); }
 }
 function canonical(x) {
   if (Array.isArray(x)) return `[${x.map(canonical).join(',')}]`;
@@ -896,8 +909,7 @@ function restoreFiles(home, tx) {
   refuseRollbackPastNewRows(home, tx);
   // A go-back selects the older release last (finishGoBack): until then the newer one, which knows this journal, finishes a go-back that was cut off.
   if (!tx.owner_go_back) select(home, tx.oldRepo);
-  try { switchRequesterPlugins(home, tx.requester_plugins, { rollback: true }); }
-  catch { console.error('dalan: could not restore requester marketplace pointers; check dalan status'); }
+  switchRequesterPlugins(home, tx.requester_plugins, { rollback: true, goBack: tx.owner_go_back });
   if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
   // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
   // own home, puts them inside `.local` or `.config`, putting back the saved `.config` or `.local` would delete every checkpoint written since the snapshot: the tail deletion the
@@ -1432,7 +1444,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     // Generate from the authenticated candidate before the service stops; enrollment pointers still have not moved.
     phase = 'requester_plugins';
     const requesterRefreshWarnings = [];
-    const requesterPlugins = await prepareRequesterPlugins({ home, candidate, version: r.version, warn: reason => requesterRefreshWarnings.push(reason) });
+    const requesterPlugins = await prepareRequesterPlugins({ home, candidate, version: r.version });
     const verifyUpgradeCustody=()=>{
       try { return requireUpgradeCustody(recoveryDb,rehearsal); }
       catch(error) { throw Object.assign(error,{updateOutcome:error.code,detail:error.message}); }
@@ -1529,10 +1541,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
       recordConfigPostimage(home,tx,path.join('dot-bridge','service-catalog.json'),catalogText);
       atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'),catalogText);
       select(home, candidate);
-      // The selection and rollback plan are durable. Repoint before the one candidate restart; a rollback restores them
-      // without touching unrelated harness settings. Do not move the final update commit before health verification.
-      requesterRefreshWarnings.push(...switchRequesterPlugins(home, tx.requester_plugins).map(({h,name,reason}) =>
-        `requester integration refresh skipped${h ? ': ' + h + '/' + name : ''} (${reason})`));
+      // The journal covers both selections before the candidate restarts.
+      for (const {reason} of switchRequesterPlugins(home, tx.requester_plugins))
+        requesterRefreshWarnings.push(`Plugin update held for ${reason}. Run dalan status.`);
       if (unitFile) rewriteUnit(unitFile, current, home);
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       phase = 'health_check';
@@ -1607,7 +1618,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
         }
       }
       try { pruneVersions(home, r.version, oldVersion, receipt.repo); } catch { cleanupWarnings.push('version pruning failed'); }
-      try { pruneRequesterPlugins(home, r.version, oldVersion, tx.requester_plugins); } catch { cleanupWarnings.push('requester integrations pruning failed'); }
+      try {
+        const retained = keptUpdates(home).flatMap(dir => keptJournal(dir)?.requester_plugins ?? []);
+        pruneRequesterPlugins(home, r.version, oldVersion, [...requesterPlugins, ...retained]);
+      } catch { cleanupWarnings.push('requester integrations pruning failed'); }
       if (cleanupWarnings.length) result.cleanup_warning = cleanupWarnings.join('; ');
     } catch (error) {
       if (drain) error.drain = drain;

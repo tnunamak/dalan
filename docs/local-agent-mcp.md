@@ -41,7 +41,7 @@ The packaged `@dalan` agents need the full list, and the settings that come with
 
 **If you installed an agent package of Dalan before version 0.9.120,** its `dalan` entry has no `DALAN_TOOLS`, so the agent loses the tools for work in several rounds until you renew it:
 
-- **Codex.** `dalan service update` renews the plugin's source when Codex uses it from a `requester-integrations` folder in your home. Then update the plugin in Codex. `dalan status` shows the installed version and the version of the source. If you added the entry to Codex's settings yourself, add `DALAN_TOOLS = "full"` to its `env`.
+- **Codex.** For an installed service, [register the local plugin once](service-setup.md#keep-the-local-plugin-up-to-date). Codex saves a copy. Run the refresh command in `dalan status` when that copy falls behind. `dalan status` shows the installed version and the version of the source. If you added the entry to Codex's settings yourself, add `DALAN_TOOLS = "full"` to its `env`.
 - **Amp, Copilot, Cursor, Factory, Goose, Kiro, OpenCode and Pi.** `dalan service update` does not change these. Add `DALAN_TOOLS=full` to the environment of the `dalan` entry yourself, and restart the agent.
 - **Claude Code.** A plugin that is installed already keeps the full list. An entry that you added by hand with `claude mcp add` shows the short list; `dalan_delegate` needs `DALAN_TOOLS=full` in it.
 

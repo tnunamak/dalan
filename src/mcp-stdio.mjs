@@ -1612,7 +1612,7 @@ function toolsFor(profile) {
     inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,
       timeout_seconds:{...tool.inputSchema.properties.timeout_seconds,maximum:cap,description:`Seconds to wait; values above ${cap} are lowered to ${cap} because this client stops a tool call after ${profile.toolTimeoutSec} s.`}}}});
 }
-export async function handleFrame(message, {requesterWork=localRequesterWork,signal,clientProfile}={}) {
+export async function handleFrame(message, {requesterWork=localRequesterWork,signal,clientProfile,pluginTools}={}) {
   const candidateId = message?.id;
   if (candidateId !== undefined && candidateId !== null && typeof candidateId !== 'string' &&
       (typeof candidateId !== 'number' || !Number.isFinite(candidateId))) return rpcError(null, -32600, 'invalid request');
@@ -1661,9 +1661,14 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions,
         _meta:{[WORK_VERSION_META]:WORK_CONTRACT_VERSION} });
       case 'ping': return ok({});
-      case 'tools/list': return ok(modern ? {tools:[...toolsFor(clientProfile),...workTools,...(advertiseTasks?[delegateTool]:[])],ttlMs:0,cacheScope:'private'} : {tools:[...toolsFor(clientProfile),...workTools]});
+      case 'tools/list': {
+        const offered=[...toolsFor(clientProfile),...workTools,...(modern&&advertiseTasks?[delegateTool]:[])];
+        const tools=pluginTools?offered.filter(tool=>pluginTools.has(tool.name)):offered;
+        return ok(modern?{tools,ttlMs:0,cacheScope:'private'}:{tools});
+      }
       case 'tools/call': {
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
+        if (pluginTools && !pluginTools.has(params.name)) return rpcError(id, -32602, 'tool not approved for this plugin');
         // `dalan worker run` sets this for the command it starts: a worker's job that sends jobs can go round for ever.
         if (process.env[RUN_MARKER] && SENDS_WORK.has(params.name)) {
           return ok(asResult({isError:true,value:INSIDE_JOB}));
@@ -1733,6 +1738,8 @@ async function* inputFrames(input, limit) {
 }
 
 export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork, clientProfile, env = process.env } = {}) {
+  // A managed plugin can stay on an older release while this executable follows the service.
+  const pluginTools=env.DALAN_PLUGIN_TOOLS===undefined?null:new Set(env.DALAN_PLUGIN_TOOLS.split(','));
   const answer = shortListOn(env) ? shortListHandler(handleFrame) : handleFrame;
   const warning = toolsSettingWarning(env);
   if (warning) process.stderr.write(safeDiagnostic(warning) + '\n');
@@ -1762,7 +1769,7 @@ export async function main({ input = process.stdin, output = process.stdout, max
       if(ownerWaits.has(message.id)){void send(rpcError(message.id,-32600,'Duplicate active request ID')).catch(()=>{});return;}
       controller=new AbortController();ownerWaits.set(message.id,controller);
     }
-    const work=answer(message,{requesterWork,signal:controller?.signal,clientProfile}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
+    const work=answer(message,{requesterWork,signal:controller?.signal,clientProfile,pluginTools}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
       process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
       if(message?.method==='tools/call'&&message.params?.name==='claim'){
         try {
