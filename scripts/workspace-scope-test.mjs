@@ -50,7 +50,16 @@ try {
  assert(fs.readFileSync(path.join(home,'work/worktrees',id,'private/outside.txt'),'utf8')==='secret\n','rejected patch must not touch the tree');
  denied(()=>ws.apply(id,claim,'subject',edit('allowed.txt','ok','fine')+edit('private/outside.txt','secret','changed')),'apply mixing in-scope and out-of-scope files');
  assert(fs.readFileSync(path.join(home,'work/worktrees',id,'allowed.txt'),'utf8')==='ok\n','a patch with one out-of-scope file must apply nothing');
- assert(ws.apply(id,claim,'subject',edit('allowed.txt','ok','fine')).files.join()==='allowed.txt','in-scope patch');
+ const allowedPatch=edit('allowed.txt','ok','fine');
+ const applied=ws.apply(id,claim,'subject',allowedPatch);
+ assert(applied.files.join()==='allowed.txt','in-scope patch');
+ const repeated=ws.apply(id,claim,'subject',allowedPatch);
+ assert(repeated.already_applied===true&&repeated.diff_sha256===applied.diff_sha256,'same patch is acknowledged without applying again');
+ assert(ws.read(id,claim,'subject','allowed.txt').text==='fine\n','retry does not change the file');
+ ws.apply(id,claim,'subject',edit('allowed.txt','fine','later'));
+ let stale;
+ try { ws.apply(id,claim,'subject',allowedPatch); } catch(error) { stale=error; }
+ assert(stale?.message.includes('patch rejected'),'a patch whose effect changed still refuses');
 
  // An allowed descendant does not authorize a regular file at its ancestor path.
  const [ancestorId,ancestorClaim]=open(['allowed.txt/child.txt']);

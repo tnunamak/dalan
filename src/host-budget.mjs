@@ -350,6 +350,10 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   // even on OOM, RuntimeMaxSec, or loss of the main supervisor. No PID sweep or
   // application TTL can certify a still-running tree as stopped.
   const stopEvidence=resolveHostStopEvidence(receipts,stopped);
+  // A clean service-manager exit and the exact durable stop can stand in for the final pipe frame.
+  // The check's outcome still comes from the supervisor result, never from a receipt that only proves cessation.
+  if(!stopped&&message&&exit.code===0&&!exit.signal&&stopEvidence?.kind==='stop'&&stopEvidence.verified)
+    stopped={result:'success'};
   const stop = { verified: stopEvidence?.verified === true, reason: stopEvidence?.verified ? 'systemd_control_group_stopped' : 'service_stop_not_observed', service_result: stopped?.result ?? null, invocation_id: stopEvidence?.invocationId ?? stopped?.invocation_id ?? null, remaining_pids: stopEvidence?.remaining_pids ?? stopped?.remaining_pids ?? null, oom_kill: stopped?.oom_kill ?? null };
   if ((stopped?.oom_kill ?? 0) > 0 || stopped?.result === 'oom-kill') markOomKilledReservation(oomKey, now());
   // Recognize only the systemd admission refusal, with no supervisor bytes or stop evidence.

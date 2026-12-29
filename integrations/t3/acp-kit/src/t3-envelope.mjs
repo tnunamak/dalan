@@ -45,16 +45,17 @@ function requestFirst(prompt) {
  * A request that quotes them in its middle is a request.
  */
 export function unknownEnvelope(text) {
-  const t = text.trim();
+  const t = stripAgentAttribution(text.trim());
   return /^<t3_code_\w*>/.test(t) || /<\/t3_code_\w*>$/.test(t) || /\[T3 Code [0-9a-f]{16}\]$/.test(t) ||
     /^<user_request>/.test(t) && /<\/?t3_code_\w*>|^## T3 Code /m.test(t);
 }
 export function unwrapUserRequest(prompt) {
-  const first = requestFirst(prompt);
+  const text = stripAgentAttribution(prompt);
+  const first = requestFirst(text);
   if (first !== null) return first;
-  const head = INSTRUCTIONS.exec(prompt);
+  const head = INSTRUCTIONS.exec(text);
   if (!head) return prompt;
-  const rest = prompt.slice(head[0].length);
+  const rest = text.slice(head[0].length);
   const open = '<user_request>\n';
   if (!rest.startsWith(open)) return stripTrailingT3Blocks(rest);
   const body = rest.slice(open.length);

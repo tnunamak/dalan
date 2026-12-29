@@ -202,9 +202,11 @@ function countJobs(file, newerThan) {
   let db;
   try {
     db = new DatabaseSync(file, { readOnly: true });
-    if (newerThan !== undefined) return db.prepare('SELECT COUNT(*) AS n FROM assignments WHERE created_at > ?').get(newerThan ?? '').n;
-    const row = db.prepare('SELECT COUNT(*) AS jobs, MAX(created_at) AS newest FROM assignments').get();
-    return { jobs: row.jobs, newest: row.newest };
+    const waiting = db.prepare("SELECT 1 FROM sqlite_master WHERE name='held_followups' AND type='table'").get()
+      ? db.prepare(`SELECT request_id FROM held_followups h WHERE state='held'
+          AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.request_id=h.request_id) ORDER BY request_id`).all().map(row=>row.request_id) : [];
+    const row = db.prepare('SELECT COUNT(*) AS jobs, MAX(created_at) AS newest, COUNT(*) FILTER (WHERE created_at > ?) AS newer FROM assignments').get(newerThan??null);
+    return { jobs: row.jobs+waiting.length, newest: row.newest, waiting, newer: newerThan ? row.newer : row.jobs };
   } catch { return null; } finally { db?.close(); }
 }
 
@@ -318,10 +320,15 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
     }
     const candidate = historyState(stage.staged);
     if (header && header.history_digest !== candidate.history_digest) throw fail('restore_unreadable', `${file} does not hold the history its header records; nothing was changed. Try an older copy: dalan restore --list`);
-    const backup = { path: file, schema: found.schema, size: fs.statSync(file).size, encrypted: !!header, jobs: candidate.high_water.assignments, newest: candidate.high_water.newest_created_at };
+    const copyJobs=countJobs(stage.staged);
+    const backup = { path: file, schema: found.schema, size: fs.statSync(file).size, encrypted: !!header, jobs: copyJobs?.jobs??candidate.high_water.assignments, newest: candidate.high_water.newest_created_at };
     if (archive) return archiveCopy(stage, backup, path.resolve(archive), dir, now);
-    const current = fs.existsSync(dbFile) ? { path: dbFile, ...countJobs(dbFile) } : null;
-    const plan = { backup, current, jobs_not_in_backup: current && current.jobs != null ? (backup.newest ? countJobs(dbFile, backup.newest) : current.jobs) : null, applied: false };
+    const hasCurrent=fs.existsSync(dbFile);
+    const liveJobs=hasCurrent?countJobs(dbFile,backup.newest):null;
+    const current=hasCurrent?{path:dbFile,...(liveJobs?{jobs:liveJobs.jobs,newest:liveJobs.newest}:{})}:null;
+    const waitingInCopy=new Set(copyJobs?.waiting);
+    const waiting=liveJobs&&copyJobs?liveJobs.waiting.filter(id=>!waitingInCopy.has(id)):null;
+    const plan = { backup, current, jobs_not_in_backup: waiting ? liveJobs.newer+waiting.length : null, waiting_jobs_not_in_backup:waiting, applied: false };
     const issuer = issuerGeneration(configRoot), homeId = homeIdOf(dbFile);
     // The live database's covered tables are read over the copy's shape, so an upgrade's new tables and columns are not a difference (restore-witness.mjs).
     const overCopy = live => { if (!live) return null; try { const facts = historyState(dbFile, { shape: candidate.fact_shape }); return { ...live, fact_digest: facts.fact_digest, fact_tables: facts.fact_tables, retained_effects: facts.retained_effects }; } catch { return null; } };

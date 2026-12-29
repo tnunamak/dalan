@@ -396,6 +396,7 @@ export function scanGit(mirror,args,spawn=spawnSync) {
 const git=scanGit;
 const secretInChange='secret content in this change';
 const leftOutForSecret=entry=>typeof entry.reason==='string'&&entry.reason.startsWith(secretInChange);
+const secretPathDigest=file=>createHash('sha256').update(file).digest('hex');
 // Said of every name that is only a name in the text: true for each kind of job and each worker.
 const namingGivesNoAccess='Naming it gives no access; scope_paths and output_paths decide.';
 const namingChangesNothing='naming it in the text changes nothing.';
@@ -754,10 +755,12 @@ function scanRepository(input,worker) {
 // A job with very many left-out files is stored with the exact list of the files it got (paged_read_scope), without the others. What it
 // did not get is read from its own commit again: every ordinary file inside the paths it asked for that is not on that list. When its own
 // files do not all lie inside those paths, the paths were misread, and then every file that it did not get stays out.
-function leftOutOfPagedJob({input,files,asked},scan) {
-  const scope=paths(asked,'scope_paths'),inside=files.every(file=>within(file,scope))?scope:['.'];
+function leftOutOfPagedJob({input,files,asked,secretPathDigests},scan) {
+  const scope=paths(asked,'scope_paths'),knownScope=files.every(file=>within(file,scope));
+  const inside=knownScope?scope:['.'], proven=new Set(knownScope?secretPathDigests:[]);
   const seen=scan(input),got=new Set(files),secret=new Set(diffSecretLocations(seen.diff,seen.diffFiles).map(hit=>hit.path));
-  return seen.regularFiles.filter(file=>within(file,inside)&&!got.has(file)).map(file=>({path:file,reason:secret.has(file)?secretInChange:'kept out of the corrected job'}));
+  return seen.regularFiles.filter(file=>within(file,inside)&&!got.has(file)).map(file=>({path:file,
+    reason:secret.has(file)||proven.size&&proven.has(secretPathDigest(file))?secretInChange:'kept out of the corrected job'}));
 }
 function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],pagedCorrected=null,allowPagedReadScope=false,pagedReadPrior=null,admittedNonRepoNames=[],onPolicy}={},inertOwnerProse=false,requesterSnapshot=null) {
   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
@@ -904,6 +907,19 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     const result={...rendered,brief,scope_paths:files,paged_read_scope:true,
       ...(rendered.read_list!==undefined?{read_list:files}:{}),...(rendered.read_paths!==undefined?{read_paths:files}:{})};
     checkInstructionSize({...result,scope_paths:[]});
+    // Keep a bounded proof for omissions that can be reconsidered at a later pin. Keep it in admission evidence,
+    // outside the worker's exact file list, and leave every omission with a second reason protected.
+    if(onPolicy) {
+      const secret=dropped.filter(leftOutForSecret).slice(0,100);
+      if(secret.length) {
+        const permanent=dropped.filter(entry=>!leftOutForSecret(entry)).map(({path})=>outputPathKeys[3](path));
+        const secretPathDigests=secret.filter(({path:file})=>{
+          const key=outputPathKeys[3](file);
+          return permanent.every(path=>!within(key,[path])&&!within(path,[key]));
+        }).map(({path})=>secretPathDigest(path));
+        if(secretPathDigests.length) onPolicy({version:p.version,digest:p.digest,paged_secret_path_digests:secretPathDigests});
+      }
+    }
     return result;
   };
   const namedPaths=submissionNamedCheckPaths(rendered,{review,policyPaths:p.sensitive_paths});

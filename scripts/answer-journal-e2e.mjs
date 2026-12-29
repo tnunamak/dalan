@@ -179,19 +179,19 @@ try {
     console.log('PASS death after journal write: changed text refused; the rerun re-sends the saved envelope; one receipt, one answer');
 
     // The worker moved the job on before the saved attempt was ever sent: the revision it holds is stale.
-    // The CLI must not refresh it (that would be a new, unkeyed-in-effect attempt). It reads the server back and says so.
+    // The CLI first replays the saved attempt. A definite refusal and an open question allow it to save a fresh revision.
     const stale = await protocolJob('stale_before_send');
     rule = entry => entry.method === 'POST' && entry.route === '/answer' ? 'kill-before' : 'pass';
     await runCli([stale.id, 'Q', 'saved answer']); rule = () => 'pass';
     await invoke('W1', 'stale_before_send', command('renew', 'r', { leaseMs: 100 }, { revision: stale.revision, epoch: 1, claim: stale.claim.claim }));
     assert.equal(revisionOf(stale.id), stale.revision + 1);
-    const refused = await runCli([stale.id, 'Q', 'saved answer']);
-    assert.notEqual(refused.code, 0); assert.match(parse(refused.stderr).error, /revision_conflict/);
-    assert.equal(JSON.parse(answerCalls(refused)[0].body).expected_revision, stale.revision, 'the original revision was sent, not a refreshed one');
-    assert(!refused.calls.some(c => c.route.startsWith('/get?')), 'no re-prepare');
-    assert(refused.calls.some(c => c.route.startsWith('/questions?')), 'the server was read back');
-    assert.equal(receipts(stale.id), 0); assert.equal(answerOf(stale.id), null); assert.equal(journal(stale.id).expected_revision, stale.revision);
-    console.log('PASS stale revision before any send: original revision sent, server read back, conflict surfaced, journal untouched, no answer applied');
+    const recovered = await runCli([stale.id, 'Q', 'saved answer']);
+    assert.equal(recovered.code, 0, recovered.stderr);
+    assert.deepEqual(answerCalls(recovered).map(c=>JSON.parse(c.body).expected_revision),[stale.revision,stale.revision+1]);
+    assert(recovered.calls.some(c => c.route.startsWith('/questions?')), 'the server was read back');
+    assert.equal(receipts(stale.id), 1); assert.equal(answerOf(stale.id), 'saved answer');
+    assert.equal(journal(stale.id).expected_revision, stale.revision+1);
+    console.log('PASS stale revision before any send: confirm the question is open, then send the answer once at the newer revision');
   }
 
   // 4. Death after the server commit, before the reply: the rerun replays the original envelope even though the revision moved.

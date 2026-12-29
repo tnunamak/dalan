@@ -49,6 +49,7 @@ test('a correction that names no paths has the paths the first job asked for, wi
   assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['./.']})),{left_out,paged:null});
   assert.deepEqual(keptFromCorrected(prior,asked(['.']),named({scope_paths:['src/a.mjs','README.md']})),{left_out,paged:null});
   assert.equal(keptFromCorrected(prior,asked(['.']),named({scope_paths:['src']})),null);
+  assert.equal(keptFromCorrected(prior,asked(['.']),named({scope_paths:'src'})),null,'malformed paths must reach validation unchanged');
   assert.equal(keptFromCorrected(prior,asked(['.']),{inputs:[{github_repo:'acme/other'}]}),null);
   assert.equal(keptFromCorrected(null,null,named()),null);
   // Very many left-out files: only the files it got are stored, so the bridge has to look for the others.

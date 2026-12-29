@@ -25,7 +25,11 @@ const repositories=assignment=>Array.isArray(assignment?.inputs)?assignment.inpu
 export const sameRepository=(prior,assignment)=>{const known=repositories(prior);return repositories(assignment).some(name=>known.includes(name));};
 const listed=value=>Array.isArray(value)&&value.length>0;
 /** Does the sender name paths? If not, the correction has those of the first job. `scope_text` is prose and gives no access. */
-export const namesPaths=assignment=>listed(assignment?.scope_paths)||['read_paths','read_list'].some(field=>assignment?.[field]!==undefined);
+export const namesPaths=assignment=>{
+  const scope=assignment?.scope_paths;
+  return (scope!==undefined&&(!Array.isArray(scope)||scope.length>0))||
+    ['read_paths','read_list'].some(field=>assignment?.[field]!==undefined);
+};
 
 // "./src/" and "src" are one path, as they are for the check of a job.
 const plainPath=value=>typeof value==='string'?path.posix.normalize(value).replace(/(.)\/$/,'$1'):value;
@@ -51,9 +55,11 @@ export function keptFromCorrected(prior,diff,assignment) {
   if(!listed(prior?.scope_paths)||!sameRepository(prior,assignment)) return null;
   const asked=askedPaths(prior,diff);
   if(namesPaths(assignment)&&!same(assignment.scope_paths,asked)&&!same(assignment.scope_paths,prior.scope_paths)) return null;
+  const proofs=diff?.paged_secret_path_digests;
   return {...(namesPaths(assignment)?{}:{scope_paths:[...asked]}),
     left_out:Array.isArray(prior.scope_excluded)?prior.scope_excluded:[],
-    paged:prior.paged_read_scope===true?{input:prior.inputs[0],files:prior.scope_paths,asked}:null};
+    paged:prior.paged_read_scope===true?{input:prior.inputs[0],files:prior.scope_paths,asked,
+      ...(Array.isArray(proofs)&&proofs.length<=100&&proofs.every(p=>typeof p==='string'&&/^[a-f0-9]{64}$/.test(p))?{secretPathDigests:proofs}:{})}:null};
 }
 /** The sentence for the sender, when the correction reads less than the whole repository. */
 export const keptPathsNote=(id,paths)=>paths.length===1&&paths[0]==='.'?null
