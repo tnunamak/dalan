@@ -366,3 +366,21 @@ for(const later of ['another release','a late blocked finish']) test('queue expi
   assert.equal(f.get().report.result,'First exact reason.');
   assert.equal(f.store.db.prepare('SELECT claim_id FROM reports WHERE request_id=?').get(f.id).claim_id,first);
 });
+
+test('a different blocked finish at the deadline says the earlier explanation was kept, even on replay',t=>{
+  const f=fixture(t);
+  f.finish();f.checkpoint('saved');f.release();
+  f.store.db.prepare("UPDATE assignments SET valid_until=?,valid_until_source='requester' WHERE request_id=?").run(f.store.stamp(),f.id);
+  const late=()=>f.finish('reason: other, a different reason','Later explanation.');
+  const reply=late();
+  assert.equal(reply.terminal,true);
+  assert.equal(reply.result_authority,false);
+  assert.match(reply.guidance,/job had already ended/i);
+  assert.match(reply.guidance,/kept the earlier explanation/i);
+  assert.doesNotMatch(reply.guidance,/your report was recorded/i);
+  f.reopen();
+  assert.deepEqual(late(),reply);
+  assert.throws(()=>f.finish('reason: other, a different reason','Changed again.'),/invalid claim/);
+  assert.equal(f.count(),1);
+  assert.equal(f.get().report.result,'First exact reason.');
+});

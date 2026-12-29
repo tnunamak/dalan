@@ -2644,7 +2644,7 @@ function lateRefusalCall(name,a,{worker,subject}) {
       reply=store.lateReleaseReply(sent.request_id,sent.claim_id,sent.epoch);
   } else if(call==='finish') {
     reply=store.lateRefusedFinish(sent.request_id,sent.claim_id,
-      {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type},actor);
+      {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type,artifactIds:sent.artifact_ids},actor);
   }
   if(reply) notifyAttachedWaiter(sent.request_id);
   return reply;

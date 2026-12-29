@@ -8699,12 +8699,12 @@ export class Store {
   }
   // Worker release is affirmative, authenticated and epoch-bound. A
   // progress message, safety refusal, or idle budget observation is not a release.
-  // A refusal from a run that has ended still ends the job (Amendment 13). True when this call was one. why: see keepsJob.
+  // A late refusal can end the job (Amendment 13). True for a refusal, 'kept' when an earlier report won at expiry.
   // What the report says about passing the job on is written first, whether the run is live or not.
-  lateSafetyRefusal(id,claimId,actor,why='safety',{release=false,words}={}) {
+  lateSafetyRefusal(id,claimId,actor,why='safety',options={}) {
     return this.transaction(()=>{
-      sameJobAttempts.noteReport(this,id,claimId,why,actor,words);
-      return sameJobAttempts.lateSafetyRefusal(this,id,claimId,actor,why,{release,words});
+      sameJobAttempts.noteReport(this,id,claimId,why,actor,options.words);
+      return sameJobAttempts.lateSafetyRefusal(this,id,claimId,actor,why,options);
     });
   }
   // Whether this claim's own finish or release is still handled the ordinary way: it is live, or the call is a release and
@@ -8722,11 +8722,15 @@ export class Store {
     return Promise.resolve(held?sameJobAttempts.copyForMove(this,id):undefined);
   }
   // Read before every finish, by the codes it reports and by the text older worker runtimes send. A reply means the run had
-  // ended and the report ended the job; null leaves the call to finish.
-  lateRefusedFinish(id,claimId,{outcome,summary,result,failureType},actor) {
+  // ended and the job is settled. A null reply leaves the call to finish.
+  lateRefusedFinish(id,claimId,sent,actor) {
     if(this.isProtocolJob(id)) return null;
+    const {outcome,summary,result,failureType}=sent;
     const why=sameJobAttempts.keepsJob({outcome,summary,failureType},!!reportedRefusalKind(summary,result));
-    if(why&&why!=='used_up') return this.lateSafetyRefusal(id,claimId,actor,why,{words:summary})?sameJobAttempts.lateRefusalReply(id,claimId,why):null;
+    if(why&&why!=='used_up') {
+      const late=this.lateSafetyRefusal(id,claimId,actor,why,{words:summary,sent});
+      return late?sameJobAttempts.lateRefusalReply(id,claimId,why,late==='kept'):null;
+    }
     const late=this.transaction(()=>{
       if(why) sameJobAttempts.noteReport(this,id,claimId,why,actor);
       if(!why&&outcome==='blocked') sameJobAttempts.noteLateEnding(this,id,claimId,actor,summary);
@@ -9581,7 +9585,7 @@ export class Store {
     const sent={outcome,summary,result,failureType,artifactIds:replayArtifactIds};
     const movedAlready=sameJobAttempts.movedFinishReplay(this.db,id,claimId,subject,worker,sent);
     if(movedAlready) return movedAlready;
-    const refusedLate=this.lateRefusedFinish(id,claimId,{outcome,summary,result,failureType},{subject,worker});
+    const refusedLate=this.lateRefusedFinish(id,claimId,sent,{subject,worker});
     if(refusedLate) return refusedLate;
     // Unsupported outcomes may recover only an exact, already-accepted ordinary receipt.
     // Do not apply a withdrawal or capture evidence on that readback path.

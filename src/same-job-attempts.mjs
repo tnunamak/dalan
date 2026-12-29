@@ -353,7 +353,8 @@ function invitesAgain(db,id,a) {
 // expired or is held). It is not work of that run: of what the late call carries only this worker's reason is kept, quoted
 // in the message to the sender. A job still open ends as by a cancel; a finished one keeps its result and says who refused. False leaves the call to the
 // ordinary finish and release: a run whose claim still takes that call, a claim this caller never held, or one already answered.
-export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=false,words}={}) {
+// 'kept' means the deadline closed this job with an earlier explanation. Only the exact retry gets that answer.
+export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=false,words,sent}={}) {
   const db=store.db; need(db);
   const a=assignmentRow(db,id);
   if(!ordinary(store,a)) return false;
@@ -368,15 +369,20 @@ export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=f
   // A run heard before has said its piece, unless it now refuses for safety and the sender is still invited to send again.
   if(mine&&!again) return mine.worker===actor.worker;
   if(ordinaryCall&&!again) return false;
+  const kept=why==='unclear'&&sent&&`kept_earlier_report=${finishDigest(sent)}`;
+  if(kept&&a.status==='finished'&&db.prepare(`SELECT 1 FROM lifecycle_events
+    WHERE request_id=? AND claim_id=? AND type='attempt_ended' AND actor=? AND worker=? AND reason=?`)
+    .get(id,claimId,`worker:${actor.subject}`,actor.worker,kept)) return 'kept';
   if(db.prepare('SELECT 1 FROM reports WHERE request_id=? AND claim_id=?').get(id,claimId)
     ||db.prepare("SELECT 1 FROM voluntary_release_receipts WHERE request_id=? AND claim_id=? AND json_extract(end_context_json,'$.detail')='refused'").get(id,claimId)) return false;
   const run=claimedBy(db,id,claimId,actor);
   if(!run||a.status==='cancelled'&&!again) return false;
   // A late time-limit report can arrive before the expiry sweep. Keep the already validated report.
   // An explicit refusal for safety or denied permission still takes precedence.
-  if(!release&&why==='unclear'&&a.status==='queued'&&store.deadlinePassed(id)&&store.fileExpiredContinuation(id)) {
+  if(kept&&a.status==='queued'&&store.deadlinePassed(id)&&store.fileExpiredContinuation(id)) {
     store.deadlines.closePickup(id,'expired',store.stamp());
-    return true;
+    store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,kept,{claim_id:claimId,epoch:run.epoch,worker:actor.worker});
+    return 'kept';
   }
   const {worker}=actor, at=store.stamp(), reason=theirWords(words), safety=why==='safety';
   const said=`${worker} ${SAID[why]}`, told=why==='unclear'&&!reason?`${said} and gave no clear reason`:said;
@@ -412,8 +418,9 @@ export function lateRefusalNotice(db,id) {
 }
 // How to hand back a job that a missing tool stops, for the worker whose ending did not say that: the next one may have it.
 export const MISSING_TOOL_RELEASE="If a tool this job needs is missing here, do not finish it as blocked: next time call release with end_context {end_kind:'tool_unavailable', detail:'required_tool_missing'}, so that the job can pass to another worker.";
-export const lateRefusalReply=(id,claimId,why='safety')=>({request_id:id,claim_id:claimId,terminal:true,result_authority:false,
-  guidance:`Your report was recorded and Dalan passes this job to no other worker. Nothing more is needed from you for it; call list_pending for your next job.${why==='unclear'?` ${MISSING_TOOL_RELEASE}`:''}`});
+export const lateRefusalReply=(id,claimId,why='safety',kept=false)=>({request_id:id,claim_id:claimId,terminal:true,result_authority:false,
+  guidance:kept?'This job had already ended. Dalan kept the earlier explanation. Call list_pending for your next job.':
+    `Your report was recorded and Dalan passes this job to no other worker. Nothing more is needed from you for it; call list_pending for your next job.${why==='unclear'?` ${MISSING_TOOL_RELEASE}`:''}`});
 // heldUntil: in words, how long the place of this ended run stays taken; null when it is free.
 export const lateReleaseReply=(id,claimId,epoch,heldUntil)=>({...lateRefusalReply(id,claimId),epoch,released:heldUntil===null,
   ...(heldUntil===null?{}:{place_held:heldUntil,guidance:`Your report was recorded and Dalan passes this job to no other worker. Dalan itself keeps the place of this ended run ${heldUntil}, and nothing more is needed from you for it, also no other release; call list_pending for your next job.`})});
