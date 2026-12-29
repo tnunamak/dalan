@@ -18,7 +18,7 @@ try {
  const hostPort=hostListener.address().port;
  const repo=path.join(home,'repo');fs.mkdirSync(repo);run('git',['init','-q'],repo);run('git',['config','user.email','test@example.com'],repo);run('git',['config','user.name','Test'],repo);
  fs.writeFileSync(path.join(repo,'hello.txt'),'before\n');fs.writeFileSync(path.join(repo,'package.json'),JSON.stringify({scripts:{test:'node --check probe.mjs'}}));fs.writeFileSync(path.join(repo,'probe.mjs'),`import fs from 'node:fs';import net from 'node:net';import { spawnSync } from 'node:child_process';
-const forbidden=['/home/example-owner/.ssh','/home/example-owner/.config','/home/example-owner/.local/share/dot-bridge/admin.sock','/home/example-owner/code/dot-bridge/.git','/workspace/.git/objects','/run/user/1000/ssh-agent.sock','/etc/passwd','/etc/group','/etc/shadow','/etc/ssl/private'];
+const forbidden=['/home/example-owner/.ssh','/home/example-owner/.config','/home/example-owner/.local/share/dot-bridge/admin.sock','/home/example-owner/code/dot-bridge/.git','/workspace/.git/objects','/run/user/1000/ssh-agent.sock','/etc/shadow','/etc/ssl/private'];
 if(fs.readdirSync(process.env.HOME).some(name=>!['.tmp','__pycache__'].includes(name)))throw new Error('HOME NOT ISOLATED '+fs.readdirSync(process.env.HOME));console.log('ISOLATED HOME');
 const awk=spawnSync('awk',['BEGIN { print "awk-ok" }'],{encoding:'utf8'});
 if(awk.status!==0||awk.stdout.trim()!=='awk-ok')throw new Error('AWK BROKEN '+(awk.stderr||awk.stdout));
@@ -34,6 +34,7 @@ if(spawnSync('systemctl',['--user','show-environment'],{encoding:'utf8'}).status
 if(spawnSync('/usr/bin/systemctl',['--user','show-environment'],{encoding:'utf8'}).status===0)throw new Error('HOST USER BUS EXPOSED');
 console.log('SYSTEMCTL USER BUS DENIED');
 for(const p of forbidden){if(fs.existsSync(p))throw new Error('VISIBLE '+p);console.log('DENIED '+p)}
+for(const [p,own] of [['/etc/passwd',/^worker:x:\\d+:\\d+::\\/home\\/worker:\\/bin\\/sh\\n$/],['/etc/group',/^worker:x:\\d+:\\n$/]]){if(!own.test(fs.readFileSync(p,'utf8')))throw new Error('HOST USERS VISIBLE '+p);console.log('ONLY THE MADE-UP USER '+p)}
 for(const action of [()=>fs.writeFileSync('/workspace/.git','gitdir: /tmp/evil'),()=>fs.unlinkSync('/workspace/.git'),()=>fs.renameSync('/workspace/.git','/workspace/old-git')]){try{action()}catch{}}
 console.log('GIT POINTER ATTACKED');
 for(const k of ['OPENAI_API_KEY','ANTHROPIC_API_KEY','SSH_AUTH_SOCK']){if(process.env[k])throw new Error('ENV '+k);console.log('DENIED ENV '+k)}
