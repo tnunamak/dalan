@@ -80,7 +80,7 @@ try {
     const store={db,transaction:fn=>{
       db.exec('BEGIN');
       try {const value=fn();db.exec('COMMIT');return value;}catch(error){db.exec('ROLLBACK');throw error;}
-    },lifecycle:(_request,type,_actor,reason)=>db.prepare("INSERT INTO lifecycle_events VALUES(?,?)").run(type,reason)};
+    },endCheckWait(){},lifecycle:(_request,type,_actor,reason)=>db.prepare("INSERT INTO lifecycle_events VALUES(?,?)").run(type,reason)};
     const receipt={requestId:'fixture-request',claimId:'fixture-claim',checkId:'default',checkRunId:'fixture-check'};
     const recordBusy=ids=>CheckWorkspace.prototype.recordHostBudgetBusy.call({store},hosted,ids);
     assert.throws(()=>recordBusy({...receipt,claimId:'stale-claim'}),/check_busy_receipt_not_current/);
@@ -108,7 +108,7 @@ try {
     db.exec(`CREATE TABLE check_jobs(id TEXT PRIMARY KEY,request_id TEXT,claim_id TEXT,check_id TEXT,diff_sha256 TEXT,status TEXT,error TEXT,finished_at TEXT,started_at TEXT,delegated_finish_facts TEXT);
       CREATE TABLE check_runs(id TEXT,phase TEXT); CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY,request_id TEXT,claim_id TEXT,type TEXT,reason TEXT);`);
     const request='fixture-request',claim='fixture-claim',checkId='default',diff='fixture-diff';
-    const store={db,transaction:fn=>fn(),assertClaim:()=>{},
+    const store={db,transaction:fn=>fn(),assertClaim:()=>{},endCheckWait(){},
       lifecycle:(id,type,_actor,reason,{claim_id})=>db.prepare('INSERT INTO lifecycle_events(request_id,claim_id,type,reason) VALUES(?,?,?,?)').run(id,claim_id,type,reason),
       get:()=>({status:'claimed',execution:'host',assignment:{execution_scope:'implementation',inputs:[{github_repo:'fixture/repo'}]}}),
       assignmentMetadata(id){return this.get(id);},

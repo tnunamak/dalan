@@ -36,7 +36,7 @@ import fs from 'node:fs';
 import { Workspace } from ${JSON.stringify(new URL('../src/workspace.mjs',import.meta.url).href)};
 Workspace.prototype.runConfined=async function(requestId,dir,argv,spec,{cancelled,onStarted}) {
   const started=Date.now(),stop={verified:true,reason:'systemd_control_group_stopped',remaining_pids:[]};
-  onStarted?.('check');
+  onStarted?.({phase:'check'});
   let ended=false;
   while(!fs.existsSync(${JSON.stringify(path.join(home,'check-quick'))})&&!(ended=cancelled())) await new Promise(r=>setTimeout(r,50));
   const phase={name:'check',exit:{code:ended?125:0},bytes:Buffer.from('fixture check\\n'),timedOut:false,cancelled:ended,stop};

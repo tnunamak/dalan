@@ -17,6 +17,7 @@ const CHANGE_PLACES='You may edit files and add new ones inside scope_paths, exc
 const DELIVERY_NONE='If the job shows delivery none, that only means that Dalan sends no notice; your patch is still wanted.';
 const COMMANDS=Object.freeze({
   none:'execution none only means that Dalan runs nothing on the owner\'s computer. On a computer of your own you may clone the repository, change files and run tests, unless the brief forbids it. An untested patch is accepted: finish completed and say what did not run.',
+  host:'execution host means that the owner\'s computer can test your change: call run_check with a check that this job lists. A check that waited too long or was busy, here or in another job, does not show that it cannot run: call it again. If no check can run, here or on your own computer, an untested patch is still accepted: finish completed and say what did not run.',
   worker:'execution worker means that you may clone the repository, change files and run commands and tests on your own machine; Dalan runs none on the owner\'s computer. If you cannot run them, an untested patch is still accepted: finish completed and say what did not run.',
 });
 // Some workers pass the job to a helper agent whose place is read-only, or repeat an old refusal without trying to write. A patch
@@ -37,6 +38,8 @@ export function repositoryReadJob(assignment) {
 
 // Jobs of one cloud computer can share a small /tmp. What earlier jobs left there takes the room that the next one needs for its tests.
 export const JOB_FOLDER_GUIDANCE="Only if you use a computer of your own: make one folder, using work_folder when given, on the file system with most free room (see df; /tmp is often small). Point TMPDIR and package caches there. After the result is stored, remove only your folder if all its work was handed in. On checkpoint or release keep what the next run needs. Never touch another job's files. If a test could not run for lack of room, report the path, size and free space.";
+// pnpm keeps its locks in XDG_RUNTIME_DIR, whatever its store and cache folders are. In a cloud workspace that place can be read-only.
+export const PNPM_LOCK_GUIDANCE='Before pnpm there, run: export XDG_RUNTIME_DIR="$(mktemp -d)". pnpm keeps its locks in that folder and stops when it is read-only.';
 // A job without a repository, or one that is read page by page inside Dalan, needs no folder.
 const mayNeedFolder=assignment=>assignment?.execution_scope==='implementation'||repositoryReadJob(assignment);
 
@@ -49,7 +52,7 @@ export function workerPushGuidance({branch,target},assignment) {
 
 // `execution` is the stored mode of the job. A review has implementation scope but takes no edits, so it is told of none.
 export function implementationGuidance(base,assignment,{workspaceReads=false,workerPush,execution=null,review=false,claimed=true}={}) {
-  if(mayNeedFolder(assignment)) base+=' '+JOB_FOLDER_GUIDANCE;
+  if(mayNeedFolder(assignment)) base+=` ${JOB_FOLDER_GUIDANCE} ${PNPM_LOCK_GUIDANCE}`;
   if(assignment?.execution_scope==='implementation') {
     if(!review)base+=' If you use your own computer, put one measured line in your first progress note and at the end of your report: Free disk: N GB (or MB).';
     if(!review) base+=' '+changeRights(assignment,execution);

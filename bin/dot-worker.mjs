@@ -11,6 +11,7 @@ import { ownerAccessConcealed, ownerActionProblem } from '../src/owner-http-prob
 import { heldPlaceNext, heldPlaceText } from '../src/secret-place.mjs';
 import { safeHeldPlace, safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
+import { WAIT_BATCH_MAX, summarizeWaitResults } from '../src/wait-batch-summary.mjs';
 import { defaultPath,hasInstallation,workspaceRoot,rootWarnings,ownerReceiptFile,workerRepoDenialFile } from '../src/paths.mjs';
 import { callerHome, readDefaultHome } from '../src/default-home.mjs';
 import { producerReceipts } from '../src/receipt-index.mjs';
@@ -562,6 +563,23 @@ async function waitForAssignment(id, timeout) {
   warnAnonymousRead(result);
   const starts=result?.status==='timeout'?await howItStarts(id):null;
   return starts?{...result,how_it_starts:starts}:result;
+}
+// Waits side by side until every job has stopped, or one of them needs an answer. It returns states only and marks nothing
+// read, so a job that stops at the same moment as another one's question is not lost: each result is read with `get`.
+async function waitForSeveral(ids,timeout) {
+  const seconds=timeout===null?300:Number(timeout), wanted=[...new Set(ids)];
+  if(wanted.length>WAIT_BATCH_MAX) throw new Error(`wait takes at most ${WAIT_BATCH_MAX} request IDs at a time`);
+  const tokens=new Map(wanted.map(id=>[id,receipt(id).token])), states=new Map(wanted.map(id=>[id,{request_id:id,status:'timeout'}]));
+  const stop=new AbortController();
+  const settled=await Promise.allSettled(wanted.map(async id=>{
+    try {
+      const {status}=await adminRequest(socket,`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}&peek=1`,{token:tokens.get(id),signal:stop.signal,timeoutMs:(seconds+20)*1000}); // A late reply of one job must not drop the states of the others.
+      if(Object.hasOwn(requesterWaitExitCodes,status)) states.set(id,{request_id:id,status});
+      if(status==='question'||status==='blocker') stop.abort();
+    } catch(error) { if(!stop.signal.aborted) { stop.abort(); throw error; } }
+  }));
+  const failed=settled.find(row=>row.status==='rejected'); if(failed) throw failed.reason;
+  return summarizeWaitResults(wanted.map(id=>({id,result:states.get(id)})));
 }
 // A wait ended and the job still stands in the queue. `dalan worker run` calls every few seconds, so a worker that has not
 // called for two minutes is most likely not running: the line that starts it. A worker that gets a push never calls while it
@@ -1815,7 +1833,6 @@ async function main() {
       if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?ownCommands(terminalSafe(formatUnread(result))):formatInbox(result,line=>ownCommands(line.replace(/^start the runner again: dalan /,()=>`start the runner again: ${dalanCommand()} `)),
         {width:process.stdout.isTTY?process.stdout.columns:undefined}); plainOutput=true; } break; }
     case 'wait': { refuseParsedUnknown('wait'); const [id]=parsedArgs.positionals;
-      if(parsedArgs.positionals.length>1) throw new Error('wait accepts one request ID at a time');
       if(parsedArgs.has('--drained')&&parsedArgs.positionals.length) throw new Error('wait --drained takes no request ID');
       const forChecks=parsedArgs.has('--for-checks'), checkMs=option('--timeout-ms');
       if(forChecks&&parsedArgs.has('--drained') || checkMs!==null&&(!forChecks||!/^\d+$/.test(checkMs)||Number(checkMs)<1||Number(checkMs)>FORGE_FOLLOW_MAX_MS))
@@ -1825,6 +1842,13 @@ async function main() {
           if(parsedArgs.has(flag)) throw new Error(`${flag} needs --drained`);
       }
       if(parsedArgs.has('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; }
+      if(parsedArgs.positionals.length>1) {
+        if(forChecks) throw new Error('--for-checks takes one request ID');
+        const {exitCode,...summary}=await waitForSeveral(parsedArgs.positionals,option('--timeout'));
+        result=summary; waitOutput=true; process.exitCode=exitCode;
+        endNote=`dalan: read each finished job with: ${cli} get ID${summary.open.length?`. Still open: ${cli} wait ${summary.open.join(' ')}`:''}`;
+        break;
+      }
       if(!id) throw Object.assign(new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
       if(result?.status==='finished') { try {

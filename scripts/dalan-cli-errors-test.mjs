@@ -145,10 +145,13 @@ test('a recorded installed home gets service status advice, not manual setup adv
   }
 });
 
-test('wait rejects extra IDs and drained with an ID before looking up a job', () => {
-  const more = dalan(['wait', 'req_first_0001', 'req_second_0002']);
-  assert.equal(more.status, 1);
-  assert.match(more.stderr, /wait accepts one request ID at a time/);
+test('wait rejects too many IDs, several with --for-checks, and drained with an ID', () => {
+  const many = dalan(['wait', ...Array.from({ length: 21 }, (_, n) => `req_many_${n}`)]);
+  assert.equal(many.status, 1);
+  assert.match(many.stderr, /at most 20 request IDs/);
+  const checks = dalan(['wait', '--for-checks', 'req_first_0001', 'req_second_0002']);
+  assert.equal(checks.status, 1);
+  assert.match(checks.stderr, /--for-checks takes one request ID/);
   const drained = dalan(['wait', '--drained', 'req_first_0001']);
   assert.equal(drained.status, 1);
   assert.match(drained.stderr, /wait --drained takes no request ID/);

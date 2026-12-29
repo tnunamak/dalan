@@ -179,7 +179,7 @@ test('submit, wait and get help show one first job, and short submit help keeps 
   assert.ok(get.indexOf('Example: dalan wait') < get.indexOf('Example (after an uncertain W2 submission): dalan get REQUEST_ID --w2-admission'), get);
   assert.match(get, /^Usage: dalan get ID \[--peek \| --w2-inbox \| --w2-report \| --w2-admission\] \[--json\]$/m);
   assert.match(wait, /^To wait up to an hour: dalan wait REQUEST_ID --timeout 3600$/m);
-  assert.match(wait, /^Usage: dalan wait ID \[--timeout S\] \| wait --drained --producer-thread ID/m);
+  assert.match(wait, /^Usage: dalan wait ID \[ID\.\.\.\] \[--timeout S\] \| wait --drained --producer-thread ID/m);
 });
 
 

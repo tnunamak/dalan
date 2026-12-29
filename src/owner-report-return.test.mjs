@@ -492,6 +492,7 @@ test('a job with a repository says where a worker with its own computer keeps it
   const {JOB_FOLDER_GUIDANCE}=await import('./implementation-patch-guidance.mjs'), inputs=[{github_repo:'example/project'}];
   assert.ok(JOB_FOLDER_GUIDANCE.length<500,'the guidance of a claim stays short');
   assert.match(JOB_FOLDER_GUIDANCE,/^Only if you use a computer of your own.*work_folder.*most free room.*TMPDIR.*After the result is stored.*all its work was handed in.*On checkpoint or release keep what the next run needs.*Never touch another job's files.*for lack of room/);
+  assert.match(implementationGuidance('Observe scope.',{execution_scope:'implementation',inputs}),/Before pnpm there, run: export XDG_RUNTIME_DIR=/);
   const says=(assignment,options)=>implementationGuidance('Observe scope.',assignment,options).split(JOB_FOLDER_GUIDANCE).length-1;
   for(const options of [{},{review:true},{workerPush:{branch:'worker/helper/x'}}]) assert.equal(says({execution_scope:'implementation',inputs},options),1);
   for(const workspaceReads of [true,false]) assert.equal(says({execution_scope:'read-only',inputs},{workspaceReads}),1);

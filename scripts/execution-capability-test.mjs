@@ -447,6 +447,9 @@ if (hostPositive) {
     const accepted = await submit(task({ scope_paths: ['.'] }));
     assert.equal(accepted.body.execution, 'worker');
     assert.match(accepted.body.submission_warnings.join('\n'), /untested.*dalan checks enable test\/fixture/s);
+    const switchedOff = await submit(task({ scope_paths: ['.'] }), { execution: 'worker' });
+    assert.equal(switchedOff.body.execution, 'worker');
+    assert.match(switchedOff.body.submission_warnings.join('\n'), /comes back untested: --execution worker switches off the check/);
     const listed = spawnSync(process.execPath, ['bin/dalan.mjs', 'checks', 'list'], { cwd: repo, env: requesterEnv(home), encoding: 'utf8' });
     assert.match(listed.stdout, /test\/fixture +default .*not run by itself.*dalan checks enable test\/fixture/s);
   });

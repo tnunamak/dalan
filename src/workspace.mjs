@@ -38,7 +38,7 @@ import { scheduleCommittedVerification } from './delegated-verification-followup
 import { canAcceptBusyFinish, readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
-import { runInCheckerLane } from './checker-lane.mjs';
+import { CHECKER_QUEUE_LIMITS, NO_SEAT, runInCheckerLane } from './checker-lane.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
 import { uploadedArtifactId, decodeUploadedPatch, uploadedChange, UPLOADED_PATCH_MAX_BYTES } from './uploaded-apply-patch.mjs';
 import { listPatchFiles, stackPatches, UNPACKED_MOST, unpackedSize, statIfPresent, switchFiles } from './patch-files.mjs';
@@ -246,6 +246,25 @@ const worktrees=path.join(root,'worktrees'), artifacts=path.join(root,'artifacts
 // Callers match `error`, not the prose. Same JSON-in-message shape as review_mode_read_only.
 const coded=(error,message)=>new Error(JSON.stringify({error,message}));
 // A check that Dalan stopped for a restart or an update (Workspace.stopChecksForRestart). It did not fail.
+// Every sandbox of this bridge, a check or the setup of its environment, takes its place in the one queue.
+const checkOwner=(store,requestId)=>store.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(requestId)?.owner_hash;
+// The queue asks for the stop only after the run has settled. At once and then once a minute: a run that never started leaves no
+// receipt, and the seal proves that it can not start any more; of a run that did start, the unit is looked at again until it is gone.
+const seatStop=checkRunId=>{
+  const receipt={receiptDir:path.join(root,'host-receipts'),checkRunId}; let lookAgainAt=0;
+  return ()=>{
+    const stop=readVerifiedHostStop(receipt); if(stop) return stop;
+    if(performance.now()<lookAgainAt) return null;
+    lookAgainAt=performance.now()+60_000;
+    return sealHostNotStarted(receipt)??reverifyHostStop(receipt);
+  };
+};
+const inHostSeat=({owner,memory,cancelled,checkRunId,run})=>runInCheckerLane({owner:owner??'legacy-owner',memory,cancelled,run,
+  verifyStop:seatStop(checkRunId),
+}).catch(error=>{
+  if(!NO_SEAT.has(error?.code)) throw error;
+  return {check_busy:true,notStarted:true,busy_retries:0,error:error.code,phases:[],stop:{verified:true,reason:'host_not_started'},dependencies:null,timedOut:false,cancelled:false};
+});
 const RESTART_INTERRUPTED='interrupted_by_update';
 const RESUME_GIVE_UP_MS=10*60000;
 const resumeOf=({subject,worker,connectionId,testFiles})=>({subject,worker,...(connectionId===undefined?{}:{connection_id:connectionId}),...(testFiles===undefined?{}:{test_files:testFiles})});
@@ -2741,6 +2760,7 @@ export class Workspace {
       // before the row closes, or the next sweep would take the job.
       if(finishFacts?.host_invoked) this.store.recordSuccessfulClaimWork(requestId,claimId,subject,worker,
         connectionId??this.store.db.prepare('SELECT connection_id FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId)?.connection_id);
+      else this.store.endCheckWait(requestId,claimId,checkRunId);
       const at=new Date().toISOString();
       this.store.db.prepare("UPDATE check_jobs SET status='interrupted',error=?,finished_at=?,delegated_finish_facts=? WHERE id=?")
         .run(error,at,finishFacts?JSON.stringify(finishFacts):null,checkRunId);
@@ -2834,9 +2854,9 @@ export class Workspace {
       // started_at is also used with host filesystem rename time. Record a separate
       // Store-clock start for the supervised-lease window, before any host admission.
       if(queuedCheckRunId) {
-        const started=this.store.db.prepare("UPDATE check_jobs SET diff_sha256=?,status='running',started_at=?,stop_verified=NULL,stop_evidence=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='queued'").run(diffSha,new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null,supervised_started_ms:this.store.nowMs()}),checkRunId,requestId,claimId,checkId);
+        const started=this.store.db.prepare("UPDATE check_jobs SET diff_sha256=?,status='running',started_at=?,stop_verified=NULL,stop_evidence=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='queued'").run(diffSha,new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null,supervised_started_ms:this.store.nowMs(),queue_wait_ms:2*CHECKER_QUEUE_LIMITS.waitMs}),checkRunId,requestId,claimId,checkId);
         if(!started.changes) throw new Error('queued check is no longer pending');
-      } else this.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?)').run(checkRunId,requestId,claimId,checkId,diffSha,'running',new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null,supervised_started_ms:this.store.nowMs()}));
+      } else this.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?)').run(checkRunId,requestId,claimId,checkId,diffSha,'running',new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null,supervised_started_ms:this.store.nowMs(),queue_wait_ms:2*CHECKER_QUEUE_LIMITS.waitMs}));
       this.store.lifecycle(requestId,'check_started',`worker:${subject}`,`check_id=${checkId};check_run_id=${checkRunId}`,{claim_id:claimId});
     });
     // From here every mutation (apply_patch, a second check) is refused until the check ends, so the digest below is of the tree the command starts on.
@@ -2879,7 +2899,7 @@ export class Workspace {
         const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId,assertAuthority:assertPhaseAuthority});
         assertPhaseAuthority();
         // The owner's setup command (Design 1 of docs/design/any-client-any-repo.md) and the toolchains outside /usr.
-        environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{checkRunId,repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
+        environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{checkRunId,owner:checkOwner(this.store,requestId),repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
           cancelled,assertAuthority:assertPhaseAuthority});
         const combined=environment.state!=='none'?environment.state:state;
         if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
@@ -2892,9 +2912,11 @@ export class Workspace {
         throw error;
       }
       assertPhaseAuthority();
+      // The setup may have taken long. The check's own time in the queue counts from here.
+      if(environment.state!=='none') this.store.restartCheckClock(checkRunId);
       const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null,changedFilesFile:writeChangedFiles(scratch,preDiff?.paths)},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
         assertAuthority:assertPhaseAuthority,cancelled,
-        onStarted:phase=>{
+        onStarted:({phase})=>{
           if(phase==='check') try { assertCurrentAuthority(); this.store.recordCheckLaunchForDeadline(requestId,claimId,worker,checkRunId); }
           catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
         }});
@@ -2990,11 +3012,18 @@ export class Workspace {
     } catch(error) {
       if(error.hostInvoked) hostInvoked=true;
       if(finishFacts) finishFacts.host_invoked=hostInvoked;
-      if(!hostInvoked) this.store.recordSandboxStop(checkRunId,'host',{verified:true,reason:'host_not_started',receipt_protocol:1});
+      const noPlace=error.code==='host_busy'&&!error.setupStopUnproved; // the setup got no place in the queue, and its stop is proved
+      if(!hostInvoked) this.store.recordSandboxStop(checkRunId,'host',{verified:true,reason:noPlace?'host_supervisor_not_started':'host_not_started',receipt_protocol:1});
       if(halted) {
         let current=true;
         try { assertHostCheckAuthority(this.store,authority); } catch { current=false; }
         if(current) return this.recordRestartInterruption({requestId,claimId,subject,worker,connectionId,checkId,checkRunId,testFiles,initiatedByFinish,finishFacts,setupStopUnproved:error.setupStopUnproved===true});
+      }
+      // Nothing was tested, so this is busy and not a failed check.
+      if(noPlace) {
+        const busy=this.recordHostBudgetBusy({check_busy:true,busy_retries:0},{requestId,claimId,checkId,checkRunId,finishFacts});
+        this.reconcileHostStops(requestId);
+        return busy;
       }
       this.store.transaction(()=>{
         this.store.db.prepare("UPDATE check_jobs SET status='failed',error=?,finished_at=?,delegated_finish_facts=? WHERE id=?")
@@ -3279,6 +3308,7 @@ export class Workspace {
   recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId,finishFacts=null}) {
     if(hosted.check_busy!==true) return null;
     this.store.transaction(()=>{
+      this.store.endCheckWait(requestId,claimId,checkRunId);
       const update=this.store.db.prepare("UPDATE check_jobs SET status='busy',error='check_busy',finished_at=?,delegated_finish_facts=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='running'")
         .run(new Date().toISOString(),finishFacts?JSON.stringify({...finishFacts,host_invoked:false}):null,checkRunId,requestId,claimId,checkId);
       if(!update.changes) {
@@ -3474,12 +3504,17 @@ export class Workspace {
     };
     const run=async args=>{
       assertAuthority?.();
-      const {checkRunId}=options;
-      if(!checkRunId)return this.runSetupBudget(args);
+      // The test of a finished change has no check row, but its setup leaves receipts too: they prove the stop and free the seat.
+      const {checkRunId}=options, setupRunId='setup_'+(checkRunId??randomUUID());
       // Enrol before admission. Even a crash after spawning but before the reply leaves a durable guard.
-      this.store.recordSandboxStop(checkRunId,'setup',{verified:false,receipt_protocol:1,reason:'setup_stop_unverified'});
-      const result=await this.runSetupBudget({...args,checkRunId:'setup_'+checkRunId,receiptDir:path.join(root,'host-receipts')});
-      if(result.notStarted||result.stop?.verified)
+      if(checkRunId)this.store.recordSandboxStop(checkRunId,'setup',{verified:false,receipt_protocol:1,reason:'setup_stop_unverified'});
+      const result=await inHostSeat({owner:options.owner,memory:args.budgets?.memory_bytes,cancelled:args.cancelled,checkRunId:setupRunId,
+        // The wait can be long: ask again whether this check may still run.
+        run:seat=>{ try { assertAuthority?.(); } catch(error) { throw Object.assign(error,{firstJobOnly:true}); } return this.runSetupBudget({...args,seat,singleAttempt:true,checkRunId:setupRunId,receiptDir:path.join(root,'host-receipts')}); }}).catch(error=>{
+        if(error?.code!=='checker_queued_cancelled') throw error;
+        return {cancelled:true,notStarted:true,phases:[],stop:{verified:true,reason:'host_not_started'}};
+      });
+      if(checkRunId&&(result.notStarted||result.stop?.verified))
         this.store.recordSandboxStop(checkRunId,'setup',result.notStarted?{verified:true,reason:'setup_not_started'}:result.stop);
       return result;
     };
@@ -3493,16 +3528,13 @@ export class Workspace {
     // Legacy/native administrative callers without a durable check identity
     // retain their existing gate; do not create a weaker proof path for them.
     if(!checkRunId)return this.runAdmittedCheck(requestId,dir,command,spec,options);
-    const owner=this.store.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(requestId)?.owner_hash;
+    const owner=checkOwner(this.store,requestId);
     const cancelled=options.cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed');
-    return runInCheckerLane({
-      owner:owner??'legacy-owner',cancelled,
-      verifyStop:()=>readVerifiedHostStop({receiptDir:path.join(root,'host-receipts'),checkRunId}),
-      run:()=>this.runAdmittedCheck(requestId,dir,command,spec,{...options,cancelled,singleAttempt:true}),
-    });
+    return inHostSeat({owner,memory:spec.host_budget?.memory_bytes,cancelled,checkRunId,
+      run:seat=>this.runAdmittedCheck(requestId,dir,command,spec,{...options,cancelled,singleAttempt:true,seat})});
   }
 
-  async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,verifyDependencyInputs,onStarted,singleAttempt=false,assertAuthority}={}) {
+  async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,verifyDependencyInputs,onStarted,singleAttempt=false,seat=0,assertAuthority}={}) {
     assertAuthority?.();
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
@@ -3529,7 +3561,7 @@ export class Workspace {
       if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
         throw new Error('first_party_build_authority_changed');
     }
-    return runHostBudget({dir,budgets,singleAttempt,verifyDependencyInputs,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,changedFilesFile:spec.changedFilesFile??null,
+    return runHostBudget({dir,budgets,singleAttempt,seat,verifyDependencyInputs,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,changedFilesFile:spec.changedFilesFile??null,
       onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
@@ -3661,7 +3693,7 @@ export class Workspace {
           let environment;
           try {
             if(!stillOpen()) return notRun('verification_no_longer_open');
-            environment=await this.prepareEnvironment(materialized_path,candidate.base_sha,spec,spec,{repo:frozen.repo,budgets,cancelled,planDigest:frozen.checkDigests[check_id]});
+            environment=await this.prepareEnvironment(materialized_path,candidate.base_sha,spec,spec,{owner:checkOwner(this.store,requestId),repo:frozen.repo,budgets,cancelled,planDigest:frozen.checkDigests[check_id]});
           } catch(error) {
             // An unproved stop of the setup counts like one of the check itself: no verdict, and no run beside it.
             if(halted&&error?.setupStopUnproved) { facts.host_stop='unverified';return notRun('host_stop_unverified'); }
@@ -3690,7 +3722,11 @@ export class Workspace {
               toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null,changedFilesFile},{
               repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled,
               verifyDependencyInputs:dir=>verifyOwnerCheckDependencyInputs(dir,originalBaseSha)});
-          } catch(error) {return typedRefusal(error);}
+          } catch(error) {
+            // Stopped in the queue: nothing ran, so the next version runs it after an update.
+            if(error?.code==='checker_queued_cancelled') { delete facts.host_stop; return notRun(halted?RESTART_INTERRUPTED:'verification_cancelled'); }
+            return typedRefusal(error);
+          }
           if(hosted.notStarted===true||hosted.check_busy===true||hosted.error==='check_busy') delete facts.host_stop;
           else if(hosted.stop?.verified===true) facts.host_stop='verified';
           if(halted&&facts.host_stop!=='unverified'&&(hosted.cancelled===true||hosted.notStarted===true)) return notRun(RESTART_INTERRUPTED);

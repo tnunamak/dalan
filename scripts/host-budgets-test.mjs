@@ -684,5 +684,11 @@ test('governed admission does not retry or turn ambiguous native busy into stop'
     assert.equal(result.notStarted,false);
     assert.equal(result.stop.verified,false);
     assert.match(result.error,/^host budget stop unverified: native admission returned busy/);
+    // With receipts the bridge can prove that this attempt never starts: it is busy, and its seat is free again.
+    const { prepareHostReceipts,readVerifiedHostStop }=await import('../src/host-budget-receipts.mjs');
+    const receipts={receiptDir:path.join(fs.realpathSync(home),'busy-receipts'),checkRunId:'check_busy_fixture'};prepareHostReceipts(receipts);
+    const sealed=await run({singleAttempt:true,...receipts});
+    assert.deepEqual([sealed.check_busy,sealed.notStarted,sealed.stop.verified],[true,true,true]);
+    assert.equal(readVerifiedHostStop(receipts).notStarted,true);
   });
 });

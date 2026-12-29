@@ -70,6 +70,8 @@
   "node --test scripts/dalan-env-test.mjs": 1.3,
   "node --test scripts/dalan-first-run-output-test.mjs": 37.5,
   "node --test scripts/dalan-get-human-test.mjs": 6.0,
+  "node --test scripts/wait-several-test.mjs": 6.0,
+  "node --test src/wait-batch-summary.test.mjs": 6.0,
   "node --test scripts/dalan-help-test.mjs": 15.2,
   "node --test scripts/dalan-legacy-repos-test.mjs": 7.5,
   "node --test scripts/dalan-loopback-test.mjs": 8.0,

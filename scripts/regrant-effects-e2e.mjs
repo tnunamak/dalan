@@ -137,11 +137,16 @@ try {
   const first=await adapter.mcp('W1','claim',{request_id:id,claimant:'first',acquisition_id:'first'});assert.ok(first.value,first.error);
   const old=first.value.claim_id;
   const check=adapter.mcp('W1','run_check',{request_id:id,claim_id:old,check_id:'default'});
+  check.catch(()=>{}); // a failed claim below closes the bridge; without this the lost connection would hide the real reason
   try { await until(()=>pids().length>0,'actual host payload start'); } catch(error) {
     const response=await check; console.error('HOST_START_DIAGNOSTIC',JSON.stringify({error:response.error,status:response.value?.status,reason:response.value?.reason,checkError:response.value?.error})); throw error;
   }
   const oldPids=pids();assert.ok(oldPids.length);
-  await adapter.control({op:'advance',to:60000});
+  // The running check holds its job for its limit of 30 s and a minute. The clock goes there in two steps with a pass of the bridge
+  // between them: after one long jump the bridge grants nothing, because its own deadline service looks stopped.
+  await adapter.control({op:'advance',to:60000});await adapter.tick();
+  assert.equal(adapter.q('SELECT state FROM claims WHERE request_id=? AND claim_id=?',id,old)[0]?.state,'active','the running check did not hold its job');
+  await adapter.control({op:'advance',to:120000});
   const next=await adapter.mcp('W2','claim',{request_id:id,claimant:'second',acquisition_id:'second'});assert.ok(next.value,next.error);
   assert.equal(next.value.epoch,2);assert.notEqual(next.value.claim_id,old);
   const stopped=await check;assert.ok(stopped.value?.status==='failed'||stopped.error,'old check must not succeed');

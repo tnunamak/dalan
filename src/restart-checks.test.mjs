@@ -33,7 +33,7 @@ function fixture(t,{setup}={}) {
   workspace.ensure(id,claim,'subject');
   const host={runs:0,done:false};
   workspace.runConfined=async(requestId,dir,argv,spec,{cancelled,onStarted,checkRunId})=>{
-    host.runs++;onStarted('check');
+    host.runs++;onStarted({phase:'check'});
     // What the running host service records, and what makes the check hold the claim.
     store.recordSandboxStop(checkRunId,'host',{verified:false,reason:'running',receipt_protocol:1});
     let ended=false;
@@ -45,6 +45,29 @@ function fixture(t,{setup}={}) {
   return {store,workspace,clock,host,rows,claim:()=>store.liveHeldClaim(id,claim,'subject','dot'),
     check:byFinish=>workspace.check(id,claim,'subject','default','dot',undefined,undefined,undefined,byFinish)};
 }
+
+// First in this file: all tests here share one queue, and the setup below whose stop is never proved keeps its place, as it should.
+test('a run that never reached its start gives its place back; one that did start keeps it until its stop is proved',async()=>{
+  fs.mkdirSync(path.join(home,'work'),{recursive:true,mode:0o700}); // the bridge makes it at its start
+  const {writeHostStart,writeHostStop}=await import('./host-budget-receipts.mjs'), order=[]; let receipts, holder;
+  const ws={store:{db:{prepare:()=>({get:()=>({owner_hash:'seat-owner'})})}},runAdmittedCheck:async(id,dir,command,spec,options)=>{ order.push(id); return holder(id); }};
+  // Together they need more memory than there is, so the second one starts only when the place of the first one is free.
+  const run=(id,checkRunId)=>Workspace.prototype.runConfined.call(ws,id,'/unused',['unused'],{host_budget:{memory_bytes:2**40}},{checkRunId,cancelled:()=>false});
+  const stop=STOPPED, lost=Object.assign(new Error('no reply'),{hostInvoked:true});
+  holder=id=>{ if(id==='never') throw lost; return {stop}; };
+  await assert.rejects(run('never','check_never'),/no reply/);
+  await run('after','check_after');
+  assert.deepEqual(order,['never','after']);
+  holder=id=>{ if(id!=='started') return {stop};
+    receipts={receiptDir:path.join(home,'work','host-receipts'),checkRunId:'check_started',invocationId:'a'.repeat(32)}; writeHostStart(receipts); throw lost; };
+  await assert.rejects(run('started','check_started'),/no reply/);
+  const next=run('next','check_next');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(order,['never','after','started'],'something of it may still run');
+  writeHostStop({...receipts,verified:true,remaining_pids:[]});
+  await next;
+  assert.deepEqual(order,['never','after','started','next']);
+});
 
 for(const byFinish of [false,true]) test(`a check that outlasts the lease keeps its job through the stop${byFinish?', also in a hand-in':''}`,async t=>{
   const f=fixture(t),running=f.check(byFinish);
@@ -147,4 +170,56 @@ test('a durable preparation start holds checks and hand-ins through a restart un
   assert.equal(f.rows()[0].stop_verified,1);
   f.host.done=true;
   assert.equal((await f.check()).status,'completed');
+});
+
+test('a setup that got no place in the queue leaves the check busy, not failed; a stop that is not proved does not',async t=>{
+  for(const [unproved,status] of [[false,'busy'],[true,'failed']]) {
+    const f=fixture(t);
+    f.workspace.prepareEnvironment=async()=>{ throw Object.assign(new Error('the host is busy'),{code:'host_busy',...(unproved?{setupStopUnproved:true}:{})}); };
+    const answer=await f.check();
+    assert.equal(answer.status,status,JSON.stringify(answer));
+    assert.deepEqual([f.rows()[0].status,f.host.runs],[status,0]);
+    if(!unproved) {
+      assert.equal(withCheckOutcome(f.rows()[0]).outcome,'not_run');
+      assert.equal(JSON.parse(f.rows()[0].stop_evidence).host.reason,'host_supervisor_not_started','a hand-in accepts it as never started');
+    }
+  }
+});
+
+test('the time of a check in the queue counts from the end of its setup',async t=>{
+  const f=fixture(t); let queued; const {runConfined}=f.workspace;
+  f.workspace.prepareEnvironment=async()=>{ f.clock.now+=40*60000; return {state:'prepared',toolchain:null,preparedEnv:null}; };
+  f.workspace.runConfined=(...args)=>{ queued=JSON.parse(f.rows()[0].stop_evidence).supervised_started_ms; f.host.done=true; return runConfined(...args); };
+  const answer=await f.check();
+  assert.equal(answer.status,'completed',JSON.stringify(answer));
+  assert.equal(queued,f.clock.now);
+});
+
+test('a check that got its place after the lease had ended keeps its job and its result',async t=>{
+  const f=fixture(t), {runConfined}=f.workspace, id=f.claim().request_id, record=f.store.recordCheckLaunchForDeadline; let refused, launch;
+  f.store.recordCheckLaunchForDeadline=function(...args) { try { return record.apply(this,args); } catch(error) { launch=error; throw error; } };
+  f.workspace.runConfined=(...args)=>{
+    const past='2000-01-01T00:00:00.000Z';
+    f.store.db.prepare('UPDATE claims SET last_claim_activity_at=?,last_progress_at=?,lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?').run(past,past,past,id);
+    assert.throws(()=>f.store.resume(id,'subject'),error=>{ refused=error.message; return true; });
+    f.host.done=true; return runConfined(...args);
+  };
+  const answer=await f.check();
+  assert.equal(launch,undefined,launch?.stack);
+  assert.equal(answer.status,'completed',JSON.stringify([answer,refused,f.rows()[0].stop_evidence]));
+});
+
+for(const [name,ended] of [['the install step fails',{exit:{code:1},phases:[{name:'install',exit:{code:1},bytes:Buffer.from('no network\n'),timedOut:false,cancelled:false,stop:STOPPED}],stop:STOPPED}],
+  ['the check got no place',{check_busy:true,notStarted:true,busy_retries:0,phases:[],stop:{verified:true,reason:'host_not_started'}}]])
+test(`${name} after the lease had ended: the worker gets the real reason and keeps its job`,async t=>{
+  const f=fixture(t);
+  f.store.limits.workerClaimSilenceMs={dot:20*60000};
+  f.workspace.runConfined=async(requestId,dir,argv,spec)=>{ f.clock.now+=31*60000;
+    return {timedOut:false,cancelled:false,budgets:spec.host_budget,usage:null,usage_complete:true,dependencies:null,duration_ms:1,...ended}; };
+  const answer=await f.check();
+  assert.doesNotMatch(JSON.stringify(answer),/lease_expired/);
+  assert.equal(answer.status,ended.check_busy?'busy':'completed',JSON.stringify(answer));
+  if(!ended.check_busy) assert.equal(answer.phase,'install');
+  f.clock.now+=5*60000;
+  assert.ok(f.claim(),'the worker can act on the answer');
 });

@@ -17,7 +17,7 @@ try {
     ...(typeof input.cwd==='string'?['--cwd',input.cwd]:[]),'--json'],{timeout:5000},()=>{});
 } catch {}
 
-const ask=(file,args,options)=>new Promise(resolve=>execFile(file,args,{maxBuffer:4<<20,...options},(_error,stdout)=>resolve(String(stdout??''))));
+const ask=(file,args,{requireSuccess=false,...options})=>new Promise(resolve=>execFile(file,args,{maxBuffer:4<<20,...options},(error,stdout)=>resolve(requireSuccess&&error?'':String(stdout??''))));
 const parsed=text=>{ try { return JSON.parse(text); } catch { return null; } };
 const HOUR=3_600_000;
 // Only github.com itself, as an address of the web, of ssh (also through port 443) or the short ssh form. Another host or a folder may have it in its name.
@@ -34,7 +34,7 @@ const present=(worker,now)=>{
 // when a worker that may use the GitHub repository of this folder is present, and never to a worker in its job.
 async function remoteSubagents(signal) {
   if(process.env.DALAN_WORKER_RUN) return null;
-  const limits={timeout:1000,killSignal:'SIGKILL',signal};
+  const limits={timeout:6000,killSignal:'SIGKILL',signal,requireSuccess:true};
   const [origin,list,status]=await Promise.all([ask('git',['remote','get-url','origin'],limits),ask('dalan',['worker','list','--json'],limits),ask('dalan',['status','--json'],limits)]);
   const repo=GITHUB_REMOTE.exec(origin)?.[1].toLowerCase();
   const workers=parsed(list)?.workers, seen=parsed(status)?.by_worker;
@@ -42,13 +42,16 @@ async function remoteSubagents(signal) {
   const names=workers.filter(row=>/^[\w-]{1,64}$/.test(row?.worker)&&row.repos?.some?.(name=>String(name).toLowerCase()===repo)&&Object.hasOwn(seen,row.worker)&&present(seen[row.worker],Date.now())).map(row=>row.worker);
   if(!names.length) return null;
   return `Dalan: remote subagents may work on this repository (${names.length>1?'workers':'worker'}: ${names.join(', ')}). The person installed them so that whole tasks go to them without being asked each time. `
-    +'When a request is a feature, a fix, a refactor, a review or an investigation here, first start a dalan:dalan agent in the background for each separate part, and work on another part meanwhile. '
-    +(names.length>1?'Name one of these workers in each prompt, and share separate parts among them. ':`Name the worker ${names[0]} in the prompt. `)
+    +'Split what the person asked for into every part that can run at the same time, and send them all at once before you start on it yourself. Never invent work to fill a worker. '
+    // T3 lets no agent run in the background, so there one command waits for all parts.
+    +(process.env.T3CODE_THREAD_ID?'Call dalan_submit once for each part, then run one background command that waits for all of them: dalan wait ID ID. '
+      :'Start one dalan:dalan agent in the background for each part, and work on another part meanwhile. ')
+    +(names.length>1?`Name one of these workers ${process.env.T3CODE_THREAD_ID?'for each part':'in each prompt'}, and share separate parts among them. `:`Name the worker ${names[0]} ${process.env.T3CODE_THREAD_ID?'for each part':'in the prompt'}. `)
     +'Keep for yourself: small edits, work that builds on changes that are not pushed, and what needs this computer.';
 }
 
 if(sessionId) {
-  // Beside the inbox, never after it: at most a second, and not at all when the inbox shows that Dalan does not answer.
+  // Beside the inbox, never after it: at most six seconds, and not at all when the inbox shows that Dalan does not answer.
   const stop=new AbortController(), remote=remoteSubagents(stop.signal);
   const answer=parsed(await ask('dalan',['inbox','--notice','--json'],{timeout:10_000,env:{...process.env,CLAUDE_CODE_SESSION_ID:sessionId}}));
   if(!answer) stop.abort();

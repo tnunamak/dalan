@@ -136,6 +136,9 @@ test('an agent is sent to dalan_submit for one ordinary job', async () => {
   const started = await frame(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'x', version: '1' } });
   assert.match(started.result.instructions, /for one job, call dalan_submit/);
   assert.match(started.result.instructions, /dalan_work_offer only for work with several rounds/);
+  assert.match(started.result.instructions, /Split what the person asked for into every part that can run at the same time/);
+  assert.match(started.result.instructions, /all at once, before you start on it yourself.*dalan_wait \(request_ids\)/);
+  assert.match(started.result.instructions, /Never invent work/);
   const { result } = await frame(2, 'tools/list', {});
   const described = name => result.tools.find(tool => tool.name === name).description;
   assert.match(described('dalan_submit'), /^The tool for one ordinary job/);
