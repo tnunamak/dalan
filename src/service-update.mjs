@@ -1411,8 +1411,11 @@ export async function updateService({ home, check = false, yes = false, retry = 
     checkPreparation();
     phase = 'rehearse_migration';
     let rehearsal;
-    try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node, minimumSeconds: rehearsalTimeoutSeconds, remainingMs: () => prepareBy - now() }) ?? undefined; }
-    catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
+    try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node, timeoutSeconds: rehearsalTimeoutSeconds, databaseBytes: original.bytes, remainingMs: () => prepareBy - now() }) ?? undefined; }
+    catch (error) {
+      if (error.updateOutcome === 'update_deadline_reached') throw error;
+      throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) });
+    }
     checkPreparation();
     const formatChange = rehearsal?.ok === true && rehearsal.schema_to > rehearsal.schema_from;
     if (formatChange && !yes) {

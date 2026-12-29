@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { updateService, serviceStatus } from '../src/service-update.mjs';
+import { rehearseMigration } from '../src/service-update-rehearsal.mjs';
 import { defaultPath } from '../src/paths.mjs';
 
 const packageName = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
@@ -171,4 +172,56 @@ test('growth from two to three pages scales the live health reserve by half the 
     return result;
   };
   await refused(f,/794 s needed/);
+});
+
+test('a hung copy, digest or open stops the whole trial without marking the release failed', async t => {
+  for (const step of ['copy','before','open','after']) {
+    const f = timed(t, 0);
+    const live = defaultPath(f.home, '.local/share/dot-bridge/bridge.db');
+    fs.mkdirSync(live + '.secrets');
+    fs.writeFileSync(live + '.secrets/storage.key', Buffer.alloc(32), {mode:0o600});
+    f.seams.rehearseMigration = options => {
+      const src = path.join(options.candidate, 'src');
+      fs.mkdirSync(src);
+      fs.writeFileSync(path.join(src,'store.mjs'), "import { DatabaseSync } from 'node:sqlite'; export class Store { constructor(file) { this.db = new DatabaseSync(file); } }");
+      f.advance(850_001);
+      return rehearseMigration({ ...options, timeoutSeconds: step === 'open' ? 7 : undefined, run(node,args,settings,done) {
+        assert.equal(settings.timeout,step === 'open' ? 7000 : 49_999);
+        assert.equal(settings.killSignal,'SIGKILL');
+        const copy = path.join(settings.env.HOME,'bridge.db');
+        fs.writeFileSync(copy,'partial');
+        fs.mkdirSync(copy+'.secrets');
+        fs.writeFileSync(copy+'.secrets/storage.key','temporary');
+        done({ killed:true, signal:'SIGKILL' }, '', 'trial-step ' + step + '\n');
+      } });
+    };
+    await refused(f,/preparation.*service kept running/i);
+    const result = serviceStatus({home:f.home}).last_result;
+    assert.equal(result.outcome,'update_deadline_reached');
+    assert.match(result.message, {copy:/copying/,before:/before opening/,open:/opening the copy/,after:/after opening/}[step]);
+    assert.deepEqual(fs.readdirSync(path.join(f.home,'update-backup')),[]);
+  }
+});
+
+test('the trial worker migrates only the keyed copy and reports both comparisons', async t => {
+  const f = timed(t, 0), live = defaultPath(f.home,'.local/share/dot-bridge/bridge.db');
+  const before = fs.readFileSync(live);
+  fs.mkdirSync(live+'.secrets');
+  fs.writeFileSync(live+'.secrets/storage.key',Buffer.alloc(32,7),{mode:0o600});
+  fs.mkdirSync(path.join(f.repo,'src'));
+  fs.writeFileSync(path.join(f.repo,'src/store.mjs'), `
+    import { DatabaseSync } from 'node:sqlite';
+    import fs from 'node:fs';
+    export class Store {
+      constructor(file) {
+        if (file !== process.env.HOME + '/bridge.db' || !process.env.HOME.includes('/rehearsal-')) throw Error('wrong home');
+        if (fs.readFileSync(file+'.secrets/storage.key')[0] !== 7) throw Error('missing key');
+        this.db = new DatabaseSync(file);
+        this.db.exec('PRAGMA user_version=83');
+      }
+    }`);
+  const out = await rehearseMigration({home:f.home,candidate:f.repo});
+  assert.deepEqual([out.migrated.before.schema,out.migrated.after.schema],[82,83]);
+  assert.deepEqual(fs.readFileSync(live),before);
+  assert.deepEqual(fs.readdirSync(path.join(f.home,'update-backup')),[]);
 });
