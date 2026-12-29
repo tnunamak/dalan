@@ -53,6 +53,9 @@ test('admin replies reject non-object success and unreadable verdict shapes', { 
     const previewDefer = await call('/submit-preview');
     assert.deepEqual(previewDefer, defer);
     assert.equal(verdictRefusal(previewDefer).message, 'Busy. Fix: Try later Retry in about 2 min.');
+    // A verdict refusal is a definite decline, never an unconfirmed send:
+    // consumers clear their pending submission only on this certainty.
+    assert.equal(verdictRefusal(previewDefer).request_certainty, 'declined');
     assert.deepEqual(await call('/submit'), { status: 'queued' });
     await assert.rejects(call('/submit'), error => error.kind === 'http' && error.http_status === 409 &&
       error.message === 'not admitted' && error.verdict === 'defer' &&

@@ -207,7 +207,7 @@ export function parseTryArgs(argv) {
       continue;
     }
     if (flag === '--verbose') { out.verbose = true; continue; }
-    if (!['--home', '--port', '--callback', '--route'].includes(flag)) throw new Error(`unknown option ${JSON.stringify(flag)}\n${USAGE}`);
+    if (!['--home', '--port', '--callback', '--route'].includes(flag)) throw new Error(`unknown option ${JSON.stringify(flag)}\n${USAGE}${argv.includes('--local') ? '\nKeep --local for a trial on this computer; correct the unknown option.' : ''}`);
     if (!value || value.startsWith('--')) throw new Error(`${flag} needs a value\n${USAGE}`);
     if (flag !== '--callback' && seen.has(flag) && seen.get(flag) !== value) throw new Error(`conflicting ${flag} values\n${USAGE}`);
     seen.set(flag, value);
@@ -384,7 +384,7 @@ async function prepareDemoRepository(home, signal, tryAgain) {
   const run = (cmd, args, options = {}) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: 30_000, signal, ...options },
     (error, stdout, stderr) => error ? reject(new Error(`${cmd} ${args.join(' ')} failed: ${safeDiagnostic((stderr || error.message).trim(), 4000)}`)) : resolve(stdout.trim())));
   for (const [tool, arg, fix] of [['git', '--version', 'install Git'], ['python3', '--version', 'install Python 3.8 or newer']]) {
-    try { await run(tool, [arg]); } catch (error) { if (signal?.aborted) throw error; return { skipped: `Skipped one check: ${tool} is not installed, or does not start. Questions work without it. For jobs about code, ${fix}, then start the trial again.` }; }
+    try { await run(tool, [arg]); } catch (error) { if (signal?.aborted) throw error; return { skipped: `Skipped the example repository: could not run ${tool} --version. Questions without a repository still work. For repository jobs, ${fix} if needed and make sure ${tool} is on your PATH, then try again.` }; }
   }
   const dir = path.join(home, 'demo'), bare = path.join(dir, 'hello.git');
   if (fs.existsSync(dir) && (fs.lstatSync(dir).isSymbolicLink() || !fs.lstatSync(dir).isDirectory())) throw new Error(`${dir} is not a plain directory; remove it, then run this command again:\n${commandLine(tryAgain)}`);

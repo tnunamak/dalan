@@ -14,11 +14,12 @@ import { chmodSync, mkdirSync, mkdtempSync, renameSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { callT3, threadSendArgs } from './t3.mjs';
-import { scopedIdempotencyKey } from './t3-control.mjs';
+import { runT3Tool, scopedIdempotencyKey } from './t3-control.mjs';
 
 const cli = new URL('./t3-cli.mjs', import.meta.url).pathname;
 const version = 'fixture-ids-1.0.0', token = 'fixture-ids-token', ticket = 'fixture-ids-ticket';
 const idle = '00000000-0000-4000-8000-0000000000b1', busy = '00000000-0000-4000-8000-0000000000b2';
+const multi = '00000000-0000-4000-8000-0000000000b3';
 const root = mkdtempSync(join(tmpdir(), 't3-cli-ids-'));
 const commands = [], posted = new Map(), sockets = new Set();
 let wsConnections = 0, httpReads = 0;
@@ -27,8 +28,12 @@ const view = { exposeMessages: false, settled: new Set(), answer: true };
 
 const projection = id => ({ projection: {
   thread: { id, projectId: 'p1', title: 'T', archivedAt: null, deletedAt: null, settledAt: view.settled.has(id) ? '2026-01-01T00:00:00.000Z' : null },
-  runs: [{ id: `run:${id}:1`, ordinal: 1, status: id === busy ? 'running' : 'completed' }],
-  messages: view.exposeMessages ? [...posted.values()].filter(entry => entry.threadId === id).map(entry => ({ id: entry.messageId, role: 'user', runId: null, text: entry.text })) : [] } });
+  runs: id === multi
+    ? [1, 2, 3].map(ordinal => ({ id: `run:${id}:${ordinal}`, ordinal, status: 'completed' }))
+    : [{ id: `run:${id}:1`, ordinal: 1, status: id === busy ? 'running' : 'completed' }],
+  messages: id === multi
+    ? [1, 2, 3].map(ordinal => ({ id: `m${ordinal}`, role: 'assistant', runId: `run:${id}:${ordinal}`, text: `turn ${ordinal}` }))
+    : view.exposeMessages ? [...posted.values()].filter(entry => entry.threadId === id).map(entry => ({ id: entry.messageId, role: 'user', runId: null, text: entry.text })) : [] } });
 const frame = value => {
   const body = Buffer.from(JSON.stringify(value));
   return Buffer.concat([body.length < 126 ? Buffer.from([0x82, body.length]) : Buffer.from([0x82, 126, body.length >> 8, body.length & 0xff]), body]);
@@ -40,7 +45,15 @@ const server = createServer((req, res) => {
   if (url.pathname === '/.well-known/t3/environment') return json(200, { orchestrationProtocolVersion: 2, serverVersion: version, environmentId: 'fixture-env' });
   if (req.headers.authorization !== `Bearer ${token}`) return json(401, {});
   httpReads++;
-  for (const id of [idle, busy]) if (url.pathname === `/api/orchestration/threads/${id}/bounded`) return json(200, projection(id));
+  for (const id of [idle, busy, multi]) if (url.pathname === `/api/orchestration/threads/${id}/bounded`) return json(200, projection(id));
+  if (url.pathname === '/api/projects') return json(200, { projects: [{ id: 'p1', title: 'P', workspaceRoot: '/w', archivedAt: null, deletedAt: null }] });
+  if (url.pathname === '/api/orchestration/shell') return json(200, {
+    projects: [{ id: 'p1', title: 'P', workspaceRoot: '/w', archivedAt: null, deletedAt: null }],
+    threads: [
+      { id: idle, projectId: 'p1', title: 'local', worktreePath: null, branch: null, updatedAt: '2026-01-02T00:00:00.000Z' },
+      { id: busy, projectId: 'p1', title: 'tree', worktreePath: '/w-tree', branch: 'b', updatedAt: '2026-01-01T00:00:00.000Z' },
+    ],
+    archivedThreads: [] });
   if (url.pathname === '/api/auth/websocket-ticket' && req.method === 'POST') return json(200, { ticket });
   json(404, {});
 });
@@ -300,4 +313,78 @@ test('the development T3, which answers while the main one is down, cannot say t
     assert.equal(unknown.body.error.code, 'T3_PRE_DISPATCH');
     assert.equal((await inspect(idle)).body.data.thread.id, idle, 'a thread that it knows is read as before');
   } finally { renameSync(join(dev, 'server-runtime.json'), main); rmSync(dev, { recursive: true }); }
+});
+
+test('an option a verb does not take is refused by name, before T3 is read or written', async () => {
+  const cases = [
+    [['projects', 'list', '--bogus'], ''],
+    [['threads', 'inspect', '--thread', idle, '--bogus'], ''],
+    [['threads', 'read', '--thread', idle, '--bogus'], ''],
+    [['threads', 'list', '--bogus'], ''],
+    [['threads', 'send', '--thread', idle, '--stdin', '--bogus'], 'never sent'],
+    [['threads', 'create', '--cwd', '/w', '--bogus'], 'never created'],
+    [['threads', 'wait', '--thread', busy, '--timeout', '1', '--bogus'], ''],
+    [['threads', 'set', '--thread', idle, '--bogus'], ''],
+  ];
+  for (const [args, input] of cases) {
+    const reads = httpReads, before = commands.length;
+    const result = await t3cli(args, input, 5000);
+    assert.equal(result.killed, false, `${args.join(' ')} hung`);
+    assert.equal(result.body?.error?.code, 'T3_UNSUPPORTED', `${args.join(' ')}: ${JSON.stringify(result.body)}`);
+    assert.match(result.body.error.message, /--bogus/, `${args.join(' ')} names the option`);
+    assert.equal(httpReads, reads, `${args.join(' ')} read nothing from T3`);
+    assert.equal(commands.length, before, `${args.join(' ')} dispatched nothing`);
+  }
+});
+
+test('threads list --workspace-mode filters, and a mode it does not know is refused by name', async () => {
+  const ids = async extra => {
+    const result = await t3cli(['threads', 'list', ...extra]);
+    assert.equal(result.code, 0, JSON.stringify(result.body));
+    return result.body.data.threads.map(thread => thread.id);
+  };
+  assert.deepEqual(await ids(['--workspace-mode', 'worktree']), [busy]);
+  assert.deepEqual(await ids(['--workspace-mode', 'local']), [idle]);
+  const refused = await t3cli(['threads', 'list', '--workspace-mode', 'elsewhere']);
+  assert.equal(refused.body?.error?.code, 'T3_UNSUPPORTED');
+  assert.match(refused.body.error.message, /--workspace-mode/);
+});
+
+test('threads read --first-turn reads the first turn and --last-turn the last; both together are refused', async () => {
+  const texts = async extra => {
+    const result = await t3cli(['threads', 'read', '--thread', multi, '--turns', '1', ...extra]);
+    assert.equal(result.code, 0, JSON.stringify(result.body));
+    return result.body.data.thread.messages.map(message => message.text);
+  };
+  assert.deepEqual(await texts(['--first-turn']), ['turn 1']);
+  assert.deepEqual(await texts(['--last-turn']), ['turn 3']);
+  assert.deepEqual(await texts([]), ['turn 3']);
+  for (const turns of ['0', '-1', '1.5', 'many']) {
+    const refused = await t3cli(['threads', 'read', '--thread', multi, '--first-turn', '--turns', turns]);
+    assert.match(refused.body.error.message, /--turns must be a whole number of 1 or more/, turns);
+  }
+  const both = await t3cli(['threads', 'read', '--thread', multi, '--first-turn', '--last-turn']);
+  assert.equal(both.body?.error?.code, 'T3_USAGE');
+  assert.match(both.body.error.message, /--first-turn.*--last-turn|--last-turn.*--first-turn/);
+});
+
+test('--detail/--max-chars on create and send are refused by name, and Dalan itself no longer sends them', async () => {
+  const before = commands.length;
+  const sent = await t3cli(['threads', 'send', '--thread', idle, '--stdin', '--detail', 'answers', '--max-chars', '4000'], 'never sent');
+  assert.equal(sent.body?.error?.code, 'T3_UNSUPPORTED', JSON.stringify(sent.body));
+  assert.match(sent.body.error.message, /--detail/);
+  assert.match(sent.body.error.message, /--max-chars/);
+  assert.equal(commands.length, before, 'a refused send dispatched nothing');
+  const created = await t3cli(['threads', 'create', '--cwd', '/w', '--detail', 'answers', '--max-chars', '4000'], 'never created');
+  assert.equal(created.body?.error?.code, 'T3_UNSUPPORTED', JSON.stringify(created.body));
+  assert.match(created.body.error.message, /--detail/);
+  assert.match(created.body.error.message, /--max-chars/);
+  const argvs = [];
+  const call = async argv => { argvs.push(argv); return {}; };
+  await runT3Tool('t3_thread_create', { cwd: '/w', prompt: 'hi' }, {}, { callT3: call });
+  await runT3Tool('t3_thread_send', { threadId: idle, message: 'hi' }, {}, { callT3: call });
+  for (const argv of argvs) {
+    assert.equal(argv.includes('--detail'), false, `${argv.join(' ')} sends no --detail`);
+    assert.equal(argv.includes('--max-chars'), false, `${argv.join(' ')} sends no --max-chars`);
+  }
 });

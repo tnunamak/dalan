@@ -69,6 +69,11 @@ export function confirmedCapacityMs(row,now) {
   return (row.confirmed_capacity_ms??0)+live;
 }
 
+// Whether the scan below has read this row since it opened. It reads the first open rows by id, so a row starts beyond it when too
+// many older ones were open then; time in which the worker could not have had that job is then missing from the row for good.
+export const scannedSinceOpened=(db,row)=>db.prepare('SELECT COUNT(*) AS n FROM pickup_deadlines WHERE id<? AND (closed_at IS NULL OR closed_at>=?)')
+  .get(row.id,row.opened_at).n<SCAN_LIMIT;
+
 export class PickupEvidence {
   constructor(db) { this.db=db; }
   // Monotone for grant and start; poll and receipt overwrite each other but never a grant or start.

@@ -371,3 +371,101 @@ test('a one-dash request ID reaches each command as data, not an option', async 
     ]);
   } finally { await new Promise(resolve=>server.close(resolve)); }
 });
+
+test('get takes one ID: a second ID or an extra word is refused before anything is read', async () => {
+  const home=path.join(tmp,'get-one');
+  fs.mkdirSync(home);
+  const opts={DALAN_HOME:home,DALAN_NO_FOLLOW:'1'};
+  const root=path.join(home,'.local/share/dalan');
+  const config=path.join(home,'.config/dalan');
+  fs.mkdirSync(path.join(root,'receipts'),{recursive:true,mode:0o700});
+  fs.mkdirSync(config,{recursive:true,mode:0o700});
+  // Invented jobs; the one-dash ID is a valid request ID that reads as data, not an option.
+  const first='req_get_one_fixture_a', second='req_get_one_fixture_b', dash='-get-one-fixture';
+  const message='amsg_00000000-0000-4000-8000-000000000001';
+  for(const request of [first,second,dash]) {
+    fs.writeFileSync(path.join(root,'receipts',createHash('sha256').update(request).digest('hex')+'.json'),
+      JSON.stringify({request_id:request,token:'fixture-owner'}),{mode:0o600});
+  }
+  fs.writeFileSync(path.join(config,'operator.key'),'fixture-operator',{mode:0o600});
+  // A stand-in bridge that records every call and answers with the job the call asked for.
+  const seen=[];
+  const server=http.createServer((req,res)=>{
+    seen.push([req.method,req.url]);
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({request_id:new URL(req.url,'http://bridge.invalid').searchParams.get('id'),status:'running'}));
+  });
+  const socket=adminSocketPath(root);
+  ensureAdminSocketDir(socket);
+  await new Promise(resolve=>server.listen(socket,resolve));
+  try {
+    const run=args=>new Promise(resolve=>{
+      const child=spawn(process.execPath,['bin/dalan.mjs',...args],{env:env(opts)});
+      let stdout='',stderr='';
+      child.stdout.on('data',b=>{stdout+=b;});
+      child.stderr.on('data',b=>{stderr+=b;});
+      child.on('close',status=>resolve({status,stdout,stderr}));
+    });
+    const says=(extra,{twice=false}={})=>`get takes one ID; ${JSON.stringify(extra)} is an extra argument${twice?' (the same ID twice)':''}. `+
+      'To read more than one job, run get once for each ID. See the options with: dalan get --help';
+
+    // Two distinct IDs on a terminal-style run: the sentence, one fix line per job, and nothing on stdout.
+    const two=await run(['get',first,second]);
+    assert.equal(two.status,1,two.stderr);
+    assert.equal(two.stdout,'');
+    assert.equal(two.stderr.split('\n')[0],`dalan: ${says(second)}`);
+    assert.ok(two.stderr.includes(`\ndalan: fix: dalan get ${first}\ndalan: fix: dalan get ${second}\n`),two.stderr);
+    // The same two with --json: one local error object with the same words and commands.
+    const twoJson=await run(['get',first,second,'--json']);
+    assert.equal(twoJson.status,1);
+    assert.equal(twoJson.stdout,'');
+    const lines=twoJson.stderr.trim().split('\n');
+    assert.equal(lines.length,1,twoJson.stderr);
+    const error=JSON.parse(lines[0]);
+    assert.equal(error.kind,'local');
+    assert.equal(error.error,says(second));
+    assert.deepEqual(error.fix,[`dalan get ${first}`,`dalan get ${second}`]);
+
+    for(const [args,extra,fix,twice] of [
+      // The same ID pasted twice.
+      [['get',first,first,'--json'],first,[first],true],
+      // An extra word that is not an ID.
+      [['get','--peek',first,'please','--json'],'please',[first],false],
+      // A flag's value is not an ID, so the second ID after it is still the extra one.
+      [['get','--consumer','fixture-reader',first,'--peek',second,'--json'],second,[first,second],false],
+      // A one-dash ID first, a message ID first.
+      [['get',dash,second,'--json'],second,[dash,second],false],
+      [['get','--json',message,first],first,[message,first],false],
+    ]) {
+      const result=await run(args);
+      assert.equal(result.status,1,args.join(' '));
+      assert.equal(result.stdout,'',args.join(' '));
+      const refused=JSON.parse(result.stderr.trim());
+      assert.equal(refused.kind,'local');
+      assert.equal(refused.error,says(extra,{twice}),args.join(' '));
+      const at=args.indexOf('--consumer'), readAs=`${args.includes('--peek')?' --peek':''}${at>0?` --consumer ${args[at+1]}`:''}`;
+      assert.deepEqual(refused.fix,fix.map(each=>`dalan get ${each}${readAs}`),`the offered command reads the same way: ${args.join(' ')}`);
+    }
+    // The special forms keep their own wording.
+    const w2=await run(['get',first,second,'--w2-inbox','--json']);
+    assert.equal(w2.status,1);
+    assert.equal(JSON.parse(w2.stderr.trim()).error,`get: unexpected argument ${JSON.stringify(second)}. See the options with: dalan get --help`);
+    assert.deepEqual(seen,[],'a refused get makes no request to the bridge');
+
+    // One ID, with flags on either side, still reads that job, once.
+    for(const [args,id] of [
+      [['get','--json',first],first],
+      [['get',first,'--peek','--json'],first],
+      [['get','--consumer','steward','--json',second],second],
+      [['get','--peek','--json',dash],dash],
+    ]) {
+      const before=seen.length;
+      const result=await run(args);
+      assert.equal(result.status,0,`${args.join(' ')}: ${result.stderr}`);
+      assert.equal(JSON.parse(result.stdout).request_id,id);
+      assert.equal(seen.length,before+1,args.join(' '));
+      assert.equal(seen.at(-1)[0],'GET');
+      assert.ok(seen.at(-1)[1].startsWith(`/get?id=${encodeURIComponent(id)}`),seen.at(-1)[1]);
+    }
+  } finally { await new Promise(resolve=>server.close(resolve)); }
+});

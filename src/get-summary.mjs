@@ -6,6 +6,7 @@ import { quoted, REPORT_NOTICE_LINE, workerLines } from './owner-report-return.m
 import { shellId } from './answer-owner-receipt.mjs';
 import { decideLine } from './inbox.mjs';
 import { implementationPatchNote } from './implementation-completion-words.mjs';
+import { afterJobCost, showDecisionPrompt } from './after-job-cost.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -92,7 +93,9 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
     : state === 'cancelled' || state === 'queued' && job.dalan_notice ? null
     : `${cli} wait ${id} --timeout 3600, then ${cli} get ${id}`);
   if (next) lines.push('', `Next: ${next}`);
+  if (job.decide_command && next !== job.decide_command) lines.push(decisionNote(job));
   lines.push(`Full record: ${cli} get ${id} --json`);
+  if (state === 'finished' && job.result_cost) lines.push(job.result_cost);
   return lines.join('\n');
 }
 
@@ -166,23 +169,59 @@ function completedUnappliedPatch(job) {
 
 // What the owner's `get` adds to a successful result nobody has decided yet. WORD stands for the reader's own choice:
 // no decision is suggested, and the line run as it is records nothing.
-export function decisionCommand(job, { id, cli }) {
-  if (job?.status !== 'finished' || !hasSuccessfulReport(job) || job.decision || job.superseded_by || job.revised_by) return null;
+export function decisionCommand(job, { id, cli, terminalFeedback = false }) {
+  if (!showDecisionPrompt(job, terminalFeedback)) return null;
   return decideLine(shellId(id), cli);
 }
 
+// Called with the result of an owner-capability read.
+export function afterJobFields(job, { id, cli, offerDecision = true }) {
+  if (job?.status !== 'finished' || job.request_id !== id || !job.report) return {};
+  const command = offerDecision ? decisionCommand(job, {id, cli, terminalFeedback: true}) : null;
+  const cost = afterJobCost(job);
+  return {
+    ...(cost ? { result_cost: cost } : {}),
+    ...(hasSuccessfulReport(job) ? {} : {result_outcome: job.report.outcome}),
+    ...(command ? {decide_command: command} : {}),
+  };
+}
+
+function decisionNote(job) {
+  if (!job.decide_command) return null;
+  const label = job.result_outcome === 'blocked' ? 'Decision on the blocked job'
+    : job.result_outcome === 'failed' || job.result_outcome === 'refused_by_provider' ? 'Decision on the failed job'
+    : 'Decision';
+  return `${label}: ${job.decide_command}`;
+}
+
+export function afterJobNote(job) {
+  if (job?.status !== 'finished') return null;
+  return [job.result_cost, decisionNote(job)].filter(Boolean).join('\n') || null;
+}
+
 // Piped human output retains the full JSON record and adds only this stderr guidance.
-export function formatGetEndNote(job, { id, cli }) {
+export function formatGetEndNote(job, options) {
+  const base = formatGetBaseNote(job, options);
+  const decision = job?.decide_command && !base?.includes(job.decide_command) ? decisionNote(job) : null;
+  // What to do comes last, where the eye is.
+  return [job?.result_cost, base, decision].filter(Boolean).join('\n') || null;
+}
+
+function formatGetBaseNote(job, { id, cli }) {
   const correction = correctionAction(job, cli);
   if (correction) return `Next: ${correction}`;
   if (partialPatch(job)) return `Partial patch (build still blocked): ${cli} apply ${id} --dir CHECKOUT`;
-  const decide = job?.decision || job?.superseded_by ? null : `decide: ${decideLine(shellId(id), cli)}`;
+  const decide = job?.decision || job?.superseded_by || job?.revised_by ? null : `decide: ${decideLine(shellId(id), cli)}`;
   if (completedUnappliedPatch(job)) return `Next: ${cli} apply ${id}${decide ? `\nor ${decide}` : ''}`;
   return job?.status === 'finished' && hasSuccessfulReport(job) ? decide : null;
 }
 
 // `dalan wait` on a terminal: one line, in place of the JSON status document.
-export function formatWaitLine(result, { id, cli, seconds }) {
+export function formatWaitLine(result, options) {
+  return [formatWaitBase(result, options), afterJobNote(result)].filter(Boolean).join('\n');
+}
+
+function formatWaitBase(result, { id, cli, seconds }) {
   const state = result?.status ?? 'unknown';
   if (state === 'timeout' && result.verification_evidence?.state==='pending') return `Job ${id}: ${verificationSummary(result.verification_evidence)}. Check with: ${cli} get ${id}`;
   if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600${result.how_it_starts ? `\n${result.how_it_starts}` : ''}${result.worker_unclaimed_ready_look?.message ? `\n${result.worker_unclaimed_ready_look.message}` : ''}${result.dalan_notice ? `\n${result.dalan_notice}` : ''}`;

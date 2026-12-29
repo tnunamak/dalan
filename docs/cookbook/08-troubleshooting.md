@@ -4,7 +4,7 @@ Use this page when a job is not moving and you need to find out why.
 
 ## A job nobody picks up
 
-Queuing a job does not start the worker. A hosted agent acts only when messaged; a pull worker acts only when something wakes a run. See [docs/pull-workers.md](../pull-workers.md) for how workers are woken.
+Queuing a job does not prove a worker started. Manual ChatGPT pickup needs a message; a scheduled worker still needs an actual run. After sleep or wake, recheck the original request ID, its reported status and whether a claim is still present before doing anything else. A missing response does not establish that the job disappeared or should be submitted again. See [docs/pull-workers.md](../pull-workers.md) for how workers are woken.
 
 Check the bridge and the queue:
 

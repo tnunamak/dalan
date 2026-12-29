@@ -21,7 +21,8 @@ import { W1Exchanges, W1_EXCHANGE_MS, migrateW1Exchanges, pendingStartBound } fr
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
 import { readRequesterPickup } from './requester-pickup.mjs';
 import { migratePickupEvidence } from './pickup-evidence.mjs';
-import { pickupAlertTime } from './adaptive-pickup-alert.mjs';
+import { pickupAlertTime, pickupWaits } from './adaptive-pickup-alert.mjs';
+import { namedJobWait, namedWaitUsual } from './named-wait.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {completionFacts} from './build-test-summary.mjs';
 import {blockedReportReason,blockedSummary,checkBlockedReportReason,checkFinishResult,invalidFinishOutcome,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
@@ -11731,7 +11732,13 @@ export class Store {
     // An open episode of the alert for a worker that asked for jobs regularly and stopped (alerts.mjs).
     const stoppedAsking=this.db.prepare('SELECT 1 FROM alert_episodes WHERE condition=? AND active=1');
     // One read of the pickup history for all workers, kept for the status window. The alert itself reads it afresh.
-    const pickupAlerts=this.cachedStatusRead('pickup_alert',at=>Object.fromEntries([...workerNames].map(worker=>[worker,pickupAlertTime(this.db,worker,limits,at)]))).value;
+    // The same read tells what is usual for a worker whose jobs stay with it (src/named-wait.mjs).
+    const pickupReads=this.cachedStatusRead('pickup_alert',at=>Object.fromEntries([...workerNames].map(worker=>{
+      const waits=pickupWaits(this.db,worker,at);
+      return [worker,{alert:pickupAlertTime(this.db,worker,limits,at,waits),usual:namedWaitUsual(this.db,worker,at,waits)}];
+    }))).value;
+    const pickupAlerts=Object.fromEntries(Object.entries(pickupReads).map(([worker,read])=>[worker,read.alert]));
+    const namedJobWaits=[];
     const by_worker=Object.fromEntries([...workerNames].sort().map(worker=>{
       const workerSubscriptions=allActive.filter(row=>row.worker===worker);
       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
@@ -11750,6 +11757,18 @@ export class Store {
       const eligibleJobs=this.deadlineEligibleJobs(worker,blocked),eligibleIds=new Set(eligibleJobs.map(row=>row.request_id));
       const oldestEligible=eligibleJobs.reduce((oldest,row)=>!oldest||row.created_at<oldest?row.created_at:oldest,null);
       stallEligibleByWorker.set(worker,{count:eligibleJobs.length,oldest:oldestEligible});
+      // Not while Dalan or this worker is paused: then no worker takes a job, and the wait says nothing about this one. The rest is
+      // the rule of the pickup alert (late() in src/adaptive-pickup-alert.mjs): a worker is late only with a free place.
+      if(!pause&&!hold&&eligibleJobs.length) {
+        // A damaged record of one worker's connection must not cost the status: then nothing is called late.
+        let canTake=false;
+        try {
+          const seen=this.deadlineCapacity(worker);
+          canTake=seen.state==='known'&&seen.free_lanes>0&&!this.allDeadlineLanesStarted(worker,seen)&&!this.capacityHoldUntil(worker);
+        } catch {}
+        const named=namedJobWait(this.db,worker,eligibleJobs,pickupReads[worker]?.usual??null,statusNow,canTake);
+        if(named) namedJobWaits.push(named);
+      }
       const deadlines=this.deadlines.view(worker,eligibleJobs,workerCapacity,statusNow,
         row=>this.pickupDeadlineClosure(row,()=>eligibleIds),row=>this.deadlineClaimActive(row));
       // A background job can be waiting its turn without a missed pickup; this is status only, not a wake or a page.
@@ -11790,7 +11809,7 @@ export class Store {
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {release_fill:this.releaseFillEvidence(iso(statusNow)),...(limits.dotLivenessLadder?{dot_liveness:dotLivenessStatus(this.db)}:{}),lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.heldWakes(),dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause,pause_reason:pause?.reason??null,paused_until:pause?.until?iso(pause.until):null,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
+    return {release_fill:this.releaseFillEvidence(iso(statusNow)),...(limits.dotLivenessLadder?{dot_liveness:dotLivenessStatus(this.db)}:{}),lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.heldWakes(),dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,named_job_waits:namedJobWaits,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause,pause_reason:pause?.reason??null,paused_until:pause?.until?iso(pause.until):null,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
   }
   // Where the reserved-lane count starts: at `windowStart`, or at the worker's first recorded event when that is later
   // (a claim it held, an event, or the first job ever queued for it); null when nothing is recorded. One record before

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import {applySubmitAttemptFlags} from '../src/assignment-attempt-controls.mjs';
 import {assertBridgeDatabaseOpen,openBridgeDatabaseIfPresent,provisionEmptyBridgeDatabase} from '../src/restore-start-fence.mjs';
-import {parsedCommandOptions,SUBMIT_OPTIONS} from '../src/cli-options.mjs';
+import {parsedCommandOptions,SUBMIT_OPTIONS,unknownOptionMessage} from '../src/cli-options.mjs';
 import {submitIntent,senderIsDone,alreadySentNote} from '../src/submit-intent.mjs';
 import { ownerQuestionCommands, ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
 import {INVALID_SUBMIT_CONTROLS,validateSubmitCliEarly,validateSubmitControls} from '../src/submit-controls.mjs';
@@ -69,7 +69,8 @@ import { initAsFiles, rotateKeys, writeAtomic } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, isTrialHome, ownStartLine, pickupLines, pickupPrompt, startLine, stoppedLine, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
-import { formatGetSummary, formatGetEndNote, formatWaitLine, decisionCommand } from '../src/get-summary.mjs';
+import { formatGetSummary, formatGetEndNote, formatWaitLine, afterJobFields, afterJobNote } from '../src/get-summary.mjs';
+import { matchingFinishedReply } from '../src/after-job-cost.mjs';
 import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
 import { FORGE_FOLLOW_MAX_MS } from '../src/forge-follow.mjs';
 import {forgeObservationHttpErrorFields, readForgeChecksBounded, readJobVerificationWithRecovery, resolveOwnerJobVerification, verificationEvidence, forgeObservationRouteMissing} from '../src/forge-verification.mjs';
@@ -257,7 +258,8 @@ const publicationOpShape=op=>!!op&&typeof op==='object'&&!Array.isArray(op)&&typ
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
 const positionalRequestId=id=>id&&(!id.startsWith('-')||(!id.startsWith('--')&&existingRequestId.test(id)));
-function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleIds=false,strictPositionals=false,validateValue,onOption,helpCommand='dalan'}) {
+// extraPositional(extra,first) gives the error for a second positional in strict mode, in place of the generic one.
+function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleIds=false,strictPositionals=false,extraPositional,validateValue,onOption,helpCommand='dalan'}) {
   let id;
   for(let i=0;i<args.length;i++) {
     const arg=args[i];
@@ -266,14 +268,15 @@ function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleI
     if(requestId&&positionalRequestId(arg)) {
       if(id===undefined) { id=arg; continue; }
       if(multipleIds) continue;
-      if(strictPositionals) throw new Error(`${name}: unexpected argument ${JSON.stringify(arg)}. See the options with: ${helpCommand} ${name} --help`);
+      if(strictPositionals) throw extraPositional?.(arg,id)??new Error(`${name}: unexpected argument ${JSON.stringify(arg)}. See the options with: ${helpCommand} ${name} --help`);
     }
     if(arg.startsWith('-')) throw new Error(`${name}: unknown option ${JSON.stringify(arg)}. See the options with: ${helpCommand} ${name} --help`);
   }
   return id;
 }
+// The first unknown option of NAME, with the right spelling when it is a plain slip on a first-job option.
 function refuseParsedUnknown(name) {
-  if(parsedArgs.unknown.length) throw new Error(`${name}: unknown option ${JSON.stringify(parsedArgs.unknown[0])}. See the options with: dalan ${name} --help`);
+  if(parsedArgs.unknown.length) throw new Error(unknownOptionMessage(name,parsedArgs.unknown[0]));
 }
 // Whether a bridge listens on the admin socket. Only connects; sends nothing.
 function socketListening(file) {
@@ -1147,7 +1150,7 @@ async function main() {
       break;
     }
     case 'submit': {
-      if(submitOptions.unknown.length) throw new Error(`submit: unknown option ${JSON.stringify(submitOptions.unknown[0])}. See the options with: dalan submit --help`);
+      if(submitOptions.unknown.length) throw new Error(unknownOptionMessage('submit',submitOptions.unknown[0]));
       if(submitOptions.positionals.length) throw new Error(submitOptions.has('--brief') ? 'put the whole text in quotes after --brief; nothing was sent' : 'submit takes job input with --file, --stdin or --brief; nothing was sent');
       validateSubmitCliEarly(submitOptions);
       let activeW2=null;
@@ -1592,7 +1595,16 @@ async function main() {
     }
     case 'get': {
       const w2=args.includes('--w2-inbox'), w2Report=args.includes('--w2-report'), w2Admission=args.includes('--w2-admission');
-      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report','--w2-admission','--record-forge'],values:['--consumer'],requestId:true,strictPositionals:w2||w2Report||w2Admission});
+      // get reads one ID. A second ID, or any extra word, is refused before anything is read, so a person who pasted two
+      // IDs does not take the first job's result for both. The --w2-* forms keep their own wording.
+      // The commands it offers read as this one would have: --peek leaves a result unread.
+      const named=args.indexOf('--consumer');
+      const readAs=['--peek','--record-forge'].filter(flag=>args.includes(flag)).map(flag=>` ${flag}`).join('')+(named>=0&&args[named+1]?` --consumer ${quotePath(args[named+1])}`:'');
+      const oneId=(extra,first)=>Object.assign(new Error(`get takes one ID; ${JSON.stringify(extra)} is an extra argument${extra===first?' (the same ID twice)':''}. `+
+        `To read more than one job, run get once for each ID. See the options with: ${cli} get --help`),
+        {fix:(extra!==first&&(existingRequestId.test(extra)||isAgentMessageId(extra))?[first,extra]:[first]).map(each=>`${cli} get ${quotePath(each)}${readAs}`)});
+      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report','--w2-admission','--record-forge'],values:['--consumer'],requestId:true,strictPositionals:true,
+        extraPositional:w2||w2Report||w2Admission?undefined:oneId});
       if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]});
       if(args.includes('--record-forge')&&(w2Admission||w2Report||w2||id.startsWith('msg_'))) throw new Error('--record-forge needs an ordinary owner job');
       if(w2Admission) {
@@ -1625,8 +1637,8 @@ async function main() {
       }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+readerQuery({peek:Boolean(headers['x-operator-key'])||args.includes('--peek')}),'GET',null,headers); if(!id.startsWith('msg_')) { indexArtifacts(id,result); if(!headers['x-operator-key']) warnAnonymousRead(result); }
       if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=await jobVerification(result,headers,{recordForge:args.includes('--record-forge')});
-      // Only a read with the job's own capability may decide it.
-      if(!id.startsWith('msg_')&&headers['x-owner-capability']) { const command=decisionCommand(result,{id,cli}); if(command) result.decide_command=command; }
+      // These notes accompany the existing owner read of this job.
+      if (!id.startsWith('msg_') && headers['x-owner-capability']) Object.assign(result, afterJobFields(result, {id, cli}));
       // v3 W2b-32: a different session than the job recorded is reading it back; say the original did not resume.
       if(!id.startsWith('msg_')) { let reader=null; try { reader=currentSession({dataDir:root})?.session_id??null; } catch {}
         const notice=newSessionNotice(result?.delivery_mode,reader);
@@ -1796,7 +1808,9 @@ async function main() {
     }
     case 'inbox': { result=await inbox();
       if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
-      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?ownCommands(terminalSafe(formatUnread(result))):formatInbox(result,line=>ownCommands(line.replace(/^start the runner again: dalan /,()=>`start the runner again: ${dalanCommand()} `))); plainOutput=true; } break; }
+      // An interactive inbox is laid out for the terminal's width; piped text keeps one line per item.
+      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?ownCommands(terminalSafe(formatUnread(result))):formatInbox(result,line=>ownCommands(line.replace(/^start the runner again: dalan /,()=>`start the runner again: ${dalanCommand()} `)),
+        {width:process.stdout.isTTY?process.stdout.columns:undefined}); plainOutput=true; } break; }
     case 'wait': { refuseParsedUnknown('wait'); const [id]=parsedArgs.positionals;
       if(parsedArgs.positionals.length>1) throw new Error('wait accepts one request ID at a time');
       if(parsedArgs.has('--drained')&&parsedArgs.positionals.length) throw new Error('wait --drained takes no request ID');
@@ -1813,13 +1827,17 @@ async function main() {
       if(result?.status==='finished') { try {
         const headers={'x-owner-capability':receipt(id).token};
         const job=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers);
+        if (matchingFinishedReply(job, result, id)) {
+          const fields = afterJobFields(job, {id, cli, offerDecision: result.decision_open === true});
+          Object.assign(result, fields);
+        }
         if(forChecks) {
           result.forge_follow=await ownerForge(job,headers)?.follow(checkMs===null?{}:{timeoutMs:Number(checkMs)})
             ??{state:'not_run',reason:'forge_observation_route_unavailable'};
           // Show bridge evidence independently without starting a fallback forge subprocess afterward.
           result.verification_evidence=verificationEvidence(job);
         } else result.verification_evidence=await jobVerification(job,headers);
-      } catch(error) {if(forChecks)result.forge_follow={state:'not_run',reason:forgeObservationRouteMissing(error)?error.code:'forge_ci_unreadable'};} } waitOutput=true; process.exitCode=result.forge_follow?.reason==='forge_follow_timeout'?2:result.forge_follow?.state==='failed'?1:waitExitCode(result.status); if(!forChecks&&!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
+      } catch(error) {if(forChecks)result.forge_follow={state:'not_run',reason:forgeObservationRouteMissing(error)?error.code:'forge_ci_unreadable'};} } waitOutput=true; process.exitCode=result.forge_follow?.reason==='forge_follow_timeout'?2:result.forge_follow?.state==='failed'?1:waitExitCode(result.status); if(!forChecks&&!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) { waitTimeoutNote(id,result); endNote=afterJobNote(result); } break; }
     case 'note': {
       const stdinCount=args.filter(a=>a==='--stdin').length;
       const [id,...parts]=args.filter(a=>!['--json','--stdin'].includes(a));
