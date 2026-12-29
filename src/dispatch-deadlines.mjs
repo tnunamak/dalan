@@ -48,7 +48,7 @@ const settlementKey='dispatch_deadline_local_observation:v1';
 const milestoneSources={
   pickup_registered:['accepted_wake'],
   grant_recorded:['claim_grant'],
-  work_started:['workspace_work','registered_check_launch'],
+  work_started:['workspace_work','registered_check_launch','worker_checkpoint','worker_notes'],
 };
 const count=n=>Number.isSafeInteger(n)&&n>=0;
 const stamp=value=>typeof value==='string'&&value.length===24&&Number.isFinite(Date.parse(value));

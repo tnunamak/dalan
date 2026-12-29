@@ -333,3 +333,24 @@ test('on a running Dalan a wait and the worker do not show the kept reason; the 
   assert.equal(waited.body.status,'timeout',JSON.stringify(waited.body));
   assert.doesNotMatch(JSON.stringify([waited.body,stranger.body,(await get('x'.repeat(64))).body]),/FIRST_/);
 });
+
+test('a continued job that runs out of queue time keeps its first reason across a restart',t=>{
+  const f=fixture(t);
+  f.finish();f.checkpoint('after');f.release();
+  f.store.db.prepare("UPDATE assignments SET valid_until=?,valid_until_source='requester' WHERE request_id=?").run(f.store.stamp(),f.id);
+  f.advance(1000);f.store.sweepExpired();f.reopen();
+  assert.equal(f.get().status,'finished');
+  assert.equal(f.get().report.result,'First exact reason.');
+  assert.equal(f.get().report.outcome,'blocked');
+  assert.equal(f.count(),1);
+});
+
+test('a release that files the saved reason tells the worker the job ended, including on replay',t=>{
+  const f=fixture(t);
+  f.finish();
+  const first=f.release();
+  assert.equal(first.status,'finished');
+  assert.equal(first.receipt_id,f.get().report.receipt_id);
+  f.reopen();
+  assert.deepEqual(f.release(),{...first,duplicate:true});
+});

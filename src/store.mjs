@@ -1938,7 +1938,7 @@ export class Store {
         claim_id TEXT NOT NULL, epoch INTEGER NOT NULL, subject TEXT NOT NULL, worker TEXT NOT NULL,
         connection_key TEXT NOT NULL, release_kind TEXT, released_at TEXT, generation_key TEXT, hold_until TEXT,
         checkpoint_note TEXT, PRIMARY KEY(request_id,claim_id,epoch));`);
-      for(const [column,type] of [['release_kind','TEXT'],['released_at','TEXT'],['generation_key','TEXT'],['hold_until','TEXT'],['checkpoint_note','TEXT']]) {
+      for(const [column,type] of [['release_kind','TEXT'],['released_at','TEXT'],['generation_key','TEXT'],['hold_until','TEXT'],['checkpoint_note','TEXT'],['finished_receipt_id','TEXT']]) {
         if(!this.db.prepare("SELECT 1 FROM pragma_table_info('voluntary_release_receipts') WHERE name=?").get(column))
           this.db.exec(`ALTER TABLE voluntary_release_receipts ADD COLUMN ${column} ${type}`);
       }
@@ -8779,14 +8779,14 @@ export class Store {
     if(disposition?.detail==='refused'&&this.lateSafetyRefusal(id,claimId,{subject,worker},'safety',{release:true,words:note}))
       return {...this.lateReleaseReply(id,claimId,epoch),end_context:disposition};
     const release=()=>this.transaction(()=>{
-      const prior=this.db.prepare(`SELECT subject,worker,connection_key,release_kind,end_context_json FROM voluntary_release_receipts
+      const prior=this.db.prepare(`SELECT subject,worker,connection_key,release_kind,end_context_json,finished_receipt_id FROM voluntary_release_receipts
         WHERE request_id=? AND claim_id=? AND epoch=?`).get(id,claimId,epoch);
       if(prior) {
         if(prior.subject!==subject||prior.worker!==worker||prior.connection_key!==connectionKey)
           throw new Error('invalid release receipt authority');
         this.assertLiveConnection(id,worker,connectionId);
         matchReleaseEndContext(prior.end_context_json,disposition);
-        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true,...(prior.release_kind?{handback:prior.release_kind}:{}),...(disposition?{end_context:disposition}:{})};
+        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true,...(prior.finished_receipt_id?{status:'finished',receipt_id:prior.finished_receipt_id}:{}),...(prior.release_kind?{handback:prior.release_kind}:{}),...(disposition?{end_context:disposition}:{})};
       }
       // A pre-upgrade release can only replay while its own abandoned claim
       // still proves the original connection. Do not infer it from a successor.
@@ -8846,11 +8846,12 @@ export class Store {
       const workObservation=disposition===null?null:this.releaseWorkObservation(claim);
       const released=this.abandonInTransaction(id,{actor,reason:'worker_released',releaseRefused:disposition?.detail==='refused',
         requeued:(old,state)=>sameJobAttempts.afterRelease(this,old,{disposition,said:continuity,...state})});
+      const ended=released.status==='finished'?released.receipt_id??null:null;
       this.db.prepare(`INSERT INTO voluntary_release_receipts
-        (request_id,claim_id,epoch,subject,worker,connection_key,release_kind,released_at,generation_key,hold_until,checkpoint_note,end_context_json,work_observation_json)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        (request_id,claim_id,epoch,subject,worker,connection_key,release_kind,released_at,generation_key,hold_until,checkpoint_note,end_context_json,work_observation_json,finished_receipt_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(id,claimId,epoch,subject,worker,connectionKey,handback,this.stamp(),generationKey,released.handed_over?null:holdUntil,nextNote,
-          disposition===null?null:JSON.stringify(disposition),workObservation===null?null:JSON.stringify(workObservation));
+          disposition===null?null:JSON.stringify(disposition),workObservation===null?null:JSON.stringify(workObservation),ended);
       if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(continuity??''))
         this.enqueueProgressBlocker(id,claimId,claim,continuity,null);
       // An authenticated voluntary release ends the grant now. Keep the
@@ -8858,7 +8859,7 @@ export class Store {
       this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?
         WHERE request_id=? AND claim_id=? AND epoch=? AND state='abandoned'`)
         .run(this.stamp(),this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,claimId,epoch);
-      return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:false,handback,...(disposition?{end_context:disposition}:{})};
+      return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:false,handback,...(ended?{status:'finished',receipt_id:ended}:{}),...(disposition?{end_context:disposition}:{})};
     });
     let done;
     try { done=release(); }
@@ -10338,6 +10339,16 @@ export class Store {
           this.db.prepare("UPDATE assignments SET valid_until=?,expiry_requeues=COALESCE(expiry_requeues,0)+1,skipped_at=NULL,passed_over=0,eligible_since=NULL,listed_count=0,last_listed_at=NULL WHERE request_id=? AND status='queued'").run(next,row.request_id);
           this.lifecycle(row.request_id,'queued','system','expired_requeued',null);
           requeued.push(row.request_id);
+          continue;
+        }
+      }
+      // A final queue deadline can end a turn the worker saved. Only its own last grant can file that report.
+      const saved=continuationRow(this.db,row.request_id);
+      if(saved?.state==='continued') {
+        const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=? AND claim_id=?').get(row.request_id,saved.claim_id);
+        const filed=claim&&!this.stopUnprovedHold(row.request_id,claim.claim_id)&&this.fileSavedFinish(row.request_id,claim,saved);
+        if(filed) {
+          this.afterCommit(()=>this.onSystemTerminal?.(row.request_id,filed.receipt_id,'kept_blocked_finish'));
           continue;
         }
       }
