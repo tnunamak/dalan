@@ -380,7 +380,7 @@ export function verifyOwnerCheckDependencyInputs(dir,baseSha) {
   const pnpmLock=pinned('pnpm-lock.yaml');
   if(pnpmLock) {
     let files;
-    try {files=pnpmInputFiles(pnpmLock);}
+    try {files=pnpmInputFiles(pnpmLock,pinned);}
     catch {throw fail('setup_input_unverified','pnpm-lock.yaml');}
     for(const file of files)check(file,file==='pnpm-workspace.yaml');
   }
@@ -3301,7 +3301,7 @@ export class Workspace {
   async prepareDependencies(dir,baseSha,{repo=null,checkRunId=null,assertAuthority}={}) {
     const changedByJob=file=>{
       const code='dependencies_changed_by_job';
-      throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use the base commit's manifests, lockfiles, and referenced local package archives`),{code});
+      throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use the base commit's manifests, lockfiles, local package archives and patches`),{code});
     };
     const unchangedFromBase=(files,options,requireProof=false)=>{
       let unchanged=true;
@@ -3376,10 +3376,18 @@ export class Workspace {
       unchangedFromBase(classified.localFiles,undefined,true);
       if(classified.kind==='npm' && unprepared(resolvePreparedNodeModules)) await prepare(prepareNodeModulesInChild);
     }
-    // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
-    const pnpmInputs=()=>{try{return pnpmInputFiles(readOrdinary(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
-    const pnpmFiles=pnpmInputs();
-    if(pnpmFiles) {
+    // pnpm inputs include the files named by the lock and any patch paths in the pinned root configuration.
+    if(fs.existsSync(path.join(dir,'pnpm-lock.yaml'))) {
+      const pinned=name=>{
+        try {return baseBlob(dir,baseSha,name);}
+        catch {
+          const code='setup_input_unverified';
+          throw Object.assign(new Error(`${code}: could not verify ${name} against the pinned base commit`),{code});
+        }
+      };
+      const lock=pinned('pnpm-lock.yaml');
+      if(!lock) changedByJob('pnpm-lock.yaml');
+      const pnpmFiles=pnpmInputFiles(lock,pinned);
       // A matching cache identity only proves these working-tree inputs
       // match the cache; the job still has to prove agreement with its pin.
       unchangedFromBase(pnpmFiles.filter(name=>name!=='pnpm-workspace.yaml'),undefined,true);
