@@ -1682,7 +1682,7 @@ export class Workspace {
       this.store.inTransaction(()=>{
         // Not the 'patch' kind: that is the job's result, which apply and decide read.
         if(whole) this.writeArtifactInTransaction(requestId,row.claim_id,'set-aside-patch',Buffer.from(diff.patch),id,cleanup=>rollback.push(cleanup));
-        this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+        this.store.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')")
           .run(requestId,`[bridge] Set aside: what ${worker} changed before ${when} is not part of it. ${where}`,this.store.stamp(),worker);
       });
     } catch(error) { for(const cleanup of rollback) cleanup(); throw error; }
@@ -3021,7 +3021,7 @@ export class Workspace {
     const note=text=>{
       if(this.store.db.prepare(`SELECT 1 FROM progress WHERE request_id=? AND worker=? AND note=? AND created_at>=
         (SELECT min(at) FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed')`).get(requestId,worker,text,requestId,claimId)) return;
-      this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(requestId,text,this.store.stamp(),worker);
+      this.store.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(requestId,text,this.store.stamp(),worker);
     };
     const notAdopted=(reason,detail)=>{
       note(`[bridge] did not apply ${detail}; checks see no uploaded change`);

@@ -2096,6 +2096,9 @@ export class Store {
       ) WITHOUT ROWID;`);
       setupAdmissionAccuracy(this.db);
       migrateWorkRecovery(this.db);
+      // A worker may write exactly the same words as a receipt. Old notes keep their unknown origin.
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('progress') WHERE name='source'").get())
+        this.db.exec('ALTER TABLE progress ADD COLUMN source TEXT');
       // W1 pool cap K, tenants C_t and seats. Additive tables; an older binary ignores them.
       migrateW1Pools(this.db,()=>this.poolWitnessDepth>0);
       recordDefaultPools(this);
@@ -5529,7 +5532,7 @@ export class Store {
       if(!late) this.lifecycle(c.request_id,'claimed',`worker:${c.subject}`,'resume',{claim_id:c.claim_id,epoch:c.epoch,worker:c.worker});
       this.observeClaimActivity(c.request_id,c.claim_id);
       this.setClaimDeadlineInTransaction(c.request_id,this.claimLeaseMs(live),late?null:live.run_timeout_ms??null,null,late?null:this.workerRunCap(live));
-      this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+      this.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')")
         .run(c.request_id,late?"[bridge] the run's final report arrived after its deadline; it was kept, but its change was not applied or checked":
           `[bridge] run returned after its lease expired; epoch ${c.epoch} holds this job again`,this.stamp(),c.worker);
       return true;
@@ -5934,7 +5937,7 @@ export class Store {
     // Select the latest bounded slice by indexed row id. Preserve the prior
     // chronological order within each page and the prior acknowledgment shape.
     const rows=this.db.prepare(`SELECT CAST(p.id AS TEXT) AS cursor,
-      substr(CAST(p.note AS BLOB),1,?) note_bytes,p.created_at,p.worker,m.message_id
+      substr(CAST(p.note AS BLOB),1,?) note_bytes,p.created_at,p.worker,p.source,m.message_id
       FROM progress p LEFT JOIN work_messages m ON m.progress_id=p.id
       WHERE p.request_id=? ${before===null?'':'AND p.id<?'} ORDER BY p.id DESC LIMIT ?`)
       .all(maxNoteBytes+1,id,...(before===null?[]:[before]),limit+1);
@@ -5943,7 +5946,7 @@ export class Store {
     const next_before=more?rows.at(-1).cursor:null;
     let truncated_count=0;
     const earlier=nextWorker?sameJobAttempts.earlierWorkers(this.db,id):null;
-    const progress=rows.reverse().map(({note_bytes,created_at,worker,message_id})=>{
+    const progress=rows.reverse().map(({note_bytes,created_at,worker,source,message_id})=>{
       const truncated=note_bytes.length>maxNoteBytes;
       let end=note_bytes.length;
       if(truncated) {
@@ -5954,7 +5957,7 @@ export class Store {
       let note=Buffer.from(note_bytes.buffer,note_bytes.byteOffset,end).toString('utf8');
       // Without the command or folder that holds what that worker changed: that is for the sender.
       if(earlier?.has(worker)) note=`From the worker before you: ${note.startsWith('[bridge] Set aside:')?note.replace(/ (?:Read it with: |Its files are in )[\s\S]*$/,''):note}`;
-      const event={note,created_at,...(truncated?{note_truncated:true}:{})};
+      const event={note,created_at,...(source==='dalan'?{source}:{}),...(truncated?{note_truncated:true}:{})};
       return message_id===null?event:{...event,kind:'ack_message',message_id,acknowledged_by_worker:worker};
     });
     const total_count=this.db.prepare('SELECT count(*) n FROM progress WHERE request_id=?').get(id).n;
@@ -6793,7 +6796,7 @@ export class Store {
         WHERE m.message_id=? AND a.status IN ('queued','claimed')`).get(id);
       if(binding) {
         // This receipt records worker-inbox acknowledgment while work is open. It does not wake the parent.
-        const event=this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+        const event=this.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')")
           .run(binding.request_id,`Worker inbox ${worker} acknowledged message ${id}.`,at,worker);
         this.db.prepare('UPDATE work_messages SET progress_id=? WHERE message_id=?').run(event.lastInsertRowid,id);
       }
@@ -8362,7 +8365,7 @@ export class Store {
     const fenced=this.fencedClaimDropLimit(id,old);
     if(fenced){this.laneFreed();return {fenced_claim_drop_limit:fenced};}
     const {claimId,at,epoch}=this.startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs,handoffStartMs,runCap);
-    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
+    this.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
     this.markBatchGrant(id,acquisitionId,batchMode);
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch,worker});
     return {...this.takePreviousRunNotice(id,claimId),request_id:id,claim_id:claimId,epoch,previous_epoch:old.epoch,resumed:true,idle_seconds:idleS,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload),claimId),...this.destinationGrantedInTransaction(id)};
@@ -8514,7 +8517,7 @@ export class Store {
       this.endLeaseNowInTransaction(id,old.claim_id);
       this.holdStopUnprovedInTransaction(old,why);
       if(!this.leaseExpired(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id))) throw new Error(`abandon of ${id} could not end its grant`);
-      this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,
+      this.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,
         `[bridge] the owner abandoned epoch ${old.epoch}: its grant has ended and its calls are refused. There is no proof that its run stopped, so its lane stays held; the job is requeued when stop proof arrives. If the owner retires the held run instead, the job ends and is not run again.`,at,old.worker);
       return {request_id:id,status:'claimed',lane:'held',
         abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor},
@@ -9143,7 +9146,7 @@ export class Store {
     if(!held) return null;
     const deadline=new Date(envelope.due_ms).toISOString();
     return {outcome:'execution_unknown',end:()=>{
-      this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,
+      this.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,
         `[bridge] execution_unknown: the W4 deadline ${deadline} passed while epoch ${held.epoch} was held with no proof that its run stopped. `+
         'The job has ended and will not run again. Its lane stays charged until stop proof is recorded; output it sends later is kept as late evidence.',
         this.stamp(),held.worker);
@@ -9457,7 +9460,7 @@ export class Store {
     if(changed)this.db.prepare(`INSERT INTO claim_progress_dedup(request_id,claim_id,note_digest) VALUES(?,?,?)
       ON CONFLICT(request_id) DO UPDATE SET claim_id=excluded.claim_id,note_digest=excluded.note_digest`).run(id,claimId,fingerprint);
     const at=this.stamp();
-    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,asWorkerNote(note),at,worker);
+    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,?)').run(id,asWorkerNote(note),at,worker,acceptedCheckpoint?'dalan':null);
     this.recordClaimDenials(id,note,worker);
     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
     if(changed)this.db.prepare('UPDATE claims SET last_substantive_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);

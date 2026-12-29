@@ -390,7 +390,7 @@ export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=f
     store.cancelInTransaction(id,`${safety?'safety_refusal':'refusal'}: ${said}`,'system',{evenWhileSending:true});
     note=`[bridge] BLOCKED: ${told}, ${from} Dalan stopped the job and passes it to no other worker. ${ASK_THE_USER}`;
   }
-  db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
+  db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,note,at,worker);
   // After the cancel, which withholds what was still waiting to be sent. A message not yet sent is replaced by this one.
   if(!again||!db.prepare("UPDATE notifications SET body=? WHERE id=? AND state='pending'").run(JSON.stringify({note}),`evt_refused_${id}`).changes) {
     const taken=db.prepare('SELECT 1 FROM notifications WHERE id=?').get(`evt_refused_${id}`);
@@ -433,7 +433,7 @@ export function lateUsedUp(store,id,claimId,actor,{words,failureType}) {
   if(!ends) return {ends};
   const note=`[bridge] BLOCKED: ${usedUpNotice(store,id,{outcome:'blocked',summary:words,worker,failure_type:failureType})}`, at=store.stamp();
   store.cancelInTransaction(id,`allowance_used_up: ${worker} said its allowance is used up`,'system',{evenWhileSending:true});
-  db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
+  db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,note,at,worker);
   db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')
     .run(`evt_refused_${id}`,store.deliveryKind(id,'blocker'),id,JSON.stringify({note}),at);
   return {ends};
@@ -456,7 +456,7 @@ export function noteLateEnding(store,id,claimId,actor,words) {
   if(db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='attempt_ended' AND reason='late_ended'").get(id,claimId)) return;
   const {worker}=actor, [first,...rest]=theirWords(words).split(/\. (?=[A-Z])/), said=first.replace(/\.$/,'')+(rest.length?' …':'');
   store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,'late_ended',{claim_id:claimId,epoch:run.epoch,worker});
-  db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+  db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')")
     .run(id,`${LATE}${worker}'s earlier run came back later without doing the job. That changes nothing for the job${said?`: ${quoted(said)}`:''}.`,store.stamp(),worker);
 }
 export const LATE='[bridge] Ended late: ';
@@ -732,7 +732,7 @@ function tellOnce(store,claim,why,text) {
   const no=refusedOf(db,id), refused=no&&refusalWords(readRow(db,id)?.ledger,no);
   const next=no?`${text.includes(refused)?'':`Dalan does not pass it on: ${refused}. `}${ASK_THE_USER}`:`You can run it yourself instead: dalan cancel ${id}, then do the task.`;
   const note=`[bridge] BLOCKED: ${text} ${next}`, at=store.stamp();
-  db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,claim.worker);
+  db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,note,at,claim.worker);
   if(!wake) return;
   // No claim epoch in the body: a later claim must not withdraw this message before the sender has it.
   db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')
