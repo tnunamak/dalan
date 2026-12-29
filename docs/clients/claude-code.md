@@ -8,6 +8,8 @@ Claude Code gets every Dalan feature. It can delegate in the background and is t
 claude plugin install dalan --marketplace tnunamak/dalan
 ```
 
+For an installed service, you can instead [register a local plugin that follows Dalan updates](../service-setup.md#keep-the-local-plugin-up-to-date) with `dalan service plugins on`. Use only one Dalan entry.
+
 Start a new session after it. The plugin finds the Dalan service you installed; you set nothing else. It brings Dalan's tools, a `dalan:dalan` subagent and a skill. When you open a repository that one of your workers may use, and that worker is there, it tells Claude Code so, and Claude Code hands out whole tasks by itself. Small edits stay with Claude Code. The command needs Claude Code 2.1.292 or newer. To take it out: `claude plugin uninstall dalan`.
 
 **Only the tools, without delegation by itself.** Add Dalan's local MCP server for every project:

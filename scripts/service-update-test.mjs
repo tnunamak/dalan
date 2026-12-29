@@ -3,6 +3,7 @@ import {after, test} from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { configureRequesterPlugins, prepareRequesterPlugins, switchRequesterPlugins } from '../src/requester-plugins.mjs';
 import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -1039,7 +1040,23 @@ test('a refusal first seen by restoreFiles closes as forward repair, not rollbac
   assert.equal(status.last_result.kept, error.kept);
 });
 
-test('update reports an enrolled requester marketplace skipped after the owner edits its registration', async () => {
+test('startup restores the plugin on either side of an interrupted switch', async () => {
+  for(const switched of [false,true]) {
+    const f=fixture(), home=f.home, candidate=path.resolve(import.meta.dirname,'..');
+    await configureRequesterPlugins({home,candidate,version:'0.6.0',account:home,action:'on'});
+    const link=path.join(home,'requester-integrations/local/current'), old=fs.realpathSync(link);
+    const plan=await prepareRequesterPlugins({home,candidate,version:'0.7.0'});
+    interruptedSwitch(f);
+    const journal=path.join(home,'update-transaction.json');
+    fs.writeFileSync(journal,JSON.stringify({...JSON.parse(fs.readFileSync(journal)),requester_plugins:plan}));
+    if(switched) {switchRequesterPlugins(home,plan);assert.notEqual(fs.realpathSync(link),old);}
+    assert.equal(recoverService({home,automatic:true}).outcome,'recovered');
+    assert.equal(fs.realpathSync(link),old);
+    assert.equal(fs.realpathSync(path.join(home,'current')),f.repo);
+  }
+});
+
+test('an update leaves versioned registrations and concurrent client edits alone', async () => {
   const f=fixture();
   const old=path.join(f.home,'requester-integrations-0.6.0','codex');
   const write=(file,body)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,body,{mode:0o600});};
@@ -1049,21 +1066,15 @@ test('update reports an enrolled requester marketplace skipped after the owner e
   const registration=`[marketplaces.dalan-local]\nsource_type = "local"\nsource = ${JSON.stringify(old)}\n`;
   write(config,registration);
   const edited=registration.replace(old,old+'-owner-edit');
-  const {installRelease,controlService}=f.seams;
-  f.seams.installRelease=async (...args)=>{
-    const repo=await installRelease(...args);
-    write(path.join(repo,'integrations/harnesses/codex/generate.mjs'),
-      'export const codexFiles=()=>({".codex-plugin/plugin.json":JSON.stringify({name:"dalan"})});');
-    return repo;
-  };
+  const {controlService}=f.seams;
   f.seams.controlService=async (...args)=>{
     if(args[1]==='stop') write(config,edited);
     await controlService(...args);
   };
   const r=await updateService({home:f.home},f.seams);
   assert.equal(r.outcome,'updated');
-  assert.match(r.cleanup_warning,/requester integration refresh skipped: codex\/dalan-local \(registration_changed\)/);
-  assert.equal(serviceStatus({home:f.home}).last_result.cleanup_warning,r.cleanup_warning);
+  assert.equal(r.cleanup_warning,undefined);
+  assert.ok(fs.existsSync(old));
   assert.equal(fs.readFileSync(config,'utf8'),edited);
 });
 for (const mode of ['owner-edit','no-drift','copy-refused']) {

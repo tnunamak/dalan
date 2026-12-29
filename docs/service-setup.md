@@ -240,12 +240,6 @@ In `last_result`, `outcome` is `connector_refresh_required` for a staged release
 
 **Approve and refresh.** Run `dalan service update --yes`, then refresh the connector in each hosted client before you send new jobs. Until you do, the client may still offer the old tool list.
 
-The updated service updater also refreshes existing local Dalan-only Claude Code and Codex marketplaces in the selected home. It recognizes registered local sources under a versioned `requester-integrations` directory (also one set up by hand as `market-VERSION` or `market-VERSION-codex`), rebuilds them from the checked release before switching, and keeps the previous bundle through the next update. It does not register new marketplaces, enable a plugin, overwrite unrelated settings, or approve hooks. A service updating using an older command that does not include this step cannot refresh these assets on that run.
-
-When Dalan runs in a home of its own, Claude Code and Codex keep their settings in the home folder of your account. The update reads them there and builds the new plugin folder in Dalan's home, but changes nothing in your settings. The new folder keeps the `DALAN_HOME` and `DALAN_REQUESTER_CONTEXT_ROOT` of the old one; any other value that you added by hand is not carried over. It reads only the default folders `~/.claude` and `~/.codex`: if you use another settings folder (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`), copy the plugin folder that it names, because a later update can remove it.
-
-`dalan status` tells you when an installed plugin is out of date and prints the commands that refresh it; run them, then start a new session. `dalan status --all` shows both versions, the one that is installed and the one that its marketplace offers, and names the case when it can't tell: no plugin, two plugins, settings that it can't read, or a plugin folder of another Dalan. A plugin that you built by hand may carry a higher version number than Dalan; then its files decide. For Claude Code the installed version is the one in the marketplace folder, which it loads directly; Codex loads a saved copy. An installed version reports what is on disk, not what an already-running session loaded.
-
 - ChatGPT: open the Dalan connector and select **Refresh**, then test in a new conversation.
 - Claude Code, Codex CLI and other clients: restart the client session so that it lists the tools again. If the new tools still do not appear, remove and re-add the connector as in [worker clients](worker-clients.md).
 
@@ -275,6 +269,19 @@ The newer list, `0.9.99`, lets a worker confirm the messages it read, say why a 
 4. Refresh the connector in each hosted client, as described in [Living with updates](#living-with-updates), before you send new jobs.
 
 To go back, remove the line, restart the service and refresh the connectors again. Later updates keep your choice.
+
+### Keep the local plugin up to date
+
+For an installed service, run `dalan service plugins on`. Later Dalan updates also update this plugin. Run the printed registration command once for each client you use. Review the client's own approval requests. Use only one Dalan entry in each client. If you already use a versioned local marketplace, it keeps working until you register the fixed folder. If you installed the GitHub plugin or added a standalone MCP entry, remove that entry in the client before switching.
+
+Dalan builds both plugins in its own home, under `requester-integrations/local`. The fixed folder always points to a complete pair. When Dalan goes back to the previous release, it puts the previous plugins back too. Dalan never changes your client settings, saved copies or approvals.
+
+- Claude Code reads the local folder directly. Start a new session after an update.
+- Codex saves a copy. When that copy needs refreshing, `dalan status` gives the command, usually `codex plugin add 'dalan@dalan-local'`. Run it and start a new session. Dalan checks the default client folders `~/.claude` and `~/.codex`. If you keep your settings elsewhere, check the installed version in the client.
+- Wording and hook script repairs follow the release. If an update adds a hook, a tool or a permission, or Dalan cannot verify a change, the previous pair stays in place. Read `dalan status` and run the displayed `dalan service plugins accept CODE` only if you accept that change. The code belongs to that release. Check status again for a saved copy.
+- Run `dalan service plugins off` to keep the current files and stop updates. Uninstalling the service moves the marketplace away with its home. Remove the plugin and its marketplace in the client if you no longer use them.
+
+Use `--home DIR` on the service commands to select a particular installation. `dalan status --all` shows the installed and offered versions when it can identify the client entry. A version on disk does not tell you what a running session loaded.
 
 ## Steward schedule
 

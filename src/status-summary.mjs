@@ -27,15 +27,16 @@ const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
 const PLUGIN_CLIENTS = [['claude_code', 'Claude Code'], ['codex', 'Codex']];
 const plainVersion = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value) ? value : null;
-// The commands that bring the installed Dalan plugin to this release, or null when Dalan has no folder of it to name.
+function pluginReview(plugins,cli) {
+  const review=plugins?.review;
+  if(!review||!/^[a-f0-9]{12}$/.test(review.token)) return null;
+  return `Dalan kept the previous plugin because of ${terminalSafeLine(review.reason)} — to accept it, run ${cli} service plugins accept ${review.token}.`;
+}
 function pluginCommands(plugin, key) {
-  const id = plugin.marketplace && shellQuote(`dalan@${plugin.marketplace}`), folder = plugin.refresh_folder && shellQuote(plugin.refresh_folder);
-  if (!id) return null;
-  if (folder) return key === 'codex'
-    ? `codex plugin marketplace remove ${shellQuote(plugin.marketplace)} && codex plugin marketplace add ${folder} && codex plugin add ${id}`
-    : `claude plugin marketplace add ${folder} && claude plugin update ${id}`;
-  // The folder it installs from offers this release already.
-  return plainVersion(plugin.marketplace_version) && plugin.marketplace_differs_from_bridge !== true && plugin.marketplace_version !== plugin.installed_version ? key === 'codex' ? `codex plugin add ${id}` : `claude plugin update ${id}` : null;
+  if (!plugin.marketplace || !plainVersion(plugin.marketplace_version) || plugin.marketplace_differs_from_bridge ||
+    plugin.marketplace_version === plugin.installed_version) return null;
+  const id = shellQuote(`dalan@${plugin.marketplace}`);
+  return key === 'codex' ? `codex plugin add ${id}` : `claude plugin update ${id}`;
 }
 // Out of date: older, or numbered higher (by hand, or before Dalan went back) with other files than this release has.
 const pluginOutdated = plugin => plugin?.matches_bridge === false && plainVersion(plugin.installed_version) !== null && (plugin.installed_older_than_bridge === true || plugin.numbered_above_bridge === true);
@@ -46,6 +47,8 @@ function pluginWords(plugin, key, label) {
   if (plugin.state === 'several') return `can't tell which one is used, because ${plugin.marketplaces.length} are set up (${plugin.marketplaces.map(terminalSafeLine).join(', ')}). Remove all but one in ${label}'s plugin settings.`;
   if (plugin.state === 'unreadable') return `can't tell whether it is up to date, because ${file} could not be read.`;
   if (plugin.state === 'unrecognized') return `can't tell whether it is up to date, because the Dalan marketplace in ${file} is not a folder with only the Dalan plugin.`;
+  if (plugin.automatic === false) return 'plugin updates are off. To resume, run dalan service plugins on.';
+  if (plugin.versioned) return `${plainVersion(plugin.installed_version) ? 'installed '+plugin.installed_version : 'installed version unknown'}, marketplace ${available ?? 'unknown'} in a versioned folder. For automatic updates, run dalan service plugins on and register the folder it prints.`;
   if (plugin.matches_bridge !== true && plugin.matches_bridge !== false)
     return `can't tell whether it is up to date. If you use Dalan in ${label}, open its plugin settings, ${available ? `update Dalan to ${available} if it is older` : 'update Dalan if an update is offered'}, then start a new session.`;
   const own = plugin.numbered_above_bridge === true, outdated = pluginOutdated(plugin);
@@ -55,9 +58,9 @@ function pluginWords(plugin, key, label) {
   const advice = !outdated ? '' : commands ? `. Run ${commands}, then start a new session.`
     : !available || available !== plugin.installed_version && plugin.marketplace_differs_from_bridge !== true
       ? `. Update the Dalan plugin in ${label}, then start a new session.${available ? '' : ` If the update finds nothing newer, point ${label}'s Dalan marketplace at this version's plugin folder and update again.`}`
-      : `. An update there does not bring this release: point ${label}'s Dalan marketplace at this version's plugin folder, update the plugin, then start a new session.${plugin.update_builds_folder ? ' The next Dalan update builds that folder.' : ''}`;
+      : `. An update there does not bring this release: point ${label}'s Dalan marketplace at this version's plugin folder, update the plugin, then start a new session.`;
   return `installed ${plainVersion(plugin.installed_version) ?? 'unknown'} (${match}); ${available ? `marketplace ${available}` : 'available version not readable'}${advice}`
-    + (saved.length && !outdated ? `. Claude Code also saved ${saved.join(' and ')}, and an older Claude Code loads that copy. To refresh it, run claude plugin update ${shellQuote(`dalan@${plugin.marketplace}`)}; for a copy saved for one project, run it in that project's folder` : '');
+    + (saved.length && !outdated && plugin.automatic === undefined ? `. Claude Code also saved ${saved.join(' and ')}, and an older Claude Code loads that copy. To refresh it, run claude plugin update ${shellQuote(`dalan@${plugin.marketplace}`)}; for a copy saved for one project, run it in that project's folder` : '');
 }
 
 const countOf = (counts, status) => (counts ?? []).find(c => c.status === status)?.count ?? 0;
@@ -284,7 +287,9 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   lines.push(...(status?.worker_unclaimed_ready_looks??[]).map(row=>terminalSafeLine(formatReadyLook(row))));
   lines.push(...ownerLimitLines(status, now));
   if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
-  for(const [key,label] of PLUGIN_CLIENTS) if(status?.requester_plugins?.[key]) lines.push(`Requester plugin ${label}: ${pluginWords(status.requester_plugins[key],key,label)}`);
+  const review=pluginReview(status?.requester_plugins,cli);
+  if (review) lines.push(review);
+  else for(const [key,label] of PLUGIN_CLIENTS) if(status?.requester_plugins?.[key]) lines.push(`Requester plugin ${label}: ${pluginWords(status.requester_plugins[key],key,label)}`);
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;
     lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued_gross ?? offer.ready_queued} ready (gross, all generations), last hint ${hint ?? 'unknown'}`);
@@ -427,8 +432,15 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   const reminder=unreadReminderLine(status,cli); if(reminder) lines.splice(-1,0,reminder);
   lines.push(...ownerLimitLines(status, now, { ordinary: false }));
   // An agent with an old plugin works with old instructions and may lack a tool. Nothing else would tell its owner.
-  for (const [key, label] of PLUGIN_CLIENTS) {
+  const review=pluginReview(status?.requester_plugins,cli);
+  if (review) lines.push(review);
+  else for (const [key, label] of PLUGIN_CLIENTS) {
     const plugin = status?.requester_plugins?.[key];
+    if (plugin?.automatic === false) continue;
+    if (plugin?.versioned) {
+      lines.push(`${label} uses a versioned plugin folder. For automatic updates, run ${cli} service plugins on and register the folder it prints.`);
+      continue;
+    }
     if (pluginOutdated(plugin)) lines.push(`The Dalan plugin in ${label} is out of date (${plugin.installed_version}). ${pluginCommands(plugin, key) ? `Refresh it: ${pluginCommands(plugin, key)}` : `What to do: ${cli} status --all`}`);
   }
   if (trial && (!envHome || path.resolve(envHome) !== path.resolve(home))) lines.push(`In this shell, select this bridge home: export DALAN_HOME=${shellQuote(home)}`);
