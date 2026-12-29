@@ -1431,11 +1431,20 @@ export class Workspace {
     const results=[];
     for(const job of jobs) {
       const options={receiptDir:path.join(root,'host-receipts'),checkRunId:job.id};
+      // Setup runs in its own unit before the check. Sealing an absent check start says nothing about that unit.
+      const evidence=JSON.parse(job.stop_evidence??'null');
+      if(evidence?.setup?.verified===false) {
+        const setup={...options,checkRunId:'setup_'+job.id};
+        const stopped=readVerifiedHostStop(setup)??reverifyHostStop(setup,this.stopReverify)??
+          (evidence.setup.receipt_protocol===1?sealHostNotStarted(setup):null);
+        if(!stopped) {results.push({check_run_id:job.id,verified:false});continue;}
+        this.store.recordSandboxStop(job.id,'setup',{verified:true,reason:stopped.notStarted?'setup_not_started':'setup_stopped',invocation_id:stopped.invocationId});
+      }
       // An unverified or missing stop is re-checked against fresh evidence: a changed boot id, or an inactive unit with an empty cgroup.
       let stop=readVerifiedHostStop(options)??reverifyHostStop(options,this.stopReverify);
       // Legacy invocations do not participate in admission sealing; absent
       // evidence for them remains unknown. New ones cannot start after sealing.
-      if(!stop&&JSON.parse(job.stop_evidence??'null')?.host?.receipt_protocol===1) stop=sealHostNotStarted(options);
+      if(!stop&&evidence?.host?.receipt_protocol===1) stop=sealHostNotStarted(options);
       if(!stop) {results.push({check_run_id:job.id,verified:false});continue;}
       results.push({check_run_id:job.id,verified:true,basis:stop.basis??null});
       this.store.transaction(()=>{
@@ -2758,6 +2767,12 @@ export class Workspace {
       if(reply) return reply;
       throw new Error('check already running; poll workspace_result');
     }
+    const pendingSetup=this.store.db.prepare(`SELECT 1 FROM check_jobs WHERE request_id=? AND stop_verified IS NOT 1
+      AND json_extract(stop_evidence,'$.setup.verified')=0 LIMIT 1`);
+    if(pendingSetup.get(requestId)) {
+      this.reconcileHostStops(requestId);
+      if(pendingSetup.get(requestId))return refuse('host_stop_unverified: Dalan cannot confirm that the previous preparation stopped. Wait for it to stop before retrying this check or hand-in.');
+    }
     const {dir,input,claim,a}=this.ensure(requestId,claimId,subject,false,worker);
     authority.epoch=claim.epoch;
     const resolved=this.resolveWorkspaceCheck({dir,input,a},checkId,testFiles);
@@ -2834,7 +2849,7 @@ export class Workspace {
         const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId,assertAuthority:assertPhaseAuthority});
         assertPhaseAuthority();
         // The owner's setup command (Design 1 of docs/design/any-client-any-repo.md) and the toolchains outside /usr.
-        environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
+        environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{checkRunId,repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
           cancelled,assertAuthority:assertPhaseAuthority});
         const combined=environment.state!=='none'?environment.state:state;
         if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
@@ -3386,6 +3401,7 @@ export class Workspace {
   // check declares setup, the environment it builds from the base commit is prepared once per key and mounted at /cache.
   // A job that changed a setup input is refused: the environment would not match the files the check runs on.
   prepareOwnerSetup(options) { return preparePreparedEnv(options); }
+  runSetupBudget(options) { return runHostBudget(options); }
   async prepareEnvironment(dir,baseSha,ownerSpec,spec,options={}) {
     const {repo=null,budgets,maskPaths=[],cancelled,assertAuthority}=options;
     // Recheck the digest before touching the base or preparing anything.
@@ -3419,7 +3435,18 @@ export class Workspace {
       const run=spawnSync('/bin/sh',['-c','git -C "$1" archive --format=tar "$2" | tar -x -C "$3"','sh',dir,baseSha,destination],{env:gitEnv(),stdio:['ignore','ignore','pipe'],timeout:300000});
       if(run.status!==0) throw Object.assign(new Error(`dependencies_install_failed: could not copy the base commit for setup (${String(run.stderr??'').trim().slice(0,300)||run.error?.message||'exit '+run.status})`),{code:'dependencies_install_failed'});
     };
-    const prepared=await this.prepareOwnerSetup({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:options=>{assertAuthority?.();return runHostBudget(options);},cancelled,masks:maskPaths,companionMount,
+    const run=async args=>{
+      assertAuthority?.();
+      const {checkRunId}=options;
+      if(!checkRunId)return this.runSetupBudget(args);
+      // Enrol before admission. Even a crash after spawning but before the reply leaves a durable guard.
+      this.store.recordSandboxStop(checkRunId,'setup',{verified:false,receipt_protocol:1,reason:'setup_stop_unverified'});
+      const result=await this.runSetupBudget({...args,checkRunId:'setup_'+checkRunId,receiptDir:path.join(root,'host-receipts')});
+      if(result.notStarted||result.stop?.verified)
+        this.store.recordSandboxStop(checkRunId,'setup',result.notStarted?{verified:true,reason:'setup_not_started'}:result.stop);
+      return result;
+    };
+    const prepared=await this.prepareOwnerSetup({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run,cancelled,masks:maskPaths,companionMount,
       companion:verified?{repo:verified.receipt.repo,path:verified.receipt.path,digest:verified.receipt.digest}:null,
       maskPaths:source=>maskPaths.filter(name=>inspectMaskEntry(source,name)!==null)});
     return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...receipt(prepared),...(companion?{companion,companionMount}:{})};
