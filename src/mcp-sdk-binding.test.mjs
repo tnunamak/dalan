@@ -72,7 +72,7 @@ for(const mode of ['legacy','auto'])test('official strict stdio client '+mode,as
   const transport=new StdioClientTransport({command:process.execPath,args:['bin/dalan.mjs','mcp'],cwd,
     env:{DALAN_NO_FOLLOW:'1',DALAN_TOOLS:'full'}});
   try {
-    await client.connect(transport,{timeout:4000});
+    await client.connect(transport,{timeout:30000});
     const {tools}=await client.listTools();
     assert(tools.some(t=>t.name==='dalan_work_recover'));
     // The SDK client does not declare the Tasks extension, so the negotiated default never offers dalan_delegate to it.

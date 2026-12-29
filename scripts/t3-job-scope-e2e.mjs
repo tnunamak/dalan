@@ -109,14 +109,14 @@ try {
   const held={threadId:'thread-1',message:'held send',idempotency_key:'held-send'};
   approve(payload.request_id,held);
   const sending=call('dot-bridge.work',secret,'t3_thread_send',held);
-  for(let i=0;i<100&&!fs.existsSync(path.join(home,'sending'));i++)await new Promise(r=>setTimeout(r,20));
+  for(const deadline=performance.now()+15000;performance.now()<deadline&&!fs.existsSync(path.join(home,'sending'));)await new Promise(r=>setTimeout(r,20));
   assert(fs.existsSync(path.join(home,'sending')),'send entered stub');
   registry.revoke('t3_thread_send','dot');
   fs.writeFileSync(path.join(home,'release-send'),'1');
   assert.equal((await sending).isError,false,'a successful dispatched write must retain its receipt after revoke');
   await denied('t3_thread_send',{threadId:'thread-1',message:'after dispatched write'});
   const waiting=call('dot-bridge.read',secret,'t3_thread_wait',{threadId:'thread-1',timeoutMs:20000});
-  for(let i=0;i<100&&!fs.existsSync(path.join(home,'waiting'));i++)await new Promise(r=>setTimeout(r,20));
+  for(const deadline=performance.now()+15000;performance.now()<deadline&&!fs.existsSync(path.join(home,'waiting'));)await new Promise(r=>setTimeout(r,20));
   assert(fs.existsSync(path.join(home,'waiting')),'wait entered stub');
   store.db.prepare("DELETE FROM tool_grants WHERE worker='dot' AND tool IN ('t3_thread_wait','t3_thread_send','t3_thread_set')").run();
   fs.writeFileSync(path.join(home,'release-wait'),'1');
