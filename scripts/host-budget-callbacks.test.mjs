@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { HOST_BUDGET_CEILINGS, runHostBudget } from '../src/host-budget.mjs';
+import { prepareHostReceipts, writeHostStart, writeHostStop } from '../src/host-budget-receipts.mjs';
 
 function fixture(t, options) {
   const dir = mkdtempSync(join(tmpdir(), 'dalan-host-callbacks-'));
@@ -69,6 +70,25 @@ test('host admission errors omit raw supervisor stderr', async t => {
   const result = await f.run;
   assert.equal(result.error, 'host budget admission failed: service unavailable');
   assert.equal(result.exit.code, 125);
+});
+
+test('a completed check uses the verified disk receipt when the stop frame is lost',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'dalan-host-stop-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const options=prepareHostReceipts({receiptDir:join(root,'receipts'),checkRunId:'check_fixture'});
+  const identity={...options,invocationId:'a'.repeat(32)};
+  const f=fixture(t,options);
+  writeHostStart(identity);
+  f.frame({event:'pid',pid:4242});
+  f.frame({event:'started',phase:'check'});
+  f.frame({event:'result',result:{exit:{code:0},phases:[{name:'check',exit:{code:0},output:''}],usage:{}}});
+  writeHostStop({...identity,verified:true,remaining_pids:[]});
+  f.child.emit('close',0);
+  const result=await f.run;
+  assert.equal(result.stop.verified,true);
+  assert.equal(result.error,null);
+  assert.equal(result.exit.code,0);
+  assert.equal(result.usage_complete,true);
 });
 
 // The supervisor (host-budget-storage.py) sends a partial frame with a usage
