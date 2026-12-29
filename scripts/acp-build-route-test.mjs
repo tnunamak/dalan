@@ -251,6 +251,8 @@ test('a build that cannot get a published repository is refused at submit with a
   try {
     await assert.rejects(prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit }), error =>
       refused('build_input_unpublished')(error) && /commit your changes first/.test(error.message) && /cannot be sent to a worker/.test(error.message));
+    await assert.rejects(prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit }), error =>
+      /dalan submit/.test(error.message)&&!/owner\/repo@FULL_SHA/.test(error.message));
     // Naming the checkout's own repository does not skip its local work.
     await assert.rejects(prepare(own.work, '[dot-build]\ngithub.com/acme/own: add a test.', { resolveCommit }), refused('build_input_unpublished'));
   } finally { run(own.work, 'checkout', '-q', '--', '.'); }

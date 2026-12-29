@@ -584,7 +584,8 @@ async function buildRepository(cwd, brief, named, options, allowedBuildRepo, ref
     if (named?.inputs && namedRepo.toLowerCase() === own) {
       const actual = local.inputs[0];
       if (!actual || local.packBase || local.note || actual.head_sha !== named.inputs[0].head_sha)
-        throw refuseNamed('unresolved_repo', 'The named build revision is not the eligible local checkout');
+        throw refuseNamed('unresolved_repo', 'The named build revision is not the eligible local checkout.'+
+          (local.packBase||local.note?UNPUBLISHED_NOTE:''));
     }
     if (local.inputs.length && !local.packBase && !local.note) {
       const branch = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD']);
@@ -616,7 +617,7 @@ export const isBuild = brief => typeof brief === 'string' && buildLine.test(brie
 export const BUILD_NEEDS_PUSHED = 'a [dot-build] task needs a clean checkout whose HEAD is pushed to a GitHub origin; push first, or use dalan submit with an explicit base_sha';
 // v2 §15.4: no route here can yet prove it may send unpublished changes, so a build that needs them is refused, never
 // downgraded to a read. Codes: build_needs_repository (no usable GitHub checkout), build_input_unpublished (local work).
-const UNPUBLISHED_NOTE = ' Unpublished local changes cannot be sent to a worker on this route. To build on a published commit instead, link the repository (github.com/owner/repo) or name owner/repo@FULL_SHA in the brief.';
+const UNPUBLISHED_NOTE = ' Unpublished local changes cannot be sent to a worker on this route. To build only the published version, use dalan submit with an explicit repository and full commit SHA.';
 async function buildCheckoutRefusal(cwd, options) {
   const missing = { message: BUILD_NEEDS_PUSHED, code: 'build_needs_repository' };
   const unpublished = message => ({ message: message + UNPUBLISHED_NOTE, code: 'build_input_unpublished' });
