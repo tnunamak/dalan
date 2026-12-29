@@ -190,7 +190,9 @@ test('every refusal text that names a command about rights or settings says "you
 
 test('the text beside apply_command asks the user first, and says first when the job or a check of it failed', () => {
   const completed = [{ report: { outcome: 'completed' } }, { outcome: 'completed' }, { delegated_result: { legacy_projection: { outcome: 'completed' }, verification: { state: 'passed' } } }, {},
-    { checks: [{ phase: 'check', diff_relation: 'earlier', exit_code: 1 }, { phase: 'check', diff_relation: 'delivered', exit_code: 0 }] }];
+    { checks: [{ phase: 'check', diff_relation: 'earlier', exit_code: 1 }, { phase: 'check', diff_relation: 'delivered', exit_code: 0 }] },
+    // A run with files held back proves neither a pass nor a failure.
+    { checks: [{ phase: 'check', diff_relation: 'delivered', exit_code: 1, inputs_withheld: { count: 2 } }] }];
   const incomplete = [...['failed', 'blocked', 'refused_by_provider'].map(outcome => ({ report: { outcome } })), { delegated_result: { legacy_projection: { outcome: 'failed' } } }];
   const failedChecks = [{ report: { outcome: 'completed', delegated_result: { verification: { state: 'failed' } } } }, { delegated_result: { legacy_projection: { outcome: 'completed' }, verification: { state: 'failed' } } },
     { report: { outcome: 'completed' }, checks: [{ phase: 'check', diff_relation: 'delivered', exit_code: 1 }] }];

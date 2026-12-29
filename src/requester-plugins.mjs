@@ -297,7 +297,8 @@ function reviewAt(home,version) {
 export function requesterPluginAttention(home,version) {
   const review=reviewAt(home,version);
   if(review) return {review};
-  if(!versionOK(version)||!enabled(home)) return {};
+  // Also with plugin updates turned off: that leaves the folder in use, so a person must still hear that it is newer.
+  if(!versionOK(version)) return {};
   try {
     const selected=selection(local(home))?.split('-')[0];
     return selected&&compareVersions(selected,version)>0?{newer_marketplace:selected}:{};

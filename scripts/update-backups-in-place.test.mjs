@@ -372,12 +372,19 @@ test('what a killed update had copied is gone before the next one looks for room
   await f.update(); assert.equal(there, false);
 });
 
-for (const mode of ['compatible','needs approval','missing builder']) {
+test('after going back to a release without plugin updates, the message names no command that it lacks', async () => {
+  const { goBackPluginNotice } = await import('../src/status-summary.mjs');
+  const notice = goBackPluginNotice({ newer_marketplace: '0.9.144' }, '0.9.143');
+  assert.match(notice, /did not go back, and Dalan 0\.9\.143 cannot change it\. After the next update, run dalan service plugins on\./);
+  assert.equal(goBackPluginNotice({}, '0.9.143'), null);
+});
+
+for (const mode of ['compatible','needs approval','missing builder','turned off again']) {
   test('go-back after first enabling plugins on the new release: '+mode, async t=>{
     const { configureRequesterPlugins, requesterPluginStatus } = await import('../src/requester-plugins.mjs');
     const { formatStatusScreen, formatStatusSummary } = await import('../src/status-summary.mjs');
     const f = fixture(t,{format:true}), home=f.home;
-    if(mode!=='missing builder') {
+    if(!['missing builder','turned off again'].includes(mode)) {
       fs.cpSync(path.join(root,'integrations/harnesses'),path.join(f.oldRepo,'integrations/harnesses'),{recursive:true});
       fs.copyFileSync(path.join(root,'src/requester-wait-budget.mjs'),path.join(f.oldRepo,'src/requester-wait-budget.mjs'));
       const tools=mode==='compatible'?['dalan_wait']:['dalan_wait','fixture_extra_tool'];
@@ -386,6 +393,7 @@ for (const mode of ['compatible','needs approval','missing builder']) {
     const done=await f.update();
     assert.equal(done.outcome,'updated');
     await configureRequesterPlugins({home,candidate:root,version:'1.0.1',action:'on',account:home});
+    if(mode==='turned off again') await configureRequesterPlugins({home,candidate:root,version:'1.0.1',action:'off',account:home});
     const current=path.join(home,'requester-integrations/local/current'), before=fs.readlinkSync(current);
     assert.equal((await goBackService({home},f.seams)).outcome,'go_back_requires_yes');
     assert.equal(fs.readlinkSync(current),before);

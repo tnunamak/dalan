@@ -682,7 +682,7 @@ function withUploadedChange({dir,base,patches,assignment},use) {
 // the job's own mistake. Say what it is, first, where the preview shows it.
 const NAME_LOOKUP_FAILED=/ENOTFOUND|EAI_AGAIN|Name or service not known|Temporary failure in name resolution|Could not resolve host|dns error/i;
 export const installNetworkNote=(install,later)=>!later&&install.exit?.code!==0&&NAME_LOOKUP_FAILED.test(install.bytes.toString('latin1'))
-  ?'Not caused by the change: this check\'s install step has no network. Its owner can move the download to the check\'s setup command (docs/features/check-setup.md).\n':'';
+  ?'This check\'s install step has no network. If it failed on a download, the change is not the cause: the check\'s owner can move the download to its setup command (docs/features/check-setup.md).\n':'';
 // The dependency modes an owner-plan verification result names. owner_setup: what the owner's setup command installed at the base
 // commit, not pinned and not offline (v3 Amendment 3 item 3). base_lockfile: no setup, but the host mounted dependencies the bridge
 // had already prepared from the base commit's lockfile (v3 is silent on this case; the smallest honest label).

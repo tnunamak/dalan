@@ -170,7 +170,7 @@ async function remindUnread(s, saved, thread, signal, say) {
         return say('agent_message_chunk',commands.length===1
           ? `Dalan has an unread result. Read it with ${commands[0]}.\n\n`
           : `Dalan has unread results. Read them with these commands.\n${commands.join('\n')}\n\n`);
-      });
+      },file=>acquireLock(file).catch(error=>{if(error instanceof LockBusyError) return null;throw error;}));
     }
   }
   await check({...saved,pending:null}); // this turn collects the pending job itself

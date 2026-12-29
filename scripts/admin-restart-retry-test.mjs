@@ -257,7 +257,8 @@ test('ACP default paths use DALAN_HOME and retain independent explicit overrides
 
 test('a thread hears about an unread result once, after a successful send',async()=>{
   const dir=path.join(scratch,'unread'), ids=['fixture_one','fixture_two'];
-  const send=say=>adapter.sendUnreadNotice(dir,ids,say);
+  const {acquireLock,LockBusyError}=await import('../integrations/t3/acp-kit/src/lock.mjs');
+  const send=say=>adapter.sendUnreadNotice(dir,ids,say,file=>acquireLock(file).catch(error=>{if(error instanceof LockBusyError) return null;throw error;}));
   const started=Promise.withResolvers(), finish=Promise.withResolvers();
   const first=send(async()=>{started.resolve();return finish.promise;});
   await started.promise;

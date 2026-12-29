@@ -1,4 +1,4 @@
-import { repositoryOfCorrected, sameRepository } from './correction-repository.mjs';
+import { repositoryOfCorrected, sameRepository } from './correction-repository.mjs'; import { withheldCount } from './delegated-result-fields.mjs';
 import { boundedReadResult } from "./requester-read-cap.mjs";
 import {INVALID_SUBMIT_CONTROLS,SUBMIT_SCOPES,SUBMIT_EXECUTIONS,SUBMIT_PRIORITIES,SUBMIT_PUBLICATIONS,validateMcpSubmitControls} from './submit-controls.mjs';
 import { MAX_STATED_MINUTES } from './stated-minutes.mjs';
@@ -816,7 +816,7 @@ const decisionOpen = job => job?.status === 'finished' && !!job.report && !job.d
 const applyCommand = id => `${dalanCommand(process.env,CLI)} apply ${id}`;
 // The command changes the user's files and is recorded as the user's own decision, so the user is asked first. `job` is the reply of
 // `dalan wait` or of `dalan get`; both can carry a change of a job that did not complete, or whose checks failed.
-const failedCheck = check => check?.phase === 'check' && check.diff_relation === 'delivered' && (check.timed_out === true || Number.isSafeInteger(check.exit_code) && check.exit_code !== 0);
+const failedCheck = check => !withheldCount(check) && check?.phase === 'check' && check.diff_relation === 'delivered' && (check.timed_out === true || Number.isSafeInteger(check.exit_code) && check.exit_code !== 0);
 export function applyNext(job) {
   const delegated=job.report?.delegated_result??job.delegated_result, outcome=job.report?.outcome??job.outcome??delegated?.legacy_projection?.outcome;
   const problem=typeof outcome==='string'&&!['completed','done'].includes(outcome)?'This job did not complete'

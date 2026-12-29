@@ -4,7 +4,7 @@ import {screenWorkerRows, screenUnreadWorkerLines, fullUnreadWorkerLines} from '
 // prints the full document instead, so nothing here is a contract for scripts.
 
 import { cannotRunWords } from './worker-commands.mjs';
-import path from 'node:path';
+import path from 'node:path'; import { compareVersions } from './config-migrations.mjs';
 import { notReadWords } from './unread-return.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
@@ -27,7 +27,10 @@ const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
 const PLUGIN_CLIENTS = [['claude_code', 'Claude Code'], ['codex', 'Codex']];
 const plainVersion = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value) ? value : null;
-export function pluginReview(plugins,cli='dalan') {
+// After going back the old release answers every command. Releases before 0.9.144 have no plugins command and show no such notice.
+export const goBackPluginNotice=(attention,version)=>compareVersions(version,'0.9.144')>=0?pluginReview(attention)
+  :Object.keys(attention).length?`The local plugin for Claude Code and Codex did not go back, and Dalan ${version} cannot change it. After the next update, run dalan service plugins on.`:null;
+function pluginReview(plugins,cli='dalan') {
   if(plainVersion(plugins?.newer_marketplace))
     return `The local plugin stayed at ${plugins.newer_marketplace}, newer than Dalan — to rebuild it with a release that supports plugins, run ${cli} service plugins on.`;
   if(plugins?.selection_unreadable)

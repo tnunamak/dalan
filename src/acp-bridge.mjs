@@ -31,7 +31,7 @@ import { validPrBase } from './publication-binding.mjs';
 import { resolveGithubCommit } from './requester-defaults.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 export { adminRequest, adminRequestThroughRestart, BridgeError, transient } from './admin-http-client.mjs';
-import { acquireLock, LockBusyError } from '../integrations/t3/acp-kit/src/lock.mjs';
+
 // Shared with external ACP adapters: integrations/t3/acp-kit.
 export { readOrCreateSecret, ownerToken, CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock };
 
@@ -917,15 +917,15 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
 
 // Two adapters can read the same history before either tells the thread.
 // A claim lasts only through delivery. Only a successful send leaves a marker.
-export async function sendUnreadNotice(dir,ids,deliver) {
+// claim(file) returns a lock with release(), or null while another adapter holds it.
+export async function sendUnreadNotice(dir,ids,deliver,claim) {
   const claims=[], unread=[];
   try {
     for(const id of new Set(ids)) {
       if(!idPattern.test(id)) continue;
       const file=path.join(dir,id);
-      let lock;
-      try { lock=await acquireLock(file+'.claim'); }
-      catch(error) { if(error instanceof LockBusyError) continue; throw error; }
+      const lock=await claim(file+'.claim');
+      if(!lock) continue;
       claims.push(lock);
       if(!fs.existsSync(file)) unread.push(id);
     }

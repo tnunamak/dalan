@@ -15,7 +15,7 @@ import { pendingUpdate, keptUpdates, updaterRunning, beginAutomaticRecovery, aut
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
-import { pluginReview } from './status-summary.mjs';
+import { goBackPluginNotice } from './status-summary.mjs';
 import { configureRequesterPlugins, requesterPluginAttention, prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
 import { requireUpgradeCustody } from './service-recovery-custody.mjs';
 import { planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages, CONFIG_MIGRATIONS, compareVersions } from './config-migrations.mjs';
@@ -1833,7 +1833,7 @@ export async function goBackService({ home, yes = false }, seams = {}) {
     if (live.version !== tx.oldVersion) fail(`the running service answers as ${live.version}, not ${tx.oldVersion}`);
     const kept = keptUpdates(home).filter(dir => formatChanged(keptJournal(dir))).at(-1);
     result = { outcome: 'went_back', version: tx.oldVersion, kept, message: `Release ${tx.oldVersion} runs again with your settings and data from before the update. The saved copy is still in ${kept}; delete that folder when you no longer need it.` };
-    const notice = pluginReview(requesterPluginAttention(home,tx.oldVersion));
+    const notice = goBackPluginNotice(requesterPluginAttention(home,tx.oldVersion),tx.oldVersion);
     if (notice) result.message += ' ' + notice;
     return result;
   } catch (error) {

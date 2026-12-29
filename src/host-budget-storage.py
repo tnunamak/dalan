@@ -128,7 +128,7 @@ if sys.argv[1] != '--inside':
     if config.get('goModules'):
         guest_config['goModules'] = {key: value for key, value in config['goModules'].items() if key != 'treePath'}
     # The guest learns only that this is a setup run, never the owner's host paths.
-    for key in ('preparedEnv', 'toolchain', 'companion', 'npmMount', 'changedFilesFile'):
+    for key in ('dir', 'node', 'receipts', 'sourceExemptions', 'preparedEnv', 'toolchain', 'companion', 'npmMount', 'changedFilesFile'):
         guest_config.pop(key, None)
     if config.get('setupCache'):
         guest_config['setupCache'] = True
