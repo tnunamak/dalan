@@ -440,6 +440,20 @@ test('owner states are read 500 at a time, and one unreadable receipt does not h
   assert.equal(mixed.length, 18);
 });
 
+test('a follow-up that waits for an earlier job does not keep a finished job from being published', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  w.addJob(finishedJob('job-ready'));
+  w.addJob(finishedJob('job-waiting'));
+  w.ops.statuses = (items, options) => ownerStatuses(async () => ({
+    states: items.map(({ id }) => ({ request_id: id, status: id === 'job-waiting' ? 'held' : 'finished' })),
+  }), items, options);
+  const result = await w.pass();
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.counts.published, 1);
+  assert.deepEqual(w.calls.materialize.length, 1, 'only the finished job is published');
+  w.record.close();
+});
+
 // ---------------------------------------------------------------- decide
 
 test('a merge records applied once for the patch job; a fix kept for the owner is not a decision', async () => {

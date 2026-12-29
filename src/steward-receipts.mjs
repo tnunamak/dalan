@@ -84,8 +84,8 @@ export function scanOwnerReceipts(directory, { sinceMs = -Infinity, settled = ne
 export const OWNER_STATE_INVALID_RESPONSE = 'owner_state_invalid_response';
 const invalidOwnerStateResponse = () => Object.assign(
   new Error('The bridge returned invalid owner-state data; no new publication was attempted.'), { code: OWNER_STATE_INVALID_RESPONSE });
-// Assignment states, plus the owner projection for pending verification and acquired work orders.
-const ownerStateStatuses = new Set(['queued', 'claimed', 'checking', 'finished', 'cancelled', 'acquired']);
+// Assignment states, plus the owner projection for pending verification, acquired work orders and follow-ups that wait for an earlier job.
+const ownerStateStatuses = new Set(['held', 'queued', 'claimed', 'checking', 'finished', 'cancelled', 'acquired']);
 const nonemptyString = value => typeof value === 'string' && value.length > 0;
 
 export async function ownerStatuses(request, items, { onUnreadable = () => {}, onItemError = () => {}, onOmitted = () => {} } = {}) {
