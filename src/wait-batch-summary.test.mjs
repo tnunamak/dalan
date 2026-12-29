@@ -18,6 +18,7 @@ test('question wins over open waits and preserves pending ids',()=>{
 });
 test('urgency order distinguishes pending, worker break and cancellation',()=>{
   assert.equal(summarizeWaitResults([row('a','worker_break'),row('b','timeout')]).exitCode,124);
+  assert.deepEqual(summarizeWaitResults([row('a','worker_break'),row('b','finished'),row('c','blocker'),row('d','cancelled')]).open,['a','c']);
   assert.equal(summarizeWaitResults([row('a','cancelled'),row('b','worker_break')]).exitCode,5);
   assert.equal(summarizeWaitResults([row('a','finished'),row('b','cancelled')]).exitCode,4);
   assert.equal(summarizeWaitResults([row('a','blocker'),row('b','timeout')]).exitCode,3);

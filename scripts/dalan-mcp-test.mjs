@@ -843,6 +843,7 @@ try {
   const several = await call('dalan_wait', { request_ids: [requestId, requestId], timeout_seconds: 1 });
   assert.notEqual(several.isError, true, JSON.stringify(several));
   assert.deepEqual(textOf(several), { status: 'timeout', jobs: [{ request_id: requestId, status: 'timeout' }], still_open: [requestId] });
+  for (const ids of [[], ['short'], ['--timeout=1']]) assert.equal((await call('dalan_wait', { request_ids: ids })).isError, true, JSON.stringify(ids));
   for (const ids of [{}, { request_id: requestId, request_ids: [requestId] }])
     assert.match((await call('dalan_wait', ids)).content[0].text, /request_id for one job or request_ids for several/);
   const notFinished = await call('dalan_result', { request_id: requestId });

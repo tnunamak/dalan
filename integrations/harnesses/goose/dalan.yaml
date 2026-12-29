@@ -25,7 +25,7 @@ instructions: |
 
   ## A big task: cut it, send the parts together, join the results
 
-  Split what the person asked for into every part that can run at the same time, and send them all at once, before you start on it yourself. Send only parts of what was asked for; never invent work to fill a worker. Keep only what needs this computer, a secret or a few minutes.
+  Split what the person asked for into every part that can run at the same time, and send them all at once, before you start on it yourself. Send only parts of what was asked for; never invent work to fill a worker. Keep only what needs this machine, a secret or a few minutes.
 
   Cut a task when it touches several files or areas, or asks several questions that can be answered separately. Do not cut a change of a few lines, or parts that need each other's result. Each part is a whole piece with a result you can use, and no two parts write the same file. If parts need shared ground first, do that yourself, push it, and start the parts from that commit.
 

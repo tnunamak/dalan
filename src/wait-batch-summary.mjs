@@ -13,7 +13,7 @@ export function summarizeWaitResults(entries) {
     if(!STATUSES.has(entry.result?.status))throw new Error('Wait summary requires a recognized state.');
     ids.add(entry.id);
   }
-  const open=entries.filter(({result})=>result.status==='timeout'||result.status==='question').map(({id})=>id);
+  const open=entries.filter(({result})=>!['finished','cancelled'].includes(result.status)).map(({id})=>id);
   const status=urgent.find(state=>entries.some(({result})=>result.status===state));
   return {status,jobs:entries.map(({result})=>result),open,exitCode:CODES[status]};
 }

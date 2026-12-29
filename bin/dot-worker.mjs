@@ -573,7 +573,7 @@ async function waitForSeveral(ids,timeout) {
   const stop=new AbortController();
   const settled=await Promise.allSettled(wanted.map(async id=>{
     try {
-      const {status}=await adminRequest(socket,`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}&peek=1`,{token:tokens.get(id),signal:stop.signal});
+      const {status}=await adminRequest(socket,`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}&peek=1`,{token:tokens.get(id),signal:stop.signal,timeoutMs:(seconds+20)*1000}); // A late reply of one job must not drop the states of the others.
       if(Object.hasOwn(requesterWaitExitCodes,status)) states.set(id,{request_id:id,status});
       if(status==='question'||status==='blocker') stop.abort();
     } catch(error) { if(!stop.signal.aborted) { stop.abort(); throw error; } }

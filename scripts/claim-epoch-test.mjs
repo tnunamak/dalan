@@ -626,6 +626,17 @@ try {
     now=began+11*MIN;
     assert.equal(s.hasSupervisedCheck(row(s,id)),false,'admission-pending check supervised');
     s.db.prepare('DELETE FROM check_jobs').run();
+    // A check that waits for its place holds the job for as long as the queue may take, and no longer.
+    ins('chk_waiting',began,{host:{verified:false,reason:'durable_host_admission_pending'},timeout_ms:5*MIN,supervised_started_ms:began,queue_wait_ms:15*MIN});
+    assert.equal(s.hasSupervisedCheck(row(s,id)),true,'a waiting check did not hold its job');
+    // When it starts after the wait, its own time limit counts from that start.
+    s.recordCheckLaunchForDeadline(id,grant.claim_id,'dot','chk_waiting');
+    now=began+15*MIN;assert.equal(s.hasSupervisedCheck(row(s,id)),true,'the wait was taken off the running time');
+    now=began+17*MIN;assert.equal(s.hasSupervisedCheck(row(s,id)),false,'a check past its limit held the job');
+    now=began+11*MIN;
+    s.db.prepare("UPDATE check_jobs SET stop_evidence=json_set(stop_evidence,'$.host.reason','durable_host_admission_pending','$.supervised_started_ms',?)").run(began-5*MIN);
+    assert.equal(s.hasSupervisedCheck(row(s,id)),false,'a wait past the limit of the queue held the job');
+    s.db.prepare('DELETE FROM check_jobs').run();
     ins('chk_admitted',began,{host:{verified:false,reason:'admitted'},admitted_at:new Date(began).toISOString(),timeout_ms:20*MIN});
     assert.equal(s.hasSupervisedCheck(row(s,id)),true,'admitted in-time check did not supervise');
     assert.deepEqual(s.sweepStaleLeases(),[],'admitted check did not hold silence');

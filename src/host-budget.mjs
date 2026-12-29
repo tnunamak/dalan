@@ -5,7 +5,7 @@ import {resolveGuestNpmMount} from './prepared-env.mjs';
 import {resolvePreparedGoModules} from './prepared-go-modules.mjs';
 import {resolvePreparedPnpm} from './prepared-pnpm.mjs';
 import path from 'node:path';
-import {prepareHostReceipts,assertHostReceiptIsolation,readVerifiedHostStop} from './host-budget-receipts.mjs';
+import {prepareHostReceipts,assertHostReceiptIsolation,readVerifiedHostStop,sealHostNotStarted} from './host-budget-receipts.mjs';
 import {credentialIsolationRefusal} from './host-credential-isolation.mjs';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -141,6 +141,9 @@ export async function runHostBudget(options) {
       // Governed callers wait once in the fair queue, not in competing native retry
       // loops. A busy reply is not a stop proof, even when no guest bytes arrived.
       if(options.singleAttempt) {
+        // systemd refused a unit name that another process holds. The seal proves that this attempt can never start any more.
+        const sealed=!result.notStarted&&options.checkRunId&&options.receiptDir?sealHostNotStarted(options):null;
+        if(sealed?.notStarted) return {...result,notStarted:true,stop:{verified:true,remaining_pids:[],reason:'host_not_started'},check_busy:true,busy_retries:0};
         return result.notStarted ? {...result,check_busy:true,busy_retries:0} :
           {...result,error:'host budget stop unverified: native admission returned busy without an exact stop receipt'};
       }
@@ -263,8 +266,8 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   if (suffix && !/^[a-zA-Z0-9-]{1,80}$/.test(suffix)) throw new Error('invalid DALAN_HOST_CHECK_UNIT_SUFFIX');
   if (!Number.isSafeInteger(seat) || seat < 0 || seat > 999) throw new Error('invalid host check seat');
   // The first seat keeps the name that other bridge processes also reserve. Each further check beside it has its own (src/checker-lane.mjs).
-  const unit = `dot-bridge-host-check${suffix ? '-' + suffix : ''}${seat ? `-seat-${seat + 1}` : ''}.service`;
-  const oomKey = `${unit}#${createHash('sha256').update(JSON.stringify({ dir: workingDir, phases, budgets })).digest('hex')}`;
+  const base = `dot-bridge-host-check${suffix ? '-' + suffix : ''}`, unit = `${base}${seat ? `-seat-${seat + 1}` : ''}.service`;
+  const oomKey = `${base}#${createHash('sha256').update(JSON.stringify({ dir: workingDir, phases, budgets })).digest('hex')}`;
   const oomKilledAt = oomKilledReservations.get(oomKey);
   if (oomKilledAt !== undefined && now() - oomKilledAt < HOST_CHECK_OOM_RETRY_DELAY_MS) return deferredOomReservation({ unit, budgets, killedAt: oomKilledAt, at: now() });
   const args = ['--user', '--quiet', '--wait', '--pipe', '--collect', `--unit=${unit}`, ...properties.map(p => `--property=${p}`), '--', process.execPath, service];

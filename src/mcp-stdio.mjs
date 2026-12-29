@@ -191,11 +191,11 @@ export const TOOLS = [
       revises: existingRequestId, ...jobProperties } },
     annotations: { title: 'Correct an earlier job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_wait', title: 'Wait for a job',
-    description: `Wait for a job to reach a stop (finished, blocker, question, cancelled, worker_break). Returns after at most timeout_seconds (default ${WAIT_DEFAULT}, maximum ${WAIT_MAX}) with the current state; status "timeout" means it is still running, so call again. For several jobs, pass request_ids in place of request_id: it waits for all of them, comes back early when one has a question or a blocker, and returns states only, so read each finished job with dalan_result. If dalan_wait reports a waiting question: call dalan_questions, then dalan_answer, then dalan_wait again.`,
+    description: `Wait until a job stops (finished, blocker, question, cancelled, worker_break). Returns after at most timeout_seconds (default ${WAIT_DEFAULT}, maximum ${WAIT_MAX}) with the state; "timeout" means still running: call again. request_ids waits for several jobs and returns states only. On a waiting question: call dalan_questions, then dalan_answer, then dalan_wait again.`,
     inputSchema: { type: 'object', additionalProperties: false, properties: {
       request_id: existingRequestId,
-      request_ids: { type: 'array', minItems: 1, maxItems: WAIT_BATCH_MAX, items: existingRequestId, description: 'Several jobs to wait for together, in place of request_id.' },
-      timeout_seconds: { type: 'integer', minimum: 1, maximum: WAIT_MAX, default: WAIT_DEFAULT, description: `Seconds to wait; values above ${WAIT_MAX} are lowered to ${WAIT_MAX}.` } } },
+      request_ids: { type: 'array', maxItems: WAIT_BATCH_MAX, items: { type: 'string' } },
+      timeout_seconds: { type: 'integer', minimum: 1, maximum: WAIT_MAX, default: WAIT_DEFAULT, description: `Seconds; values above ${WAIT_MAX} are lowered to ${WAIT_MAX}.` } } },
     annotations: { title: 'Wait for a job', readOnlyHint: true, openWorldHint: false } },
   { name: 'dalan_result', title: 'Read a job result',
     description: `Read the current state of a job, with the worker's report once it has finished. Secrets are redacted and output is capped at ${RESULT_CAP_BYTES / 1024} KiB.`,
@@ -859,6 +859,7 @@ const handlers = {
   async dalan_wait(args,{signal}={}) {
     const seconds=requesterWaitSeconds(args.timeout_seconds);
     if((args.request_id===undefined)===(args.request_ids===undefined)) throw fail('dalan_wait takes request_id for one job or request_ids for several');
+    if(args.request_ids&&!(args.request_ids.length&&args.request_ids.every(id=>new RegExp(existingRequestId.pattern).test(id)))) throw fail('request_ids must hold the request_id of each job');
     if(args.request_ids) return waitForSeveral([...new Set(args.request_ids)],seconds,signal);
     const run = await runCli(['wait', args.request_id, '--timeout', String(seconds), ...namedMcpReader()], { timeoutMs:requesterWaitChildMs(seconds),signal });
     const invalidReply=()=>asResult({isError:true,value:{code:'wait_reply_invalid',request_id:args.request_id,error:unusableWait(args.request_id)}});
@@ -1628,7 +1629,7 @@ function toolsFor(profile) {
   return TOOLS.map(tool=>tool.name!=='dalan_wait'?tool:{...tool,
     description:tool.description.replace(`maximum ${WAIT_MAX}`,`maximum ${cap} on this client, which stops a tool call after ${profile.toolTimeoutSec} s`),
     inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,
-      timeout_seconds:{...tool.inputSchema.properties.timeout_seconds,maximum:cap,description:`Seconds to wait; values above ${cap} are lowered to ${cap} because this client stops a tool call after ${profile.toolTimeoutSec} s.`}}}});
+      timeout_seconds:{...tool.inputSchema.properties.timeout_seconds,maximum:cap,description:`Seconds; values above ${cap} are lowered to ${cap} because this client stops a tool call after ${profile.toolTimeoutSec} s.`}}}});
 }
 export async function handleFrame(message, {requesterWork=localRequesterWork,signal,clientProfile,pluginTools}={}) {
   const candidateId = message?.id;

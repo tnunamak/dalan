@@ -4800,7 +4800,7 @@ export class Store {
   recordCheckLaunchForDeadline(requestId,claimId,worker,checkRunId=null) { return this.inTransaction(()=>{
     if(!this.deadlineClaimActive({request_id:requestId,claim_id:claimId}))return;
     const at=this.stamp();
-    if(checkRunId){const r=this.db.prepare('SELECT stop_evidence FROM check_jobs WHERE id=? AND request_id=? AND claim_id=? AND status=?').get(checkRunId,requestId,claimId,'running');if(r){let e;try{e=JSON.parse(r.stop_evidence??'{}')}catch{e={}}e.admitted_at=at;if(e.host)e.host={...e.host,reason:'admitted'};this.db.prepare('UPDATE check_jobs SET stop_evidence=? WHERE id=?').run(JSON.stringify(e),checkRunId);}}
+    if(checkRunId){const r=this.db.prepare('SELECT stop_evidence FROM check_jobs WHERE id=? AND request_id=? AND claim_id=? AND status=?').get(checkRunId,requestId,claimId,'running');if(r){let e;try{e=JSON.parse(r.stop_evidence??'{}')}catch{e={}}e.admitted_at=at;e.supervised_started_ms=this.nowMs();if(e.host)e.host={...e.host,reason:'admitted'};this.db.prepare('UPDATE check_jobs SET stop_evidence=? WHERE id=?').run(JSON.stringify(e),checkRunId);}}
     this.deadlines.started(claimId,at,'registered_check_launch');
     this.updatePickupClock(worker,at);
   }); }
@@ -4897,7 +4897,7 @@ export class Store {
   hasSupervisedCheck(claim) {
     if(!claim.claim_id||claim.state!=='active'||this.handoffAwaitingStart(claim)||this.isProtocolJob(claim.request_id))return false;
     if(this.stopUnprovedHold(claim.request_id,claim.claim_id)?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`))return false;
-    // A pending, old-epoch or recovered/interrupted row is not a running check.
+    // An old-epoch or recovered/interrupted row is not a running check.
     // Workspace marks potentially orphaned checks interrupted at bridge restart.
     const rows=this.db.prepare(`SELECT j.started_at,j.stop_evidence FROM check_jobs j JOIN assignments a USING(request_id)
       WHERE j.request_id=? AND j.claim_id=? AND j.status='running' AND a.status='claimed' AND a.cancelled_at IS NULL`)
@@ -4907,8 +4907,10 @@ export class Store {
       // Legacy rows have no Store-domain start. New rows keep this distinct
       // from started_at, which workspace cleanup compares with filesystem mtime.
       const started=e&&Object.hasOwn(e,'supervised_started_ms')?e.supervised_started_ms:Date.parse(r.started_at);
-      return Number.isSafeInteger(started)&&Number.isFinite(Date.parse(e?.admitted_at))&&
-        e?.host?.reason!=='durable_host_admission_pending'&&this.nowMs()<=started+timeout;});
+      if(!Number.isSafeInteger(started)) return false;
+      // A check that waits for its place in the queue holds the job too: its worker can do nothing else meanwhile.
+      if(e.host?.reason==='durable_host_admission_pending') return Number.isSafeInteger(e.queue_wait_ms)&&this.nowMs()<=started+e.queue_wait_ms;
+      return Number.isFinite(Date.parse(e?.admitted_at))&&this.nowMs()<=started+timeout;});
   }
   hasWorkingLentClaim(claim) {
     if(!this.lentRunHoldingClaim?.(claim)||this.handoffAwaitingStart(claim)||this.isProtocolJob(claim.request_id))return false;

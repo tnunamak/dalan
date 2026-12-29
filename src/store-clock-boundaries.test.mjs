@@ -67,8 +67,8 @@ for(const skew of [-120_000,120_000]) {
     let values;
     c.store.db={prepare:()=>({run:(...args)=>{values=args;return {changes:1};}})};
     const chunk=between(workspace,'      if(queuedCheckRunId) {\n        const started=', '      this.store.lifecycle(requestId,\'check_started\'');
-    const writer=new Function('Date','queuedCheckRunId','checkRunId','requestId','claimId','checkId','diffSha','spec',chunk);
-    writer.call({store:c.store},c.Date,queuedCheckRunId,'fixture','job','claim','check','digest',{timeout_ms:60_000});
+    const writer=new Function('Date','queuedCheckRunId','checkRunId','requestId','claimId','checkId','diffSha','spec','CHECKER_QUEUE_LIMITS',chunk);
+    writer.call({store:c.store},c.Date,queuedCheckRunId,'fixture','job','claim','check','digest',{timeout_ms:60_000},{waitMs:30_000});
     const started_at=values[queuedCheckRunId?1:6];
     assert.equal(started_at,iso(fixed+skew),'filesystem-side wall timestamp is deliberately untouched');
     const evidence=JSON.parse(values[queuedCheckRunId?2:7]);
@@ -76,7 +76,9 @@ for(const skew of [-120_000,120_000]) {
     const reader=runInNewContext('({'+run+'}).hasSupervisedCheck');
     const fake={...c.store,db:{prepare:()=>({all:()=>[{started_at,stop_evidence:JSON.stringify(evidence)}]})},
       handoffAwaitingStart:()=>false,isProtocolJob:()=>false,stopUnprovedHold:()=>null};
-    assert.equal(reader.call(fake,bound),false,'pending host admission never supervises');
+    assert.equal(evidence.queue_wait_ms,60_000,'the setup and the check may each wait once');
+    assert.equal(reader.call(fake,bound),true,'a check that waits for its place holds the job');
+    delete evidence.queue_wait_ms; assert.equal(reader.call(fake,bound),false,'pending host admission without a stated wait never supervises');
     evidence.admitted_at=iso(fixed+100); evidence.host.reason='admitted';
     c.advance(59_999); assert.equal(reader.call(fake,bound),true,'admitted check inside exact window');
     c.advance(2); assert.equal(reader.call(fake,bound),false,'admitted check cannot supervise beyond original window');

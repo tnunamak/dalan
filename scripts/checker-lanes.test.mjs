@@ -109,3 +109,27 @@ test('a check that got no seat is busy, not failed, and it waits longer than the
   for(const code of NO_SEAT) { const busy=await run(code); assert.deepEqual([busy.check_busy,busy.notStarted,busy.stop.verified,busy.error],[true,true,true,code]); }
   await assert.rejects(run('something_else'),{code:'something_else'});
 });
+
+test('the setup of an environment waits in the same queue, and its place is free after a proved stop',async()=>{
+  const { Workspace }=await import('../src/workspace.mjs'), order=[];
+  let endSetup, begun; const started=new Promise(resolve=>{ begun=resolve; });
+  const ws={
+    store:{db:{prepare:()=>({get:()=>({owner_hash:'setup-owner'})})}},
+    runAdmittedCheck:async()=>{ order.push('check'); return {stop}; },
+    runSetupBudget:options=>{ order.push('setup'); assert.equal(options.singleAttempt,true); assert.equal(options.seat,0); assert.match(options.checkRunId,/^setup_/); assert.ok(options.receiptDir); begun();
+      return new Promise(resolve=>{ endSetup=()=>resolve({stop,phases:[{name:'setup',exit:{code:0}}]}); }); },
+    prepareOwnerSetup:async({run})=>{ await run({budgets:{memory_bytes:2**40}}); return {state:'prepared',treePath:'/unused'}; },
+  };
+  const { execFileSync }=await import('node:child_process'), fs=await import('node:fs'), os=await import('node:os'), path=await import('node:path');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-setup-lane-')), git=(...args)=>execFileSync('git',['-C',dir,...args],{encoding:'utf8'}).trim();
+  try {
+    git('init','-q');git('config','user.email','t@example.invalid');git('config','user.name','t');fs.writeFileSync(path.join(dir,'lock'),'1');git('add','.');git('commit','-qm','base');
+    const spec={argv:['/bin/true'],setup:{argv:['/bin/true'],inputs:['lock']}};
+    const setup=Workspace.prototype.prepareEnvironment.call(ws,dir,git('rev-parse','HEAD'),spec,spec,{owner:'setup-owner'});
+    const check=Workspace.prototype.runConfined.call(ws,'id','/unused',['unused'],{host_budget:{memory_bytes:2**40}},{checkRunId:'check_after_setup',cancelled:()=>false});
+    await started;
+    assert.deepEqual(order,['setup'],'the check waits: both together need more memory than there is');
+    endSetup();await setup;await check;
+    assert.deepEqual(order,['setup','check']);
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
