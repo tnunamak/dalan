@@ -23,7 +23,7 @@ import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence
 import { artifactSecretRule, artifactSecretRuleEpoch, hasSecretContent, redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead, readScopeNarrowed } from './host-execution-policy.mjs';
 import {leftOutFiles} from './implementation-patch-guidance.mjs';
-import { OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT } from './delegated-result-fields.mjs';
+import { fullWorkspacePass, OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT } from './delegated-result-fields.mjs';
 import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, classifyNpmDependencies, preparedNodeStore } from './prepared-node-modules.mjs';
 import { sweepStoreTombstones } from './prepared-store-prune.mjs';
 import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
@@ -268,7 +268,7 @@ function closedWorkspace(a,requestId,claimId,claimEpoch,currentEpoch) {
   if(a.status==='claimed'&&claimEpoch!==undefined&&currentEpoch!==undefined&&claimEpoch!==currentEpoch) return coded('claim_superseded',`claim ${claimId} for ${requestId} was superseded by epoch ${currentEpoch}; stop using this claim. This affects only ${requestId}.`);
   return coded('assignment_not_claimed',`assignment ${requestId} is not claimed (status ${a.status}); its workspace is not open. This affects only ${requestId}.`);
 }
-const CHECK_GUIDANCE='run_check runs a listed check in the bridge sandbox on this claim\'s workspace, with your applied patches. It does not run on your machine. Call run_check with check_id (not check or name) after apply_patch and before finish. If run_check or workspace_result shows check_busy, no test ran; wait briefly and retry the same check. Its receipt is bridge-observed evidence about this workspace and counts over a test you ran yourself, but it is not independent verification: the owner plan checks your sealed result separately after finish. available_check_details says what each id runs. For a patch without a matching check, finish starts the configured check and waits briefly. Finish never waits on a busy host: it stores your report once, and a check still running then is recorded as not run. An earlier check whose stop is not verified (stop_verified null or false, host_stop_unverified) is not a reason to withhold finish or run_check: the bridge starts only a check it can safely start, records any check it does not run as not run, and holds the slot until every stop is verified. Finish with your patch and name the unverified stop in the report. To have a slow check in your report, run it with run_check and wait in workspace_result before finish. Do not edit package manifests, lockfiles, pnpm-workspace.yaml, go.mod, or go.sum in a job; checks prepare dependencies from the base commit only. If a test you would run yourself cannot run because it imports or needs files you were not given, run it with run_check instead: it runs in a bridge copy that has every file except those the owner withheld as sensitive. If you have a usable patch, finish completed even if no allowed check can run. Give the implementation result and name the reason the test could not run, for example inputs_withheld or no_tests_selected. Do not replace the implementation report with a blocked analysis.';
+const CHECK_GUIDANCE='run_check runs a listed check in the bridge sandbox on this claim\'s workspace, with your applied patches. It does not run on your machine. Call run_check with check_id (not check or name) after apply_patch and before finish. If run_check or workspace_result shows check_busy, no test ran; wait briefly and retry the same check. Its receipt is bridge-observed evidence about this workspace and counts over a test you ran yourself, but it is not independent verification: the owner plan checks your sealed result separately after finish. available_check_details says what each id runs. For a patch without a matching check, finish starts the configured check and waits briefly. Finish never waits on a busy host: it stores your report once, and a check still running then is recorded as not run. An earlier check whose stop is not verified (stop_verified null or false, host_stop_unverified) is not a reason to withhold finish or run_check: the bridge starts only a check it can safely start, records any check it does not run as not run, and holds the slot until every stop is verified. Finish with your patch and name the unverified stop in the report. To have a slow check in your report, run it with run_check and wait in workspace_result before finish. Do not edit package manifests, lockfiles, pnpm-workspace.yaml, go.mod, or go.sum in a job; checks prepare dependencies from the base commit only. If a test you would run yourself cannot run because it imports or needs files you were not given, run it with run_check instead: it runs in a bridge copy that has every file except those the owner withheld as sensitive or as links. If files were held back, report the exit code and the missing inputs. Even exit 0 does not prove a full pass. If you have a usable patch, finish completed even if no allowed check can run. Give the implementation result and name the reason the test could not run, for example no_tests_selected. Do not replace the implementation report with a blocked analysis.';
 function git(args,opts={}) { const r=spawnSync('git',args,{encoding:'utf8',timeout:10000,maxBuffer:12*1024*1024,...opts,env:gitEnv(opts.env)}); if(r.error||r.status!==0) throw new Error(`git failed: ${(r.stderr||r.error?.message||'').slice(0,300)}`); return r.stdout; }
 function relative(p,allowDot=false) { if (allowDot && (p===undefined||p==='')) return ''; if(typeof p!=='string'||!p||Buffer.byteLength(p)>1024||p.includes('\0')||path.isAbsolute(p)||p.split('/').some(x=>!x||x==='.'||x==='..'||x.toLowerCase()==='.git'||x.includes('\\'))) throw new Error('invalid project-relative path'); return p; }
 function safePath(dir,p,existing=false) { p=relative(p); let cursor=dir; for(const part of p.split('/')) { cursor=path.join(cursor,part); try { if(fs.lstatSync(cursor).isSymbolicLink()) throw new Error('symlink traversal denied'); } catch(e) { if(e.code!=='ENOENT') throw e; if(existing) throw new Error('file not found'); } } return cursor; }
@@ -380,7 +380,7 @@ export function verifyOwnerCheckDependencyInputs(dir,baseSha) {
   const pnpmLock=pinned('pnpm-lock.yaml');
   if(pnpmLock) {
     let files;
-    try {files=pnpmInputFiles(pnpmLock);}
+    try {files=pnpmInputFiles(pnpmLock,pinned);}
     catch {throw fail('setup_input_unverified','pnpm-lock.yaml');}
     for(const file of files)check(file,file==='pnpm-workspace.yaml');
   }
@@ -1293,12 +1293,10 @@ export function assertWorkspacePins(mirror,input,readGit=git) {
 }
 // What stopped a host check from being a test result, or null when its check phase ran and its exit is the result.
 // A check phase that exits with the owner's declared no_tests_exit_code selected no tests: not run, never a failed test.
-// A check phase that ran on a tree missing files the bridge withheld (withheld>0) cannot test the change: not run, reason inputs_withheld.
-export function hostCheckBlocker(hosted,check,spec,withheld=0) {
+export function hostCheckBlocker(hosted,check,spec) {
   if(hosted.error) return redactSecrets(hosted.error).text;
   if(!hosted.stop.verified) return 'host_stop_unverified';
   if(check&&Number.isInteger(spec?.no_tests_exit_code)&&check.exit?.code===spec.no_tests_exit_code&&!check.timedOut&&!check.cancelled&&!hosted.timedOut&&!hosted.cancelled) return 'no_tests_selected';
-  if(check&&withheld>0&&!check.timedOut&&!check.cancelled&&!hosted.timedOut&&!hosted.cancelled) return 'inputs_withheld';
   return null;
 }
 // R-098 (v3:163 P7): a completed report must not name an uploaded diff the bridge could not apply. Returns the refusal text for a finish
@@ -1917,7 +1915,7 @@ export class Workspace {
     if(rows.some(row=>row.phase==='check'&&row.exit_code!==0&&row.exit_code!=null)) return null;
     return rows.find(row=>{
       let e;try{e=JSON.parse(row.evidence);}catch{return false;}
-      return row.status==='completed'&&row.stop_verified===1&&row.phase==='check'&&row.exit_code===0&&row.timed_out===0&&
+      return fullWorkspacePass({...row,evidence:e})&&row.stop_verified===1&&row.timed_out===0&&
         !row.error&&['bridge_observed',TRUST.bridge].includes(e?.trust)&&e.execution==='host'&&e.base_sha===base&&
         this.store.db.prepare(`SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_passed'
           AND actor='system' AND source='live' AND reason=?`).get(requestId,claimId,`check_id=${row.check_id};check_run_id=${row.id}`)&&
@@ -2889,7 +2887,8 @@ export class Workspace {
       const checkInput=check?(build?{sha256:null,reason:'private_execution_copy_after_build'}:install?{sha256:null,reason:'private_execution_copy_after_install'}:firstSnap):null;
       const inputDiff=install||build?null:preDiff,inputDiffError=build?'private_execution_copy_after_build':install?'private_execution_copy_after_install':preDiffError;
       const withheldCount=a.assignment.execution_scope==='implementation'||isFilteredHostRead(a.assignment)?a.assignment.scope_excluded?.length??0:0;
-      const blocker=hostCheckBlocker(hosted,check,spec,withheldCount);
+      const blocker=hostCheckBlocker(hosted,check,spec);
+      const incomplete=withheldCount>0&&check&&!blocker&&!check.timedOut&&!check.cancelled&&!hosted.timedOut&&!hosted.cancelled;
       if(install) this.store.recordSandboxStop(checkRunId,'install',hosted.stop);
       if(check) this.store.recordSandboxStop(checkRunId,'check',hosted.stop);
       const receipt={...(check||build||install),exit:hosted.exit,timedOut:hosted.timedOut,cancelled:hosted.cancelled};
@@ -2928,13 +2927,13 @@ export class Workspace {
       const artifact=this.saveArtifact(requestId,claimId,'check-output',output);
       const workerIgnored=this.readIgnoredWritten(requestId);
       // A worker's own run_check is observed by the bridge on the worker's tree; bridge_verified stays the token of the bridge's finish check.
-      const restoredPaths=[],evidenceArgs={comparedBaseTree,trust:initiatedByFinish?TRUST.bridge:'bridge_observed',rawPost,restoredPaths,restoreError:null,writeScope:'private_execution_copy',masked:{...masked,outputNote:maskedNote},input,spec,workerIgnored,origin,baseSpec,backend,baseTree,installInput,checkInput,candidateInput:firstSnap,inputDiff,inputDiffError,changed,installChanged,mutatedPaths,post,postDiff,postDiffError,receipt,phase,output,stops:{...(install?{install:install.stop}:{}),...(check?{check:check.stop}:{})},outputTruncated:rawCombined.length+diagnostic.length>outputCap||hosted.truncated,evidenceMs,blocker};
+      const restoredPaths=[],evidenceArgs={comparedBaseTree,trust:initiatedByFinish&&!incomplete?TRUST.bridge:'bridge_observed',rawPost,restoredPaths,restoreError:null,writeScope:'private_execution_copy',masked:{...masked,outputNote:maskedNote},input,spec,workerIgnored,origin,baseSpec,backend,baseTree,installInput,checkInput,candidateInput:firstSnap,inputDiff,inputDiffError,changed,installChanged,mutatedPaths,post,postDiff,postDiffError,receipt,phase,output,stops:{...(install?{install:install.stop}:{}),...(check?{check:check.stop}:{})},outputTruncated:rawCombined.length+diagnostic.length>outputCap||hosted.truncated,evidenceMs,blocker};
       const detail=boundedDetail({changed_paths:changed??inputDiff?.paths??[],input_diff_omissions:inputDiff?.omissions??[],post_run_diff_omissions:postDiff?.omissions??[],install_changed_paths:installChanged??[],tree_mutated_paths:mutatedPaths??[],restored_out_of_scope_paths:restoredPaths,masked_sensitive_paths:masked.paths});
       const detailArtifact=detail?this.saveArtifact(requestId,claimId,'check-evidence-detail',detail):null;
       const detailParsed=detail?JSON.parse(detail.toString('utf8')):null,detailTruncated=detailParsed&&!detailParsed.complete?detailParsed.truncated:null;
       const evidence=redactOutput(this.buildEvidence({...evidenceArgs,detailArtifact,detailTruncated}));
       evidence.host_budget={dependencies:hosted.dependencies,limits:hosted.budgets,usage:hosted.usage,usage_complete:hosted.usage_complete,error:blocker,stop:hosted.stop};
-      if(blocker==='inputs_withheld') evidence.inputs_withheld={count:withheldCount};
+      if(incomplete) evidence.inputs_withheld={count:withheldCount};
       evidence.execution_storage='private_tmpfs_copy_not_exported';
       if(build) evidence.first_party_build={state:build.exit.code===0&&!hosted.error?'rebuilt':'failed',reuse:'not_attempted',stop:build.stop};
       evidence.claims.source_observation='Host candidate observed before copying. Install/check mutations in the private execution copy are not exported or hashed by this receipt.';
@@ -3265,7 +3264,7 @@ export class Workspace {
     // Full plan/mount provenance exists only when this exact check phase ran, not for an install or busy host.
     // Named checks store no owner plan receipt (see check()); the projection
     // also fails closed when the result cannot name its expected base.
-    const ownerCheck=finishFacts?.host_invoked===true&&result.phase==='check'&&!isNamedCheck(result.check_id)?
+    const ownerCheck=finishFacts?.host_invoked===true&&!result.evidence?.inputs_withheld&&result.phase==='check'&&!isNamedCheck(result.check_id)?
       publicOwnerCheckReceipt(finishFacts.owner_check,{base:result.evidence?.base_sha}):null;
     const observed=ownerCheck?{...result,evidence:{...result.evidence,owner_check:ownerCheck}}:result;
     const saved=redactOutput(withCheckCoverage({...observed,outcome:checkRunOutcome(observed)},output.toString('utf8')));
@@ -3293,7 +3292,7 @@ export class Workspace {
           finishedMs,finishedMs,saved.id);
       this.store.lifecycle(saved.request_id,type,'system',reason,{claim_id:saved.claim_id});
     });
-    return saved;
+    return saved.evidence?.inputs_withheld?withCheckOutcome(saved):saved;
   }
   // A check looks dependencies up in the owner's prepared store by lockfile hash. When this workspace still carries the
   // pinned base commit's package.json and lockfile (the owner's trust decision: the repository and check are allowlisted),
@@ -3302,7 +3301,7 @@ export class Workspace {
   async prepareDependencies(dir,baseSha,{repo=null,checkRunId=null,assertAuthority}={}) {
     const changedByJob=file=>{
       const code='dependencies_changed_by_job';
-      throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use the base commit's manifests, lockfiles, and referenced local package archives`),{code});
+      throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use the base commit's manifests, lockfiles, local package archives and patches`),{code});
     };
     const unchangedFromBase=(files,options,requireProof=false)=>{
       let unchanged=true;
@@ -3377,10 +3376,18 @@ export class Workspace {
       unchangedFromBase(classified.localFiles,undefined,true);
       if(classified.kind==='npm' && unprepared(resolvePreparedNodeModules)) await prepare(prepareNodeModulesInChild);
     }
-    // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
-    const pnpmInputs=()=>{try{return pnpmInputFiles(readOrdinary(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
-    const pnpmFiles=pnpmInputs();
-    if(pnpmFiles) {
+    // pnpm inputs include the files named by the lock and any patch paths in the pinned root configuration.
+    if(fs.existsSync(path.join(dir,'pnpm-lock.yaml'))) {
+      const pinned=name=>{
+        try {return baseBlob(dir,baseSha,name);}
+        catch {
+          const code='setup_input_unverified';
+          throw Object.assign(new Error(`${code}: could not verify ${name} against the pinned base commit`),{code});
+        }
+      };
+      const lock=pinned('pnpm-lock.yaml');
+      if(!lock) changedByJob('pnpm-lock.yaml');
+      const pnpmFiles=pnpmInputFiles(lock,pinned);
       // A matching cache identity only proves these working-tree inputs
       // match the cache; the job still has to prove agreement with its pin.
       unchangedFromBase(pnpmFiles.filter(name=>name!=='pnpm-workspace.yaml'),undefined,true);

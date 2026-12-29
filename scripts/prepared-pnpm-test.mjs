@@ -197,7 +197,7 @@ test('a workspace glob that can reach outside the repository is refused', () => 
 test('patches, settings and unknown sections of a lock are seen however they are spelled', () => {
   for (const key of ['patchedDependencies:', "'patchedDependencies':", '"patchedDependencies":', 'patchedDependencies :', 'patchedDependencies:\n ']) {
     const lock = lockText() + '\n' + key + ' {x@1.0.0: {hash: abc, path: patches/x.patch}}\n';
-    assert.equal(parseLock(lock).patched, true, key);
+    assert.match(parseLock(lock).error, /patchedDependencies are unsupported/, key);
     assert.match(reasonOf(base({ 'pnpm-lock.yaml': lock })), /patchedDependencies are unsupported/, key);
   }
   const files = localArchiveFixture(), settings = 'settings:\n  integrityTarget: resource\n';
@@ -779,7 +779,7 @@ test('a pinned checkout prepares in a child; changed pnpm inputs name the first 
     const check = () => Workspace.prototype.prepareDependencies.call({}, dir, baseSha);
     const refused = file => assert.rejects(check, {
       code: 'dependencies_changed_by_job',
-      message: `dependencies_changed_by_job: ${file} differs from the base commit; checks use the base commit's manifests, lockfiles, and referenced local package archives`,
+      message: `dependencies_changed_by_job: ${file} differs from the base commit; checks use the base commit's manifests, lockfiles, local package archives and patches`,
     });
     const importerPath = path.join(dir, importer);
     const original = JSON.parse(fs.readFileSync(importerPath));

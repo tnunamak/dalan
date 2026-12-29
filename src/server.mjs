@@ -1000,7 +1000,7 @@ function withJobFacts(response,workerSurface,worker,subject=null,workspaceAllowe
   // What an earlier worker changed is no part of this job's files, so the owner's read lists it apart: the command that
   // fetches it then knows its job.
   const setAside=workerSurface?[]:store.db.prepare("SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='set-aside-patch' ORDER BY created_at,id").all(response.request_id);
-  const checks=store.attemptWork(response.request_id).rows(store.db.prepare("SELECT j.claim_id job_claim,j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id),'job_claim').map(({job_claim,...row})=>row).map(withEvidence).map(withCheckBusy).map(withCheckOutcome);
+  const checks=store.attemptWork(response.request_id).rows(store.db.prepare("SELECT j.claim_id job_claim,j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id),'job_claim').map(({job_claim,...row})=>row).map(withEvidence).map(withCheckBusy).map(c=>withCheckOutcome(c,workerSurface?null:response.assignment?.scope_excluded));
   const blocker=workerSurface?null:queuedRepositoryBlocker(response);
   const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&!store.isProtocolJob(response.request_id)&&(toolNames.has('ask_question')||toolNames.has('list_tools'))
     ? {guidance:[response.guidance,toolNames.has('ask_question')?WORKER_QUESTION_GUIDANCE_DIRECT:WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' '),
@@ -1491,7 +1491,7 @@ function activeBreakWait(row,{includeQuestions=false}={}) {
 }
 // Only the sealed report snapshot can identify the delivered diff. A job's
 // launch or post-run digest cannot stand in for the check phase's actual input.
-function hostCheckSummary(requestId,report) {
+function hostCheckSummary(requestId,report,scope_excluded) {
   const snapshot=report?.workspace_evidence;
   const digest=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
   const delivered=snapshot?.patch_artifact?.kind==='patch'&&snapshot.patch_artifact.sha256===snapshot.diff_sha256
@@ -1499,6 +1499,7 @@ function hostCheckSummary(requestId,report) {
   const rows=store.db.prepare(`SELECT j.check_id,j.claim_id,j.status,r.phase,r.exit_code,r.timed_out,r.duration_ms,r.diff_sha256,
     CASE WHEN r.phase='check' AND json_valid(r.evidence) THEN CASE WHEN json_type(r.evidence,'$.owner_check')='object' THEN json_extract(r.evidence,'$.owner_check') END END AS owner_check,
     CASE WHEN json_valid(r.evidence) THEN json_extract(r.evidence,'$.blocker') END AS blocker,
+    CASE WHEN json_valid(r.evidence) THEN json_extract(r.evidence,'$.inputs_withheld.count') END AS withheld,
     CASE WHEN r.phase='check' AND json_valid(r.evidence) THEN
       CASE WHEN json_extract(r.evidence,'$.input_phase')='check' THEN json_extract(r.evidence,'$.input_diff_sha256') END
     END AS checked_diff
@@ -1509,12 +1510,13 @@ function hostCheckSummary(requestId,report) {
     const ownerCheck=c.owner_check&&digest(delivered)&&c.diff_sha256===delivered&&report?.claim_id===c.claim_id?
       publicOwnerCheckReceipt(JSON.parse(c.owner_check),{base:snapshot?.base_sha}):null;
     return {check_id:c.check_id,status:c.status,phase:c.phase??null,exit_code:c.exit_code??null,
+    ...(c.withheld?{inputs_withheld:{count:c.withheld}}:{}),
     ...(ownerCheck?{owner_check:ownerCheck}:{}),
     timed_out:c.timed_out==null?null:!!c.timed_out,...(c.blocker?{blocker:c.blocker}:{}),duration_ms:c.duration_ms??null,
     claim_relation:report?.claim_id&&c.claim_id?(report.claim_id===c.claim_id?'report_claim':'prior_claim'):'unavailable',
     diff_relation:digest(delivered)&&digest(c.checked_diff)?(delivered===c.checked_diff?'delivered':'earlier'):'unavailable'};
   });
-  return describeHostCheckObservations(checks,report?.delegated_result);
+  return describeHostCheckObservations(checks,report?.delegated_result,{scope_excluded});
 }
 // Whether the sender still has to say what became of this result. Reading it settles an ordinary answer by itself.
 function needsDecision(requestId) {
@@ -1548,7 +1550,7 @@ function waitSummary(requestId, attention=null) {
   const advice=lifecycleAdvice({...row,report,...failure,status,note});
   const testSummary=report?buildTestSummary(row):null;
   const patchNote=implementationPatchNote(report);
-  return {status,request_id:requestId,timing:row.timing,...requesterReadyLook(row),...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&(status==='cancelled'||row.continuation_reason)?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...(patchNote?{implementation_patch_note:patchNote}:{}),...missingPullRequest(row),...hostCheckSummary(requestId,report),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  return {status,request_id:requestId,timing:row.timing,...requesterReadyLook(row),...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&(status==='cancelled'||row.continuation_reason)?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...(patchNote?{implementation_patch_note:patchNote}:{}),...missingPullRequest(row),...hostCheckSummary(requestId,report,row.assignment?.scope_excluded),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);

@@ -2,6 +2,7 @@
 // Each label is set by the one function that reads its source, so a weaker source can never be shown as a stronger one:
 // bridge_verified from the bridge's delegated result, forge_ci from the forge for the exact published head SHA,
 // worker_attested from the worker's own runs. not_run carries every reason with its fix.
+import { fullWorkspacePass } from './delegated-result-fields.mjs';
 import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -219,7 +220,7 @@ const FIXES = {
   credential_isolation_unavailable: ['The owner host did not run the check: a directory the check would see holds your GitHub login or your home directory (for example a toolchain on DALAN_TOOL_PATH). Move it out, then resubmit.', publish],
   no_check_for_changed_paths: ['No owner check covers the changed files; add one for {repo} (dalan checks enable {repo} --check CHECK --argv JSON).', publish],
   check_not_allowlisted: ['The check is not allowed on the owner host; allow it with dalan checks enable {repo}.', publish],
-  inputs_withheld: ['The worker\'s checkout lacked files withheld as sensitive or because they are links, so its check could not test the change; the owner\'s check or the repository\'s CI checks the sealed result.', publish],
+  inputs_withheld: ['The worker\'s checkout lacked files withheld as sensitive or because they are links, so its check could not verify the full change; the owner\'s check or the repository\'s CI checks the sealed result.', publish],
   host_stop_unverified: ['The owner host could not confirm that the invoked check stopped. Do not retry on that host until its stop is verified; see dalan get {id} --json for the recorded attempt.'],
   host_busy: ['The owner host was busy, so the owner check did not run for this result. Resubmit, or publish for forge CI.', publish],
   companion_declaration_missing: ['The owner check for {repo} names a companion declaration that is not in the job\'s base commit, so no setup or command ran. Commit the declaration at the approved path, or update the check\'s companion entry in checks.json, then resubmit.', publish],
@@ -274,26 +275,14 @@ export function notRunFix(reason, { id = 'ID', repo = 'OWNER/REPO', workerChecke
   });
 }
 
-function checkEvidence(value) {
-  if (typeof value !== 'string') return value;
-  try { return JSON.parse(value); } catch { return null; }
-}
-
 // Only a passing check on the delivered change is something an owner can rely on. The latest run of each check
 // on that change decides: a pass followed by a failure of the same check is not something to rely on.
 export const workerCheckedDelivered = job => {
   const patch = jobPatchSha256(job);
   if (!patch) return false;
-  const passed = row => {
-    const evidence = checkEvidence(row?.evidence);
-    const phase = row?.phase ?? evidence?.phase;
-    return row?.status === 'completed' && phase === 'check' && row.exit_code === 0 &&
-      !row.timed_out && !row.cancelled && !row.skipped_segments &&
-      !evidence?.timed_out && !evidence?.cancelled && !evidence?.skipped_segments;
-  };
   const rows = [job?.report?.workspace_evidence?.checks, job?.checks].flatMap(list => Array.isArray(list) ? list : []);
   const latest = new Map();
-  for (const row of rows) if (row?.diff_sha256 === patch) latest.set(row.check_id ?? '', passed(row));
+  for (const row of rows) if (row?.diff_sha256 === patch) latest.set(row.check_id ?? '', fullWorkspacePass(row));
   return [...latest.values()].some(Boolean);
 };
 

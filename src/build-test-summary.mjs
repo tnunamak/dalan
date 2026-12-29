@@ -1,6 +1,6 @@
 import { implementationPatchNote } from './implementation-completion-words.mjs';
 import { parseTestSummary } from './delegated-candidate-verifier.mjs';
-import { checkRunOutcome } from './delegated-result-fields.mjs';
+import { checkRunOutcome, fullWorkspacePass, withheldCount, withheldExit } from './delegated-result-fields.mjs';
 import { redactOutput } from './redaction.mjs';
 import { excerpt, terminalSafeLine, quoted } from './terminal-safe.mjs';
 
@@ -98,13 +98,22 @@ function testEvidence(job) {
   const latest=new Map(rows.map(c=>[c.check_id,c]));
   const checked=[...latest.values()].filter(c=>c.status==='completed'&&c.stop_verified===true&&checkRunOutcome(c)==='ran'&&Number.isSafeInteger(c.exit_code));
   if(checked.length) {
-    const lines=checked.map(c=>checkText(checkName(c.check_id),c.exit_code,counts(parseTestSummary(c.output_preview).test_count)));
+    const lines=checked.map(c=>{
+      const observed=withheldExit(c,job.assignment.scope_excluded);
+      return observed?`${checkName(c.check_id)} ${observed}`:checkText(checkName(c.check_id),c.exit_code,counts(parseTestSummary(c.output_preview).test_count));
+    });
     const prepared=checked.some(c=>sha(c.evidence?.host_budget?.dependencies?.lock_sha256))?'; dependencies prepared from the base lockfile':'';
     const ownerReason=v.reason&&v.reason!=='owner_plan_not_recorded'&&code(v.reason)?`; separate owner verification: ${v.reason}`:'';
     const empty=c=>counts(parseTestSummary(c.output_preview).test_count)?.tests===0;
-    const state=checked.some(c=>c.exit_code!==0)?'failed':checked.every(empty)?'none':'passed';
+    const state=checked.some(c=>c.exit_code!==0&&!withheldCount(c))?'failed':checked.every(empty)?'none':
+      checked.every(fullWorkspacePass)?'passed':'unconfirmed';
     return found(state,`Tests: workspace check (not independent verification); ${lines.slice(0,3).join('; ')}${lines.length>3?'; more checks in the full record':''}${prepared}${ownerReason}${output(checked)}.`);
   }
+  // Setup may have changed the private copy before the check. Its exit still describes the
+  // workspace, even though it cannot be attributed to the sealed patch.
+  const observed=list(ev?.checks).findLast(c=>c?.stop_verified===true&&withheldExit(c)&&
+    (!digest||(!c.evidence?.input_diff_sha256&&c.diff_sha256===digest)));
+  if(observed) return found('unconfirmed',`Tests: workspace observation (check input unconfirmed); ${checkName(observed.check_id)} ${withheldExit(observed,job.assignment.scope_excluded)}${output([observed])}.`);
   const skipped=list(ev?.checks_skipped).at(-1)?.reason?.match(/^[a-z][a-z0-9_]{0,63}(?=$|:|;)/)?.[0];
   const outcome=[...latest.values()].at(-1);
   const workspaceReason=outcome?.status==='skipped'?'checks_skipped'
