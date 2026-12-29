@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { historyState } from './restore-witness.mjs';
@@ -31,6 +31,27 @@ process.exit(0);
 `;
 
 const userVersion = file => { const db = new DatabaseSync(file, { readOnly: true }); try { return db.prepare('PRAGMA user_version').get().user_version; } finally { db.close(); } };
+
+// A schema number alone misses changes to the layout. Count pages in use, including
+// committed WAL pages, so a checkpoint or a large free list does not look like growth.
+export function trialDatabase(file) {
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return { identity: null, bytes: 0 };
+  if (!stat.isFile()) throw new Error('The service database must be a regular file.');
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec('BEGIN');
+    const pragma = name => db.prepare('PRAGMA ' + name).get()[name];
+    const layout = db.prepare('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name').all();
+    const bytes = (pragma('page_count') - pragma('freelist_count')) * pragma('page_size');
+    const hash = createHash('sha256').update(JSON.stringify([String(stat.dev), String(stat.ino), pragma('user_version'), layout]));
+    if (fs.lstatSync(file + '.secrets/storage.key', { throwIfNoEntry: false })) {
+      const key = readOwnerKey(file);
+      try { hash.update(key); } finally { key.fill(0); }
+    }
+    return { identity: hash.digest('hex'), bytes };
+  } finally { db.close(); }
+}
 
 // The candidate must never read or write the owner's real home: its home is the rehearsal folder, so os.homedir() and XDG paths
 // resolve inside it. The copy sits outside the default database location, so the default-home migration guard does not apply.

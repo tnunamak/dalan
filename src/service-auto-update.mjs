@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { defaultPath } from './paths.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { writeAtomic } from './as-files.mjs';
@@ -34,6 +34,35 @@ export function autoUpdateUnits({ home, unit, node }, timeoutMinutes = UPDATE_TI
       'RandomizedDelaySec=1h', 'Persistent=true', '', '[Install]', 'WantedBy=timers.target', '',
     ].join('\n'),
   } };
+}
+
+// A manual run has no manager deadline. An unclear answer (null) must never grant a fresh budget.
+// Ask about our PID, not the unit file on disk, which may differ from the loaded unit.
+export function updateUnitLimit(unit, started, { platform = process.platform, invocation = process.env.INVOCATION_ID, cgroup, run = execFileSync } = {}) {
+  const manual = { end: Infinity, shared: false };
+  if (platform !== 'linux') return manual;
+  try {
+    if (!invocation) {
+      const group = cgroup ?? fs.readFileSync('/proc/self/cgroup', 'utf8');
+      return /\.service(?:$|\/)/m.test(group.replace(/user@\d+\.service\//g, '')) || !group.trim() ? null : manual;
+    }
+    if (!/^[a-f0-9]{32}$/.test(invocation)) return null;
+    const bus = 'org.freedesktop.systemd1';
+    const ask = (...args) => run('busctl', ['--user', ...args], { encoding: 'utf8', timeout: 3000, maxBuffer: 4096 }).trim();
+    const object = ask('call', bus, '/org/freedesktop/systemd1', bus + '.Manager', 'GetUnitByPID', 'u', String(process.pid))
+      .match(/^o "(\/org\/freedesktop\/systemd1\/unit\/\w+)"$/)?.[1];
+    if (!object) return null;
+    const read = (type, ...fields) => ask('get-property', bus, object, bus + '.' + type, ...fields).split('\n');
+    const [id, state, token, start] = read('Unit', 'Id', 'ActiveState', 'InvocationID', 'InactiveExitTimestampMonotonic');
+    const [pid, type, timeout] = read('Service', 'MainPID', 'Type', 'TimeoutStartUSec');
+    const name = unit.replace(/\.service$/, '') + '-update.service';
+    if (id !== `s "${name}"` || state !== 's "activating"' || pid !== 'u ' + process.pid || type !== 's "oneshot"' ||
+        token !== 'ay 16 ' + [...Buffer.from(invocation, 'hex')].join(' ')) return null;
+    const usec = value => Number(value.match(/^t (\d+)$/)?.[1]);
+    const since = usec(start), duration = usec(timeout);
+    if (!Number.isSafeInteger(since + duration) || since <= 0 || since > started * 1000 || duration <= 0) return null;
+    return { end: Math.floor((since + duration) / 1000), shared: duration <= 20 * 60e6 };
+  } catch { return null; }
 }
 
 // The exact update-unit texts the previous release generated, for the known-older upgrade in install and setAutoUpdate.

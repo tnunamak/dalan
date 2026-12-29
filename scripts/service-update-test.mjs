@@ -829,10 +829,11 @@ const drainingFixture=()=>{
   f.seams.sealServiceRestart=async()=>{f.events.push('sealed');};
   return f;
 };
-test('an update with too little time left stops before it seals, stops or switches anything', async () => {
+test('an update with an unknown unit limit keeps the shared deadline and refuses before the drain', async () => {
   assert.equal(typeof updateModule.UPDATE_DEADLINE_MS,'number','the updater has its own deadline');
   const f=drainingFixture();
   let t=1_000_000; f.seams.now=()=>t;
+  f.seams.updateManager={platform:'linux',invocation:'unknown'};
   f.seams.rehearseMigration=async()=>{t+=updateModule.UPDATE_DEADLINE_MS-60_000;return null;};
   await assert.rejects(updateService({home:f.home},f.seams),/not enough time/);
   assert.deepEqual(f.events,['install'],'no seal, stop or restart');
