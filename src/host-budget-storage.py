@@ -227,7 +227,7 @@ if sys.argv[1] != '--inside':
     # The one entry is made up here: it names neither the owner's account nor any other user of this computer.
     account = 'worker:x:%d:%d::/home/worker:/bin/sh\n' % (os.getuid(), os.getgid())
     name_files = [('/etc/hosts', b'127.0.0.1 localhost\n::1 localhost\n'),
-                  ('/etc/nsswitch.conf', b'passwd: files\ngroup: files\n' + hosts_lookup),
+                  ('/etc/nsswitch.conf', hosts_lookup),
                   ('/etc/passwd', account.encode()), ('/etc/group', ('worker:x:%d:\n' % os.getgid()).encode())]
     if setup_cache:
         # The only resolver is pasta's DNS forwarder (start_setup_sandbox), never the host's own resolver address.
