@@ -2915,7 +2915,7 @@ export class Workspace {
       if(environment.state!=='none') this.store.restartCheckClock(checkRunId);
       const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null,changedFilesFile:writeChangedFiles(scratch,preDiff?.paths)},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
         assertAuthority:assertPhaseAuthority,cancelled,
-        onStarted:phase=>{
+        onStarted:({phase})=>{
           if(phase==='check') try { assertCurrentAuthority(); this.store.recordCheckLaunchForDeadline(requestId,claimId,worker,checkRunId); }
           catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
         }});

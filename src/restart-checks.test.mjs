@@ -33,7 +33,7 @@ function fixture(t,{setup}={}) {
   workspace.ensure(id,claim,'subject');
   const host={runs:0,done:false};
   workspace.runConfined=async(requestId,dir,argv,spec,{cancelled,onStarted,checkRunId})=>{
-    host.runs++;onStarted('check');
+    host.runs++;onStarted({phase:'check'});
     // What the running host service records, and what makes the check hold the claim.
     store.recordSandboxStop(checkRunId,'host',{verified:false,reason:'running',receipt_protocol:1});
     let ended=false;
@@ -191,4 +191,18 @@ test('the time of a check in the queue counts from the end of its setup',async t
   const answer=await f.check();
   assert.equal(answer.status,'completed',JSON.stringify(answer));
   assert.equal(queued,f.clock.now);
+});
+
+test('a check that got its place after the lease had ended keeps its job and its result',async t=>{
+  const f=fixture(t), {runConfined}=f.workspace, id=f.claim().request_id, record=f.store.recordCheckLaunchForDeadline; let refused, launch;
+  f.store.recordCheckLaunchForDeadline=function(...args) { try { return record.apply(this,args); } catch(error) { launch=error; throw error; } };
+  f.workspace.runConfined=(...args)=>{
+    const past='2000-01-01T00:00:00.000Z';
+    f.store.db.prepare('UPDATE claims SET last_claim_activity_at=?,last_progress_at=?,lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?').run(past,past,past,id);
+    assert.throws(()=>f.store.resume(id,'subject'),error=>{ refused=error.message; return true; });
+    f.host.done=true; return runConfined(...args);
+  };
+  const answer=await f.check();
+  assert.equal(launch,undefined,launch?.stack);
+  assert.equal(answer.status,'completed',JSON.stringify([answer,refused,f.rows()[0].stop_evidence]));
 });
