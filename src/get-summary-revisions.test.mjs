@@ -177,7 +177,7 @@ for (const outcome of ['failed', 'blocked', 'refused_by_provider', undefined]) {
     const job = { status: 'finished', ...(outcome === undefined ? {} : { report: { outcome } }) };
     assert.doesNotMatch(formatGetSummary(job, options), /Next:|decide job-original (?!not_useful$)/m);
     assert.equal(formatGetEndNote(job, options), outcome === undefined ? null
-      : 'To try again: dalan submit --follows job-original ...\nTo clear this result: dalan decide job-original not_useful');
+      : 'To try again: dalan submit --follows job-original --brief "TEXT"\nTo clear this result: dalan decide job-original not_useful');
   });
 }
 test('a blocked job offers partial patch review, but follows a correction first', () => {
@@ -414,6 +414,12 @@ test('presentation: patch destination and not-useful decision', () => {
   assert.doesNotMatch(formatGetEndNote(job,options)??'',/Next: dalan apply/);
 });
 test('presentation: failed or blocked report without a patch has two next steps', () => {
+  const change={status:'finished',report:{outcome:'failed'},result_outcome:'failed',decide_command:'dalan decide job-original WORD',
+    assignment:{execution_scope:'implementation',inputs:[{github_repo:'example/project'}]}};
+  for(const text of [formatGetSummary(change,options),formatGetEndNote(change,options)]) {
+    assert.match(text,/To try again: dalan submit --follows job-original --repo example\/project --change --brief "TEXT"$/m);
+    assert.equal(text.split('dalan decide').length,2,'one line says how to close the job');
+  }
   for(const outcome of ['failed','blocked']) {
     const job={status:'finished',report:{outcome}};
     assert.match(formatGetSummary(job,options),/dalan submit --follows job-original/);

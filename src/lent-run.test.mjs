@@ -600,6 +600,7 @@ test('a command stopped at its memory limit says so instead of only exit 137', a
       const { state, cause, exit_code } = await terminal(s.lent, run.id); return { state, cause, exit_code };
     };
     assert.deepEqual(await ends({ code: 137, signal: null, out_of_memory: true }, 137), { state: 'failed', cause: 'oom', exit_code: 137 });
+    assert.deepEqual(await ends({ code: 2, signal: null, out_of_memory: true }, 2), { state: 'failed', cause: 'oom', exit_code: 2 }, 'a build whose compiler was stopped');
     assert.deepEqual(await ends({ code: 137, signal: null }, 137), { state: 'failed', cause: null, exit_code: 137 });
     assert.deepEqual(await ends({ code: 0, signal: null, out_of_memory: true }, 0), { state: 'succeeded', cause: null, exit_code: 0 });
   } finally { s.cleanup(); }

@@ -83,9 +83,9 @@ async function callDuringRestart(wrapped, callers=1) {
       return callers===1?result[0]:result;
     } finally {
       for(const request of requests) request.destroy();
+      activate?.kill(); // first: a connection it still holds would keep the listener below from closing
       if(bridge?.listening) await closeListener(bridge);
       if(probe.listening) await closeListener(probe);
-      activate?.kill();
     }
   }});
   return value;

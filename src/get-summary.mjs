@@ -216,7 +216,10 @@ export function formatGetEndNote(job, options) {
 
 function failedNext(job, {id, cli}) {
   if (job?.status !== 'finished' || job.decision || job.superseded_by || job.revised_by || partialPatch(job) || !['failed','blocked','refused_by_provider'].includes(job.report?.outcome)) return null;
-  return `To try again: ${cli} submit --follows ${shellId(id)} ...\nTo clear this result: ${cli} decide ${shellId(id)} not_useful`;
+  const repo = job.assignment?.inputs?.find(input => input.github_repo)?.github_repo;
+  const same = repo ? ` --repo ${repo}${job.assignment.execution_scope === 'implementation' ? ' --change' : ''}` : '';
+  // With a decide line of its own the job already says how to close it, with every word that fits.
+  return `To try again: ${cli} submit --follows ${shellId(id)}${same} --brief "TEXT"${job.decide_command ? '' : `\nTo clear this result: ${cli} decide ${shellId(id)} not_useful`}`;
 }
 
 function formatGetBaseNote(job, { id, cli }) {

@@ -308,9 +308,10 @@ export function formatInbox(inbox,own=text=>text,{width}={}) {
     `older unread results outside this window, and jobs that this Dalan does not know, were not checked and may exist; run ${own(inbox.older_unread_continuation.next)} to list them (nothing was marked read)`:'';
   const partial=inbox.partial_read?`Inbox partially read: could not check ${inbox.partial_read.unresolved_receipts} receipt(s) on ${inbox.partial_read.failed_pages.length} page(s). Try again for the full inbox.`:'';
   const gaps=(inbox.inbox_gaps??[]).map(g=>terminalSafeLine(`gap  ${g.requestId??'-'}  ${g.reason}  (an item the bridge could not show; it is not lost)`));
-  if(inbox.inbox_more) gaps.push(`More results: run ${own('dalan inbox')} again.`);
-  if(inbox.inbox_recent_more) gaps.push(`More recent jobs: run ${own('dalan inbox --all')} to check older jobs.`);
-  if(inbox.inbox_stream_error) gaps.push(`Could not read all results: run ${own('dalan inbox')} again.`);
+  if(inbox.inbox_more) gaps.push('More results wait: run the same command again.');
+  if(inbox.inbox_stream_error) gaps.push('Could not read all results: run the same command again.');
+  // The line about older results names the same command; one is enough.
+  if(inbox.inbox_recent_more&&!continuation) gaps.push(`Older jobs were not checked: ${own('dalan inbox --all --since all')}`);
   // A finished job whose owner check is still open is waiting, not lost: the result shows here when the check settles.
   const byPending=new Map((inbox.verification_pending??[]).map(h=>[h.request_id,h.verification_evidence]));
   const waiting=(inbox.inbox_held??[]).map(h=>terminalSafeLine(`held  ${h.request_id??'-'}  ${byPending.has(h.request_id)?verificationSummary(byPending.get(h.request_id)):h.reason}  (result unavailable until verification settles)`));

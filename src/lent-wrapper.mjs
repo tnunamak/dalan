@@ -185,7 +185,7 @@ function main() {
     if (!started && !terminated) unavailable();
     const status = statusOf(code, signal), outOfMemory = !terminated && status !== 0 && memoryStops() > 0;
     if (outOfMemory) try { fs.writeSync(log, 'dalan: a process of this command was stopped because the command reached its memory limit.\n'); } catch { /* the output is full or gone */ }
-    writeExit({ code, signal, ...(terminated ? { wrapper_terminated: true } : {}), ...(outOfMemory && status === 137 ? { out_of_memory: true } : {}) });
+    writeExit({ code, signal, ...(terminated ? { wrapper_terminated: true } : {}), ...(outOfMemory ? { out_of_memory: true } : {}) });
     process.exit(terminated ? 143 : status);
   });
 }

@@ -59,6 +59,8 @@ const tick=s=>s.reannounceQueued(limits).announced;
     // With W1 live a due tick also judges the queued rows in claim order (about 80 ms here); history size still must not matter.
     const cap=w1Live()?200:50;
     assert(worstCpu<50&&due.cpuMs<cap&&send.cpuMs<cap,`${cap} ms wake budget exceeded: `+details+cpuLabel);
+    // A tick that waits instead of computing (a slow write) blocks the bridge as well. Ten times the budget leaves room for a busy computer.
+    assert(worst<500&&due.ms<10*cap&&send.ms<10*cap,`a wake tick waits: `+details+cpuLabel);
     log('isolated wake latency, 100 queued/100k history: '+details+cpuLabel);
   } else {
     assertWakePlan(prepare,statements,RECENT_NAMED_WAKES_SQL);

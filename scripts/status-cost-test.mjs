@@ -59,4 +59,6 @@ assert.equal(unattributed.length, 0, `${unattributed.length} /status statements 
 assert.equal(unexpected.length, 0, `${unexpected.length} /status statements read a history table (listed above)`);
 assert.equal(uncached.length, 0, `${uncached.length} allowed history reads ran outside the cache key their entry names (listed above)`);
 assert.ok(median(warmCpu) <= STATUS_BUDGET_MS, `a cached /status uses ${median(warmCpu).toFixed(0)} ms statement CPU on a store of live size; the budget is ${STATUS_BUDGET_MS} ms`);
+// Work outside the statements, and waiting, count too. Five times the budget leaves room for a busy computer.
+assert.ok(median(warm) <= 5 * STATUS_BUDGET_MS, `a cached /status takes ${median(warm).toFixed(0)} ms on a store of live size; the limit is ${5 * STATUS_BUDGET_MS} ms`);
 console.log(`PASS /status on a store of live size: cached statement CPU median ${median(warmCpu).toFixed(0)} ms <= ${STATUS_BUDGET_MS} ms; ${explained} statements planned`);
