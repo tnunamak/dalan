@@ -544,7 +544,6 @@
   "node --test src/after-job-cost.test.mjs",
   "node --test src/inbox-narrow.test.mjs",
   "node --test src/named-wait.test.mjs",
-  "node --test src/terminal-job-words.test.mjs",
   "node --test src/no-pull-request.test.mjs",
   "node --test src/h0383-defect.test.mjs",
   "node scripts/host-neutrality-test.mjs",

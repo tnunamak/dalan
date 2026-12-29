@@ -61,11 +61,10 @@ test('on a terminal, get prints a human view with the result and the next comman
     assert.ok(asJson.stdout.indexOf(REPORT_NOTICE_LINE) >= 0 && asJson.stdout.indexOf(REPORT_NOTICE_LINE) < asJson.stdout.indexOf('{'), `the notice stands before the words it is about: ${asJson.stdout}`);
     const pipedOut = await piped(['get', ID], b.env);
     assert.equal(pipedOut.code, 0, pipedOut.stderr);
-    // The bridge's record byte for byte, plus the three fields the CLI adds for a finished job: who checked its change, what the job
-    // cost, and the command that records the owner's decision (dalan_result hands this document to an agent).
+    // The bridge's record byte for byte, plus the two fields the CLI adds for a finished job: the command that records
+    // the owner's decision (dalan_result hands this document to an agent) and who checked its change.
     const { verificationEvidence } = await import('../src/forge-verification.mjs');
-    assert.equal(pipedOut.stdout, JSON.stringify({ ...finished, verification_evidence: verificationEvidence(finished),
-      result_cost: 'Cost: waited not reported; worked not reported; tokens not reported; allowance not reported.', decide_command: decide }, null, 2) + '\n', 'piped output is today\'s JSON byte for byte');
+    assert.equal(pipedOut.stdout, JSON.stringify({ ...finished, verification_evidence: verificationEvidence(finished), decide_command: decide }, null, 2) + '\n', 'piped output is today\'s JSON byte for byte');
   } finally { await b.close(); }
 });
 

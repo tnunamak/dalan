@@ -77,7 +77,7 @@ try {
   const ownerGet = await run([process.execPath, 'bin/dalan.mjs', 'get', completed.request_id, '--json']);
   assert.equal(ownerGet.code, 0, ownerGet.stderr);
   const getBody = JSON.parse(ownerGet.stdout);
-  assert.match(getBody.result_cost ?? '', /^Cost: waited .*; worked .*; tokens not reported; allowance not reported\.$/);
+  assert.match(getBody.result_cost ?? '', /^Cost: (?!.*not reported).*\.$/);
   assert.equal(completedBody.result_cost, getBody.result_cost);
   assert.equal(completedBody.decide_command, undefined, 'ordinary answers are settled on reading');
 

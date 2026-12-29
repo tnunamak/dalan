@@ -151,7 +151,7 @@ test('completed report with an unapplied sealed workspace patch offers apply', (
     } }, use_states: { landed: { value: false }, used: { value: false } } };
     assert.match(formatGetSummary(job, options), /Next: dalan apply job-original/);
     assert.doesNotMatch(formatGetSummary(job, options), /Next: dalan decide/);
-    assert.equal(formatGetEndNote(job, options), 'Next: dalan apply job-original --dir CHECKOUT --dry-run  # then the same without --dry-run\nor decide: dalan decide job-original WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful');
+    assert.equal(formatGetEndNote(job, options), 'Next: dalan apply job-original\nor decide: dalan decide job-original WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful');
     const revised = { ...job, revised_by: { request_id: 'job-correction' } };
     assert.match(formatGetSummary(revised, options), /Next: dalan get job-correction/);
     assert.equal(formatGetEndNote(revised, options), 'Next: dalan get job-correction');
@@ -187,7 +187,7 @@ test('a blocked job offers partial patch review, but follows a correction first'
   assert.match(summary, /Partial patch: 42 bytes \(the build is still blocked; review before applying\)/);
   assert.match(summary, /Next: dalan apply job-original --dir CHECKOUT/);
   assert.doesNotMatch(summary, /decide job-original/);
-  assert.equal(formatGetEndNote(job, options), 'Partial patch (build still blocked): dalan apply job-original --dir CHECKOUT --dry-run  # then the same without --dry-run');
+  assert.equal(formatGetEndNote(job, options), 'Partial patch (build still blocked): dalan apply job-original --dir CHECKOUT');
 
   const revised = { ...job, revised_by: { request_id: 'job-correction' } };
   assert.match(formatGetSummary(revised, options), /Next: dalan get job-correction/);

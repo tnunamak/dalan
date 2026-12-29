@@ -113,7 +113,7 @@ test('wait check provenance uses the sealed diff and observed check input, not a
 test('local MCP wait verifies the requested job and bounded owner receipt before rendering a report',async t=>{
   const request_id='req_owner_wait_fixture',receipt_id='report_123e4567-e89b-42d3-a456-426614174000';
   const exact='An inert owner report ☕\r\n'.repeat(1500);
-  const result_cost='Cost: waited not reported; worked not reported; tokens not reported; allowance not reported.';
+  const result_cost='Cost: waited 2 s; worked 10 s.';
   const finished={status:'finished',request_id,receipt_id,owner_report_exact:true,report_summary:'fixture',report_result:exact,result_cost};
   const spawn=childProcess.spawn;
   let child,invocations=0;

@@ -173,6 +173,17 @@ test('a job without a record of its wait is counted and never called late', t =>
   assert.equal(row.late, false);
 });
 
+test('a damaged connection record of the worker calls nothing late and does not cost the status', t => {
+  const f = fixture(t);
+  f.pickups('fern', 2, 30);
+  f.submit('damaged', 'fern');
+  f.advance(60);
+  assert.equal(entry(f.store.status(), 'fern').late, true);
+  f.store.lostWakeChannel = () => { throw new Error('inert damage'); };
+  f.store.signalPollSubject = () => null;
+  assert.equal(entry(f.store.status(), 'fern').late, false);
+});
+
 test('a worker that comes twice a day is not late between its visits', t => {
   const f = fixture(t);
   f.pickups('fern', 1, 30);

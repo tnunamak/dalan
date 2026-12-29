@@ -4,9 +4,9 @@ const duration=(start,end)=>{
   const a=ms(start), b=ms(end);
   return Number.isFinite(a)&&Number.isFinite(b)&&b>=a?b-a:null;
 };
-const seconds=n=>n===null?'not reported':`${n/1000} s`;
-const count=n=>Number.isSafeInteger(n)&&n>=0?String(n):'not reported';
+const counted=n=>Number.isSafeInteger(n)&&n>=0;
 
+// One line with the values that were reported, or null when none was.
 export function afterJobCost(job) {
   const timing=job.timing??{}, attempts=timing.attempts;
   const waited=duration(job.created_at,timing.first_substantive_at);
@@ -21,11 +21,14 @@ export function afterJobCost(job) {
       if(Number.isSafeInteger(total))worked=total;
     }
   } else worked=duration(timing.first_substantive_at,timing.ended_at);
-  const usage=job.worker_usage;
-  const reported=usage?.source==='worker_reported'&&
-    [usage.input_tokens,usage.output_tokens].some(n=>Number.isSafeInteger(n)&&n>=0);
-  const tokens=reported?`tokens (worker reported): input ${count(usage.input_tokens)}, output ${count(usage.output_tokens)}`:'tokens not reported';
-  return `Cost: waited ${seconds(waited)}; worked ${seconds(worked)}; ${tokens}; allowance not reported.`;
+  const usage=job.worker_usage?.source==='worker_reported'?job.worker_usage:{};
+  const tokens=[['input',usage.input_tokens],['output',usage.output_tokens]].filter(([,n])=>counted(n)).map(([name,n])=>`${name} ${n}`);
+  const known=[
+    ...(waited===null?[]:[`waited ${waited/1000} s`]),
+    ...(worked===null?[]:[`worked ${worked/1000} s`]),
+    ...(tokens.length?[`tokens (worker reported): ${tokens.join(', ')}`]:[]),
+  ];
+  return known.length?`Cost: ${known.join('; ')}.`:null;
 }
 
 export function matchingFinishedReply(job,result,id) {

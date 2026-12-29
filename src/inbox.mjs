@@ -1,4 +1,3 @@
-import { inboxStateWords } from './terminal-job-words.mjs';
 // `dalan inbox`: what of mine finished, is unread, or needs an answer. Pure classification of /owner-states rows;
 // bin/dot-worker.mjs does the reads. Nothing here, or in the batch read behind it, records an owner read.
 
@@ -80,8 +79,7 @@ export function inboxItem(state) {
 }
 function ownerItem(state,v) {
   const base={request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),...(v.moved_notice?{moved_notice:v.moved_notice}:{})};
-  // `done` is the success word of old records; its inferred failure type says nothing.
-  const failure=v.failure_type&&v.outcome!=='done'?{failure_type:v.failure_type,failure_type_source:v.failure_type_source}:{};
+  const failure=v.failure_type?{failure_type:v.failure_type,failure_type_source:v.failure_type_source}:{};
   const get=`dalan get ${state.request_id}`;
   // A known decision already cleared a noticed result; preserve that and the old never-notified unread accounting.
   if(state.status==='finished'&&v.consumed!==true&&!(v.delivered_t3===true&&v.decision!=null)) return {group:'finished_unread',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[get]};
@@ -354,7 +352,7 @@ export function formatInbox(inbox,own=text=>text,{width}={}) {
     const moved=i.moved_notice?` [${i.moved_notice}]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text_is&&!i.waiting_on_answer?quoted(i.text):i.text}`:i.group==='dot_pickup_stall'?
       ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+patchNote+delivered+superseded+held+verification+moved;
-    const state=inboxStateWords(g,i);
+    const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.status}  ${i.updated_at??''}`;
     const detail=`${i.worker?i.worker+'  ':''}${state}${i.title?'  '+i.title:''}${why}`;
     const wide=terminalSafeLine(`${g}  ${i.request_id}  ${detail}  -> ${i.next.map(own).join(' | ')}`);
     if(!width||displayWidth(wide)<=width) { lines.push(wide); continue; }

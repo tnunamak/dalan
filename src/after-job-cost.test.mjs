@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { afterJobCost, matchingFinishedReply, showDecisionPrompt } from './after-job-cost.mjs';
+import { afterJobFields } from './get-summary.mjs';
 
 const result={status:'finished',receipt_id:'r1',request_id:'j1'};
 test('only the matching already-read finished record supplies presentation',()=>{
@@ -10,26 +11,27 @@ test('only the matching already-read finished record supplies presentation',()=>
     assert.equal(matchingFinishedReply(mismatch,result,'j1'),false);
   assert.equal(matchingFinishedReply(job,{...result,status:'timeout'},'j1'),false);
 });
-test('old records and partial reporting explicitly say what is not reported',()=>{
-  assert.equal(afterJobCost({}),'Cost: waited not reported; worked not reported; tokens not reported; allowance not reported.');
-  assert.equal(afterJobCost({worker_usage:{source:'worker_reported',output_tokens:5}}),
-    'Cost: waited not reported; worked not reported; tokens (worker reported): input not reported, output 5; allowance not reported.');
-  assert.equal(afterJobCost({worker_usage:{input_tokens:1,output_tokens:2}}),
-    'Cost: waited not reported; worked not reported; tokens not reported; allowance not reported.');
+test('only reported values are named, and nothing reported gives no line',()=>{
+  assert.equal(afterJobCost({}),null);
+  assert.equal(afterJobCost({worker_usage:{input_tokens:1,output_tokens:2}}),null,'figures without a source are not a report');
+  assert.equal(afterJobCost({worker_usage:{source:'worker_reported',output_tokens:5}}),'Cost: tokens (worker reported): output 5.');
+  const record={status:'finished',request_id:'j1',report:{outcome:'completed',receipt_id:'r1'}};
+  assert.equal(Object.hasOwn(afterJobFields(record,{id:'j1',cli:'dalan'}),'result_cost'),false);
+  assert.equal(afterJobFields({...record,worker_usage:{source:'worker_reported',input_tokens:7}},{id:'j1',cli:'dalan'}).result_cost,'Cost: tokens (worker reported): input 7.');
 });
 test('timing is elapsed observed work, never a guessed duration or bill',()=>{
   const t=n=>new Date(n*1000).toISOString();
   const job={created_at:t(1),timing:{first_substantive_at:t(3),ended_at:t(20),attempts:[
     {first_substantive_at:t(3),ended_at:t(5)},{first_substantive_at:t(12),ended_at:t(20)}
   ]},worker_usage:{source:'worker_reported',input_tokens:1200,output_tokens:300}};
-  assert.equal(afterJobCost(job),'Cost: waited 2 s; worked 10 s; tokens (worker reported): input 1200, output 300; allowance not reported.');
-  assert.match(afterJobCost({...job,timing:{...job.timing,attempts:[{first_substantive_at:t(12)}]}}),/worked not reported/);
+  assert.equal(afterJobCost(job),'Cost: waited 2 s; worked 10 s; tokens (worker reported): input 1200, output 300.');
+  assert.doesNotMatch(afterJobCost({...job,timing:{...job.timing,attempts:[{first_substantive_at:t(12)}]}}),/worked/);
   const attempts=list=>afterJobCost({...job,timing:{...job.timing,attempts:list}});
   assert.match(attempts([{first_substantive_at:null,ended_at:t(5)},{first_substantive_at:t(10),ended_at:t(20)}]),/worked 10 s/,'a claim given up before any work');
   assert.match(attempts([{first_substantive_at:t(20),ended_at:t(100)},{first_substantive_at:t(10),ended_at:t(90)}]),/worked 90 s/,'overlapping time counts once');
-  assert.match(attempts([{first_substantive_at:null,ended_at:t(5)}]),/worked not reported/);
-  assert.match(afterJobCost({...job,created_at:t(5)}),/waited not reported/);
-  assert.match(afterJobCost({...job,timing:{attempts:[null]}}),/worked not reported/);
+  assert.doesNotMatch(attempts([{first_substantive_at:null,ended_at:t(5)}]),/worked/);
+  assert.doesNotMatch(afterJobCost({...job,created_at:t(5)}),/waited/);
+  assert.equal(afterJobCost({...job,timing:{attempts:[null]}}),'Cost: tokens (worker reported): input 1200, output 300.');
 });
 
 test('feedback prompting only for undecided terminal results, never a decision',()=>{
