@@ -169,7 +169,7 @@ test('a restart in the middle of the wait keeps the pause and the refusal count'
   db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,target_worker TEXT); CREATE TABLE reports(request_id TEXT PRIMARY KEY,outcome TEXT)');
   migrateHeldFollowups(db); migratePullQueue(db);
   db.prepare('INSERT INTO assignments(request_id,status,target_worker) VALUES (?,?,?)').run('prior-job','finished','dot');
-  db.prepare('INSERT INTO reports VALUES (?,?)').run('prior-job','completed');
+  db.prepare('INSERT INTO reports(request_id,outcome) VALUES (?,?)').run('prior-job','completed');
   db.prepare(`INSERT INTO held_followups(request_id,prior_id,owner_hash,submit_body,pass_result,on_failure,state,created_at)
     VALUES ('next-job','prior-job','fixture-owner','{}',0,'run','held','2026-12-14T00:00:00Z')`).run();
   const store={db,transaction:fn=>fn(),nowMs:()=>now};
@@ -222,7 +222,7 @@ test('the alert about a waiting job says the code once, and why when the refusal
 test('the owner can recover the assignment of a refused follow-up without either token',async t=>{
   const {settle,refusedAssignment}=await import('./held-followups.mjs');
   const {db}=fixture(t);
-  db.prepare("INSERT INTO assignments VALUES ('prior-job','queued','dot')").run();
+  db.prepare("INSERT INTO assignments(request_id,status,target_worker) VALUES ('prior-job','queued','dot')").run();
   const store={db,stamp:()=>new Date(now).toISOString(),transaction:fn=>fn(),owner:()=>{},
     subscriptionCodec:{seal:value=>value,open:value=>value}};
   const assignment={schema_version:1,request_id:'next-job',brief:'Keep these words.',inputs:[],expected_output:'One report.',execution_scope:'read-only'};

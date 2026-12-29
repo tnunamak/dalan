@@ -1353,7 +1353,7 @@ export function maskedFile(bytes) {
   return masked;
 }
 export class Workspace {
-  #lastAppliedPatch=new Map();
+  lastAppliedPatch=new Map();
   constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();this.restarting=false;this.resuming=new Set();this.resumeDue=true;this.resumeSince=new Map();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued') AND NOT (status='queued' AND stop_evidence IS NOT NULL AND json_extract(stop_evidence,'$.resume') IS NOT NULL)").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });store.onAttemptEnded=id=>this.setAsideEndedCheckouts(id);if(recover) { this.setAsideEndedCheckouts();this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // A restart cannot carry a running check over: its process belongs to this one. Near the end of the drain every check still at work
   // is stopped through the same host stop, with the same proof, as one whose claim ended. It is recorded as interrupted, never as
@@ -1758,7 +1758,7 @@ export class Workspace {
   }
   // What the Store remembers about a job's checkout, once its tree is gone.
   forgetCheckout(requestId) {
-    this.#lastAppliedPatch.delete(requestId);
+    this.lastAppliedPatch.delete(requestId);
     fs.rmSync(this.ignoredWrittenFile(requestId),{force:true});
     this.store.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(requestId);
   }
@@ -1992,7 +1992,7 @@ export class Workspace {
       if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
       const replay=this.checkedPatchReapplication(requestId,claimId,input.base_sha,patch,dir,a.assignment);
       if(replay) return replay;
-      const last=this.#lastAppliedPatch.get(requestId);
+      const last=this.lastAppliedPatch?.get(requestId);
       if(patchSha&&last?.patchSha===patchSha&&last.claimId===claimId&&last.base===input.base_sha) {
         const currentDiff=this.diff(dir,input.base_sha);
         if(!currentDiff.omissions.length&&currentDiff.sha256===last.diffSha)
@@ -2009,8 +2009,8 @@ export class Workspace {
     if(!Array.isArray(applied)) return applied;
     const diff=this.diff(dir,input.base_sha), observed=new Set(diff.paths);
     if(!diff.omissions.length&&applied.every(file=>observed.has(file)))
-      this.#lastAppliedPatch.set(requestId,{claimId,base:input.base_sha,patchSha,diffSha:diff.sha256,files:applied});
-    else this.#lastAppliedPatch.delete(requestId);
+      (this.lastAppliedPatch??=new Map()).set(requestId,{claimId,base:input.base_sha,patchSha,diffSha:diff.sha256,files:applied});
+    else this.lastAppliedPatch?.delete(requestId);
     return {files:applied,diff_sha256:diff.sha256};
   }
   // Paths a patch wrote that git ignores are outside the candidate source (a check can still run them). They are listed, not refused,

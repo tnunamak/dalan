@@ -1,3 +1,4 @@
+import '../src/test-support/isolated-home.mjs';
 import {hash as cryptoHash} from 'node:crypto';
 import childProcess,{spawnSync} from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
