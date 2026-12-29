@@ -27,11 +27,15 @@ export function unreadInRepository(db, { repository, nowMs, limit = LISTED }) {
   return { repository, count: rows.length, items: rows.slice(0, limit) };
 }
 
+/** OWNER/NAME of a GitHub address, or null. */
+export function githubName(url) {
+  const found = /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(url);
+  return found && isRepository(found[1]) ? found[1] : null;
+}
 /** The GitHub repository of a folder, from its `origin`, or null. Reads the git configuration only; nothing is contacted. */
 export function repositoryOf(directory, { run = spawnSync, timeout = 1500 } = {}) {
   const read = run('git', ['-C', directory, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', timeout: Math.max(1, Math.min(1500, Math.ceil(timeout))), env: gitEnv(), stdio: ['ignore', 'pipe', 'ignore'] });
-  const found = /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(read.status === 0 ? read.stdout.trim() : '');
-  return found && isRepository(found[1]) ? found[1] : null;
+  return read.status === 0 ? githubName(read.stdout.trim()) : null;
 }
 
 // One mark for each repository and day (UTC). Its name holds the day, so a new day needs no removal first, and of two sessions that
