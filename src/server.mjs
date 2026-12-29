@@ -3991,10 +3991,10 @@ const adminServer=http.createServer(async(req,res)=>{
       // Decided here for every way of sending: a correction that names no paths has those of its first job, without the files kept out of
       // it. Only for the sender of that job; checkRetry below refuses anybody else.
       let kept=null, keptNote=null;
-      const ownsPrior=()=>{ try { store.owner(revises.prior_id,revises.prior_token); return store.hasAssignment(revises.prior_id); } catch { return false; } };
-      const sent=revises&&retry&&!namesPaths(body.assignment)?sentPaths(readAdmissionRecord(store.db,body.assignment.request_id).scope_diff):undefined;
+      const ownsPrior=revises&&(()=>{ try { store.owner(revises.prior_id,revises.prior_token); return store.hasAssignment(revises.prior_id); } catch { return false; } })();
+      const sent=ownsPrior&&retry&&!namesPaths(body.assignment)?sentPaths(readAdmissionRecord(store.db,body.assignment.request_id).scope_diff):undefined;
       if(sent) { if(sent.length) body.assignment={...body.assignment,scope_paths:sent}; }
-      else if(revises&&ownsPrior()) {
+      else if(ownsPrior) {
         const prior=store.get(revises.prior_id).assignment;
         kept=keptFromCorrected(prior,readAdmissionRecord(store.db,revises.prior_id).scope_diff,body.assignment);
         if(kept?.scope_paths&&!(revises.require_active_prior===true&&prior.paged_read_scope===true)) {
