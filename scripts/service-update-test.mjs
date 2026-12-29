@@ -1056,6 +1056,28 @@ test('startup restores the plugin on either side of an interrupted switch', asyn
   }
 });
 
+test('a plugin folder that others can write never blocks an update or the way back', async () => {
+  const candidate=path.resolve(import.meta.dirname,'..');
+  const updated=fixture();
+  await configureRequesterPlugins({home:updated.home,candidate,version:'0.6.0',account:updated.home,action:'on'});
+  const link=path.join(updated.home,'requester-integrations/local/current'), old=fs.realpathSync(link);
+  fs.chmodSync(path.dirname(link),0o777);
+  const r=await updateService({home:updated.home},updated.seams);
+  assert.equal(r.outcome,'updated');
+  assert.match(r.cleanup_warning,/plugin for Claude Code and Codex was not updated: .*not owner-controlled/);
+  assert.equal(fs.realpathSync(link),old);
+
+  const cut=fixture();
+  await configureRequesterPlugins({home:cut.home,candidate,version:'0.6.0',account:cut.home,action:'on'});
+  const plan=await prepareRequesterPlugins({home:cut.home,candidate,version:'0.7.0'});
+  interruptedSwitch(cut);
+  const journal=path.join(cut.home,'update-transaction.json');
+  fs.writeFileSync(journal,JSON.stringify({...JSON.parse(fs.readFileSync(journal)),requester_plugins:plan}));
+  fs.chmodSync(path.join(cut.home,'requester-integrations/local'),0o777);
+  assert.equal(recoverService({home:cut.home,automatic:true}).outcome,'recovered');
+  assert.equal(fs.realpathSync(path.join(cut.home,'current')),cut.repo);
+});
+
 test('an update leaves versioned registrations and concurrent client edits alone', async () => {
   const f=fixture();
   const old=path.join(f.home,'requester-integrations-0.6.0','codex');

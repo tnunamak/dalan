@@ -909,7 +909,9 @@ function restoreFiles(home, tx) {
   refuseRollbackPastNewRows(home, tx);
   // A go-back selects the older release last (finishGoBack): until then the newer one, which knows this journal, finishes a go-back that was cut off.
   if (!tx.owner_go_back) select(home, tx.oldRepo);
-  switchRequesterPlugins(home, tx.requester_plugins, { rollback: true, goBack: tx.owner_go_back });
+  // A damaged plugin folder must never keep the service from going back.
+  try { switchRequesterPlugins(home, tx.requester_plugins, { rollback: true, goBack: tx.owner_go_back }); }
+  catch (error) { console.error(`dalan: the plugin for Claude Code and Codex did not go back (${error.message}). Run dalan status.`); }
   if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
   // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
   // own home, puts them inside `.local` or `.config`, putting back the saved `.config` or `.local` would delete every checkpoint written since the snapshot: the tail deletion the
@@ -1444,7 +1446,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
     // Generate from the authenticated candidate before the service stops; enrollment pointers still have not moved.
     phase = 'requester_plugins';
     const requesterRefreshWarnings = [];
-    const requesterPlugins = await prepareRequesterPlugins({ home, candidate, version: r.version });
+    let requesterPlugins = [];
+    try { requesterPlugins = await prepareRequesterPlugins({ home, candidate, version: r.version }); }
+    catch (error) { requesterRefreshWarnings.push(`The plugin for Claude Code and Codex was not updated: ${error.message}. Dalan itself was updated. Run dalan service plugins on.`); }
     const verifyUpgradeCustody=()=>{
       try { return requireUpgradeCustody(recoveryDb,rehearsal); }
       catch(error) { throw Object.assign(error,{updateOutcome:error.code,detail:error.message}); }
@@ -1542,8 +1546,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
       atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'),catalogText);
       select(home, candidate);
       // The journal covers both selections before the candidate restarts.
-      for (const {reason} of switchRequesterPlugins(home, tx.requester_plugins))
-        requesterRefreshWarnings.push(`Plugin update held for ${reason}. Run dalan status.`);
+      try {
+        for (const {reason} of switchRequesterPlugins(home, tx.requester_plugins))
+          requesterRefreshWarnings.push(`Plugin update held for ${reason}. Run dalan status.`);
+      } catch (error) { requesterRefreshWarnings.push(`The plugin for Claude Code and Codex kept its previous version: ${error.message}. Run dalan status.`); }
       if (unitFile) rewriteUnit(unitFile, current, home);
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       phase = 'health_check';
