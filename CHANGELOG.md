@@ -4,11 +4,11 @@
 
 Updates get through on slow computers, and a check that ran with files held back tells you its real result.
 
-- **An update no longer fails because the disk is slow.** Trying the new version on a copy of your data used up the time for the whole update. Now that trial has its own 15 minutes while your jobs keep running, and the switch gets another 15. A trial that hangs ends by itself, says at which step, and can be tried again. If daily updates are on, run `dalan service auto-update on` once to give an older timer the new limits.
+- **An update has more time on a slow disk.** Trying the new version on a copy of your data used up the time for the whole update. Now the preparation, with that trial, has up to 15 minutes while your jobs keep running, and the switch can have another 15. A trial that hangs ends by itself, says at which step, and can be tried again. If daily updates are on, run `dalan service auto-update on` once to give an older timer the new limits.
 - **A check that ran tells you its result.** When files had been held back from a check, Dalan said "not run", even when all tests had run. Now you see the exit code and which files were held back. Such a run still never counts as a full pass.
 - **More projects can run their checks.** pnpm projects that patch a package get their dependencies. Tests that ask who is running them get a made-up user instead of a crash. When an install step needs the network, the result says where the download belongs.
 - **The plugin for Claude Code and Codex can follow Dalan's updates.** Run `dalan service plugins on` and register the printed folder once. A new hook, tool or permission waits for your yes, and Dalan never changes your client's settings. `dalan service plugins off` ends it.
-- **T3 Code tells you about results that nobody has read.** The thread that sent the job hears of each one once, with the command that shows it.
+- **T3 Code reminds you of results that nobody has read.** When the thread that sent the job runs again, Dalan can name each such result there once, with the command that shows it.
 - **Commands that you lend to a worker can be closed in.** On Linux with bubblewrap you can hide your home folder from such a command and turn its network off. If Dalan can't enforce that, the command doesn't start.
 - **A backup with saved tools can be restored.** Saving a tool for your workers used to make every later backup fit for reading only. Before a restore, the preview now also counts the jobs that wait for another job.
 - **Going back is more exact.** It allows only the changes that Dalan saw in the trial, so permissions that you took back stay taken back. A damaged plugin folder no longer stops an update or the way back.
