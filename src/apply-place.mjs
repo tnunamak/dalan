@@ -10,5 +10,5 @@ export function applyPlace(dir, job, { run = spawnSync } = {}) {
   const wanted = job?.assignment?.inputs?.find(input => input.github_repo)?.github_repo;
   const here = [...new Set((git('config', '--get-regexp', '^remote\\..*\\.url$') ?? '').split('\n').map(line => githubName(line.slice(line.indexOf(' ') + 1))).filter(Boolean).map(name => name.toLowerCase()))];
   const other = wanted && here.length && !here.some(name => name === wanted.toLowerCase());
-  return { where: branch ? ` (branch ${branch})` : branch === null ? '' : ' (no branch checked out)', note: other ? `\nNote: this job was for ${wanted}, but the folder belongs to ${here.join(' and ')}.` : '' };
+  return { where: branch ? ` (branch ${branch})` : branch === null ? '' : ' (no branch checked out)', note: other ? `Note: this job was for ${wanted}, but the folder belongs to ${here.join(' and ')}.` : '' };
 }

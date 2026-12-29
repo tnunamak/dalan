@@ -13,6 +13,7 @@ const MIN_PICKUPS = 20;
 const GRACE_MS = 10 * MIN, LEAST_MS = 15 * MIN;
 // A worker that comes less than once a day has no habit that two weeks can show.
 const LONGEST_PAUSE_MIN = 24 * 60;
+const LOOKED_AT = 20;
 
 /**
  * What is usual for this worker, from its own record, or null when the record is too short. waits: its pickup waits in ms,
@@ -28,9 +29,10 @@ export function namedWaitUsual(db, worker, nowMs, waits) {
   return { usual_ms: usual, late_after_ms: Math.max(LEAST_MS, 2 * usual + GRACE_MS), pickups: waits.length, basis: pause > pickups ? 'pauses' : 'pickups' };
 }
 
-// A ledger that lets Dalan pass the job to another worker: such a job names nobody, or names others too (--also-worker).
-function passesOn(body) {
-  try { const ledger = JSON.parse(body); return ledger.handOver === true && ledger.terminal !== true; } catch { return false; }
+// A ledger that lets Dalan pass the job to another worker: such a job names nobody, or names others too (--also-worker), and a second
+// worker was allowed for it. A job that only this worker may have stays, whatever else its ledger permits.
+function passesOn(body, worker) {
+  try { const ledger = JSON.parse(body); return ledger.handOver === true && ledger.terminal !== true && ledger.routes.some(route => route.worker !== worker); } catch { return false; }
 }
 
 /**
@@ -44,20 +46,23 @@ function passesOn(body) {
  * canTake: the worker has a free place now, as far as Dalan knows. A worker without one is not late.
  */
 export function namedJobWait(db, worker, jobs, usual, nowMs, canTake) {
-  const ledger = db.prepare('SELECT body FROM same_job_attempt_ledgers WHERE job=?');
-  const open = db.prepare("SELECT * FROM pickup_deadlines WHERE request_id=? AND closed_at IS NULL");
+  // Two reads for all jobs together: the status runs on the bridge's only thread, also with thousands of waiting jobs.
+  const ids = JSON.stringify(jobs.map(row => row.request_id));
+  const ledgers = new Map(db.prepare('SELECT job,body FROM same_job_attempt_ledgers WHERE job IN (SELECT value FROM json_each(?))').all(ids).map(row => [row.job, row.body]));
+  const open = new Map(db.prepare('SELECT * FROM pickup_deadlines WHERE request_id IN (SELECT value FROM json_each(?)) AND closed_at IS NULL').all(ids).map(row => [row.request_id, row]));
   const since = watchedSinceMs(db, nowMs);
   const waited = row => {
     if (since === null || row?.worker !== worker || row.capacity_state !== 'known') return null;
     const before = Math.max(0, since - Date.parse(row.opened_at));
     return Math.max(0, eligibleWaitMs({ ...row, carried_wait_ms: 0 }, nowMs) - before);
   };
-  const staying = jobs.filter(row => { const held = ledger.get(row.request_id); return !held || !passesOn(held.body); })
+  const staying = jobs.filter(row => { const held = ledgers.get(row.request_id); return !held || !passesOn(held, worker); })
     .map(row => ({ id: row.request_id, at: row.created_at, pickup: open.get(row.request_id) }))
     .map(job => ({ ...job, waited: waited(job.pickup) }))
     .sort((a, b) => (b.waited ?? -1) - (a.waited ?? -1) || a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
   if (!staying.length) return null;
-  const longest = staying.find(job => job.waited !== null && scannedSinceOpened(db, job.pickup)) ?? { ...staying[0], waited: null };
+  // Behind a very long queue the record of a job may have gaps. The longest-waiting few are looked at; when all have gaps, nothing is called late.
+  const longest = staying.slice(0, LOOKED_AT).find(job => job.waited !== null && scannedSinceOpened(db, job.pickup)) ?? { ...staying[0], waited: null };
   return { worker, waiting: staying.length, longest_request_id: longest.id, longest_wait_ms: longest.waited,
     usual_ms: usual?.usual_ms ?? null, late_after_ms: usual?.late_after_ms ?? null, pickups: usual?.pickups ?? null,
     late: canTake && !!usual && longest.waited !== null && longest.waited > usual.late_after_ms };

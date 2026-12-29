@@ -53,7 +53,7 @@ function fixture(t, names = ['fern', 'muse']) {
       const insert = store.db.prepare('INSERT INTO worker_pauses(worker,started_minute,minutes) VALUES(?,?,?)');
       for (let i = 1; i <= count; i++) insert.run(worker, Math.floor(now / MIN) - i * (minutes + 1), minutes);
     },
-    passOn(id) { store.db.prepare('INSERT INTO same_job_attempt_ledgers(job,revision,body) VALUES(?,1,?)').run(id, JSON.stringify({ handOver: true, attempts: [] })); },
+    passOn(id, routes = [{ worker: 'another' }]) { store.db.prepare('INSERT INTO same_job_attempt_ledgers(job,revision,body) VALUES(?,1,?)').run(id, JSON.stringify({ handOver: true, attempts: [], routes })); },
   };
 }
 const screen = (f, status = f.store.status()) => formatStatusScreen(status, { home: f.root, now: f.at() });
@@ -77,6 +77,16 @@ test('many quick pickups and one long one: the long one is not usual, and a job 
   assert.equal(line, 'waits-long waits for fern alone much longer than usual: 20 min in which fern could have taken it; fern usually takes a job within 2 min. '
     + 'Dalan does not pass it on. For another worker: dalan cancel-if-queued waits-long. Only if that answers "cancelled": true, send it again with --worker NAME, or with --worker fern --also-worker NAME to let either take it.');
   assert.ok(formatStatusSummary(status, { home: f.root, now: f.at() }).includes(line), 'dalan status --all has the same line');
+});
+
+test('a job whose record permits passing it on, but knows no second worker, waits for this worker alone', t => {
+  const f = fixture(t);
+  f.pickups('fern', 3, 25);
+  f.submit('fern-minutes', 'fern');
+  f.passOn('fern-minutes', [{ worker: 'fern' }]);
+  f.advance(31);
+  const row = entry(f.store.status(), 'fern');
+  assert.deepEqual([row.waiting, row.longest_request_id, row.late], [1, 'fern-minutes', true]);
 });
 
 test('a new worker with too little history: counted in JSON, never called late', t => {

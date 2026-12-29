@@ -218,8 +218,9 @@ function failedNext(job, {id, cli}) {
   if (job?.status !== 'finished' || job.decision || job.superseded_by || job.revised_by || partialPatch(job) || !['failed','blocked','refused_by_provider'].includes(job.report?.outcome)) return null;
   const repo = job.assignment?.inputs?.find(input => input.github_repo)?.github_repo;
   const same = repo ? ` --repo ${repo}${job.assignment.execution_scope === 'implementation' ? ' --change' : ''}` : '';
+  const paths = job.assignment?.scope_paths, more = repo && (Array.isArray(paths) && paths.some(p => p !== '.') || job.assignment.inputs.some(input => input.base_ref));
   // With a decide line of its own the job already says how to close it, with every word that fits.
-  return `To try again: ${cli} submit --follows ${shellId(id)}${same} --brief "TEXT"${job.decide_command ? '' : `\nTo clear this result: ${cli} decide ${shellId(id)} not_useful`}`;
+  return `To try again: ${cli} submit --follows ${shellId(id)}${same} --brief "TEXT"${more ? '\n  (it takes the whole repository from its default branch; name the paths and the branch again)' : ''}${job.decide_command ? '' : `\nTo clear this result: ${cli} decide ${shellId(id)} not_useful`}`;
 }
 
 function formatGetBaseNote(job, { id, cli }) {

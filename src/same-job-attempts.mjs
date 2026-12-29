@@ -743,7 +743,7 @@ function tellOnce(store,claim,why,text) {
   // fails so is news. The number of moves is limited, so this stays a handful.
   const wake=!told.some(row=>row.reason!=='owner_told:cap_moved')||why.startsWith('not_started_');
   const no=refusedOf(db,id), refused=no&&refusalWords(readRow(db,id)?.ledger,no);
-  const next=no?`${text.includes(refused)?'':`Dalan does not pass it on: ${refused}. `}${ASK_THE_USER}`:`You can run it yourself instead: dalan cancel ${id}, then do the task.`;
+  const next=no?`${text.includes(refused)?'':`Dalan does not pass it on: ${refused}. `}${ASK_THE_USER}`:`You can run it yourself instead: dalan cancel ${id}, then do the task. The cancel also stops a worker that has started meanwhile.`;
   const note=`[bridge] BLOCKED: ${text} ${next}`, at=store.stamp();
   db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,note,at,claim.worker);
   if(!wake) return;
@@ -831,7 +831,7 @@ function commandFailed(store,old,said) {
   if(held&&!held.ledger.terminal&&held.ledger.attempts.at(-1).grant?.claim===old.claim_id)
     writeLedger(db,held.revision,{...held.ledger,revision:held.revision+1,failed:old.claim_id});
   const free=refusedOf(db,id)?null:freeNow(store,id,old.worker);
-  const other=!free?'':free.length?` Allowed and free now: ${free.join(', ')}. To use one, run dalan cancel ${id} and send the job again with dalan submit --worker NAME${sendWith(store,id)}.`
+  const other=!free?'':free.length?` Allowed and free now: ${free.join(', ')}. To use one, run dalan cancel-if-queued ${id}. Only if that answers "cancelled": true, send the job again with dalan submit --worker NAME${sendWith(store,id)}.`
     :' No other worker you allowed is free now.';
   const limit=said.startsWith(COMMAND_AT_LIMIT)||said.startsWith(COMMAND_MET_LIMIT);
   // The agent that sent the job often offers to do the work itself here; the way on is in a terminal that it cannot see. With

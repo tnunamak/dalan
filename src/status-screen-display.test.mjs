@@ -104,6 +104,8 @@ test('an old unread result does not hide the fact that waiting work is still unc
   const lines = screenOf({by_worker: {helper: doc(1, {queued:1,finished:2})}, oldest_queue_age_ms:120000,
     waiting_for_person:{unread_results:{count:1,oldest_at:at(2880)}}});
   assert.equal(lines[0], 'Dalan is running. No worker has the waiting work now.');
+  const justSent = screenOf({by_worker: {helper: doc(1, {queued:1})}, oldest_queue_age_ms:null});
+  assert.equal(justSent[0], 'Dalan is working.', 'a wait of unknown length is not called long');
   assert.match(lines[1], /1 finished result not read/);
   assert.match(lines.find(line => line.startsWith('Do now:')), /look at what waits for you: dalan inbox --all. Meanwhile, wait for helper to take its job/);
 });

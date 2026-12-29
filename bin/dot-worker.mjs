@@ -2221,11 +2221,12 @@ async function main() {
       indexArtifacts(id,got);
       const dir=path.resolve(option('--dir')??process.cwd());
       const place=json?null:applyPlace(dir,got);
+      if(place?.note) process.stderr.write(`${place.note}\n`); // before anything is written
       // Says which files an apply would write, and which of them can run later, while nothing is written or recorded.
       const preview=(top,files,artifact)=>{
         result={request_id:id,applied:false,dry_run:true,dir:top,files,...(artifact?{artifact_id:artifact}:{})};
         const warning=warnLater(result);
-        if(!json) { result=`would apply ${files.length} file${files.length===1?'':'s'} in ${top}${place.where}; nothing was written or recorded\n${files.map(f=>'  '+f).join('\n')}${place.note}${warning}`
+        if(!json) { result=`would apply ${files.length} file${files.length===1?'':'s'} in ${top}${place.where}; nothing was written or recorded\n${files.map(f=>'  '+f).join('\n')}${warning}`
           +(artifact?`\nTo read the patch first: ${applyCli} artifact ${artifact} --output NEW_FILE`:''); plainOutput=true; }
       };
       if(got.report?.workspace_evidence?.local_attachment) {
@@ -2233,7 +2234,7 @@ async function main() {
         result=await applyLocalAttachmentResult({id,dir,dryRun,request:(route,method,payload)=>request(route,method,payload,headers)});
         if(dryRun) { preview(result.dir,result.files,got.report.workspace_evidence.patch_artifact?.artifact_id); break; }
         const warning=warnLater(result);
-        if(!json) { result=`applied ${result.files.length} file${result.files.length===1?'':'s'} in ${result.dir}${place.where}; recorded decision applied for ${id}\n${result.files.map(f=>'  '+f).join('\n')}${place.note}${warning}`; plainOutput=true; }
+        if(!json) { result=`applied ${result.files.length} file${result.files.length===1?'':'s'} in ${result.dir}${place.where}; recorded decision applied for ${id}\n${result.files.map(f=>'  '+f).join('\n')}${warning}`; plainOutput=true; }
         break;
       }
       // A job revised before any reservation is refused here, and again by the bridge when the apply is reserved. An open
@@ -2354,8 +2355,8 @@ async function main() {
         }
       } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
       const warning=warnLater(result);
-      if(!json&&result.already_present) { result=`the patch was already in ${dir}${place.where}; recorded decision applied for ${id} without writing${place.note}${warning}`; plainOutput=true; }
-      else if(!json) { const {files}=result; result=`applied ${files.length} file${files.length===1?'':'s'} in ${dir}${place.where}; recorded decision applied for ${id}\n${files.map(f=>'  '+f).join('\n')}${place.note}${warning}`; plainOutput=true; }
+      if(!json&&result.already_present) { result=`the patch was already in ${dir}${place.where}; recorded decision applied for ${id} without writing${warning}`; plainOutput=true; }
+      else if(!json) { const {files}=result; result=`applied ${files.length} file${files.length===1?'':'s'} in ${dir}${place.where}; recorded decision applied for ${id}\n${files.map(f=>'  '+f).join('\n')}${warning}`; plainOutput=true; }
       break;
     }
     case 'integrate': { const id=args[0]; if(!positionalRequestId(id)) throw new Error('integrate requires request id'); const revision=option('--revision'), receipt=option('--receipt');

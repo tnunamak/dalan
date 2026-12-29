@@ -327,7 +327,7 @@ export function formatInbox(inbox,own=text=>text,{width}={}) {
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
   const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
   const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';
-  if(!inbox.total) return [partial||(gaps.length||unrecognised?'':'inbox empty'),...gaps,unrecognised,hidden,continuation].filter(Boolean).join('\n');
+  if(!inbox.total) return [partial||(gaps.length||unrecognised||inbox.inbox_recent_more?'':'inbox empty'),...gaps,unrecognised,hidden,continuation].filter(Boolean).join('\n');
   const lines=partial?[partial]:[];
   lines.push(...gaps);
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {

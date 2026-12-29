@@ -4,14 +4,14 @@
 
 The screens for your jobs say plainly what waits, where a change goes and what to type next.
 
-- **Status starts with what to do next.** It also names a job that waits much longer than usual for its worker, and the safe way to send it to another one. Time in which Dalan itself was away doesn't count.
+- **Status starts with what to do next.** It also names a job that only one worker may take and that waits much longer than this worker usually needs, with the safe way to send it to another one. Time in which Dalan was away or the worker was busy doesn't count.
 - **You see where a change goes.** `dalan get` names the repository and branch that a change was made for. `dalan apply` names the branch in your folder, and tells you when the folder belongs to another repository than the job.
-- **A failed or blocked job shows the way on.** Its result names the command for another try and how to close it. In the inbox it is now called failed, not finished.
+- **A failed or blocked job shows the way on.** When it left no change to look at, `dalan get` names the command for another try and how to close it. In the inbox it is now called failed, not finished.
 - **The inbox is honest when it is incomplete.** It no longer says "inbox empty" when it could not read everything. On a narrow terminal every entry stays readable, with its command on a line of its own.
 - **Results that you have read stay read.** A new agent session was told every day about results "never read", also about those that somebody had opened. Now it hears only of the others.
 - **A command stopped by its memory limit says so.** A worker that ran such a command on your computer used to see only an exit code.
-- **A returned job shows how long it waited and worked,** and its cost when the worker reported one. For a follow-up, Dalan says whether the earlier result was carried along.
-- **A mistyped option on your first job gets a suggestion.**
+- **A returned job shows how long it waited and worked,** and the tokens when the worker reported them. For a follow-up, Dalan says whether the earlier result was carried along.
+- **A mistyped option of `dalan submit` or `dalan wait` gets a suggestion.**
 
 The database keeps its number, 92. The list of tools that workers see stays the same.
 

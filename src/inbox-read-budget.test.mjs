@@ -293,6 +293,7 @@ test('presentation: incomplete inbox is not empty and explains each limit',()=>{
   assert.match(text,/More results wait: run the same command again/);
   assert.match(text,/Older jobs were not checked: dalan inbox --all --since all/);
   assert.match(text,/Could not read all results: run the same command again/);
+  assert.doesNotMatch(inbox.formatInbox({total:0,items:[],inbox_recent_more:true,older_unread_continuation:{next:'dalan inbox --all --since all'}}),/inbox empty/);
   const both=inbox.formatInbox({...box,older_unread_continuation:{next:'dalan inbox --all --since all'}});
   assert.equal(both.split('dalan inbox --all --since all').length,2,'the way to older results is named once');
 });
