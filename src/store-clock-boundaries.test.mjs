@@ -80,7 +80,7 @@ for(const skew of [-120_000,120_000]) {
     assert.equal(reader.call(fake,bound),true,'a check that waits for its place holds the job');
     delete evidence.queue_wait_ms; assert.equal(reader.call(fake,bound),false,'pending host admission without a stated wait never supervises');
     evidence.admitted_at=iso(fixed+100); evidence.host.reason='admitted';
-    c.advance(59_999); assert.equal(reader.call(fake,bound),true,'admitted check inside exact window');
+    c.advance(119_999); assert.equal(reader.call(fake,bound),true,'admitted check inside its window: the limit and a minute to stop and save');
     c.advance(2); assert.equal(reader.call(fake,bound),false,'admitted check cannot supervise beyond original window');
   });
 }

@@ -2760,6 +2760,7 @@ export class Workspace {
       // before the row closes, or the next sweep would take the job.
       if(finishFacts?.host_invoked) this.store.recordSuccessfulClaimWork(requestId,claimId,subject,worker,
         connectionId??this.store.db.prepare('SELECT connection_id FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId)?.connection_id);
+      else this.store.endCheckWait(requestId,claimId,checkRunId);
       const at=new Date().toISOString();
       this.store.db.prepare("UPDATE check_jobs SET status='interrupted',error=?,finished_at=?,delegated_finish_facts=? WHERE id=?")
         .run(error,at,finishFacts?JSON.stringify(finishFacts):null,checkRunId);
@@ -3307,6 +3308,7 @@ export class Workspace {
   recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId,finishFacts=null}) {
     if(hosted.check_busy!==true) return null;
     this.store.transaction(()=>{
+      this.store.endCheckWait(requestId,claimId,checkRunId);
       const update=this.store.db.prepare("UPDATE check_jobs SET status='busy',error='check_busy',finished_at=?,delegated_finish_facts=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='running'")
         .run(new Date().toISOString(),finishFacts?JSON.stringify({...finishFacts,host_invoked:false}):null,checkRunId,requestId,claimId,checkId);
       if(!update.changes) {

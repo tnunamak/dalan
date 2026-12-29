@@ -206,3 +206,18 @@ test('a check that got its place after the lease had ended keeps its job and its
   assert.equal(launch,undefined,launch?.stack);
   assert.equal(answer.status,'completed',JSON.stringify([answer,refused,f.rows()[0].stop_evidence]));
 });
+
+for(const [name,ended] of [['the install step fails',{exit:{code:1},phases:[{name:'install',exit:{code:1},bytes:Buffer.from('no network\n'),timedOut:false,cancelled:false,stop:STOPPED}],stop:STOPPED}],
+  ['the check got no place',{check_busy:true,notStarted:true,busy_retries:0,phases:[],stop:{verified:true,reason:'host_not_started'}}]])
+test(`${name} after the lease had ended: the worker gets the real reason and keeps its job`,async t=>{
+  const f=fixture(t);
+  f.store.limits.workerClaimSilenceMs={dot:20*60000};
+  f.workspace.runConfined=async(requestId,dir,argv,spec)=>{ f.clock.now+=31*60000;
+    return {timedOut:false,cancelled:false,budgets:spec.host_budget,usage:null,usage_complete:true,dependencies:null,duration_ms:1,...ended}; };
+  const answer=await f.check();
+  assert.doesNotMatch(JSON.stringify(answer),/lease_expired/);
+  assert.equal(answer.status,ended.check_busy?'busy':'completed',JSON.stringify(answer));
+  if(!ended.check_busy) assert.equal(answer.phase,'install');
+  f.clock.now+=5*60000;
+  assert.ok(f.claim(),'the worker can act on the answer');
+});

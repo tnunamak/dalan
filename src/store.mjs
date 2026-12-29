@@ -4797,6 +4797,13 @@ export class Store {
     }
 
   }); }
+  // A check ended without a test: no place in the queue, or a restart while it waited. That is no work, but the worker was not
+  // silent either: its lease and its silence limit start anew. Call it while the row is still open, or the claim counts as ended.
+  endCheckWait(requestId,claimId,checkRunId) {
+    if(!this.deadlineClaimActive({request_id:requestId,claim_id:claimId})) return;
+    this.refreshClaimActivity(requestId,claimId);
+    this.db.prepare("UPDATE check_jobs SET stop_evidence=json_set(stop_evidence,'$.waited_until_ms',?) WHERE id=? AND json_valid(stop_evidence)").run(this.nowMs(),checkRunId);
+  }
   restartCheckClock(checkRunId) {
     this.db.prepare("UPDATE check_jobs SET stop_evidence=json_set(stop_evidence,'$.supervised_started_ms',?) WHERE id=? AND status='running' AND json_valid(stop_evidence)").run(this.nowMs(),checkRunId);
   }
@@ -4911,9 +4918,10 @@ export class Store {
       // from started_at, which workspace cleanup compares with filesystem mtime.
       const started=e&&Object.hasOwn(e,'supervised_started_ms')?e.supervised_started_ms:Date.parse(r.started_at);
       if(!Number.isSafeInteger(started)) return false;
-      // A check that waits for its place in the queue holds the job too: its worker can do nothing else meanwhile.
-      if(e?.host?.reason==='durable_host_admission_pending') return Number.isSafeInteger(e.queue_wait_ms)&&this.nowMs()<=started+e.queue_wait_ms;
-      return Number.isFinite(Date.parse(e?.admitted_at))&&this.nowMs()<=started+timeout;});
+      // One rule: a check holds its job until its row closes, whatever it is doing. Its own test runs: its time limit, and a minute
+      // to stop it and save the result. Before that (a place in the queue, setup, install, build): as long as the queue may take.
+      const holdMs=Number.isFinite(Date.parse(e?.admitted_at))?timeout+60_000:e?.queue_wait_ms;
+      return Number.isSafeInteger(holdMs)&&this.nowMs()<=started+holdMs;});
   }
   hasWorkingLentClaim(claim) {
     if(!this.lentRunHoldingClaim?.(claim)||this.handoffAwaitingStart(claim)||this.isProtocolJob(claim.request_id))return false;
@@ -5117,7 +5125,8 @@ export class Store {
     // and last_successful_work_at is not stamped: returning is not work. Same resumed_at query as recordListed.
     const resumed=this.db.prepare("SELECT e.at FROM lifecycle_events e WHERE e.request_id=? AND e.claim_id=? AND e.epoch=? AND e.type='claimed' AND e.reason='resume' ORDER BY e.rowid DESC LIMIT 1").get(row.request_id,row.claim_id,row.epoch);
     const consumed=this.db.prepare('SELECT max(consumed_at) at FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=?').get(row.request_id,row.claim_id,row.epoch);
-    const workTimes=[row.claimed_at,resumed?.at,consumed?.at,row.last_successful_work_at,row.last_substantive_progress_at,work?.accepted_at,new Date(this.startedMs).toISOString()].map(t=>Date.parse(t)).filter(Number.isFinite);
+    const waited=this.db.prepare("SELECT max(json_extract(stop_evidence,'$.waited_until_ms')) at FROM check_jobs WHERE request_id=? AND claim_id=? AND json_valid(stop_evidence)").get(row.request_id,row.claim_id)?.at; // endCheckWait
+    const workTimes=[row.claimed_at,resumed?.at,consumed?.at,row.last_successful_work_at,row.last_substantive_progress_at,work?.accepted_at,new Date(this.startedMs).toISOString()].map(t=>Date.parse(t)).concat(waited??NaN).filter(Number.isFinite);
     const newest=workTimes.length?Math.max(...workTimes):this.startedMs;
     const age=this.nowMs()-newest;
     // Preserve the configured limit's existing exact-deadline rule.

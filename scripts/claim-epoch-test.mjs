@@ -632,15 +632,19 @@ try {
     // When it starts after the wait, its own time limit counts from that start.
     s.recordCheckLaunchForDeadline(id,grant.claim_id,'dot','chk_waiting');
     now=began+15*MIN;assert.equal(s.hasSupervisedCheck(row(s,id)),true,'the wait was taken off the running time');
-    now=began+17*MIN;assert.equal(s.hasSupervisedCheck(row(s,id)),false,'a check past its limit held the job');
+    now=began+16.5*MIN;assert.equal(s.hasSupervisedCheck(row(s,id)),true,'there was no time to stop it and save the result');
+    now=began+18*MIN;assert.equal(s.hasSupervisedCheck(row(s,id)),false,'a check past its limit held the job');
     now=began+11*MIN;
-    s.db.prepare("UPDATE check_jobs SET stop_evidence=json_set(stop_evidence,'$.host.reason','durable_host_admission_pending','$.supervised_started_ms',?)").run(began-5*MIN);
+    s.db.prepare("UPDATE check_jobs SET stop_evidence=json_set(stop_evidence,'$.host.reason','systemd_control_group_stopped','$.supervised_started_ms',?)").run(began);
+    s.db.prepare("UPDATE check_jobs SET stop_evidence=json_remove(stop_evidence,'$.admitted_at')").run();
+    assert.equal(s.hasSupervisedCheck(row(s,id)),true,'a run that ended before its test began lost its job');
+    s.db.prepare("UPDATE check_jobs SET stop_evidence=json_set(stop_evidence,'$.supervised_started_ms',?)").run(began-5*MIN);
     assert.equal(s.hasSupervisedCheck(row(s,id)),false,'a wait past the limit of the queue held the job');
     s.db.prepare('DELETE FROM check_jobs').run();
     ins('chk_admitted',began,{host:{verified:false,reason:'admitted'},admitted_at:new Date(began).toISOString(),timeout_ms:20*MIN});
     assert.equal(s.hasSupervisedCheck(row(s,id)),true,'admitted in-time check did not supervise');
     assert.deepEqual(s.sweepStaleLeases(),[],'admitted check did not hold silence');
-    now=began+21*MIN;
+    now=began+22*MIN;
     assert.equal(s.hasSupervisedCheck(row(s,id)),false,'stale check past timeout supervised');
     assert.deepEqual(s.sweepStaleLeases(),[id],'stale check kept the slot');
     s.db.close();
