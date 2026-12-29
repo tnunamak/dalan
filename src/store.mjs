@@ -4797,6 +4797,9 @@ export class Store {
     }
 
   }); }
+  restartCheckClock(checkRunId) {
+    this.db.prepare("UPDATE check_jobs SET stop_evidence=json_set(stop_evidence,'$.supervised_started_ms',?) WHERE id=? AND status='running' AND json_valid(stop_evidence)").run(this.nowMs(),checkRunId);
+  }
   recordCheckLaunchForDeadline(requestId,claimId,worker,checkRunId=null) { return this.inTransaction(()=>{
     if(!this.deadlineClaimActive({request_id:requestId,claim_id:claimId}))return;
     const at=this.stamp();
@@ -4909,7 +4912,7 @@ export class Store {
       const started=e&&Object.hasOwn(e,'supervised_started_ms')?e.supervised_started_ms:Date.parse(r.started_at);
       if(!Number.isSafeInteger(started)) return false;
       // A check that waits for its place in the queue holds the job too: its worker can do nothing else meanwhile.
-      if(e.host?.reason==='durable_host_admission_pending') return Number.isSafeInteger(e.queue_wait_ms)&&this.nowMs()<=started+e.queue_wait_ms;
+      if(e?.host?.reason==='durable_host_admission_pending') return Number.isSafeInteger(e.queue_wait_ms)&&this.nowMs()<=started+e.queue_wait_ms;
       return Number.isFinite(Date.parse(e?.admitted_at))&&this.nowMs()<=started+timeout;});
   }
   hasWorkingLentClaim(claim) {

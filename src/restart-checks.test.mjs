@@ -148,3 +148,44 @@ test('a durable preparation start holds checks and hand-ins through a restart un
   f.host.done=true;
   assert.equal((await f.check()).status,'completed');
 });
+
+test('a run that never reached its start gives its place back; one that did start keeps it until its stop is proved',async()=>{
+  const {writeHostStart,writeHostStop}=await import('./host-budget-receipts.mjs'), order=[]; let receipts, holder;
+  const ws={store:{db:{prepare:()=>({get:()=>({owner_hash:'seat-owner'})})}},runAdmittedCheck:async(id,dir,command,spec,options)=>{ order.push(id); return holder(id); }};
+  // Together they need more memory than there is, so the second one starts only when the place of the first one is free.
+  const run=(id,checkRunId)=>Workspace.prototype.runConfined.call(ws,id,'/unused',['unused'],{host_budget:{memory_bytes:2**40}},{checkRunId,cancelled:()=>false});
+  const stop=STOPPED, lost=Object.assign(new Error('no reply'),{hostInvoked:true});
+  holder=id=>{ if(id==='never') throw lost; return {stop}; };
+  await assert.rejects(run('never','check_never'),/no reply/);
+  await run('after','check_after');
+  assert.deepEqual(order,['never','after']);
+  holder=id=>{ if(id!=='started') return {stop};
+    receipts={receiptDir:path.join(home,'work','host-receipts'),checkRunId:'check_started',invocationId:'a'.repeat(32)}; writeHostStart(receipts); throw lost; };
+  await assert.rejects(run('started','check_started'),/no reply/);
+  const next=run('next','check_next');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(order,['never','after','started'],'something of it may still run');
+  writeHostStop({...receipts,verified:true,remaining_pids:[]});
+  await next;
+  assert.deepEqual(order,['never','after','started','next']);
+});
+
+test('a setup that got no place in the queue leaves the check busy, not failed; a stop that is not proved does not',async t=>{
+  for(const [unproved,status] of [[false,'busy'],[true,'failed']]) {
+    const f=fixture(t);
+    f.workspace.prepareEnvironment=async()=>{ throw Object.assign(new Error('the host is busy'),{code:'host_busy',...(unproved?{setupStopUnproved:true}:{})}); };
+    const answer=await f.check();
+    assert.equal(answer.status,status,JSON.stringify(answer));
+    assert.deepEqual([f.rows()[0].status,f.host.runs],[status,0]);
+    if(!unproved) assert.equal(withCheckOutcome(f.rows()[0]).outcome,'not_run');
+  }
+});
+
+test('the time of a check in the queue counts from the end of its setup',async t=>{
+  const f=fixture(t); let queued; const {runConfined}=f.workspace;
+  f.workspace.prepareEnvironment=async()=>{ f.clock.now+=40*60000; return {state:'prepared',toolchain:null,preparedEnv:null}; };
+  f.workspace.runConfined=(...args)=>{ queued=JSON.parse(f.rows()[0].stop_evidence).supervised_started_ms; f.host.done=true; return runConfined(...args); };
+  const answer=await f.check();
+  assert.equal(answer.status,'completed',JSON.stringify(answer));
+  assert.equal(queued,f.clock.now);
+});
