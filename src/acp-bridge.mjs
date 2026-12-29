@@ -31,7 +31,7 @@ import { validPrBase } from './publication-binding.mjs';
 import { resolveGithubCommit } from './requester-defaults.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 export { adminRequest, adminRequestThroughRestart, BridgeError, transient } from './admin-http-client.mjs';
-
+import { acquireLock, LockBusyError } from '../integrations/t3/acp-kit/src/lock.mjs';
 // Shared with external ACP adapters: integrations/t3/acp-kit.
 export { readOrCreateSecret, ownerToken, CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock };
 
@@ -913,4 +913,24 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   lines.push(`Next: on a clean checkout of that base, git apply the patch, re-run the tests yourself, push only if they pass. Then record the verdict: dalan accept ${rid}, or dalan reject ${rid} --note '<why>'. The delegation gate offers the worker builds only while these verdicts stay good.`);
   lines.push(`Or apply it for you: dalan apply ${rid} [--dir <checkout>] (checks the digest and base, then records applied). ${decideHint(rid)}`);
   return lines.join('\n');
+}
+
+// Two adapters can read the same history before either tells the thread.
+// A claim lasts only through delivery. Only a successful send leaves a marker.
+export async function sendUnreadNotice(dir,ids,deliver) {
+  const claims=[], unread=[];
+  try {
+    for(const id of new Set(ids)) {
+      if(!idPattern.test(id)) continue;
+      const file=path.join(dir,id);
+      let lock;
+      try { lock=await acquireLock(file+'.claim'); }
+      catch(error) { if(error instanceof LockBusyError) continue; throw error; }
+      claims.push(lock);
+      if(!fs.existsSync(file)) unread.push(id);
+    }
+    if(unread.length&&await deliver(unread)) {
+      for(const id of unread) fs.writeFileSync(path.join(dir,id),'',{flag:'wx',mode:0o600});
+    }
+  } finally { for(const lock of claims) lock.release(); }
 }

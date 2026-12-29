@@ -22,7 +22,7 @@ import { detectPresentPatches } from '../src/patch-apply.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import { currentThread } from '../src/requester-thread.mjs';
 import {
-  buildExecution, paths, createRestartNotice, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal, resolveAcpDefaultWorker,
+  buildExecution, paths, createRestartNotice, sendUnreadNotice, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal, resolveAcpDefaultWorker,
   prepareAssignmentWithContext, correctionRepositoryContext, explicitReadIntent, nativeContinuingHandle, parseNativeFollow, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
 } from '../src/acp-bridge.mjs';
 
@@ -159,18 +159,18 @@ async function remindUnread(s, saved, thread, signal, say) {
       const {states}=await adminRequest(P.socket,'/owner-states',{method:'POST',signal,
         payload:{notice_thread:thread,items:page.map(id=>({id,capability:ownerToken(noticeSecret,id)}))}});
       signal.throwIfAborted();
-      const commands=[];
+      const unread=[];
       for(const row of states) {
         if(row?.notice_thread!==thread||row.error||!page.includes(row.request_id)) continue;
-        fs.mkdirSync(dir,{recursive:true,mode:0o700});
-        // Claim before writing the message, since another adapter can be showing results in the same thread.
-        try { fs.closeSync(fs.openSync(path.join(dir,row.request_id),'wx',0o600)); }
-        catch(error) { if(error.code==='EEXIST') continue; throw error; }
-        commands.push(`\`dalan get ${row.request_id}\``);
+        unread.push(row.request_id);
       }
-      if(commands.length) await say('agent_message_chunk',commands.length===1
-        ? `Dalan has an unread result. Read it with ${commands[0]}.\n\n`
-        : `Dalan has unread results. Read them with these commands.\n${commands.join('\n')}\n\n`);
+      await sendUnreadNotice(dir,unread,claimed=>{
+        signal.throwIfAborted();
+        const commands=claimed.map(id=>`\`dalan get ${id}\``);
+        return say('agent_message_chunk',commands.length===1
+          ? `Dalan has an unread result. Read it with ${commands[0]}.\n\n`
+          : `Dalan has unread results. Read them with these commands.\n${commands.join('\n')}\n\n`);
+      });
     }
   }
   await check({...saved,pending:null}); // this turn collects the pending job itself
