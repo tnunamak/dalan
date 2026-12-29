@@ -77,8 +77,7 @@ try {
   const ownerGet = await run([process.execPath, 'bin/dalan.mjs', 'get', completed.request_id, '--json']);
   assert.equal(ownerGet.code, 0, ownerGet.stderr);
   const getBody = JSON.parse(ownerGet.stdout);
-  assert.match(getBody.result_cost ?? '', /^Cost: (?!.*not reported).*\.$/);
-  assert.equal(completedBody.result_cost, getBody.result_cost);
+  for (const body of [getBody, completedBody]) assert.equal(Object.hasOwn(body, 'result_cost'), false, 'this worker reported no work time and no tokens');
   assert.equal(completedBody.decide_command, undefined, 'ordinary answers are settled on reading');
 
   const blocked=await submit(),blockWait=start([process.execPath,'bin/dalan.mjs','wait',blocked.request_id,'--timeout','5']);await waitAttached();await rpc('progress',{...blocked,note:'QUESTION: choose a format',blocker:true});const blocker=await blockWait.done;assert.equal(blocker.code,3,blocker.stderr);assert.equal(JSON.parse(blocker.stdout).status,'question');assert.equal(await sentCount(),0,'blocker waiter also sent T3 message');

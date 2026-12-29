@@ -195,6 +195,37 @@ test('a wait record that the scan does not reach is not trusted', t => {
   assert.equal(row.late, false);
 });
 
+test('places taken since Dalan came back are no wait', t => {
+  const f = fixture(t);
+  f.pickups('fern', 2, 30);
+  f.submit('slept-full', 'fern');
+  f.advance(1);
+  f.away(60);
+  f.full(true);
+  f.advance(17);
+  f.full(false);
+  let row = entry(f.store.status(), 'fern');
+  assert.equal(row.late, false);
+  assert.ok(row.longest_wait_ms <= 2 * MIN, String(row.longest_wait_ms));
+  f.advance(20);
+  row = entry(f.store.status(), 'fern');
+  assert.equal(row.late, true, 'then its own time counts');
+});
+
+test('a wait record that the scan missed at first is not trusted later either', t => {
+  const f = fixture(t);
+  f.pickups('fern', 2, 30);
+  f.store.sweepDispatchDeadlines = () => {};
+  const other = f.store.db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms) VALUES(?,'elsewhere','fixture','known',?,1200000)");
+  for (let i = 0; i < 205; i++) other.run(`before-${i}`, new Date(f.at()).toISOString());
+  f.submit('beyond-break', 'fern');
+  f.advance(60);
+  f.store.db.prepare("UPDATE pickup_deadlines SET closed_at=?,closed_reason='claimed' WHERE worker='elsewhere'").run(new Date(f.at()).toISOString());
+  const row = entry(f.store.status(), 'fern');
+  assert.equal(row.late, false);
+  assert.equal(row.longest_wait_ms, null);
+});
+
 test('a job without a record of its wait is counted and never called late', t => {
   const f = fixture(t);
   f.pickups('fern', 2, 30);

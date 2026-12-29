@@ -2,7 +2,7 @@
 // job on, so only the owner can let another worker take it. Read-only: it reads what the bridge already records (the worker's own
 // pickups in pickup_deadlines, its own pauses in worker_pauses, and the job's ledger and history) and changes nothing.
 import { usualPauseMin, watchedSinceMs } from './worker-rhythm.mjs';
-import { eligibleWaitMs, lastScannedPickup } from './pickup-evidence.mjs';
+import { eligibleWaitMs, scannedSinceOpened } from './pickup-evidence.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 
 const MIN = 60_000;
@@ -38,24 +38,26 @@ function passesOn(body) {
  * worker's claim would be given now (Store.deadlineEligibleJobs), so a job that waits for an answer, a parked question, a pull request
  * block or a copy of its repository is not counted, nor a job still held back (--after), which is not queued yet. usual: namedWaitUsual.
  * The wait is the one that the pickup alert uses (eligibleWaitMs): time in which Dalan was paused, or the worker had no free place or
- * could not have had the job, does not count. Nor does time before Dalan last came back from an absence: while it was away nobody
- * could take a job. It is null when Dalan has no such record; then nothing is called late.
+ * could not have had the job, does not count. Nor does anything before Dalan last came back from an absence, or before this pickup
+ * record: the record does not say how much of that was absence. So the wait can be told too short, never too long. It is null when
+ * Dalan has no such record; then nothing is called late.
  * canTake: the worker has a free place now, as far as Dalan knows. A worker without one is not late.
  */
 export function namedJobWait(db, worker, jobs, usual, nowMs, canTake) {
   const ledger = db.prepare('SELECT body FROM same_job_attempt_ledgers WHERE job=?');
   const open = db.prepare("SELECT * FROM pickup_deadlines WHERE request_id=? AND closed_at IS NULL");
-  const since = watchedSinceMs(db, nowMs), last = lastScannedPickup(db);
-  const waited = id => {
-    const row = open.get(id);
-    if (since === null || row?.worker !== worker || row.capacity_state !== 'known' || last !== null && row.id > last) return null;
-    return Math.min(eligibleWaitMs(row, nowMs), nowMs - since);
+  const since = watchedSinceMs(db, nowMs);
+  const waited = row => {
+    if (since === null || row?.worker !== worker || row.capacity_state !== 'known') return null;
+    const before = Math.max(0, since - Date.parse(row.opened_at));
+    return Math.max(0, eligibleWaitMs({ ...row, carried_wait_ms: 0 }, nowMs) - before);
   };
   const staying = jobs.filter(row => { const held = ledger.get(row.request_id); return !held || !passesOn(held.body); })
-    .map(row => ({ id: row.request_id, at: row.created_at, waited: waited(row.request_id) }))
+    .map(row => ({ id: row.request_id, at: row.created_at, pickup: open.get(row.request_id) }))
+    .map(job => ({ ...job, waited: waited(job.pickup) }))
     .sort((a, b) => (b.waited ?? -1) - (a.waited ?? -1) || a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
   if (!staying.length) return null;
-  const longest = staying[0];
+  const longest = staying.find(job => job.waited !== null && scannedSinceOpened(db, job.pickup)) ?? { ...staying[0], waited: null };
   return { worker, waiting: staying.length, longest_request_id: longest.id, longest_wait_ms: longest.waited,
     usual_ms: usual?.usual_ms ?? null, late_after_ms: usual?.late_after_ms ?? null, pickups: usual?.pickups ?? null,
     late: canTake && !!usual && longest.waited !== null && longest.waited > usual.late_after_ms };
