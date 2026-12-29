@@ -121,6 +121,9 @@ export function listedState(state) {
 export function buildInbox(states,scope,{cutoff=null,streamIds=new Set()}={}) {
   const all=states.map(inboxItem).filter(Boolean).sort((a,b)=>String(a.updated_at).localeCompare(String(b.updated_at)));
   const items=all.filter(i=>streamIds.has(i.request_id)||!stale(i,cutoff)), hidden_older=all.length-items.length;
+  // Keep the actual outcome for terminal presentation without changing the JSON item.
+  const failed=new Set(states.filter(s=>s.status==='finished'&&['failed','refused_by_provider'].includes(s.inbox?.outcome)).map(s=>s.request_id));
+  for(const item of items) if(failed.has(item.request_id)) Object.defineProperty(item,'humanFailed',{value:true});
   const delivered_t3=states.filter(s=>!s.error&&s.status==='finished'&&s.inbox&&!s.inbox.consumed&&s.inbox.delivered_t3).length;
   const unknown=states.filter(s=>s.error).map(s=>s.request_id);
   const counts=Object.fromEntries(inboxGroups.map(g=>[g,items.filter(i=>i.group===g).length]));
@@ -268,6 +271,9 @@ export function formatInbox(inbox,own=text=>text) {
     `older unread results outside this window, and jobs that this Dalan does not know, were not checked and may exist; run ${own(inbox.older_unread_continuation.next)} to list them (nothing was marked read)`:'';
   const partial=inbox.partial_read?`Inbox partially read: could not check ${inbox.partial_read.unresolved_receipts} receipt(s) on ${inbox.partial_read.failed_pages.length} page(s). Try again for the full inbox.`:'';
   const gaps=(inbox.inbox_gaps??[]).map(g=>terminalSafeLine(`gap  ${g.requestId??'-'}  ${g.reason}  (an item the bridge could not show; it is not lost)`));
+  if(inbox.inbox_more) gaps.push(`More results: run ${own('dalan inbox')} again.`);
+  if(inbox.inbox_recent_more) gaps.push(`More recent jobs: run ${own('dalan inbox --all')} to check older jobs.`);
+  if(inbox.inbox_stream_error) gaps.push(`Could not read all results: run ${own('dalan inbox')} again.`);
   // A finished job whose owner check is still open is waiting, not lost: the result shows here when the check settles.
   const byPending=new Map((inbox.verification_pending??[]).map(h=>[h.request_id,h.verification_evidence]));
   const waiting=(inbox.inbox_held??[]).map(h=>terminalSafeLine(`held  ${h.request_id??'-'}  ${byPending.has(h.request_id)?verificationSummary(byPending.get(h.request_id)):h.reason}  (result unavailable until verification settles)`));
@@ -315,7 +321,7 @@ export function formatInbox(inbox,own=text=>text) {
     const moved=i.moved_notice?` [${i.moved_notice}]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text_is&&!i.waiting_on_answer?quoted(i.text):i.text}`:i.group==='dot_pickup_stall'?
       ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+patchNote+delivered+superseded+held+verification+moved;
-    const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.status}  ${i.updated_at??''}`;
+    const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.humanFailed?'failed':i.status}  ${i.updated_at??''}`;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker?i.worker+'  ':''}${state}${i.title?'  '+i.title:''}${why}  -> ${i.next.map(own).join(' | ')}`));
   }
   lines.push(`This inbox window: ${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${continuation?`; ${continuation}`:''}${unrecognised?`; ${unrecognised}`:''}`);

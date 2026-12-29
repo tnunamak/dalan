@@ -52,7 +52,7 @@ export function assertLinkedReplacementAllowed(db, priorId, priorStatus, request
   // A sealed patch stays decidable whatever the outcome label: refuse before the no-patch gate below.
   const { patches, endedAt } = ['finished', 'cancelled'].includes(priorStatus) ? decidablePatches(db, priorId) : { patches: [] };
   if (patches.some(patch => !heldBack(patch, priorId)))
-    throw new Error(`replacement_prior_has_patch: ${priorId} ended with a patch; decide that patch instead of replacing it (a replacement would make it stale)`);
+    throw new Error(`replacement_prior_has_patch: ${priorId} ended with a patch; decide that patch instead of replacing it (a replacement would make it stale). For new work: dalan submit --follows ${priorId} ...`);
   // A patch that is held back is no patch for its owner: such a job gets one replacement too, also when it ended as completed.
   const terminal = terminalNoPatch(db, priorId) ?? (patches.length ? { at: endedAt } : null);
   if (!terminal) return;

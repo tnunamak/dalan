@@ -84,6 +84,7 @@ import { cliCommand, serviceInstallCommand } from '../src/cli-name.mjs'; import 
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
 import {REFUSED_BEFORE_WRITE, STOP_SIGNALS, appliedBefore, applyConflict, applyPatch, holdStops, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
+import {applyPlace} from '../src/apply-place.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs'; import { warnLater } from '../src/runs-later.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, lenderNames, ownWorkers } from '../src/workers.mjs';
@@ -1588,6 +1589,7 @@ async function main() {
       if(!json&&!activeW2&&result?.how_it_starts&&!waitOutput&&!pickup?.stopped) endNote=`${result.how_it_starts}\n${endNote}`;
       // On a terminal, a person reads the output: show the human lines instead of the JSON receipt. Piped output stays
       // the JSON document, so scripts that read submit's standard output keep working; --json always prints it.
+      if(!json&&!waitOutput&&typeof result?.prior_result_carried==='boolean') endNote=`Earlier result: ${result.prior_result_carried?'carried along':'not carried along'}.\n${endNote}`;
       // The receipt shows the target the job carries (M-509): the branch selected at submit, or that it has none.
       if(!json&&!waitOutput&&process.stdout.isTTY) { result=`Request ID: ${id}${briefGiven?`\n${handOff}`:''}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`; plainOutput=true; endNote=endNote.split('\n').filter(l=>!l.startsWith('Request ID: ')&&!l.startsWith('Send your worker: ')&&!(briefGiven&&l===handOff)).join('\n'); }
       break;
@@ -1798,6 +1800,7 @@ async function main() {
     }
     case 'inbox': { result=await inbox();
       if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
+      if(!json&&result.inbox_stream_error) process.exitCode=1;
       if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?ownCommands(terminalSafe(formatUnread(result))):formatInbox(result,line=>ownCommands(line.replace(/^start the runner again: dalan /,()=>`start the runner again: ${dalanCommand()} `))); plainOutput=true; } break; }
     case 'wait': { refuseParsedUnknown('wait'); const [id]=parsedArgs.positionals;
       if(parsedArgs.positionals.length>1) throw new Error('wait accepts one request ID at a time');
@@ -1832,7 +1835,9 @@ async function main() {
       if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw Object.assign(new Error('note accepts only --json and --stdin as options'),id&&positionalRequestId(id)?{fix:[`if the text itself starts with a dash, send it on standard input: printf '%s' 'TEXT' | ${cli} note ${id} --stdin`]}:{});
       if(!id||stdinCount>1||(stdinCount&&parts.length)||(!stdinCount&&!parts.join(' '))) throw new Error('note requires request id and exactly one of text or --stdin');
       const text=stdinCount?await readAnswerStdin(process.stdin,{kind:'note',maxBytes:submissionLimits.note}):parts.join(' ');
-      result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break;
+      result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token});
+      if(!json&&process.stdout.isTTY) endNote=`Note queued for the worker on ${id}; read not confirmed.`;
+      break;
     }
     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||!existingRequestId.test(ids[0])) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});result=ownerQuestionCommands(result,ids[0]);break; }
     case 'answer': {
@@ -1876,6 +1881,7 @@ async function main() {
       const text=stdinCount?await readAnswerStdin(process.stdin,{kind:'tell',maxBytes:4096,allowWhitespace:true}):rest.join(' ');
       const headers=work?{'x-owner-capability':receipt(work).token}:{};
       result=await request('/tell','POST',{text,...(worker?{worker}:{}),...(work?{request_id:work}:{}),...(reply?{in_reply_to:reply}:{})},headers);
+      if(!parsedArgs.has('--json')&&process.stdout.isTTY) endNote=`Message queued for ${worker??(work?`the worker on ${work}`:reply?'the agent who wrote the message':'the selected worker')}; read not confirmed.`;
       if(!parsedArgs.has('--json')&&result?.unread?.count>1) process.stderr.write(`This worker has ${result.unread.count} unread messages, this one included. The oldest waits since ${result.unread.oldest_at}.\n`);
       break;
     }
@@ -2202,11 +2208,12 @@ async function main() {
       assertPatchToApply(got.report,id);
       indexArtifacts(id,got);
       const dir=path.resolve(option('--dir')??process.cwd());
+      const place=json?null:applyPlace(dir,got);
       // Says which files an apply would write, and which of them can run later, while nothing is written or recorded.
       const preview=(top,files,artifact)=>{
         result={request_id:id,applied:false,dry_run:true,dir:top,files,...(artifact?{artifact_id:artifact}:{})};
         const warning=warnLater(result);
-        if(!json) { result=`would apply ${files.length} file${files.length===1?'':'s'} in ${top}; nothing was written or recorded\n${files.map(f=>'  '+f).join('\n')}${warning}`
+        if(!json) { result=`would apply ${files.length} file${files.length===1?'':'s'} in ${top}${place.where}; nothing was written or recorded\n${files.map(f=>'  '+f).join('\n')}${place.note}${warning}`
           +(artifact?`\nTo read the patch first: ${applyCli} artifact ${artifact} --output NEW_FILE`:''); plainOutput=true; }
       };
       if(got.report?.workspace_evidence?.local_attachment) {
@@ -2214,7 +2221,7 @@ async function main() {
         result=await applyLocalAttachmentResult({id,dir,dryRun,request:(route,method,payload)=>request(route,method,payload,headers)});
         if(dryRun) { preview(result.dir,result.files,got.report.workspace_evidence.patch_artifact?.artifact_id); break; }
         const warning=warnLater(result);
-        if(!json) { result=`applied ${result.files.length} file${result.files.length===1?'':'s'} in ${result.dir}; recorded decision applied for ${id}\n${result.files.map(f=>'  '+f).join('\n')}${warning}`; plainOutput=true; }
+        if(!json) { result=`applied ${result.files.length} file${result.files.length===1?'':'s'} in ${result.dir}${place.where}; recorded decision applied for ${id}\n${result.files.map(f=>'  '+f).join('\n')}${place.note}${warning}`; plainOutput=true; }
         break;
       }
       // A job revised before any reservation is refused here, and again by the bridge when the apply is reserved. An open
@@ -2335,8 +2342,8 @@ async function main() {
         }
       } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
       const warning=warnLater(result);
-      if(!json&&result.already_present) { result=`the patch was already in ${dir}; recorded decision applied for ${id} without writing${warning}`; plainOutput=true; }
-      else if(!json) { const {files}=result; result=`applied ${files.length} file${files.length===1?'':'s'} in ${dir}; recorded decision applied for ${id}\n${files.map(f=>'  '+f).join('\n')}${warning}`; plainOutput=true; }
+      if(!json&&result.already_present) { result=`the patch was already in ${dir}${place.where}; recorded decision applied for ${id} without writing${place.note}${warning}`; plainOutput=true; }
+      else if(!json) { const {files}=result; result=`applied ${files.length} file${files.length===1?'':'s'} in ${dir}${place.where}; recorded decision applied for ${id}\n${files.map(f=>'  '+f).join('\n')}${place.note}${warning}`; plainOutput=true; }
       break;
     }
     case 'integrate': { const id=args[0]; if(!positionalRequestId(id)) throw new Error('integrate requires request id'); const revision=option('--revision'), receipt=option('--receipt');
