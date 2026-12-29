@@ -46,6 +46,29 @@ function fixture(t,{setup}={}) {
     check:byFinish=>workspace.check(id,claim,'subject','default','dot',undefined,undefined,undefined,byFinish)};
 }
 
+// First in this file: all tests here share one queue, and the setup below whose stop is never proved keeps its place, as it should.
+test('a run that never reached its start gives its place back; one that did start keeps it until its stop is proved',async()=>{
+  fs.mkdirSync(path.join(home,'work'),{recursive:true,mode:0o700}); // the bridge makes it at its start
+  const {writeHostStart,writeHostStop}=await import('./host-budget-receipts.mjs'), order=[]; let receipts, holder;
+  const ws={store:{db:{prepare:()=>({get:()=>({owner_hash:'seat-owner'})})}},runAdmittedCheck:async(id,dir,command,spec,options)=>{ order.push(id); return holder(id); }};
+  // Together they need more memory than there is, so the second one starts only when the place of the first one is free.
+  const run=(id,checkRunId)=>Workspace.prototype.runConfined.call(ws,id,'/unused',['unused'],{host_budget:{memory_bytes:2**40}},{checkRunId,cancelled:()=>false});
+  const stop=STOPPED, lost=Object.assign(new Error('no reply'),{hostInvoked:true});
+  holder=id=>{ if(id==='never') throw lost; return {stop}; };
+  await assert.rejects(run('never','check_never'),/no reply/);
+  await run('after','check_after');
+  assert.deepEqual(order,['never','after']);
+  holder=id=>{ if(id!=='started') return {stop};
+    receipts={receiptDir:path.join(home,'work','host-receipts'),checkRunId:'check_started',invocationId:'a'.repeat(32)}; writeHostStart(receipts); throw lost; };
+  await assert.rejects(run('started','check_started'),/no reply/);
+  const next=run('next','check_next');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(order,['never','after','started'],'something of it may still run');
+  writeHostStop({...receipts,verified:true,remaining_pids:[]});
+  await next;
+  assert.deepEqual(order,['never','after','started','next']);
+});
+
 for(const byFinish of [false,true]) test(`a check that outlasts the lease keeps its job through the stop${byFinish?', also in a hand-in':''}`,async t=>{
   const f=fixture(t),running=f.check(byFinish);
   await until(()=>f.host.runs===1,'the check runs');
@@ -147,27 +170,6 @@ test('a durable preparation start holds checks and hand-ins through a restart un
   assert.equal(f.rows()[0].stop_verified,1);
   f.host.done=true;
   assert.equal((await f.check()).status,'completed');
-});
-
-test('a run that never reached its start gives its place back; one that did start keeps it until its stop is proved',async()=>{
-  const {writeHostStart,writeHostStop}=await import('./host-budget-receipts.mjs'), order=[]; let receipts, holder;
-  const ws={store:{db:{prepare:()=>({get:()=>({owner_hash:'seat-owner'})})}},runAdmittedCheck:async(id,dir,command,spec,options)=>{ order.push(id); return holder(id); }};
-  // Together they need more memory than there is, so the second one starts only when the place of the first one is free.
-  const run=(id,checkRunId)=>Workspace.prototype.runConfined.call(ws,id,'/unused',['unused'],{host_budget:{memory_bytes:2**40}},{checkRunId,cancelled:()=>false});
-  const stop=STOPPED, lost=Object.assign(new Error('no reply'),{hostInvoked:true});
-  holder=id=>{ if(id==='never') throw lost; return {stop}; };
-  await assert.rejects(run('never','check_never'),/no reply/);
-  await run('after','check_after');
-  assert.deepEqual(order,['never','after']);
-  holder=id=>{ if(id!=='started') return {stop};
-    receipts={receiptDir:path.join(home,'work','host-receipts'),checkRunId:'check_started',invocationId:'a'.repeat(32)}; writeHostStart(receipts); throw lost; };
-  await assert.rejects(run('started','check_started'),/no reply/);
-  const next=run('next','check_next');
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.deepEqual(order,['never','after','started'],'something of it may still run');
-  writeHostStop({...receipts,verified:true,remaining_pids:[]});
-  await next;
-  assert.deepEqual(order,['never','after','started','next']);
 });
 
 test('a setup that got no place in the queue leaves the check busy, not failed; a stop that is not proved does not',async t=>{
