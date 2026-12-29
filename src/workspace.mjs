@@ -248,16 +248,15 @@ const coded=(error,message)=>new Error(JSON.stringify({error,message}));
 // A check that Dalan stopped for a restart or an update (Workspace.stopChecksForRestart). It did not fail.
 // Every sandbox of this bridge, a check or the setup of its environment, takes its place in the one queue.
 const checkOwner=(store,requestId)=>store.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(requestId)?.owner_hash;
-// The queue asks for the stop only after the run has settled. A run that never started leaves no receipt: the seal proves that it
-// can not start any more. A run that did start without a stop receipt is looked at again once a minute, until its unit is gone.
+// The queue asks for the stop only after the run has settled. At once and then once a minute: a run that never started leaves no
+// receipt, and the seal proves that it can not start any more; of a run that did start, the unit is looked at again until it is gone.
 const seatStop=checkRunId=>{
-  const receipt={receiptDir:path.join(root,'host-receipts'),checkRunId}; let sealed=false, lookAgainAt=0;
+  const receipt={receiptDir:path.join(root,'host-receipts'),checkRunId}; let lookAgainAt=0;
   return ()=>{
     const stop=readVerifiedHostStop(receipt); if(stop) return stop;
-    if(!sealed) { sealed=true; const never=sealHostNotStarted(receipt); if(never) return never; }
     if(performance.now()<lookAgainAt) return null;
     lookAgainAt=performance.now()+60_000;
-    return reverifyHostStop(receipt);
+    return sealHostNotStarted(receipt)??reverifyHostStop(receipt);
   };
 };
 const inHostSeat=({owner,memory,cancelled,checkRunId,run})=>runInCheckerLane({owner:owner??'legacy-owner',memory,cancelled,run,
@@ -3012,14 +3011,15 @@ export class Workspace {
     } catch(error) {
       if(error.hostInvoked) hostInvoked=true;
       if(finishFacts) finishFacts.host_invoked=hostInvoked;
-      if(!hostInvoked) this.store.recordSandboxStop(checkRunId,'host',{verified:true,reason:'host_not_started',receipt_protocol:1});
+      const noPlace=error.code==='host_busy'&&!error.setupStopUnproved; // the setup got no place in the queue, and its stop is proved
+      if(!hostInvoked) this.store.recordSandboxStop(checkRunId,'host',{verified:true,reason:noPlace?'host_supervisor_not_started':'host_not_started',receipt_protocol:1});
       if(halted) {
         let current=true;
         try { assertHostCheckAuthority(this.store,authority); } catch { current=false; }
         if(current) return this.recordRestartInterruption({requestId,claimId,subject,worker,connectionId,checkId,checkRunId,testFiles,initiatedByFinish,finishFacts,setupStopUnproved:error.setupStopUnproved===true});
       }
-      // The setup got no place in the queue, and its stop is proved: nothing was tested, so this is busy and not a failed check.
-      if(error.code==='host_busy'&&!error.setupStopUnproved) {
+      // Nothing was tested, so this is busy and not a failed check.
+      if(noPlace) {
         const busy=this.recordHostBudgetBusy({check_busy:true,busy_retries:0},{requestId,claimId,checkId,checkRunId,finishFacts});
         this.reconcileHostStops(requestId);
         return busy;
@@ -3508,7 +3508,7 @@ export class Workspace {
       if(checkRunId)this.store.recordSandboxStop(checkRunId,'setup',{verified:false,receipt_protocol:1,reason:'setup_stop_unverified'});
       const result=await inHostSeat({owner:options.owner,memory:args.budgets?.memory_bytes,cancelled:args.cancelled,checkRunId:setupRunId,
         // The wait can be long: ask again whether this check may still run.
-        run:seat=>{ assertAuthority?.(); return this.runSetupBudget({...args,seat,singleAttempt:true,checkRunId:setupRunId,receiptDir:path.join(root,'host-receipts')}); }}).catch(error=>{
+        run:seat=>{ try { assertAuthority?.(); } catch(error) { throw Object.assign(error,{firstJobOnly:true}); } return this.runSetupBudget({...args,seat,singleAttempt:true,checkRunId:setupRunId,receiptDir:path.join(root,'host-receipts')}); }}).catch(error=>{
         if(error?.code!=='checker_queued_cancelled') throw error;
         return {cancelled:true,notStarted:true,phases:[],stop:{verified:true,reason:'host_not_started'}};
       });

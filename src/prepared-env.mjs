@@ -412,8 +412,8 @@ export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, b
   const flight = `${base}\0${input.name}/${input.key}`;
   if (inFlight.has(flight)) return inFlight.get(flight).catch(error => {
     // The shared run carried the first job's cancel, budgets and masks. A waiter still live must not inherit a rejection
-    // caused by that job (its cancellation, a busy host, or its smaller budget): retry once under its own signal/budgets.
-    const firstJobOnly = ['setup_cancelled', 'host_busy'].includes(error?.code) || /budget exceeded/.test(error?.message ?? '');
+    // caused by that job (its cancellation, its withdrawn permission, a busy host, or its smaller budget): retry once under its own signal/budgets.
+    const firstJobOnly = error?.firstJobOnly === true || ['setup_cancelled', 'host_busy'].includes(error?.code) || /budget exceeded/.test(error?.message ?? '');
     if (_sharedRetry || !firstJobOnly || cancelled?.()) throw error;
     return preparePreparedEnv({ dir, setup, toolchain, repo, read, budgets, exportBase, run, maskPaths, masks, cancelled, cacheDir, maxBytes, companionMount, companion, _sharedRetry: true });
   });

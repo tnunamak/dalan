@@ -259,6 +259,12 @@ test('a live waiter retries a shared setup cancelled for the first job; cancelle
   await assert.rejects(first, error => error.code === 'setup_cancelled');
   assert.equal((await second).state, 'prepared');
   assert.equal(runs, 2);
+  // The first job lost its permission while it waited: that is no reason against the second job.
+  const lentCache = path.join(home, 'store-permission'); fs.mkdirSync(lentCache, { mode: 0o700 });
+  let asked = 0;
+  const refuseFirst = async options => { if (++asked === 1) { await Promise.resolve(); throw Object.assign(new Error('not allowed'), { firstJobOnly: true }); } return succeed(options); };
+  const [refused, other] = await Promise.allSettled([1, 2].map(() => preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run: refuseFirst, cacheDir: lentCache })));
+  assert.equal(refused.reason?.message, 'not allowed'); assert.equal(other.value?.state, 'prepared'); assert.equal(asked, 2);
   const busyCache = path.join(home, 'store-busy'); fs.mkdirSync(busyCache, { mode: 0o700 });
   await assert.rejects(preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, cacheDir: busyCache,
     run: async () => ({ error: 'check_busy', phases: [], bytes: Buffer.alloc(0) }) }),

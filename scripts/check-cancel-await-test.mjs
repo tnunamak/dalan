@@ -84,14 +84,16 @@ try {
     if(!resultText(result).includes('CHECK_PHASE_RAN')) failures.push(`control check phase did not run: ${resultText(result).slice(0,300)}`);
   }
 
-  // The authority changes while the tree digest is awaited: no sandbox launch may follow.
-  for(const scenario of [{checkId:'default'},{checkId:'install'},{checkId:'default',rotate:true}]) {
+  // The authority changes while the tree digest is awaited: no sandbox launch may follow. An old lease alone changes nothing: a check
+  // that prepares or waits for its place holds the job (hasSupervisedCheck), so nobody can take it and the check goes on. `held` is that case.
+  for(const scenario of [{checkId:'default'},{checkId:'install'},{checkId:'default',rotate:true},{checkId:'default',rotate:true,held:true}]) {
     const item=assignment();launches.push(0);let rotated=null,rotateRefusal=null,fired=false;
     // A claim rotates only after its lease expired (Store.resume, assertRegrantReady), so the rotation ages the lease first. The
     // bridge may refuse it outright (a host check job of this request has not verifiably stopped); then nothing rotated.
     const rotate=()=>{
       const past='2000-01-01T00:00:00.000Z';
       store.db.prepare('UPDATE claims SET last_claim_activity_at=?,last_progress_at=?,lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?').run(past,past,past,item.id);
+      if(!scenario.held) store.db.prepare("UPDATE check_jobs SET stop_evidence=json_set(stop_evidence,'$.supervised_started_ms',?) WHERE request_id=?").run(Date.parse(past),item.id); // its time to wait is used up too
       try{rotated=store.resume(item.id,'subject');}catch(error){rotateRefusal=error.message;}
     };
     hook={kind:'digest',action:()=>{fired=true;if(scenario.rotate)rotate();else store.cancel(item.id,'cancelled during tree digest');}};
@@ -104,6 +106,10 @@ try {
     if(scenario.rotate&&rotated&&(rotated.claim_id===item.claim||store.get(item.id).status!=='claimed')) failures.push(`${label}: resume did not rotate the active claim while keeping the assignment claimed`);
     if(scenario.rotate&&!rotated&&!/^claim_effects_unverified|^claim_busy/.test(rotateRefusal??'')) failures.push(`${label}: rotation neither happened nor was refused as unverified host work: ${rotateRefusal}`);
     if(ws.activeChecks.has(item.id)) failures.push(`${label}: activeChecks stayed set after the interrupted check`);
+    if(scenario.held) {
+      if(rotated||launches.at(-1)!==1||!resultText(started).includes('CHECK_PHASE_RAN')) failures.push(`${label}: a check that holds its job did not go on (rotated ${!!rotated}, ${launches.at(-1)} launches): ${resultText(started).slice(0,300)}`);
+      continue;
+    }
     if(resultText(started).includes('CHECK_PHASE_RAN')) failures.push(`${label}: check phase ran after tree-digest authority changed`);
     if(jobStatus(started)==='running') failures.push(`${label}: interrupted check job stayed running`);
     if(launches.at(-1)!==0) failures.push(`${label}: tree-digest race launched ${launches.at(-1)} sandbox process(es)`);

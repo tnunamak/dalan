@@ -177,7 +177,10 @@ test('a setup that got no place in the queue leaves the check busy, not failed; 
     const answer=await f.check();
     assert.equal(answer.status,status,JSON.stringify(answer));
     assert.deepEqual([f.rows()[0].status,f.host.runs],[status,0]);
-    if(!unproved) assert.equal(withCheckOutcome(f.rows()[0]).outcome,'not_run');
+    if(!unproved) {
+      assert.equal(withCheckOutcome(f.rows()[0]).outcome,'not_run');
+      assert.equal(JSON.parse(f.rows()[0].stop_evidence).host.reason,'host_supervisor_not_started','a hand-in accepts it as never started');
+    }
   }
 });
 
