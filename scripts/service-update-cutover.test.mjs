@@ -300,9 +300,11 @@ import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 const liveDb = home => path.join(home, '.local/share/dot-bridge/bridge.db');
 // The rehearsal also reports what the candidate's open did to the copy (M-506), for the rollback guard; its contents depend on the Store.
 const assertMigrationEffect = migrated => {
-  assert.equal(typeof migrated?.history_changed, 'boolean', 'the rehearsal reports whether the migration moved the version-1 history');
-  assert.equal(typeof migrated.counts_changed, 'boolean');
-  assert.ok(Array.isArray(migrated.rewritten_tables) && migrated.rewritten_tables.every(table => typeof table === 'string'), 'the rehearsal names the fact tables the open rewrote');
+  for (const mark of [migrated.before, migrated.after]) {
+    assert.ok(Number.isInteger(mark.schema));
+    assert.match(mark.history_digest, /^[a-f0-9]{64}$/);
+    assert.match(mark.fact_digest, /^[a-f0-9]{64}$/);
+  }
 };
 function seedDatabase(home) {
   fs.mkdirSync(path.dirname(liveDb(home)), { recursive: true, mode: 0o700 });

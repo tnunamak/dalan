@@ -456,16 +456,15 @@ function readJournal(home) {
   }
   return { file, tx };
 }
-// Going back to the saved state must not drop jobs, claims, results or other owner facts committed since the snapshot (docs/design/target-architecture-v3.md,
-// `RollbackPastNewCommit`). The saved copy is taken after the old service stopped, so it is the reference. When the migration rehearsal reported what the
-// candidate's open does to a copy (M-506, rehearseMigration's `migrated`), the live database is compared with the saved copy over both digests `dalan restore`
-// uses: every table of the saved copy's fact_shape that the candidate's open did not rewrite must hold the same rows (fact_digest per table, over that
-// shape), and the version-1 history digest must match (or, when the migration rewrote a value it covers, the row counts it keeps). So an owner decision or a
-// revoked relationship committed during the health window refuses the rollback, while the migration's own rewrites do not. A table the open rewrites is
-// covered by the version-1 history only. With no such report (the rehearsal could not read its copy) the version-1 history_digest must match and
-// every fact table of the saved copy's shape must hold the same rows, so a missing report refuses rather than discards an owner fact. When the live database cannot be inspected, nothing proves what a rollback would discard.
-const validMigrationEffect = m => !!m && typeof m === 'object' && typeof m.history_changed === 'boolean' && typeof m.counts_changed === 'boolean' &&
-  Array.isArray(m.rewritten_tables) && m.rewritten_tables.every(table => typeof table === 'string');
+// Only the exact pair observed on the trial copy can explain changed rows. Older journals
+// named whole tables, which could hide a later revocation in a different row.
+function matchesMigration(tx, before, after) {
+  const matches = (mark, state) => mark?.schema === state.schema &&
+    mark.history_digest === state.history_digest && mark.fact_digest === state.fact_digest;
+  const plan = tx.backup_migration;
+  return validBackupMigration(plan) && plan.schema_from === before.schema && plan.schema_to === after.schema &&
+    matches(tx.migration_proof?.before, before) && matches(tx.migration_proof?.after, after);
+}
 // Reading the saved copy must leave the sealed snapshot as it was. SQLite opens a WAL-mode file, even read-only, by creating its -shm and -wal
 // files beside it or rewriting the ones already there, and the snapshot's integrity check hashes every file. So the database and its sidecars
 // are read from a throwaway copy beside the snapshot; the snapshot itself is never opened.
@@ -533,26 +532,10 @@ function refuseRollbackPastNewRows(home, tx) {
       {code:'rollback_unverified',reason:effectRefusal.code,tables:effectRefusal.tables});
   const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
   if (before&&!effectRefusal) {
-    const effect = validMigrationEffect(tx.migration_effect) ? tx.migration_effect : null;
-    if (!effect) {
-      // No rehearsal report: the version-1 history digest must match, and so must every owner fact of the saved copy's shape. The history digest does
-      // not cover owner decisions, so without this a grant or revocation made during the health window would be undone. A candidate that rewrote a fact
-      // table on open is then refused too: it stays selected and the saved copy is kept, so a missing report never discards owner facts.
-      if (before.history_digest === now.history_digest) {
-        let shaped;
-        try { shaped = historyState(live, { shape: before.fact_shape }); } catch { throw cannotVerify(); }
-        if (Object.keys(before.fact_shape).every(table => shaped.fact_tables[table] === before.fact_tables[table])) return;
-      }
-    }
-    else {
-      let shaped;
-      try { shaped = historyState(live, { shape: before.fact_shape }); } catch { throw cannotVerify(); }
-      const rewritten = new Set(effect.rewritten_tables);
-      const sameCounts = Object.entries(before.high_water).every(([table, n]) => typeof n !== 'number' || now.high_water[table] === n);
-      const sameHistory = effect.history_changed ? effect.counts_changed || sameCounts : before.history_digest === now.history_digest;
-      const sameFacts = Object.keys(before.fact_shape).every(table => rewritten.has(table) || shaped.fact_tables[table] === before.fact_tables[table]);
-      if (sameHistory && sameFacts) return;
-    }
+    let shaped;
+    try { shaped = historyState(live, { shape: before.fact_shape }); } catch { throw cannotVerify(); }
+    if (before.history_digest === shaped.history_digest && before.fact_digest === shaped.fact_digest) return;
+    if (matchesMigration(tx, before, shaped)) return;
   }
   if (before === null && !effectRefusal && rows(now) === 0) return;
   throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}${effectRefusal ? `. Retained effect table(s) that changed since the saved copy: ${effectRefusal.tables.join(', ')}` : ''}. The earlier release cannot take over newer data, so going on means fixing forward: run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\`, where OUT is a new file path outside the bridge data folder. Your current data is ${live}.`), { code: 'rollback_past_new_commit', ...(effectRefusal ? { reason: effectRefusal.code, tables: effectRefusal.tables } : {}) });
@@ -1460,7 +1443,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const backupMigration=rehearsal?.ok===true&&validBackupMigration(plan)&&
       (!Number.isSafeInteger(liveAgain.schema_version)||liveAgain.schema_version===plan.schema_from)?plan:null;
 
-    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, candidate_version: r.version, backup_migration:backupMigration, ...(requesterPlugins.length ? { requester_plugins: requesterPlugins } : {}), ...(validMigrationEffect(rehearsal?.migrated) ? { migration_effect: rehearsal.migrated } : {}) };
+    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, candidate_version: r.version, backup_migration:backupMigration, ...(requesterPlugins.length ? { requester_plugins: requesterPlugins } : {}), ...(rehearsal?.migrated ? { migration_proof: rehearsal.migrated } : {}) };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
     let stopRequested=false, drain, carried, snapshotMs=0;

@@ -67,16 +67,10 @@ function runChild(node, args, timeout, dir, copyBytes, cappedByDeadline) {
   });
 }
 
-// What the candidate's open of a database (its migrations and anything its Store writes when it opens) does to the rows the rollback guard
-// compares (M-506). `before` is historyState of the copy before the candidate opened it, `after` historyState of the same copy afterwards, taken
-// over before.fact_shape. rewritten_tables names every fact table whose rows the open changed, so a later rollback does not read those changes as
-// owner facts; history_changed says the version-1 history digest moved (a migration rewrote a value it covers), and counts_changed that the row
-// counts it keeps moved as well.
+// Compare both databases over the columns that existed before the migration.
 export function migrationEffect(before, after) {
-  const rewritten_tables = Object.keys(before.fact_shape).filter(table => before.fact_tables[table] !== after.fact_tables[table]).sort();
-  const counts = state => Object.entries(state.high_water).filter(([, n]) => typeof n === 'number');
-  const counts_changed = counts(before).some(([table, n]) => after.high_water[table] !== n);
-  return { history_changed: before.history_digest !== after.history_digest, counts_changed, rewritten_tables };
+  const mark = ({ schema, history_digest, fact_digest }) => ({ schema, history_digest, fact_digest });
+  return { before: mark(before), after: mark(after) };
 }
 
 // Offline migration rehearsal. Copies the live database with VACUUM INTO into a private folder under the home's update-backup/,
@@ -84,7 +78,7 @@ export function migrationEffect(before, after) {
 // Returns null when there is no database to rehearse on; otherwise { schema_from, schema_to, ok: true, migration_ms, migrated }, or throws.
 // `migrated` is the migrationEffect of the candidate's open on the copy, so a rollback can compare the live database with the saved copy taken
 // after the old service stopped without counting the migration's own rewrites as new owner facts (M-506). It is best effort: without it the
-// rollback keeps its version-1 decision. The copy itself is never the reference: it is taken before the drain and the stop, so the old service
+// rollback requires unchanged history and facts. The copy itself is never the reference: it is taken before the drain and the stop, so the old service
 // may still commit rows after it.
 export async function rehearseMigration({ home, candidate, node = process.execPath, timeout, minimumSeconds, remainingMs = () => Infinity }) {
   rehearsalTimeoutMs(0, minimumSeconds); // Validate the option even when no database exists.

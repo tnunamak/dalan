@@ -327,6 +327,17 @@ const rehearsalSeam = (rewrite, { afterCopy } = {}) => async ({ home }) => {
 };
 const execOn = sql => file => { const db = openDb(file); try { db.exec(sql); } finally { db.close(); } };
 
+test('a migration rewriting one decision cannot hide the withdrawal of another in the same table', async () => {
+  const rewrite = "UPDATE owner_decisions SET subject='migrated' WHERE decision_id='decision-1'";
+  const f = fixture(execOn(rewrite + "; UPDATE owner_decisions SET decision='revoked' WHERE decision_id='decision-2'"),
+    { rehearseMigration: rehearsalSeam(db => db.exec(rewrite)) });
+  execOn("INSERT INTO owner_decisions VALUES('decision-2','relationship-2','granted')")(f.dbFile);
+  await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_past_new_commit/);
+  const db = openDb(f.dbFile);
+  try { assert.equal(db.prepare("SELECT decision FROM owner_decisions WHERE decision_id='decision-2'").get().decision, 'revoked'); } finally { db.close(); }
+  assertForwardRepair(f);
+});
+
 test('an owner decision committed after the snapshot refuses the rollback when the rehearsal reported its effect (M-506)', async () => {
   const f = fixture(execOn("UPDATE owner_decisions SET decision='revoked' WHERE decision_id='decision-1'"), { rehearseMigration: rehearsalSeam() });
   await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_past_new_commit: the update could not be undone/);
