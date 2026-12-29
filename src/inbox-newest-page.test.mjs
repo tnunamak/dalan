@@ -96,3 +96,34 @@ test('a message told again with the same words comes back to the first place',t=
   assert.equal(page.total,61);
   assert.deepEqual(store.ownerTellReceipt(again).unread,{count:61,oldest_at:stamp(0)});
 });
+
+test('completed polls reach the whole inbox even before acknowledgements, with new instructions first',t=>{
+  const {store,add,poll}=fixture(t);
+  for(let i=1;i<=120;i++)add(i);
+  const seen=new Set();
+  const ask=()=>{
+    const page=poll();
+    store.recordListed(page.rows,0,worker);
+    for(const message of page.ids)seen.add(message);
+    return page;
+  };
+  assert.equal(ask().ids[0],id(120));
+  add(121);
+  const second=ask();
+  assert.deepEqual(second.ids.slice(0,3),[id(121),id(71),id(70)]);
+  assert.equal(ask().total,121);
+  assert.equal(seen.size,121);
+  assert.equal(store.unreadByKind(worker).message,121,'a listing is not a read');
+});
+
+test('one space beside jobs rotates through unread messages, and a repeat comes first',t=>{
+  const {store,submit,poll}=fixture(t);
+  for(let n=1;n<=50;n++)submit('fixture-job-'+n);
+  const sent=[1,2,3].map(n=>store.tell('new order '+n,worker).message_id);
+  const ask=()=>{const page=poll();store.recordListed(page.rows,0,worker);return page.ids[0];};
+  const first=ask(), second=ask();
+  assert.notEqual(first,second);
+  store.tell('new order '+(sent.indexOf(first)+1),worker);
+  assert.equal(ask(),first);
+  assert.deepEqual(new Set([first,second,ask()]),new Set(sent));
+});

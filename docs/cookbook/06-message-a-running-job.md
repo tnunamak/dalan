@@ -28,6 +28,8 @@ The message shows in the worker's `list_pending`; the worker reads it and acknow
 dalan untell MESSAGE_ID --worker WORKER --json
 ```
 
+The worker sees new instructions first. When the inbox is full, each poll shows more of the unread messages. Listing a message leaves it unread. For reminders about unclaimed work, use the [automatic pickup alert](../operations.md) so the reminder ends when the work is taken. Dalan cannot tell a reminder from an instruction in an ordinary message.
+
 ## Replace the assignment: a correction
 
 When the running job's brief is wrong, queue a corrected job instead of editing the running one:

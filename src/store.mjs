@@ -6679,7 +6679,7 @@ export class Store {
         ORDER BY m.created_at,m.message_id LIMIT 1`).get(worker,hash(text),text,inReplyTo);
       if(same) {
         const toldAt=this.stamp();
-        this.db.prepare('UPDATE messages SET told_count=told_count+1,last_told_at=? WHERE message_id=?').run(toldAt,same.message_id);
+        this.db.prepare('UPDATE messages SET told_count=told_count+1,last_told_at=?,inbox_listings=0 WHERE message_id=?').run(toldAt,same.message_id);
         return {message_id:same.message_id,status:'pending',created_at:same.created_at,text_sha256:hash(text),preview:text.slice(0,200),
           coalesced:true,told_count:same.told_count+1,last_told_at:toldAt};
       }
@@ -6721,8 +6721,8 @@ export class Store {
   // Retained closed rows therefore cost no per-row mayAct/messageClosed/binding queries, and the
   // page bound applies after exclusion, so closed rows cannot crowd unread messages off the page.
   // canSee is worker===target_worker for a configured worker, so both checks fold into the query.
-  // The worker sees the newest page, where a message told again counts as new; its last place shows the oldest when not all
-  // fit. The owner tell receipt asks for the oldest.
+  // A completed poll counts only the messages it showed. Show unseen messages first, newest first within each pass.
+  // A repeat is new again. Listing is never an acknowledgement. The owner receipt still asks for the oldest.
   unreadInbox(worker='dot',limit=50,{oldest=false}={}) {
     if(!canSee(this.workers,worker,worker)) return {messages:[],total:0};
     const page=(order,count)=>this.db.prepare(`SELECT m.message_id,m.preview,m.created_at,m.told_count,m.last_told_at,m.in_reply_to,w.request_id AS bound_request_id,
@@ -6732,9 +6732,12 @@ export class Store {
       LEFT JOIN assignments a ON a.request_id=w.request_id
       WHERE m.status='pending' AND m.target_worker=? AND (a.request_id IS NULL OR a.status IN ('queued','claimed'))
       ORDER BY ${order} LIMIT ?`).all(worker,count);
-    const rows=page(oldest?'m.created_at,m.message_id':'COALESCE(m.last_told_at,m.created_at) DESC,m.message_id DESC',limit);
+    const rows=page(oldest?'m.created_at,m.message_id':'m.inbox_listings,COALESCE(m.last_told_at,m.created_at) DESC,m.told_count DESC,m.message_id DESC',limit);
     // While new messages keep coming, the oldest would never be on the page: when not all fit, it has the last place.
-    if(!oldest&&limit>1&&rows[0]?.total>limit) rows[limit-1]=page('COALESCE(m.last_told_at,m.created_at),m.message_id',1)[0];
+    if(!oldest&&limit>1&&rows[0]?.total>limit) {
+      const first=page('m.inbox_listings,COALESCE(m.last_told_at,m.created_at),m.message_id',1)[0];
+      if(first&&!rows.some(r=>r.message_id===first.message_id))rows[limit-1]=first;
+    }
     return {total:rows[0]?.total??0,messages:rows.map(({bound_request_id,bound_target_worker,total,told_count,last_told_at,in_reply_to,...r})=>{const m={...r,...Store.repeatFields(told_count,last_told_at),...(in_reply_to?{in_reply_to}:{})};return bound_request_id&&bound_target_worker===worker?{...m,bound_request_id,stale:false}:m;})};
   }
   // Owner socket only: messages older than thirty minutes that a worker has not read, although it has asked for jobs or
@@ -7949,6 +7952,11 @@ export class Store {
   recordListed(listed,freeLanes,worker='dot',claimsAccepted=true) { return this.transaction(() => {
     this.settlePause(); // a pause that ended since the last maintenance tick is not time the worker passed a job over
     const now=this.nowMs(), at=iso(now), cutoff=iso(now-LISTED_POLL_GAP_MS), due=iso(now-SKIP_AFTER_ELIGIBLE_MS);
+    const messages=listed.filter(x=>x.kind==='message');
+    if(messages.length) {
+      const shown=this.db.prepare("UPDATE messages SET inbox_listings=inbox_listings+1 WHERE message_id=? AND target_worker=? AND status='pending' AND told_count=?");
+      for(const item of messages)shown.run(item.message_id,worker,item.told_count??1);
+    }
     const assignments=listed.filter(x=>x.kind==='assignment'&&!x.blocked);
     if(freeLanes<=0||this.paused()||!claimsAccepted) { for(const item of assignments) this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE request_id=?").run(item.request_id); return; }
     const seen=this.db.prepare("UPDATE assignments SET last_seen_listed_at=? WHERE request_id=? AND status='queued'");
@@ -11599,6 +11607,7 @@ export class Store {
   // rel91: a repeated identical notice raises told_count and last_told_at on its pending row (tell).
   ensureMessageRepeatColumns() {
     const columns=new Set(this.db.prepare("SELECT name FROM pragma_table_info('messages')").all().map(c=>c.name));
+    if(!columns.has('inbox_listings')) this.db.exec('ALTER TABLE messages ADD COLUMN inbox_listings INTEGER NOT NULL DEFAULT 0');
     if(!columns.has('told_count')) this.db.exec('ALTER TABLE messages ADD COLUMN told_count INTEGER NOT NULL DEFAULT 1');
     if(!columns.has('last_told_at')) this.db.exec('ALTER TABLE messages ADD COLUMN last_told_at TEXT');
   }
