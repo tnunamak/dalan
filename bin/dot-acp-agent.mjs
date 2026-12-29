@@ -14,11 +14,13 @@ import * as acp from '@agentclientprotocol/sdk';
 import { setTimeout as delay } from 'node:timers/promises';
 import { sendThroughDownload } from '../src/first-download.mjs';
 import { sentByHeader } from '../src/consumer.mjs';
-import { sessionPath, readJsonPrivate, writeJsonPrivate } from '../integrations/t3/acp-kit/src/session-store.mjs';
+import { readOwnerSecret } from '../src/owner-capability.mjs';
+import { SESSION_ID, sessionPath, readJsonPrivate, writeJsonPrivate } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import { acquireLock, LockBusyError } from '../integrations/t3/acp-kit/src/lock.mjs';
 import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations/t3/acp-kit/src/errors.mjs';
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
+import { currentThread } from '../src/requester-thread.mjs';
 import {
   buildExecution, paths, createRestartNotice, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal, resolveAcpDefaultWorker,
   prepareAssignmentWithContext, correctionRepositoryContext, explicitReadIntent, nativeContinuingHandle, parseNativeFollow, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
@@ -133,6 +135,60 @@ let secret = null;
 const tokenFor = rid => ownerToken(secret ??= readOrCreateSecret(P.secretFile), rid);
 const restartNotice = new AsyncLocalStorage();
 const call = (route, rid, opts = {}) => adminRequestThroughRestart(P.socket, route, { ...opts, token: rid ? tokenFor(rid) : undefined }, {onRetry: restartNotice.getStore()});
+
+// The local history supplies candidate IDs, never authority. The bridge checks both the exact job capability
+// and its original sender before it names a result. Start this beside the turn and stop it when the turn ends.
+async function remindUnread(s, saved, thread, signal, say) {
+  const dir=path.join(P.stateDir,'unread-notices',sha256(thread));
+  const examined=new Set(await fs.promises.readdir(dir).catch(error=>{
+    if(error.code==='ENOENT') return [];
+    throw error;
+  }));
+  const noticeSecret=secret??readOwnerSecret(P.secretFile);
+  if(!noticeSecret) return;
+  async function check(history) {
+    const ids=[history?.pending,...(Array.isArray(history?.completed)?history.completed:[])].flatMap(work=>{
+      const rid=work?.rid;
+      if(typeof rid!=='string'||!/^[-\w]{8,128}$/.test(rid)||examined.has(rid)) return [];
+      examined.add(rid);
+      return [rid];
+    });
+    for(let start=0;start<ids.length;start+=20) {
+      signal.throwIfAborted();
+      const page=ids.slice(start,start+20);
+      const {states}=await adminRequest(P.socket,'/owner-states',{method:'POST',signal,
+        payload:{notice_thread:thread,items:page.map(id=>({id,capability:ownerToken(noticeSecret,id)}))}});
+      signal.throwIfAborted();
+      const commands=[];
+      for(const row of states) {
+        if(row?.notice_thread!==thread||row.error||!page.includes(row.request_id)) continue;
+        fs.mkdirSync(dir,{recursive:true,mode:0o700});
+        // Claim before writing the message, since another adapter can be showing results in the same thread.
+        try { fs.closeSync(fs.openSync(path.join(dir,row.request_id),'wx',0o600)); }
+        catch(error) { if(error.code==='EEXIST') continue; throw error; }
+        commands.push(`\`dalan get ${row.request_id}\``);
+      }
+      if(commands.length) await say('agent_message_chunk',commands.length===1
+        ? `Dalan has an unread result. Read it with ${commands[0]}.\n\n`
+        : `Dalan has unread results. Read them with these commands.\n${commands.join('\n')}\n\n`);
+    }
+  }
+  await check(saved);
+  // T3 can open a new ACP session for the same thread. Its earlier jobs may be in another saved session.
+  const entries=await fs.promises.opendir(P.stateDir);
+  for await(const entry of entries) {
+    signal.throwIfAborted();
+    const id=entry.name.slice(0,-5);
+    if(!entry.isFile()||!entry.name.endsWith('.json')||!SESSION_ID.test(id)||id===s.id) continue;
+    const file=sessionFile(id);
+    let history;
+    try {
+      if(((await fs.promises.stat(file)).mode&0o777)!==0o600) continue;
+      history=JSON.parse(await fs.promises.readFile(file,{encoding:'utf8',signal}));
+    } catch { continue; }
+    if(history?.id===id) await check(history);
+  }
+}
 
 const SECRET_MISMATCH='The bridge does not recognize this adapter\'s owner secret, so it refuses every new offer from it. '+
   'Set DOT_ACP_SECRET_FILE for this provider to the acp-secret file the bridge reads (the bridge\'s DOT_ACP_SECRET_FILE, '+
@@ -1172,6 +1228,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     };
     let inTurn = false;
     let lock;
+    const reminder = new AbortController();
     try {
       lock = await lockSession(s.id);
       // session/load can precede another process finishing; read again under ownership.
@@ -1185,6 +1242,9 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         }
       }
       const saved = readSession(s.id);
+      const thread = currentThread();
+      if(thread) void remindUnread(s,saved,thread,
+        AbortSignal.any([reminder.signal,ctl.abort.signal,AbortSignal.timeout(2500)]),say).catch(()=>{});
       ctl.pending = s.pending = saved?.pending ?? null;
       s.builds = saved?.builds ?? s.builds ?? [];
       s.continuing = saved?.continuing ?? null;
@@ -1347,6 +1407,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       }
       throw refuse(`worker adapter error: ${e.message}`,{failure_type:transient(e)?'transport_error':'adapter_error',failure_type_source:'dot_acp_adapter'});
     } finally {
+      reminder.abort();
       if (currentTurn(s, ctl)) {
         s.ctl = null;
         touchSession(s.id);

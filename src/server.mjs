@@ -4775,6 +4775,8 @@ const adminServer=http.createServer(async(req,res)=>{
       const stateOf=item=>{
         const requestId=id(item?.id);
         return readOwnedState(store,requestId,item.capability,() => {
+          if(Object.hasOwn(body,'notice_thread')) return {request_id:requestId,
+            ...(workOwner.unreadFromThread(requestId,body.notice_thread)?{notice_thread:body.notice_thread}:{})};
           if(Object.hasOwn(body,'notice_consumer')) {
             if(!sessionNoticeOwnsRequest(store.db,requestId,body.notice_consumer)) return {request_id:requestId,error:'not_owned'};
             return {...ownerStateRow(requestId),notice_consumer:body.notice_consumer};
