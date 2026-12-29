@@ -56,6 +56,9 @@ test('a file changed just before it was read is read again, and so is a damaged 
   fs.rmSync(target, { recursive: true }); fs.mkdirSync(target); w.settle();
   const ahead = copyAhead(home, target, ROOTS); assert.equal(ahead.files.size, 3);
   fs.rmSync(path.join(target, '.local/b')); fs.writeFileSync(path.join(target, '.local/c'), 'longer');
+  const replacement = path.join(target, 'replacement');
+  fs.writeFileSync(replacement, 'z', { mode: 0o600 });
+  fs.renameSync(replacement, path.join(target, '.config/a')); // same length and permissions
   w.exact(finishCopy(home, target, ROOTS, { ahead }), 'damaged');
 });
 

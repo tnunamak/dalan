@@ -21,9 +21,10 @@ function copyFile(from, to, mode) {
   fs.copyFileSync(from, to); fs.chmodSync(to, mode);
   const fd = fs.openSync(to, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW), hash = createHash('sha256');
   try {
+    const destination = fs.fstatSync(fd, { bigint: true });
     let bytes = 0;
     for (let n; (n = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0; bytes += n) hash.update(buffer.subarray(0, n));
-    return { bytes, sha256: hash.digest('hex') };
+    return { destination, bytes, sha256: hash.digest('hex') };
   } finally { fs.closeSync(fd); }
 }
 
@@ -84,7 +85,7 @@ export function finishCopy(home, target, roots, { leaveOut = () => false, ahead 
     }
     if (!stat.isFile()) return false; // a socket
     const known = ahead?.files.get(rel), mode = permissions(stat);
-    const made = known && same(known.stat, stat) && there?.isFile() && Number(there.size) === known.bytes && permissions(there) === mode ? known : null;
+    const made = known && same(known.stat, stat) && there?.isFile() && same(known.destination, there) ? known : null;
     if (!made && there) clear(to);
     const started = BigInt(Date.now()) * 1_000_000n, { bytes, sha256 } = made ?? copyFile(from, to, mode);
     if (!made) written.push(to);
