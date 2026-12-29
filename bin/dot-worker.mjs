@@ -69,7 +69,8 @@ import { initAsFiles, rotateKeys, writeAtomic } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, isTrialHome, ownStartLine, pickupLines, pickupPrompt, startLine, stoppedLine, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
-import { formatGetSummary, formatGetEndNote, formatWaitLine, decisionCommand } from '../src/get-summary.mjs';
+import { formatGetSummary, formatGetEndNote, formatWaitLine, afterJobFields, afterJobNote } from '../src/get-summary.mjs';
+import { matchingFinishedReply } from '../src/after-job-cost.mjs';
 import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
 import { FORGE_FOLLOW_MAX_MS } from '../src/forge-follow.mjs';
 import {forgeObservationHttpErrorFields, readForgeChecksBounded, readJobVerificationWithRecovery, resolveOwnerJobVerification, verificationEvidence, forgeObservationRouteMissing} from '../src/forge-verification.mjs';
@@ -1625,8 +1626,8 @@ async function main() {
       }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+readerQuery({peek:Boolean(headers['x-operator-key'])||args.includes('--peek')}),'GET',null,headers); if(!id.startsWith('msg_')) { indexArtifacts(id,result); if(!headers['x-operator-key']) warnAnonymousRead(result); }
       if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=await jobVerification(result,headers,{recordForge:args.includes('--record-forge')});
-      // Only a read with the job's own capability may decide it.
-      if(!id.startsWith('msg_')&&headers['x-owner-capability']) { const command=decisionCommand(result,{id,cli}); if(command) result.decide_command=command; }
+      // These notes accompany the existing owner read of this job.
+      if (!id.startsWith('msg_') && headers['x-owner-capability']) Object.assign(result, afterJobFields(result, {id, cli}));
       // v3 W2b-32: a different session than the job recorded is reading it back; say the original did not resume.
       if(!id.startsWith('msg_')) { let reader=null; try { reader=currentSession({dataDir:root})?.session_id??null; } catch {}
         const notice=newSessionNotice(result?.delivery_mode,reader);
@@ -1813,13 +1814,17 @@ async function main() {
       if(result?.status==='finished') { try {
         const headers={'x-owner-capability':receipt(id).token};
         const job=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers);
+        if (matchingFinishedReply(job, result, id)) {
+          const fields = afterJobFields(job, {id, cli, offerDecision: result.decision_open === true});
+          Object.assign(result, fields);
+        }
         if(forChecks) {
           result.forge_follow=await ownerForge(job,headers)?.follow(checkMs===null?{}:{timeoutMs:Number(checkMs)})
             ??{state:'not_run',reason:'forge_observation_route_unavailable'};
           // Show bridge evidence independently without starting a fallback forge subprocess afterward.
           result.verification_evidence=verificationEvidence(job);
         } else result.verification_evidence=await jobVerification(job,headers);
-      } catch(error) {if(forChecks)result.forge_follow={state:'not_run',reason:forgeObservationRouteMissing(error)?error.code:'forge_ci_unreadable'};} } waitOutput=true; process.exitCode=result.forge_follow?.reason==='forge_follow_timeout'?2:result.forge_follow?.state==='failed'?1:waitExitCode(result.status); if(!forChecks&&!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
+      } catch(error) {if(forChecks)result.forge_follow={state:'not_run',reason:forgeObservationRouteMissing(error)?error.code:'forge_ci_unreadable'};} } waitOutput=true; process.exitCode=result.forge_follow?.reason==='forge_follow_timeout'?2:result.forge_follow?.state==='failed'?1:waitExitCode(result.status); if(!forChecks&&!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) { waitTimeoutNote(id,result); endNote=afterJobNote(result); } break; }
     case 'note': {
       const stdinCount=args.filter(a=>a==='--stdin').length;
       const [id,...parts]=args.filter(a=>!['--json','--stdin'].includes(a));
