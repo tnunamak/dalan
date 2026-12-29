@@ -186,12 +186,14 @@ const parked=(ms,calls)=>(m,signal)=>new Promise(resolve=>{
   signal.addEventListener('abort',()=>{clearTimeout(timer);resolve({jsonrpc:'2.0',id:m.id,result:{ran:'aborted'}});},{once:true});
 });
 const settled=(promise,ms=3000)=>Promise.race([promise,new Promise(r=>setTimeout(()=>r('HANG'),ms))]);
+// A request can be cancelled from the moment its dispatch has begun.
+const begun=async(...lists)=>{const end=Date.now()+30000;while(lists.some(list=>!list.length)){assert.ok(Date.now()<end,'the dispatch did not begin');await new Promise(r=>setTimeout(r,5));}};
 
 test('an explicit notifications/cancelled aborts the request signal and ends the exchange with 202 (R-170)',async()=>{
   const calls=[];
   const headers={authorization:'Bearer cancel-a'};
-  const inFlight=sdkHttpExchange({rpc:rpc(9001,'tools/call',{name:'x'}),headers,dispatch:parked(10000,calls)});
-  await new Promise(r=>setTimeout(r,50));
+  const inFlight=sdkHttpExchange({rpc:rpc(9001,'tools/call',{name:'x'}),headers,dispatch:parked(60000,calls)});
+  await begun(calls);
   assert.equal(cancelHttpRequest({requestId:9001,headers}),1);
   const exchange=await settled(inFlight);
   assert.notEqual(exchange,'HANG','the cancelled exchange ended');
@@ -200,11 +202,11 @@ test('an explicit notifications/cancelled aborts the request signal and ends the
 });
 
 test('a cancel reaches only the requests of its own session, not another session of the same bearer (R-171)',async()=>{
-  const bearer={authorization:'Bearer shared-principal'};
+  const bearer={authorization:'Bearer person-a'};
   const callsA=[],callsB=[];
-  const a=sdkHttpExchange({rpc:rpc(1,'tools/call',{name:'x'}),headers:bearer,session:'session-a',dispatch:parked(600,callsA)});
+  const a=sdkHttpExchange({rpc:rpc(1,'tools/call',{name:'x'}),headers:bearer,session:'session-a',dispatch:parked(60000,callsA)});
   const b=sdkHttpExchange({rpc:rpc(1,'tools/call',{name:'x'}),headers:bearer,session:'session-b',dispatch:parked(600,callsB)});
-  await new Promise(r=>setTimeout(r,50));
+  await begun(callsA,callsB);
   assert.equal(cancelHttpRequest({requestId:1,headers:bearer,session:'session-a'}),1,'only A\'s request matched');
   assert.equal(callsA[0].signal.aborted,true);assert.equal(callsB[0].signal.aborted,false,'B was not aborted');
   const [exA,exB]=await Promise.all([settled(a),settled(b)]);
@@ -213,17 +215,19 @@ test('a cancel reaches only the requests of its own session, not another session
     assert.equal(exB.response.status,200);assert.deepEqual((await exB.response.json()).result,{ran:'to-completion'},'B ran to completion');
   }finally{await exA.close();await exB.close();}
   // Without a verified session, the claimed header session still scopes by principal and session together.
-  const other=sdkHttpExchange({rpc:rpc(2,'tools/call',{name:'x'}),headers:{...bearer,'mcp-session-id':'s1'},dispatch:parked(300)});
-  await new Promise(r=>setTimeout(r,30));
-  assert.equal(cancelHttpRequest({requestId:2,headers:{authorization:'Bearer someone-else','mcp-session-id':'s1'}}),0,'another principal cannot cancel by reusing the id');
+  const callsOther=[];
+  const other=sdkHttpExchange({rpc:rpc(2,'tools/call',{name:'x'}),headers:{...bearer,'mcp-session-id':'s1'},dispatch:parked(600,callsOther)});
+  await begun(callsOther);
+  assert.equal(cancelHttpRequest({requestId:2,headers:{authorization:'Bearer person-b','mcp-session-id':'s1'}}),0,'another principal cannot cancel by reusing the id');
   const ex=await settled(other);try{assert.equal(ex.response.status,200);}finally{await ex.close();}
 });
 
 test('cancelling one request of a batch keeps the exchange open for its siblings (R-172)',async()=>{
   const headers={authorization:'Bearer batch-a'};
   const batch=[rpc(1,'tools/call',{name:'x'}),rpc(2,'tools/call',{name:'y'})];
-  const inFlight=sdkHttpExchange({rpc:batch,headers,dispatch:(m,signal)=>m.id===1?parked(10000)(m,signal):new Promise(r=>setTimeout(()=>r({jsonrpc:'2.0',id:2,result:{sibling:true}}),300))});
-  await new Promise(r=>setTimeout(r,50));
+  const calls=[];
+  const inFlight=sdkHttpExchange({rpc:batch,headers,dispatch:(m,signal)=>m.id===1?parked(60000,calls)(m,signal):new Promise(r=>setTimeout(()=>r({jsonrpc:'2.0',id:2,result:{sibling:true}}),300))});
+  await begun(calls);
   assert.equal(cancelHttpRequest({requestId:1,headers}),1);
   const exchange=await settled(inFlight);
   assert.notEqual(exchange,'HANG');
