@@ -1369,7 +1369,17 @@ export class Workspace {
   // Start again what a restart stopped or kept waiting. Called every second while Dalan is open; without such work it reads nothing.
   // `settled` gets the request id of each finished report whose check has now ended.
   resumeInterruptedChecks(settled=()=>{}) {
-    if(!this.resumeDue||this.restarting) return;
+    if(this.restarting) return;
+    // An interrupted setup has no queued successor. Watch for its late receipt even after the last resume.
+    // Retry the more expensive unit check at most once a minute per unresolved setup.
+    for(const [id,watch] of this.pendingSetupStops??[]) {
+      if(Date.now()<watch.recheckAt&&!readVerifiedHostStop({receiptDir:path.join(root,'host-receipts'),checkRunId:'setup_'+id}))continue;
+      // A failed write leaves this watch for the next tick. Missing proof schedules a fresh watch below.
+      this.reconcileHostStops(watch.requestId);
+      if(this.pendingSetupStops.get(id)===watch)this.pendingSetupStops.delete(id);
+      break;
+    }
+    if(!this.resumeDue) return;
     const rows=this.store.db.prepare(`SELECT id,request_id,claim_id,check_id,stop_evidence FROM check_jobs
       WHERE status='queued' AND stop_evidence IS NOT NULL AND json_extract(stop_evidence,'$.resume') IS NOT NULL ORDER BY started_at,rowid`).all();
     const close=(row,error)=>{
@@ -1426,15 +1436,27 @@ export class Workspace {
   // Restart loses the pipe and in-memory promises. Only the trusted service's
   // immutable start + matching empty-cgroup stop can release that durable guard.
   reconcileHostStops(requestId) {
-    const jobs=this.store.db.prepare("SELECT id,stop_evidence FROM check_jobs WHERE (? IS NULL OR request_id=?) AND status!='running' AND stop_verified IS NOT 1").all(requestId??null,requestId??null);
+    const jobs=this.store.db.prepare("SELECT id,request_id,stop_evidence FROM check_jobs WHERE (? IS NULL OR request_id=?) AND status!='running' AND stop_verified IS NOT 1").all(requestId??null,requestId??null);
     const results=[];
     for(const job of jobs) {
       const options={receiptDir:path.join(root,'host-receipts'),checkRunId:job.id};
+      // Setup runs in its own unit before the check. Sealing an absent check start says nothing about that unit.
+      const evidence=JSON.parse(job.stop_evidence??'null');
+      if(evidence?.setup?.verified===false) {
+        const setup={...options,checkRunId:'setup_'+job.id};
+        const stopped=readVerifiedHostStop(setup)??reverifyHostStop(setup,this.stopReverify)??
+          (evidence.setup.receipt_protocol===1?sealHostNotStarted(setup):null);
+        if(!stopped) {
+          (this.pendingSetupStops??=new Map()).set(job.id,{requestId:job.request_id,recheckAt:Date.now()+60_000});
+          results.push({check_run_id:job.id,verified:false});continue;
+        }
+        this.store.recordSandboxStop(job.id,'setup',{verified:true,reason:stopped.notStarted?'setup_not_started':'setup_stopped',invocation_id:stopped.invocationId});
+      }
       // An unverified or missing stop is re-checked against fresh evidence: a changed boot id, or an inactive unit with an empty cgroup.
       let stop=readVerifiedHostStop(options)??reverifyHostStop(options,this.stopReverify);
       // Legacy invocations do not participate in admission sealing; absent
       // evidence for them remains unknown. New ones cannot start after sealing.
-      if(!stop&&JSON.parse(job.stop_evidence??'null')?.host?.receipt_protocol===1) stop=sealHostNotStarted(options);
+      if(!stop&&evidence?.host?.receipt_protocol===1) stop=sealHostNotStarted(options);
       if(!stop) {results.push({check_run_id:job.id,verified:false});continue;}
       results.push({check_run_id:job.id,verified:true,basis:stop.basis??null});
       this.store.transaction(()=>{
@@ -1681,7 +1703,7 @@ export class Workspace {
       this.store.inTransaction(()=>{
         // Not the 'patch' kind: that is the job's result, which apply and decide read.
         if(whole) this.writeArtifactInTransaction(requestId,row.claim_id,'set-aside-patch',Buffer.from(diff.patch),id,cleanup=>rollback.push(cleanup));
-        this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+        this.store.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')")
           .run(requestId,`[bridge] Set aside: what ${worker} changed before ${when} is not part of it. ${where}`,this.store.stamp(),worker);
       });
     } catch(error) { for(const cleanup of rollback) cleanup(); throw error; }
@@ -2770,6 +2792,12 @@ export class Workspace {
       if(reply) return reply;
       throw new Error('check already running; poll workspace_result');
     }
+    const pendingSetup=this.store.db.prepare(`SELECT 1 FROM check_jobs WHERE request_id=? AND stop_verified IS NOT 1
+      AND json_extract(stop_evidence,'$.setup.verified')=0 LIMIT 1`);
+    if(pendingSetup.get(requestId)) {
+      this.reconcileHostStops(requestId);
+      if(pendingSetup.get(requestId))return refuse('host_stop_unverified: Dalan cannot confirm that the previous preparation stopped. Wait for it to stop before retrying this check or hand-in.');
+    }
     const {dir,input,claim,a}=this.ensure(requestId,claimId,subject,false,worker);
     authority.epoch=claim.epoch;
     const resolved=this.resolveWorkspaceCheck({dir,input,a},checkId,testFiles);
@@ -2846,7 +2874,7 @@ export class Workspace {
         const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId,assertAuthority:assertPhaseAuthority});
         assertPhaseAuthority();
         // The owner's setup command (Design 1 of docs/design/any-client-any-repo.md) and the toolchains outside /usr.
-        environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
+        environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{checkRunId,repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
           cancelled,assertAuthority:assertPhaseAuthority});
         const combined=environment.state!=='none'?environment.state:state;
         if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
@@ -3034,7 +3062,7 @@ export class Workspace {
     const note=text=>{
       if(this.store.db.prepare(`SELECT 1 FROM progress WHERE request_id=? AND worker=? AND note=? AND created_at>=
         (SELECT min(at) FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed')`).get(requestId,worker,text,requestId,claimId)) return;
-      this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(requestId,text,this.store.stamp(),worker);
+      this.store.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(requestId,text,this.store.stamp(),worker);
     };
     const notAdopted=(reason,detail)=>{
       note(`[bridge] did not apply ${detail}; checks see no uploaded change`);
@@ -3407,6 +3435,7 @@ export class Workspace {
   // check declares setup, the environment it builds from the base commit is prepared once per key and mounted at /cache.
   // A job that changed a setup input is refused: the environment would not match the files the check runs on.
   prepareOwnerSetup(options) { return preparePreparedEnv(options); }
+  runSetupBudget(options) { return runHostBudget(options); }
   async prepareEnvironment(dir,baseSha,ownerSpec,spec,options={}) {
     const {repo=null,budgets,maskPaths=[],cancelled,assertAuthority}=options;
     // Recheck the digest before touching the base or preparing anything.
@@ -3440,7 +3469,18 @@ export class Workspace {
       const run=spawnSync('/bin/sh',['-c','git -C "$1" archive --format=tar "$2" | tar -x -C "$3"','sh',dir,baseSha,destination],{env:gitEnv(),stdio:['ignore','ignore','pipe'],timeout:300000});
       if(run.status!==0) throw Object.assign(new Error(`dependencies_install_failed: could not copy the base commit for setup (${String(run.stderr??'').trim().slice(0,300)||run.error?.message||'exit '+run.status})`),{code:'dependencies_install_failed'});
     };
-    const prepared=await this.prepareOwnerSetup({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:options=>{assertAuthority?.();return runHostBudget(options);},cancelled,masks:maskPaths,companionMount,
+    const run=async args=>{
+      assertAuthority?.();
+      const {checkRunId}=options;
+      if(!checkRunId)return this.runSetupBudget(args);
+      // Enrol before admission. Even a crash after spawning but before the reply leaves a durable guard.
+      this.store.recordSandboxStop(checkRunId,'setup',{verified:false,receipt_protocol:1,reason:'setup_stop_unverified'});
+      const result=await this.runSetupBudget({...args,checkRunId:'setup_'+checkRunId,receiptDir:path.join(root,'host-receipts')});
+      if(result.notStarted||result.stop?.verified)
+        this.store.recordSandboxStop(checkRunId,'setup',result.notStarted?{verified:true,reason:'setup_not_started'}:result.stop);
+      return result;
+    };
+    const prepared=await this.prepareOwnerSetup({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run,cancelled,masks:maskPaths,companionMount,
       companion:verified?{repo:verified.receipt.repo,path:verified.receipt.path,digest:verified.receipt.digest}:null,
       maskPaths:source=>maskPaths.filter(name=>inspectMaskEntry(source,name)!==null)});
     return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...receipt(prepared),...(companion?{companion,companionMount}:{})};

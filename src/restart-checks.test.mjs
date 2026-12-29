@@ -79,13 +79,20 @@ for(const proved of [true,false]) test(`a check stopped in the owner's setup ${p
   {skip:setupNetworkMissing().length?'pasta/ip not installed':false},async t=>{
   const f=fixture(t,{setup:true});
   let setups=0;
-  f.workspace.prepareOwnerSetup=args=>preparePreparedEnv({...args,cacheDir:path.join(home,'prepared-'+proved),run:async({cancelled})=>{
+  f.workspace.prepareOwnerSetup=args=>preparePreparedEnv({...args,cacheDir:path.join(home,'prepared-'+proved)});
+  f.workspace.runSetupBudget=async({cancelled,checkRunId,receiptDir})=>{
+    const {prepareHostReceipts,writeHostStart}=await import('./host-budget-receipts.mjs');
+    assert.match(checkRunId,/^setup_check_/);
+    writeHostStart({...prepareHostReceipts({checkRunId,receiptDir}),invocationId:'b'.repeat(32)});
     if(++setups===1) { while(!cancelled()) await new Promise(r=>setTimeout(r,10));
       return {phases:[],cancelled:true,error:'cancelled',bytes:Buffer.alloc(0),stop:proved?STOPPED:{verified:false,reason:'cgroup_not_empty',remaining_pids:[1]}}; }
     return {phases:[{name:'setup',exit:{code:0}}],bytes:Buffer.alloc(0),stop:STOPPED};
-  }});
+  };
   const running=f.check();
-  await until(()=>setups===1,'the setup runs');
+  let early;
+  running.then(value=>{early=value;});
+  await until(()=>setups===1||early,'the setup runs');
+  assert.equal(early,undefined,JSON.stringify(early));
   f.workspace.stopChecksForRestart();
   const stopped=await running;
   assert.equal(stopped.status,'interrupted',JSON.stringify(stopped));
@@ -95,7 +102,8 @@ for(const proved of [true,false]) test(`a check stopped in the owner's setup ${p
   assert.match(stopped.error,/could not prove that its preparation stopped/);
   assert.deepEqual(f.rows().map(row=>row.status),['interrupted'],'nothing waits to start');
   assert.equal(setups,1);
-  assert.equal((await f.check()).status,'completed','the worker can still ask for it');
+  for(const handIn of [false,true])assert.match((await f.check(handIn)).reason,/host_stop_unverified/);
+  assert.equal(setups,1,'the worker cannot start another preparation beside it');
 });
 
 test('a hand-in with unproved stopped preparation gives truthful restart advice',t=>{
@@ -106,4 +114,37 @@ test('a hand-in with unproved stopped preparation gives truthful restart advice'
   assert.equal(stopped.resumed_as,undefined);
   assert.match(stopped.error,/could not prove that its preparation stopped/);
   assert.doesNotMatch(stopped.error,/It runs again when the job is handed in again/);
+});
+
+test('a durable preparation start holds checks and hand-ins through a restart until its own stop arrives',async t=>{
+  const {prepareHostReceipts,writeHostStart,writeHostStop}=await import('./host-budget-receipts.mjs');
+  const f=fixture(t), c=f.claim(), checkRunId='check_fixture_setup';
+  const receipt={...prepareHostReceipts({receiptDir:path.join(home,'work','host-receipts'),checkRunId:'setup_'+checkRunId}),invocationId:'a'.repeat(32)};
+  writeHostStart(receipt);
+  const evidence={host:{verified:false,receipt_protocol:1},setup:{verified:false,receipt_protocol:1}};
+  f.store.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES(?,?,?,?,?,'running',?,?)")
+    .run(checkRunId,c.request_id,c.claim_id,'default','fixture',new Date().toISOString(),JSON.stringify(evidence));
+  const workspace=new Workspace(f.store);
+  let calls=0;
+  workspace.prepareDependencies=async()=>{calls++;throw new Error('unexpected retry');};
+  const retry=handIn=>workspace.check(c.request_id,c.claim_id,'subject','default','dot',undefined,undefined,undefined,handIn);
+  assert.notEqual(f.rows()[0].stop_verified,1,'no check start is no proof that setup stopped');
+  for(const handIn of [false,true])assert.match((await retry(handIn)).reason,/host_stop_unverified/);
+  assert.equal(calls,0);
+  workspace.resumeInterruptedChecks();
+  assert.equal(f.store.chargesWithoutStopProof('dot').length,1);
+  writeHostStop({...receipt,verified:true,remaining_pids:[]});
+  // Fail first the setup write, then the final write that frees the slot.
+  for(const verified of [0,1]) {
+    f.store.db.exec(`CREATE TEMP TRIGGER refuse_stop BEFORE UPDATE OF stop_verified ON check_jobs
+      WHEN NEW.stop_verified=${verified} BEGIN SELECT RAISE(ABORT,'stop write failed'); END`);
+    assert.throws(()=>workspace.resumeInterruptedChecks(),/stop write failed/);
+    f.store.db.exec('DROP TRIGGER refuse_stop');
+    assert.equal(f.store.chargesWithoutStopProof('dot').length,1);
+  }
+  workspace.resumeInterruptedChecks();
+  assert.equal(f.store.chargesWithoutStopProof('dot').length,0,'a late receipt frees the slot without manual verification');
+  assert.equal(f.rows()[0].stop_verified,1);
+  f.host.done=true;
+  assert.equal((await f.check()).status,'completed');
 });

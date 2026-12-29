@@ -1938,7 +1938,7 @@ export class Store {
         claim_id TEXT NOT NULL, epoch INTEGER NOT NULL, subject TEXT NOT NULL, worker TEXT NOT NULL,
         connection_key TEXT NOT NULL, release_kind TEXT, released_at TEXT, generation_key TEXT, hold_until TEXT,
         checkpoint_note TEXT, PRIMARY KEY(request_id,claim_id,epoch));`);
-      for(const [column,type] of [['release_kind','TEXT'],['released_at','TEXT'],['generation_key','TEXT'],['hold_until','TEXT'],['checkpoint_note','TEXT']]) {
+      for(const [column,type] of [['release_kind','TEXT'],['released_at','TEXT'],['generation_key','TEXT'],['hold_until','TEXT'],['checkpoint_note','TEXT'],['finished_receipt_id','TEXT']]) {
         if(!this.db.prepare("SELECT 1 FROM pragma_table_info('voluntary_release_receipts') WHERE name=?").get(column))
           this.db.exec(`ALTER TABLE voluntary_release_receipts ADD COLUMN ${column} ${type}`);
       }
@@ -2096,6 +2096,9 @@ export class Store {
       ) WITHOUT ROWID;`);
       setupAdmissionAccuracy(this.db);
       migrateWorkRecovery(this.db);
+      // A worker may write exactly the same words as a receipt. Old notes keep their unknown origin.
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('progress') WHERE name='source'").get())
+        this.db.exec('ALTER TABLE progress ADD COLUMN source TEXT');
       // W1 pool cap K, tenants C_t and seats. Additive tables; an older binary ignores them.
       migrateW1Pools(this.db,()=>this.poolWitnessDepth>0);
       recordDefaultPools(this);
@@ -5529,7 +5532,7 @@ export class Store {
       if(!late) this.lifecycle(c.request_id,'claimed',`worker:${c.subject}`,'resume',{claim_id:c.claim_id,epoch:c.epoch,worker:c.worker});
       this.observeClaimActivity(c.request_id,c.claim_id);
       this.setClaimDeadlineInTransaction(c.request_id,this.claimLeaseMs(live),late?null:live.run_timeout_ms??null,null,late?null:this.workerRunCap(live));
-      this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+      this.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')")
         .run(c.request_id,late?"[bridge] the run's final report arrived after its deadline; it was kept, but its change was not applied or checked":
           `[bridge] run returned after its lease expired; epoch ${c.epoch} holds this job again`,this.stamp(),c.worker);
       return true;
@@ -5934,7 +5937,7 @@ export class Store {
     // Select the latest bounded slice by indexed row id. Preserve the prior
     // chronological order within each page and the prior acknowledgment shape.
     const rows=this.db.prepare(`SELECT CAST(p.id AS TEXT) AS cursor,
-      substr(CAST(p.note AS BLOB),1,?) note_bytes,p.created_at,p.worker,m.message_id
+      substr(CAST(p.note AS BLOB),1,?) note_bytes,p.created_at,p.worker,p.source,m.message_id
       FROM progress p LEFT JOIN work_messages m ON m.progress_id=p.id
       WHERE p.request_id=? ${before===null?'':'AND p.id<?'} ORDER BY p.id DESC LIMIT ?`)
       .all(maxNoteBytes+1,id,...(before===null?[]:[before]),limit+1);
@@ -5943,7 +5946,7 @@ export class Store {
     const next_before=more?rows.at(-1).cursor:null;
     let truncated_count=0;
     const earlier=nextWorker?sameJobAttempts.earlierWorkers(this.db,id):null;
-    const progress=rows.reverse().map(({note_bytes,created_at,worker,message_id})=>{
+    const progress=rows.reverse().map(({note_bytes,created_at,worker,source,message_id})=>{
       const truncated=note_bytes.length>maxNoteBytes;
       let end=note_bytes.length;
       if(truncated) {
@@ -5954,7 +5957,7 @@ export class Store {
       let note=Buffer.from(note_bytes.buffer,note_bytes.byteOffset,end).toString('utf8');
       // Without the command or folder that holds what that worker changed: that is for the sender.
       if(earlier?.has(worker)) note=`From the worker before you: ${note.startsWith('[bridge] Set aside:')?note.replace(/ (?:Read it with: |Its files are in )[\s\S]*$/,''):note}`;
-      const event={note,created_at,...(truncated?{note_truncated:true}:{})};
+      const event={note,created_at,...(source==='dalan'?{source}:{}),...(truncated?{note_truncated:true}:{})};
       return message_id===null?event:{...event,kind:'ack_message',message_id,acknowledged_by_worker:worker};
     });
     const total_count=this.db.prepare('SELECT count(*) n FROM progress WHERE request_id=?').get(id).n;
@@ -6679,7 +6682,7 @@ export class Store {
         ORDER BY m.created_at,m.message_id LIMIT 1`).get(worker,hash(text),text,inReplyTo);
       if(same) {
         const toldAt=this.stamp();
-        this.db.prepare('UPDATE messages SET told_count=told_count+1,last_told_at=? WHERE message_id=?').run(toldAt,same.message_id);
+        this.db.prepare('UPDATE messages SET told_count=told_count+1,last_told_at=?,inbox_listings=0 WHERE message_id=?').run(toldAt,same.message_id);
         return {message_id:same.message_id,status:'pending',created_at:same.created_at,text_sha256:hash(text),preview:text.slice(0,200),
           coalesced:true,told_count:same.told_count+1,last_told_at:toldAt};
       }
@@ -6721,8 +6724,8 @@ export class Store {
   // Retained closed rows therefore cost no per-row mayAct/messageClosed/binding queries, and the
   // page bound applies after exclusion, so closed rows cannot crowd unread messages off the page.
   // canSee is worker===target_worker for a configured worker, so both checks fold into the query.
-  // The worker sees the newest page, where a message told again counts as new; its last place shows the oldest when not all
-  // fit. The owner tell receipt asks for the oldest.
+  // A completed poll counts only the messages it showed. Show unseen messages first, newest first within each pass.
+  // A repeat is new again. Listing is never an acknowledgement. The owner receipt still asks for the oldest.
   unreadInbox(worker='dot',limit=50,{oldest=false}={}) {
     if(!canSee(this.workers,worker,worker)) return {messages:[],total:0};
     const page=(order,count)=>this.db.prepare(`SELECT m.message_id,m.preview,m.created_at,m.told_count,m.last_told_at,m.in_reply_to,w.request_id AS bound_request_id,
@@ -6732,9 +6735,12 @@ export class Store {
       LEFT JOIN assignments a ON a.request_id=w.request_id
       WHERE m.status='pending' AND m.target_worker=? AND (a.request_id IS NULL OR a.status IN ('queued','claimed'))
       ORDER BY ${order} LIMIT ?`).all(worker,count);
-    const rows=page(oldest?'m.created_at,m.message_id':'COALESCE(m.last_told_at,m.created_at) DESC,m.message_id DESC',limit);
+    const rows=page(oldest?'m.created_at,m.message_id':'m.inbox_listings,COALESCE(m.last_told_at,m.created_at) DESC,m.told_count DESC,m.message_id DESC',limit);
     // While new messages keep coming, the oldest would never be on the page: when not all fit, it has the last place.
-    if(!oldest&&limit>1&&rows[0]?.total>limit) rows[limit-1]=page('COALESCE(m.last_told_at,m.created_at),m.message_id',1)[0];
+    if(!oldest&&limit>1&&rows[0]?.total>limit) {
+      const first=page('m.inbox_listings,COALESCE(m.last_told_at,m.created_at),m.rowid',2).find(row=>row.message_id!==rows[0].message_id);
+      if(first&&!rows.some(r=>r.message_id===first.message_id))rows[limit-1]=first;
+    }
     return {total:rows[0]?.total??0,messages:rows.map(({bound_request_id,bound_target_worker,total,told_count,last_told_at,in_reply_to,...r})=>{const m={...r,...Store.repeatFields(told_count,last_told_at),...(in_reply_to?{in_reply_to}:{})};return bound_request_id&&bound_target_worker===worker?{...m,bound_request_id,stale:false}:m;})};
   }
   // Owner socket only: messages older than thirty minutes that a worker has not read, although it has asked for jobs or
@@ -6790,7 +6796,7 @@ export class Store {
         WHERE m.message_id=? AND a.status IN ('queued','claimed')`).get(id);
       if(binding) {
         // This receipt records worker-inbox acknowledgment while work is open. It does not wake the parent.
-        const event=this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+        const event=this.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')")
           .run(binding.request_id,`Worker inbox ${worker} acknowledged message ${id}.`,at,worker);
         this.db.prepare('UPDATE work_messages SET progress_id=? WHERE message_id=?').run(event.lastInsertRowid,id);
       }
@@ -7740,7 +7746,7 @@ export class Store {
   }
   // generation: the credential generation of the poll this listing answers (W4 returning poll); undefined for internal callers.
   // assignmentsOnly: every queued assignment in listing order, with no resume offers or inbox messages and no 50-entry cap. The
-  // plain listing puts pending messages ahead of the queue and cuts at 50, so with 50 messages waiting it holds no assignment;
+  // plain listing reserves room for unread messages and cuts at 50, so it can omit claimable jobs;
   // a reader that needs the queue's order (the pass-over count) must not read that page.
   // withMessages:false: the plain page as it is with an empty inbox (resume offers and the 50-entry cut kept, no messages), for a reader
   // that counts or suggests jobs and must not have its answer changed by how many messages are waiting. list_pending keeps the default.
@@ -7827,29 +7833,24 @@ export class Store {
     };
     if(batch) return offer(false,{batch:true});
     if(assignmentsOnly) return offer(false);
-    // inbox: optional sink for the unread total from this listing's own projection, so the
-    // list_pending reply does not scan the pending messages again for unread_by_kind. It stays
-    // unset on the early-return paths above, where the caller falls back to unreadByKind.
-    const inboxPage=withMessages?this.unreadInbox(worker):{messages:[],total:0};
-    if(inbox&&withMessages) inbox.unread=inboxPage.total;
-    const messages=inboxPage.messages.map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m}));
     const resumes=this.pendingResumeOffers(worker,generation,blocked).filter(row=>!workerPoll||!row.blocked);
     if(handoffExclusions!==null) {
       const eligible=resumes.filter(row=>!row.blocked&&row.request_id!==reservedId&&
         !handoffExclusions.has(row.request_id)&&!this.handoffLapsed(row.request_id,worker));
       return [...eligible,...offer(true)].slice(0,50);
     }
-    // rel91: claimable jobs come ahead of inbox messages, so a crowded inbox never pushes them off the first page; blocked rows last.
-    const pageRank=row=>row.blocked?2:row.kind==='message'?1:0;
-    const page=[...(scoped?resumes.filter(row=>!row.blocked):resumes),...messages,...offer(false)].sort((a,b)=>pageRank(a)-pageRank(b)||
-      // Stable sort retains the inbox's SQL order, independent of job pickup priorities.
-      (a.kind==='message'&&b.kind==='message'?0:reserveOrder(a,b)||
-      (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0))).slice(0,50);
-    // If ready jobs occupy all fifty places, keep the first 49 in their exact order
-    // and reserve the last place for the newest unread message. Job-only paths above
-    // keep all their places; a poll's unread total still counts every eligible row.
-    if(messages.length&&page.length===50&&!page.some(row=>row.kind==='message')) page[49]=messages[0];
-    return page;
+    // Keep the job order, with blocked rows last. Size the inbox query for the places that will actually
+    // be shown, so its oldest unseen message survives the page cut even when new instructions never stop.
+    const jobs=[...(scoped?resumes.filter(row=>!row.blocked):resumes),...offer(false)].sort((a,b)=>
+      Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)||
+      (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0));
+    if(!withMessages)return jobs.slice(0,50);
+    const ready=jobs.filter(row=>!row.blocked).length;
+    const inboxPage=this.unreadInbox(worker,Math.max(2,50-ready));
+    if(inbox)inbox.unread=inboxPage.total;
+    const messages=inboxPage.messages.map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m}));
+    jobs.splice(Math.min(ready,50-messages.length),0,...messages);
+    return jobs.slice(0,50);
   }
   pendingResumeOffers(worker,generation,blocked=this.destinationBlockRecheck()) {
     // A poll's scan is bounded by its indexed query, so the held population is loaded only for an
@@ -7949,6 +7950,11 @@ export class Store {
   recordListed(listed,freeLanes,worker='dot',claimsAccepted=true) { return this.transaction(() => {
     this.settlePause(); // a pause that ended since the last maintenance tick is not time the worker passed a job over
     const now=this.nowMs(), at=iso(now), cutoff=iso(now-LISTED_POLL_GAP_MS), due=iso(now-SKIP_AFTER_ELIGIBLE_MS);
+    const messages=listed.filter(x=>x.kind==='message');
+    if(messages.length) {
+      const shown=this.db.prepare("UPDATE messages SET inbox_listings=inbox_listings+1 WHERE message_id=? AND target_worker=? AND status='pending' AND told_count=?");
+      for(const item of messages)shown.run(item.message_id,worker,item.told_count??1);
+    }
     const assignments=listed.filter(x=>x.kind==='assignment'&&!x.blocked);
     if(freeLanes<=0||this.paused()||!claimsAccepted) { for(const item of assignments) this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE request_id=?").run(item.request_id); return; }
     const seen=this.db.prepare("UPDATE assignments SET last_seen_listed_at=? WHERE request_id=? AND status='queued'");
@@ -8354,7 +8360,7 @@ export class Store {
     const fenced=this.fencedClaimDropLimit(id,old);
     if(fenced){this.laneFreed();return {fenced_claim_drop_limit:fenced};}
     const {claimId,at,epoch}=this.startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs,handoffStartMs,runCap);
-    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
+    this.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
     this.markBatchGrant(id,acquisitionId,batchMode);
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch,worker});
     return {...this.takePreviousRunNotice(id,claimId),request_id:id,claim_id:claimId,epoch,previous_epoch:old.epoch,resumed:true,idle_seconds:idleS,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload),claimId),...this.destinationGrantedInTransaction(id)};
@@ -8506,7 +8512,7 @@ export class Store {
       this.endLeaseNowInTransaction(id,old.claim_id);
       this.holdStopUnprovedInTransaction(old,why);
       if(!this.leaseExpired(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id))) throw new Error(`abandon of ${id} could not end its grant`);
-      this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,
+      this.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,
         `[bridge] the owner abandoned epoch ${old.epoch}: its grant has ended and its calls are refused. There is no proof that its run stopped, so its lane stays held; the job is requeued when stop proof arrives. If the owner retires the held run instead, the job ends and is not run again.`,at,old.worker);
       return {request_id:id,status:'claimed',lane:'held',
         abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor},
@@ -8693,12 +8699,12 @@ export class Store {
   }
   // Worker release is affirmative, authenticated and epoch-bound. A
   // progress message, safety refusal, or idle budget observation is not a release.
-  // A refusal from a run that has ended still ends the job (Amendment 13). True when this call was one. why: see keepsJob.
+  // A late refusal can end the job (Amendment 13). True for a refusal, 'kept' when an earlier report won at expiry.
   // What the report says about passing the job on is written first, whether the run is live or not.
-  lateSafetyRefusal(id,claimId,actor,why='safety',{release=false,words}={}) {
+  lateSafetyRefusal(id,claimId,actor,why='safety',options={}) {
     return this.transaction(()=>{
-      sameJobAttempts.noteReport(this,id,claimId,why,actor,words);
-      return sameJobAttempts.lateSafetyRefusal(this,id,claimId,actor,why,{release,words});
+      sameJobAttempts.noteReport(this,id,claimId,why,actor,options.words);
+      return sameJobAttempts.lateSafetyRefusal(this,id,claimId,actor,why,options);
     });
   }
   // Whether this claim's own finish or release is still handled the ordinary way: it is live, or the call is a release and
@@ -8716,11 +8722,15 @@ export class Store {
     return Promise.resolve(held?sameJobAttempts.copyForMove(this,id):undefined);
   }
   // Read before every finish, by the codes it reports and by the text older worker runtimes send. A reply means the run had
-  // ended and the report ended the job; null leaves the call to finish.
-  lateRefusedFinish(id,claimId,{outcome,summary,result,failureType},actor) {
+  // ended and the job is settled. A null reply leaves the call to finish.
+  lateRefusedFinish(id,claimId,sent,actor) {
     if(this.isProtocolJob(id)) return null;
+    const {outcome,summary,result,failureType}=sent;
     const why=sameJobAttempts.keepsJob({outcome,summary,failureType},!!reportedRefusalKind(summary,result));
-    if(why&&why!=='used_up') return this.lateSafetyRefusal(id,claimId,actor,why,{words:summary})?sameJobAttempts.lateRefusalReply(id,claimId,why):null;
+    if(why&&why!=='used_up') {
+      const late=this.lateSafetyRefusal(id,claimId,actor,why,{words:summary,sent});
+      return late?sameJobAttempts.lateRefusalReply(id,claimId,why,late==='kept'):null;
+    }
     const late=this.transaction(()=>{
       if(why) sameJobAttempts.noteReport(this,id,claimId,why,actor);
       if(!why&&outcome==='blocked') sameJobAttempts.noteLateEnding(this,id,claimId,actor,summary);
@@ -8771,14 +8781,14 @@ export class Store {
     if(disposition?.detail==='refused'&&this.lateSafetyRefusal(id,claimId,{subject,worker},'safety',{release:true,words:note}))
       return {...this.lateReleaseReply(id,claimId,epoch),end_context:disposition};
     const release=()=>this.transaction(()=>{
-      const prior=this.db.prepare(`SELECT subject,worker,connection_key,release_kind,end_context_json FROM voluntary_release_receipts
+      const prior=this.db.prepare(`SELECT subject,worker,connection_key,release_kind,end_context_json,finished_receipt_id FROM voluntary_release_receipts
         WHERE request_id=? AND claim_id=? AND epoch=?`).get(id,claimId,epoch);
       if(prior) {
         if(prior.subject!==subject||prior.worker!==worker||prior.connection_key!==connectionKey)
           throw new Error('invalid release receipt authority');
         this.assertLiveConnection(id,worker,connectionId);
         matchReleaseEndContext(prior.end_context_json,disposition);
-        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true,...(prior.release_kind?{handback:prior.release_kind}:{}),...(disposition?{end_context:disposition}:{})};
+        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true,...(prior.finished_receipt_id?{status:'finished',receipt_id:prior.finished_receipt_id}:{}),...(prior.release_kind?{handback:prior.release_kind}:{}),...(disposition?{end_context:disposition}:{})};
       }
       // A pre-upgrade release can only replay while its own abandoned claim
       // still proves the original connection. Do not infer it from a successor.
@@ -8838,11 +8848,12 @@ export class Store {
       const workObservation=disposition===null?null:this.releaseWorkObservation(claim);
       const released=this.abandonInTransaction(id,{actor,reason:'worker_released',releaseRefused:disposition?.detail==='refused',
         requeued:(old,state)=>sameJobAttempts.afterRelease(this,old,{disposition,said:continuity,...state})});
+      const ended=released.status==='finished'?released.receipt_id??null:null;
       this.db.prepare(`INSERT INTO voluntary_release_receipts
-        (request_id,claim_id,epoch,subject,worker,connection_key,release_kind,released_at,generation_key,hold_until,checkpoint_note,end_context_json,work_observation_json)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        (request_id,claim_id,epoch,subject,worker,connection_key,release_kind,released_at,generation_key,hold_until,checkpoint_note,end_context_json,work_observation_json,finished_receipt_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(id,claimId,epoch,subject,worker,connectionKey,handback,this.stamp(),generationKey,released.handed_over?null:holdUntil,nextNote,
-          disposition===null?null:JSON.stringify(disposition),workObservation===null?null:JSON.stringify(workObservation));
+          disposition===null?null:JSON.stringify(disposition),workObservation===null?null:JSON.stringify(workObservation),ended);
       if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(continuity??''))
         this.enqueueProgressBlocker(id,claimId,claim,continuity,null);
       // An authenticated voluntary release ends the grant now. Keep the
@@ -8850,7 +8861,7 @@ export class Store {
       this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?
         WHERE request_id=? AND claim_id=? AND epoch=? AND state='abandoned'`)
         .run(this.stamp(),this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,claimId,epoch);
-      return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:false,handback,...(disposition?{end_context:disposition}:{})};
+      return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:false,handback,...(ended?{status:'finished',receipt_id:ended}:{}),...(disposition?{end_context:disposition}:{})};
     });
     let done;
     try { done=release(); }
@@ -9134,7 +9145,7 @@ export class Store {
     if(!held) return null;
     const deadline=new Date(envelope.due_ms).toISOString();
     return {outcome:'execution_unknown',end:()=>{
-      this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,
+      this.db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,
         `[bridge] execution_unknown: the W4 deadline ${deadline} passed while epoch ${held.epoch} was held with no proof that its run stopped. `+
         'The job has ended and will not run again. Its lane stays charged until stop proof is recorded; output it sends later is kept as late evidence.',
         this.stamp(),held.worker);
@@ -9448,7 +9459,7 @@ export class Store {
     if(changed)this.db.prepare(`INSERT INTO claim_progress_dedup(request_id,claim_id,note_digest) VALUES(?,?,?)
       ON CONFLICT(request_id) DO UPDATE SET claim_id=excluded.claim_id,note_digest=excluded.note_digest`).run(id,claimId,fingerprint);
     const at=this.stamp();
-    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,asWorkerNote(note),at,worker);
+    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,?)').run(id,asWorkerNote(note),at,worker,acceptedCheckpoint?'dalan':null);
     this.recordClaimDenials(id,note,worker);
     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
     if(changed)this.db.prepare('UPDATE claims SET last_substantive_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
@@ -9574,7 +9585,7 @@ export class Store {
     const sent={outcome,summary,result,failureType,artifactIds:replayArtifactIds};
     const movedAlready=sameJobAttempts.movedFinishReplay(this.db,id,claimId,subject,worker,sent);
     if(movedAlready) return movedAlready;
-    const refusedLate=this.lateRefusedFinish(id,claimId,{outcome,summary,result,failureType},{subject,worker});
+    const refusedLate=this.lateRefusedFinish(id,claimId,sent,{subject,worker});
     if(refusedLate) return refusedLate;
     // Unsupported outcomes may recover only an exact, already-accepted ordinary receipt.
     // Do not apply a withdrawal or capture evidence on that readback path.
@@ -9933,6 +9944,19 @@ export class Store {
       noteAcks,canAck,workerPublished,subject,evidence,sealedCandidate,materialization,submittedOutcome,replayArtifactIds,completionWarning,unclear});
   }
 
+  // A later turn can replace the claim row without making a report. Its predecessor's release receipt
+  // still identifies the exact worker, subject and epoch that supplied the saved explanation.
+  fileExpiredContinuation(id) {
+    const saved=continuationRow(this.db,id);
+    if(saved?.state!=='continued'||this.stopUnprovedHold(id,saved.claim_id)||openPark(this.db,id))return false;
+    const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=? AND claim_id=?').get(id,saved.claim_id)??
+      this.db.prepare(`SELECT request_id,claim_id,epoch,subject,worker FROM voluntary_release_receipts
+        WHERE request_id=? AND claim_id=? AND epoch=? AND worker=?`).get(id,saved.claim_id,saved.epoch,saved.worker);
+    const filed=claim&&this.fileSavedFinish(id,claim,saved);
+    if(!filed)return false;
+    this.afterCommit(()=>this.onSystemTerminal?.(id,filed.receipt_id,'kept_blocked_finish'));
+    return true;
+  }
   fileSavedFinish(id,claim,saved) {
     if(!this.db.isTransaction)throw new Error('saved finish requires a transaction');
     const a=this.db.prepare("SELECT status,cancelled_reason,payload,json_extract(payload,'$.execution_scope') execution_scope FROM assignments WHERE request_id=?").get(id);
@@ -10333,6 +10357,7 @@ export class Store {
           continue;
         }
       }
+      if(this.fileExpiredContinuation(row.request_id))continue;
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='expired' WHERE request_id=? AND status='queued'").run(at,row.request_id);
       dropFinishContinuations(this.db,row.request_id);
       this.lifecycle(row.request_id,'cancelled','system','expired',null);
@@ -11599,6 +11624,7 @@ export class Store {
   // rel91: a repeated identical notice raises told_count and last_told_at on its pending row (tell).
   ensureMessageRepeatColumns() {
     const columns=new Set(this.db.prepare("SELECT name FROM pragma_table_info('messages')").all().map(c=>c.name));
+    if(!columns.has('inbox_listings')) this.db.exec('ALTER TABLE messages ADD COLUMN inbox_listings INTEGER NOT NULL DEFAULT 0');
     if(!columns.has('told_count')) this.db.exec('ALTER TABLE messages ADD COLUMN told_count INTEGER NOT NULL DEFAULT 1');
     if(!columns.has('last_told_at')) this.db.exec('ALTER TABLE messages ADD COLUMN last_told_at TEXT');
   }

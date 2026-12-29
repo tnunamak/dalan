@@ -353,7 +353,8 @@ function invitesAgain(db,id,a) {
 // expired or is held). It is not work of that run: of what the late call carries only this worker's reason is kept, quoted
 // in the message to the sender. A job still open ends as by a cancel; a finished one keeps its result and says who refused. False leaves the call to the
 // ordinary finish and release: a run whose claim still takes that call, a claim this caller never held, or one already answered.
-export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=false,words}={}) {
+// 'kept' means the deadline closed this job with an earlier explanation. Only the exact retry gets that answer.
+export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=false,words,sent}={}) {
   const db=store.db; need(db);
   const a=assignmentRow(db,id);
   if(!ordinary(store,a)) return false;
@@ -368,10 +369,21 @@ export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=f
   // A run heard before has said its piece, unless it now refuses for safety and the sender is still invited to send again.
   if(mine&&!again) return mine.worker===actor.worker;
   if(ordinaryCall&&!again) return false;
+  const kept=why==='unclear'&&sent&&`kept_earlier_report=${finishDigest(sent)}`;
+  if(kept&&a.status==='finished'&&db.prepare(`SELECT 1 FROM lifecycle_events
+    WHERE request_id=? AND claim_id=? AND type='attempt_ended' AND actor=? AND worker=? AND reason=?`)
+    .get(id,claimId,`worker:${actor.subject}`,actor.worker,kept)) return 'kept';
   if(db.prepare('SELECT 1 FROM reports WHERE request_id=? AND claim_id=?').get(id,claimId)
     ||db.prepare("SELECT 1 FROM voluntary_release_receipts WHERE request_id=? AND claim_id=? AND json_extract(end_context_json,'$.detail')='refused'").get(id,claimId)) return false;
   const run=claimedBy(db,id,claimId,actor);
   if(!run||a.status==='cancelled'&&!again) return false;
+  // A late time-limit report can arrive before the expiry sweep. Keep the already validated report.
+  // An explicit refusal for safety or denied permission still takes precedence.
+  if(kept&&a.status==='queued'&&store.deadlinePassed(id)&&store.fileExpiredContinuation(id)) {
+    store.deadlines.closePickup(id,'expired',store.stamp());
+    store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,kept,{claim_id:claimId,epoch:run.epoch,worker:actor.worker});
+    return 'kept';
+  }
   const {worker}=actor, at=store.stamp(), reason=theirWords(words), safety=why==='safety';
   const said=`${worker} ${SAID[why]}`, told=why==='unclear'&&!reason?`${said} and gave no clear reason`:said;
   store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,`late_${why}`,{claim_id:claimId,epoch:run.epoch,worker});
@@ -390,7 +402,7 @@ export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=f
     store.cancelInTransaction(id,`${safety?'safety_refusal':'refusal'}: ${said}`,'system',{evenWhileSending:true});
     note=`[bridge] BLOCKED: ${told}, ${from} Dalan stopped the job and passes it to no other worker. ${ASK_THE_USER}`;
   }
-  db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
+  db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,note,at,worker);
   // After the cancel, which withholds what was still waiting to be sent. A message not yet sent is replaced by this one.
   if(!again||!db.prepare("UPDATE notifications SET body=? WHERE id=? AND state='pending'").run(JSON.stringify({note}),`evt_refused_${id}`).changes) {
     const taken=db.prepare('SELECT 1 FROM notifications WHERE id=?').get(`evt_refused_${id}`);
@@ -406,8 +418,9 @@ export function lateRefusalNotice(db,id) {
 }
 // How to hand back a job that a missing tool stops, for the worker whose ending did not say that: the next one may have it.
 export const MISSING_TOOL_RELEASE="If a tool this job needs is missing here, do not finish it as blocked: next time call release with end_context {end_kind:'tool_unavailable', detail:'required_tool_missing'}, so that the job can pass to another worker.";
-export const lateRefusalReply=(id,claimId,why='safety')=>({request_id:id,claim_id:claimId,terminal:true,result_authority:false,
-  guidance:`Your report was recorded and Dalan passes this job to no other worker. Nothing more is needed from you for it; call list_pending for your next job.${why==='unclear'?` ${MISSING_TOOL_RELEASE}`:''}`});
+export const lateRefusalReply=(id,claimId,why='safety',kept=false)=>({request_id:id,claim_id:claimId,terminal:true,result_authority:false,
+  guidance:kept?'This job had already ended. Dalan kept the earlier explanation. Call list_pending for your next job.':
+    `Your report was recorded and Dalan passes this job to no other worker. Nothing more is needed from you for it; call list_pending for your next job.${why==='unclear'?` ${MISSING_TOOL_RELEASE}`:''}`});
 // heldUntil: in words, how long the place of this ended run stays taken; null when it is free.
 export const lateReleaseReply=(id,claimId,epoch,heldUntil)=>({...lateRefusalReply(id,claimId),epoch,released:heldUntil===null,
   ...(heldUntil===null?{}:{place_held:heldUntil,guidance:`Your report was recorded and Dalan passes this job to no other worker. Dalan itself keeps the place of this ended run ${heldUntil}, and nothing more is needed from you for it, also no other release; call list_pending for your next job.`})});
@@ -433,7 +446,7 @@ export function lateUsedUp(store,id,claimId,actor,{words,failureType}) {
   if(!ends) return {ends};
   const note=`[bridge] BLOCKED: ${usedUpNotice(store,id,{outcome:'blocked',summary:words,worker,failure_type:failureType})}`, at=store.stamp();
   store.cancelInTransaction(id,`allowance_used_up: ${worker} said its allowance is used up`,'system',{evenWhileSending:true});
-  db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
+  db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,note,at,worker);
   db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')
     .run(`evt_refused_${id}`,store.deliveryKind(id,'blocker'),id,JSON.stringify({note}),at);
   return {ends};
@@ -456,7 +469,7 @@ export function noteLateEnding(store,id,claimId,actor,words) {
   if(db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='attempt_ended' AND reason='late_ended'").get(id,claimId)) return;
   const {worker}=actor, [first,...rest]=theirWords(words).split(/\. (?=[A-Z])/), said=first.replace(/\.$/,'')+(rest.length?' …':'');
   store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,'late_ended',{claim_id:claimId,epoch:run.epoch,worker});
-  db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+  db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')")
     .run(id,`${LATE}${worker}'s earlier run came back later without doing the job. That changes nothing for the job${said?`: ${quoted(said)}`:''}.`,store.stamp(),worker);
 }
 export const LATE='[bridge] Ended late: ';
@@ -732,7 +745,7 @@ function tellOnce(store,claim,why,text) {
   const no=refusedOf(db,id), refused=no&&refusalWords(readRow(db,id)?.ledger,no);
   const next=no?`${text.includes(refused)?'':`Dalan does not pass it on: ${refused}. `}${ASK_THE_USER}`:`You can run it yourself instead: dalan cancel ${id}, then do the task.`;
   const note=`[bridge] BLOCKED: ${text} ${next}`, at=store.stamp();
-  db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,claim.worker);
+  db.prepare("INSERT INTO progress(request_id,note,created_at,worker,source) VALUES(?,?,?,?,'dalan')").run(id,note,at,claim.worker);
   if(!wake) return;
   // No claim epoch in the body: a later claim must not withdraw this message before the sender has it.
   db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')

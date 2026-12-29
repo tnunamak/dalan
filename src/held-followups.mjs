@@ -34,7 +34,7 @@ export function assertHeldNotCancelled(db, id) {
   if (row(db, id)?.state === 'cancelled') throw new Error('request_id unavailable');
 }
 // The stored submit carries the job's owner token and the prior's token, which replay needs. Seal it with the store key
-// (backups and copies of bridge.db never hold them in plain text) and wipe it once the row is settled.
+// (backups and copies of bridge.db never hold them in plain text) and wipe both tokens on settlement.
 const bodyContext = id => `held_followups:${id}:submit_body`;
 const sealBody = (store, id, body) => store.subscriptionCodec.seal(JSON.stringify(body), bodyContext(id));
 const openBody = (store, r) => JSON.parse(store.subscriptionCodec.open(r.submit_body, bodyContext(r.request_id)));
@@ -192,8 +192,8 @@ function validateAfter(body) {
   return { priorId: after.prior_id, passResult: after.pass_result === true, onFailure: after.on_failure ?? 'cancel' };
 }
 
-// Compare the same envelope held by the original submit. Terminal rows have
-// deliberately erased the body: their existing receipt-only retry remains.
+// Compare the same envelope held by the original submit. Terminal rows no longer
+// hold replay credentials. Their existing receipt-only retry remains.
 // The ordinary retry checks immutable material, route and explicit controls,
 // not waiter/producer metadata. A replay must never replace the retained body.
 // POST /submit field inventory. Exact fields also use the default below;
@@ -346,7 +346,7 @@ const NOT_THE_JOB=new Set(['refused','w1_configuration_unverified','owner_verifi
 // The table reads every "invalid NAME" as a fault of the job, but NAME can also be a setting of this Dalan (limits.json). Only these are the job's.
 const JOB_FIELDS=new Set(['assignment','delivery','max_queued','review','background','allow_main','exclude_sensitive','required_capabilities',
   'execution','sensitive_scope_override','dry_run','queue_anyway']);
-/** Why a refused start must wait, in one word, or null when the job ends. A job that ends here loses its text and nobody runs it, so it ends
+/** Why a refused start must wait, in one word, or null when the job ends. Nobody runs a job that ends here, so it ends
  *  only for a known fault of the job itself (it must be changed and sent again) or when its chat is gone. Everything else waits, also a
  *  refusal that this function has never seen: the owner is told, and can cancel the job. */
 export function startWaitsFor(reply) {
@@ -364,11 +364,18 @@ export function refusalWords(code,refusal) {
   const text=refusal?safeDiagnostic(refusal,300).trim():'';
   return !text||text===code?code:text.startsWith(code+':')?text:`${code}: ${text}`;
 }
+// Match the masked words the owner sees. Two different refusals can share a fallback code.
+export function followupAlertKey(id,code,refusal) {
+  const words=refusalWords(code,refusal);
+  // Keep a single suffix without a colon so waitIsOverSql can still find the job. Keep the event id under 256 bytes.
+  const reason=words===code?code:code.slice(0,32)+'_'+sha(words).slice(0,32);
+  return `alert:followup_start_refused:${id}:${reason}`;
+}
 // Every refused start defers only its own job, with a growing pause (30s
 // doubling to five minutes), so jobs behind it are tried in the same turn and a
 // refusal that never ends is not retried every half second. The refusal
 // count is durable in the reason, so a restart keeps the pause and the
-// owner's one alert (keyed by job and code) is not sent again.
+// owner's one alert (keyed by job and masked reason) is not sent again.
 // A refusal of Dalan as a whole ends by itself (a restart, an update, a backup that is not checked yet), and so does the first download
 // of the job's repository (src/first-download.mjs), which stops with an error of its own when it no longer moves. Its pause is short and does
 // not grow. No pause is long: the job must not sit idle after Dalan takes jobs again.
@@ -401,7 +408,23 @@ export function followupDeferralLog({now=Date.now,intervalMs=3600000}={}) {
 
 export const anyHeld = db => db.prepare("SELECT 1 FROM held_followups WHERE state='held' LIMIT 1").get() !== undefined;
 
+// Only the authenticated get reads this copy. Waits, receipts and the worker never get the submission envelope.
+export function refusedAssignment(store,id) {
+  const held=row(store.db,id);
+  if(held?.state!=='cancelled'||!held.reason?.startsWith('release_refused:')||held.submit_body==='{}') return {};
+  return {assignment:openBody(store,held).assignment};
+}
+
 export function settle(store, id, state, reason = null) {
-  store.transaction(() => store.db.prepare("UPDATE held_followups SET state=?,reason=?,submit_body='{}',released_at=CASE WHEN ?='released' THEN ? ELSE released_at END WHERE request_id=? AND state='held'")
-    .run(state, reason, state, store.stamp(), id));
+  store.transaction(() => {
+    let kept='{}';
+    if(state==='cancelled'&&reason?.startsWith('release_refused:')) {
+      const held=row(store.db,id);
+      if(held?.state!=='held')return;
+      // Keep only what the sender needs to correct and send again. Never retain either owner token.
+      kept=sealBody(store,id,{assignment:openBody(store,held).assignment});
+    }
+    store.db.prepare("UPDATE held_followups SET state=?,reason=?,submit_body=?,released_at=CASE WHEN ?='released' THEN ? ELSE released_at END WHERE request_id=? AND state='held'")
+      .run(state, reason, kept, state, store.stamp(), id);
+  });
 }

@@ -218,3 +218,28 @@ test('the alert about a waiting job says the code once, and why when the refusal
   assert.equal(refusalWords('rate_limited',undefined),'rate_limited');
   assert.doesNotMatch(refusalWords('workers','workers: https://user:'+'hunter2pass@example.com/x'),/hunter2pass/);
 });
+
+test('the owner can recover the assignment of a refused follow-up without either token',async t=>{
+  const {settle,refusedAssignment}=await import('./held-followups.mjs');
+  const {db}=fixture(t);
+  db.prepare("INSERT INTO assignments VALUES ('prior-job','queued','dot')").run();
+  const store={db,stamp:()=>new Date(now).toISOString(),transaction:fn=>fn(),owner:()=>{},
+    subscriptionCodec:{seal:value=>value,open:value=>value}};
+  const assignment={schema_version:1,request_id:'next-job',brief:'Keep these words.',inputs:[],expected_output:'One report.',execution_scope:'read-only'};
+  submitAfter(store,{assignment,owner_token:'fixture-owner',after:{prior_id:'prior-job',prior_token:'fixture-prior'}});
+  settle(store,'next-job','cancelled','release_refused: invalid assignment');
+  const saved=db.prepare("SELECT submit_body FROM held_followups WHERE request_id='next-job'").get().submit_body;
+  assert.deepEqual(JSON.parse(saved),{assignment});
+  assert.deepEqual(refusedAssignment(store,'next-job'),{assignment});
+  assert.equal(heldView(db,'next-job').assignment,undefined,'receipt-only reads stay small');
+});
+
+test('different masked reasons reach the owner once each under the same refusal code',async()=>{
+  const {followupAlertKey}=await import('./held-followups.mjs');
+  const key=text=>followupAlertKey('next-job','start_refused',text);
+  assert.match(key('a reason'),/^alert:followup_start_refused:next-job:[a-z0-9_]+$/);
+  assert.notEqual(key('check the first setting'),key('check the second setting'));
+  assert.equal(key('same reason'),key('same reason'));
+  assert.doesNotMatch(key('private fixture words'),/private fixture words/);
+  assert.equal(key('ghp_'+'a'.repeat(24)),key('ghp_'+'b'.repeat(24)));
+});

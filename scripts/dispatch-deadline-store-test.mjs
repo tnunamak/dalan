@@ -952,3 +952,19 @@ for(const kind of ['capture','empty','departure']) test(`Store local ${kind} wit
   assert.equal(replacement.receipt.observed_at,offsetStamp(witnessAt));
   assert.equal(replacement.receipt.cutoff,successor.cutoff);
 });
+
+for(const source of ['worker_checkpoint','worker_notes']) test('settlement records the first visible start from '+source,t=>{
+  const {store,tick,enqueue,grant,last}=milestoneFixture(t), id='fixture-start-'+source;
+  enqueue(id);
+  store.db.prepare("UPDATE assignments SET execution='worker' WHERE request_id=?").run(id);
+  const {claim_id:claimId}=grant(id);
+  const note=text=>store.progress(id,claimId,text,'fixture-subject',false,'dot');
+  note('Taken');
+  assert.equal(last('work_started'),null);
+  const at=tick();
+  if(source==='worker_notes')note('The build has begun');
+  else store.inTransaction(()=>saveWorkCheckpoint(store,{work:id,claimId,subject:'fixture-subject',worker:'dot',connectionId:null},
+    'CHECKPOINT v1: '+JSON.stringify({key:'k1',summary:'The build runs',artifact_ids:[]})));
+  tick();note('The build finished');
+  assert.deepEqual(last('work_started'),{sequence:1,at,source});
+});

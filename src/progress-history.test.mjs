@@ -62,3 +62,16 @@ test('legacy small rows keep acknowledgment shape and an empty page means no pro
   assert(!store.get(id).progress.some(p=>p.note.startsWith('BLOCKED:')));
   assert.equal(store.ownerInbox(id).unanswered_blocker.text,'BLOCKED: an older unresolved blocker');
 });
+
+test('the owner can distinguish a checkpoint receipt from identical worker words, also on older pages',t=>{
+  const {store,add}=fixture(t), id='fixture_progress', note='A continuation checkpoint was accepted.';
+  const claim=store.claim(id,'fixture','fixture-subject').claim_id;
+  const write=text=>store.progress(id,claim,text,'fixture-subject',false,'dot');
+  write(note);
+  write('CHECKPOINT v1: '+JSON.stringify({key:'step',summary:'Private fixture work',artifact_ids:[]}));
+  const progress=store.get(id).progress;
+  assert.deepEqual(progress[0],{note,created_at:progress[0].created_at});
+  assert.deepEqual(progress[1],{note,created_at:progress[1].created_at,source:'dalan'});
+  for(let i=0;i<32;i++)add('another '+i);
+  assert.deepEqual(store.ownerProgressHistory(id,'owner',store.get(id).progress_history.next_before).progress,progress);
+});

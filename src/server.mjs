@@ -146,7 +146,7 @@ import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest 
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
 import { preparationPause, preparationTry, tellPreparationFailed } from './destinations/preparation-wait.mjs';
-import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, refusalWords, startWaitsFor, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
+import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, followupAlertKey, refusedAssignment, refusalWords, startWaitsFor, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
@@ -2646,7 +2646,7 @@ function lateRefusalCall(name,a,{worker,subject}) {
       reply=store.lateReleaseReply(sent.request_id,sent.claim_id,sent.epoch);
   } else if(call==='finish') {
     reply=store.lateRefusedFinish(sent.request_id,sent.claim_id,
-      {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type},actor);
+      {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type,artifactIds:sent.artifact_ids},actor);
   }
   if(reply) notifyAttachedWaiter(sent.request_id);
   return reply;
@@ -4562,7 +4562,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // (src/w2-host-receipt.mjs). Called only after adminOwner accepted the caller.
       const noteFetch=()=>{ try { noteResumeFetch(store.db,{requestId,now:store.nowMs()}); } catch(error) { log({kind:'w2_resume_fetch_note_failed',reason:error.message}); } };
       const heldRead=heldOwnerView(store.db,requestId);
-      if(heldRead) { adminOwner(req,requestId); noteFetch(); return json(res,200,heldRead); }
+      if(heldRead) { adminOwner(req,requestId); noteFetch(); return json(res,200,{...heldRead,...refusedAssignment(store,requestId)}); }
       if(serveW2InboxProjection({store,requestId,operation,parameters:url.searchParams,
         owner:req.headers['x-owner-capability'],res,json}))return;
       const offerFingerprint=url.searchParams.get('offer_fingerprint');
@@ -5743,7 +5743,7 @@ function deferFollowup(held,code,refusal) {
   if(!endsByItself(code)&&wait.refusals>=TELL_AFTER_REFUSALS)
     void ownerNotices.alert('Dalan attention',
       `followup_start_refused: job ${held.request_id} waits to start after ${held.prior_id}; its start was refused (${refusalWords(code,refusal)}) and Dalan keeps trying with growing pauses. It is not lost; inspect with dalan get ${held.request_id}, or end it with dalan cancel ${held.request_id}.`,
-      `alert:followup_start_refused:${held.request_id}:${code}`,{routine:true,groupKind:'followup_start_refused'})
+      followupAlertKey(held.request_id,code,refusal),{routine:true,groupKind:'followup_start_refused'})
       .catch(error=>log({kind:'followup_alert_error',request_id:held.request_id,reason:String(error?.message).slice(0,200)}));
 }
 async function releaseFollowups() {
@@ -5775,7 +5775,11 @@ async function releaseFollowups() {
       }
       if(reply.status===200) { followupDeferrals.forget(held.request_id); settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
       else if(startWaitsFor(reply)) deferFollowup(held,startWaitsFor(reply),reply.body?.error);
-      else { settle(store,held.request_id,'cancelled',`release_refused: ${String(reply.body?.error??`HTTP ${reply.status}`).slice(0,500)}`); log({kind:'followup_cancelled',request_id:held.request_id,reason:'release_refused'}); }
+      else {
+        try { settle(store,held.request_id,'cancelled',`release_refused: ${String(reply.body?.error??`HTTP ${reply.status}`).slice(0,500)}`); }
+        catch(error) { deferFollowup(held,'start_not_prepared',String(error?.message)); continue; }
+        log({kind:'followup_cancelled',request_id:held.request_id,reason:'release_refused'});
+      }
     }
   } catch(error) { log({kind:'followup_release_error',reason:String(error?.message).slice(0,200)}); }
   finally { releasingFollowups=false; }
