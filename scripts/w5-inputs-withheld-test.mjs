@@ -14,6 +14,9 @@ process.env.HOME=home;
 process.env.DOT_BRIDGE_WORKSPACE_ROOT=path.join(home,'work');
 const {hostCheckBlocker}=await import('../src/workspace.mjs');
 const {checkRunOutcome,explainUnrunVerification}=await import('../src/delegated-result-fields.mjs');
+const {messageFor}=await import('../src/destinations/t3.mjs');
+const {legacyPromptFor}=await import('../src/destinations/resume.mjs');
+const {ownerBuildRead}=await import('../src/owner-report-return.mjs');
 const {buildTestSummary,completionFacts}=await import('../src/build-test-summary.mjs');
 const {describeHostCheckObservations,withCheckOutcome}=await import('../src/delegated-result-fields.mjs');
 const {checkOutcome,isTestFailureReason}=await import('../src/lifecycle.mjs');
@@ -36,7 +39,17 @@ test('a withheld input qualifies an observed exit without proving the delivered 
     const expected=`ran, exit ${code}; 1 file was held back: suite.env${code?'; the failure may come from that file':''}`;
     assert.equal(checkRunOutcome(c),'ran');
     assert.equal(withCheckOutcome(c).check_summary,expected.replace(': suite.env',''));
-    assert.ok(buildTestSummary(job).includes(expected));
+    Object.assign(job,{request_id:'fixture_result',status:'finished'});
+    job.report.summary='Finished';
+    const item={kind:'t3',id:'fixture_notice',request_id:job.request_id};
+    function checkAudience() {
+      for(const text of [messageFor(item,job),legacyPromptFor(item,job),buildTestSummary(job),ownerBuildRead(job).test_summary]) {
+        assert.ok(text.includes(expected.replace(': suite.env','')));
+        assert.doesNotMatch(text,/suite\.env/);
+      }
+      assert.ok(ownerBuildRead(job,{exactOwner:true}).test_summary.includes(expected));
+    }
+    checkAudience();
     assert.equal(completionFacts(job).tests,'unconfirmed');
     assert.equal(workerCheckedDelivered(job),false);
     assert.equal(checkOutcome(c,c)[0],'check_skipped');
@@ -44,7 +57,7 @@ test('a withheld input qualifies an observed exit without proving the delivered 
     for(const delegated of [null,job.report.delegated_result])
       assert.ok(describeHostCheckObservations([c],delegated,{scope_excluded}).checks_summary.includes(expected));
     c.evidence.input_diff_sha256=null;
-    assert.ok(buildTestSummary(job).includes(expected),'an unbound exit after setup is still reported');
+    checkAudience(); // an unbound exit after setup is still reported
     assert.equal(completionFacts(job).tests,'unconfirmed');
     c.evidence.input_diff_sha256=digest;
     delete c.evidence.inputs_withheld;

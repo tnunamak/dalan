@@ -47,10 +47,12 @@ function partialQuote(report) {
 }
 
 // The one checks line `get`, the MCP result and ACP show: what Dalan itself saw of the tests, then, apart from it, the quote.
-export function buildTestSummary(job) {
+// A delivery can carry the entire job to a different thread. Only an authorized
+// read supplies the names of withheld files, independently of that job.
+export function buildTestSummary(job,excluded) {
   if(job?.status==='checking') return null;
   const partial=partialQuote(job?.report);
-  return [testEvidence(job)?.line,partial&&`The worker's own summary calls this partial: ${partial}.`].filter(Boolean).join(' ')||null;
+  return [testEvidence(job,excluded)?.line,partial&&`The worker's own summary calls this partial: ${partial}.`].filter(Boolean).join(' ')||null;
 }
 
 // The same two facts in short, for a one-line listing. tests: passed, failed, none (no check ran) or unconfirmed, by Dalan's
@@ -63,7 +65,7 @@ export function completionFacts(job) {
 
 // Only bridge evidence on the exact report; never infer what ran from the
 // worker's result text or promote a workspace observation to owner verification.
-function testEvidence(job) {
+function testEvidence(job,excluded) {
   const report=job?.report, delegated=report?.delegated_result, v=delegated?.verification;
   const found=(state,line)=>({state,line});
   if(job?.assignment?.execution_scope!=='implementation'||!report||!v||
@@ -99,7 +101,7 @@ function testEvidence(job) {
   const checked=[...latest.values()].filter(c=>c.status==='completed'&&c.stop_verified===true&&checkRunOutcome(c)==='ran'&&Number.isSafeInteger(c.exit_code));
   if(checked.length) {
     const lines=checked.map(c=>{
-      const observed=withheldExit(c,job.assignment.scope_excluded);
+      const observed=withheldExit(c,excluded);
       return observed?`${checkName(c.check_id)} ${observed}`:checkText(checkName(c.check_id),c.exit_code,counts(parseTestSummary(c.output_preview).test_count));
     });
     const prepared=checked.some(c=>sha(c.evidence?.host_budget?.dependencies?.lock_sha256))?'; dependencies prepared from the base lockfile':'';
@@ -113,7 +115,7 @@ function testEvidence(job) {
   // workspace, even though it cannot be attributed to the sealed patch.
   const observed=list(ev?.checks).findLast(c=>c?.stop_verified===true&&withheldExit(c)&&
     (!digest||(!c.evidence?.input_diff_sha256&&c.diff_sha256===digest)));
-  if(observed) return found('unconfirmed',`Tests: workspace observation (check input unconfirmed); ${checkName(observed.check_id)} ${withheldExit(observed,job.assignment.scope_excluded)}${output([observed])}.`);
+  if(observed) return found('unconfirmed',`Tests: workspace observation (check input unconfirmed); ${checkName(observed.check_id)} ${withheldExit(observed,excluded)}${output([observed])}.`);
   const skipped=list(ev?.checks_skipped).at(-1)?.reason?.match(/^[a-z][a-z0-9_]{0,63}(?=$|:|;)/)?.[0];
   const outcome=[...latest.values()].at(-1);
   const workspaceReason=outcome?.status==='skipped'?'checks_skipped'
