@@ -258,7 +258,8 @@ const publicationOpShape=op=>!!op&&typeof op==='object'&&!Array.isArray(op)&&typ
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
 const positionalRequestId=id=>id&&(!id.startsWith('-')||(!id.startsWith('--')&&existingRequestId.test(id)));
-function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleIds=false,strictPositionals=false,validateValue,onOption,helpCommand='dalan'}) {
+// extraPositional(extra,first) gives the error for a second positional in strict mode, in place of the generic one.
+function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleIds=false,strictPositionals=false,extraPositional,validateValue,onOption,helpCommand='dalan'}) {
   let id;
   for(let i=0;i<args.length;i++) {
     const arg=args[i];
@@ -267,7 +268,7 @@ function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleI
     if(requestId&&positionalRequestId(arg)) {
       if(id===undefined) { id=arg; continue; }
       if(multipleIds) continue;
-      if(strictPositionals) throw new Error(`${name}: unexpected argument ${JSON.stringify(arg)}. See the options with: ${helpCommand} ${name} --help`);
+      if(strictPositionals) throw extraPositional?.(arg,id)??new Error(`${name}: unexpected argument ${JSON.stringify(arg)}. See the options with: ${helpCommand} ${name} --help`);
     }
     if(arg.startsWith('-')) throw new Error(`${name}: unknown option ${JSON.stringify(arg)}. See the options with: ${helpCommand} ${name} --help`);
   }
@@ -1594,7 +1595,13 @@ async function main() {
     }
     case 'get': {
       const w2=args.includes('--w2-inbox'), w2Report=args.includes('--w2-report'), w2Admission=args.includes('--w2-admission');
-      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report','--w2-admission','--record-forge'],values:['--consumer'],requestId:true,strictPositionals:w2||w2Report||w2Admission});
+      // get reads one ID. A second ID, or any extra word, is refused before anything is read, so a person who pasted two
+      // IDs does not take the first job's result for both. The --w2-* forms keep their own wording.
+      const oneId=(extra,first)=>Object.assign(new Error(`get takes one ID; ${JSON.stringify(extra)} is an extra argument${extra===first?' (the same ID twice)':''}. `+
+        `To read more than one job, run get once for each ID. See the options with: ${cli} get --help`),
+        {fix:(extra!==first&&(existingRequestId.test(extra)||isAgentMessageId(extra))?[first,extra]:[first]).map(each=>`${cli} get ${quotePath(each)}`)});
+      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report','--w2-admission','--record-forge'],values:['--consumer'],requestId:true,strictPositionals:true,
+        extraPositional:w2||w2Report||w2Admission?undefined:oneId});
       if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]});
       if(args.includes('--record-forge')&&(w2Admission||w2Report||w2||id.startsWith('msg_'))) throw new Error('--record-forge needs an ordinary owner job');
       if(w2Admission) {
@@ -1798,7 +1805,9 @@ async function main() {
     }
     case 'inbox': { result=await inbox();
       if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
-      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?ownCommands(terminalSafe(formatUnread(result))):formatInbox(result,line=>ownCommands(line.replace(/^start the runner again: dalan /,()=>`start the runner again: ${dalanCommand()} `))); plainOutput=true; } break; }
+      // An interactive inbox is laid out for the terminal's width; piped text keeps one line per item.
+      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?ownCommands(terminalSafe(formatUnread(result))):formatInbox(result,line=>ownCommands(line.replace(/^start the runner again: dalan /,()=>`start the runner again: ${dalanCommand()} `)),
+        {width:process.stdout.isTTY?process.stdout.columns:undefined}); plainOutput=true; } break; }
     case 'wait': { refuseParsedUnknown('wait'); const [id]=parsedArgs.positionals;
       if(parsedArgs.positionals.length>1) throw new Error('wait accepts one request ID at a time');
       if(parsedArgs.has('--drained')&&parsedArgs.positionals.length) throw new Error('wait --drained takes no request ID');

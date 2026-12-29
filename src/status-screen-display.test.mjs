@@ -100,6 +100,14 @@ test('fresh setup, a worker that never connected, and a pause keep their next ac
   assert.ok(paused.indexOf('Do now: dalan resume') < paused.indexOf('Workers'));
 });
 
+test('an old unread result does not hide the fact that waiting work is still unclaimed', () => {
+  const lines = screenOf({by_worker: {helper: doc(1, {queued:1,finished:2})}, oldest_queue_age_ms:120000,
+    waiting_for_person:{unread_results:{count:1,oldest_at:at(2880)}}});
+  assert.equal(lines[0], 'Dalan is running. No worker has taken the waiting work yet.');
+  assert.match(lines[1], /1 finished result not read/);
+  assert.match(lines.find(line => line.startsWith('Do now:')), /look at what waits for you: dalan inbox --all. Meanwhile, wait for helper to take its job/);
+});
+
 test('normal use with a few workers keeps a row for each one', () => {
   const lines = screenOf({by_worker: {'one-busy': doc(1,{claimed:1,finished:2}), 'two-free': doc(3,{finished:5}), 'three-free': doc(4)}});
   assert.deepEqual(lines.slice(0,3), ['Dalan is working.', 'Waiting for you: nothing', 'Do now: nothing. To send a job: dalan submit --help']);

@@ -12,6 +12,7 @@ import { addressText } from './service-address.mjs';
 import { trustLines } from './service-trust.mjs';
 import { callerRouteLines } from './caller-route-status.mjs';
 import { emptyLookReason } from './worker-empty-look.mjs';
+import { namedWaitLines } from './named-wait.mjs';
 
 const CONNECT_URL = docsUrl('README.md', 'connect-your-own-worker');
 
@@ -279,6 +280,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     if (mode) lines.push(`Worker ${terminalSafeLine(name)} wake mode: ${terminalSafeLine(mode.evidenced_mode)}${mode.declared_mode ? ` (owner declared ${terminalSafeLine(mode.declared_mode)})` : ''}${mode.unattended ? '' : ', not unattended'}. ${terminalSafeLine(mode.evidence)}`);
   }
   for(const [name,w] of byWorker) if(w.cannot_run_commands) lines.push(w.cannot_run_commands.free_gb!==undefined?terminalSafeLine(cannotRunWords(name,w.cannot_run_commands)):`Worker ${terminalSafeLine(cannotRunWords(name,w.cannot_run_commands))}. Jobs that need them go to another worker if one is allowed.`);
+  lines.push(...namedWaitLines(status, { cli }));
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
@@ -417,7 +419,12 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
     ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),
     ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' not sent yet, because the agent that asked is stopped or could not be started'] : []),
   ];
-  if (state === 'Dalan is working.' && forYou.length) todo = `look at what waits for you: ${cli} inbox --all`;
+  // Preserve the ordinary inbox hint, but do not imply that old results mean a queued job is underway. A job sent less than
+  // two minutes ago is not worth a word: a worker that listens takes it within that time.
+  if (state === 'Dalan is working.' && waiting.length && workers.every(w => w.claimed === 0) && !(oldestMs !== null && oldestMs < 120_000)) {
+    state = 'Dalan is running. No worker has taken the waiting work yet.';
+    if (forYou.length) todo = `look at what waits for you: ${cli} inbox --all. Meanwhile, ${todo}`;
+  } else if (state === 'Dalan is working.' && forYou.length) todo = `look at what waits for you: ${cli} inbox --all`;
 
   // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
   const countedMs = Date.parse(status?.unconsumed_results_computed_at ?? ''), old = now - countedMs >= 90_000;
@@ -430,6 +437,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   // Nothing is broken here, so this is a line and never a message.
   for (const w of workers) if (!w.queued && !w.claimed && !w.silent && w.sinceAsk < DAY_MS && w.sinceJob >= DAY_MS) lines.push(`${w.name} asks for jobs and gets none: its last one was ${age(w.sinceJob)} ago.`);
   for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(w.noCommands.free_gb!==undefined?cannotRunWords(w.name,w.noCommands):`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
+  lines.push(...namedWaitLines(status, { cli }));
   lines.push(...screenUnreadWorkerLines(status?.unread_worker_messages??[],now,{age,terminalSafeLine}));
   const diskLow = diskLowLine(status?.disk);
   if (diskLow) lines.push(diskLow);

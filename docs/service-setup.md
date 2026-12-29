@@ -182,6 +182,8 @@ Two other cases look alike, and `dalan status` and the alert tell them apart:
 
 ## Service updates
 
+Reinstalling the npm CLI is not a running-service update. The CLI version and the version selected for the service can differ; see the service status below before assuming a new package is active.
+
 New installs leave automatic updates off. Pass `--auto-update` to enable a daily update check: a systemd user timer on Linux (daily, up to one hour of random delay) and a launchd agent on macOS (every day at a fixed minute between 03:00 and 03:59 that depends on the home). On Linux, a missed run can run when the user manager next starts. On macOS, a check missed while the Mac is shut down or you are logged out is not caught up at the next login; run `dalan service update --check` yourself or wait for the next scheduled check. The install receipt records the installed version as `approved_release`. Reinstalling preserves the saved update preference unless you pass `--auto-update` or `--no-auto-update`. On Linux, the timer needs your systemd user manager to run; it does not configure login lingering.
 
 ```sh

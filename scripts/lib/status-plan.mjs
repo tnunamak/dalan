@@ -128,6 +128,9 @@ export const ALLOWED = [
   { table: 'assignments', cache: null, sql: exact(OPEN_SQL.ended), reason: 'jobs that ended without a worker: the cancellations of the last day by the index recent_owner_cancellations' },
   { table: 'assignments', cache: null, sql: exact(OPEN_SQL.uncorrected), reason: 'originals whose correction was cancelled: the cancellations of the last day by the index recent_owner_cancellations' },
   ...['reports', 'uncorrected', 'known'].map(name => ({ table: 'job_revisions', cache: null, sql: exact(OPEN_SQL[name]), reason: 'an open result leaves out a corrected one: the revisions of one job by the index job_revisions_prior' })),
+  // What is usual for a worker whose jobs stay with it (src/named-wait.mjs): its own pauses between visits (src/worker-rhythm.mjs).
+  { table: 'worker_pauses', cache: 'pickup_alert', sql: 'SELECT started_minute,minutes FROM worker_pauses WHERE worker=? AND started_minute>=? ORDER BY minutes',
+    reason: 'one worker\'s pauses of the last 14 days by the primary key (worker, started_minute): only pauses longer than five minutes are kept and older ones are pruned, so at most about 3,400 rows a worker; read with its pickups once per status cache window' },
   ...UNSEEN,
   ...UNSEEN_SCOPES,
   ...KNOWN_READS.map(read=>read.sql?{...read,sql:exact(read.sql)}:read),

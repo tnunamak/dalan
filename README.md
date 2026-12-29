@@ -45,8 +45,8 @@ npm install -g @tnunamak/dalan
 
 **2. Connect a subagent.** Choose where it runs:
 
-- **In the cloud:** [connect Muse, ChatGPT or another cloud agent](docs/whole-repositories.md). Those steps include step 3, so go on with step 4 here. Muse looks for jobs by itself, every 15 minutes, after you paste one text; ChatGPT takes one when you ask it to.
-- **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files. With [opencode](https://opencode.ai) 2, once you have installed it:
+- **In the cloud:** a hosted subagent reaches Dalan through a public web address. [Connect Muse, ChatGPT or another cloud agent](docs/whole-repositories.md). Those steps include step 3, so go on with step 4 here. After you paste one text, Muse can look for jobs every 15 minutes; a check can run late. ChatGPT takes a job when you ask it: "Take the next Dalan job."
+- **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files. With [opencode](https://opencode.ai) 2, once you have installed it and checked the version that runs in your shell:
 
   ```sh
   dalan service install --worker helper --local --enable-workspace
@@ -55,7 +55,7 @@ npm install -g @tnunamak/dalan
 
   The first command asks you to accept that programs on this computer can use Dalan as you: type `y`. The second one asks for six characters that it shows, then says `Waiting for jobs`. Leave it running. It takes each job by itself. [Other agents, and what they may do](docs/worker-run.md)
 
-**3. Choose a repository** that is on GitHub, with your latest work pushed, and add Dalan to Claude Code. A remote agent sees only what is on GitHub. Use the name of your subagent in place of `helper`. A private repository also needs the [GitHub CLI](https://cli.github.com), signed in.
+**3. Choose a repository** that is on GitHub, with your latest work pushed, and add Dalan to Claude Code. A remote agent sees the allowed repository snapshots on GitHub and the job inputs you send; it does not see unpushed changes unless you include them in the job. Use the name of your subagent in place of `helper`. A private repository also needs the [GitHub CLI](https://cli.github.com), signed in.
 
 ```sh
 dalan worker allow helper OWNER/REPO
@@ -103,7 +103,7 @@ You don't have to mention Dalan. Claude Code does small edits itself, hands out 
 
 ---
 
-Keep the computer on while jobs run. **Stuck?** See [Troubleshooting](docs/cookbook/08-troubleshooting.md), or [open an issue](https://github.com/tnunamak/dalan/issues/new/choose) without private links and codes. To remove Dalan, [three commands](docs/whole-repositories.md#remove-dalan).
+Keep the computer on while jobs run. **Stuck?** See [Troubleshooting](docs/cookbook/08-troubleshooting.md), or [open an issue](https://github.com/tnunamak/dalan/issues/new/choose) without private links and codes. To remove Dalan, see [what to review first](docs/whole-repositories.md#remove-dalan).
 
 Independent project: Muse belongs to Meta, ChatGPT to OpenAI and Claude to Anthropic. Dalan uses the custom connectors that they offer, and their terms apply.
 

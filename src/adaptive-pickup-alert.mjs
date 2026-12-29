@@ -15,14 +15,18 @@ const key=worker=>'pickup_alert_v1:'+worker;
  * Else it is the wait that 95 of 100 of the worker's pickups stayed under, never less than the pickup deadline and never over two hours,
  * so that a bad week does not teach Dalan to be silent.
  */
-export function pickupAlertTime(db,worker,limits,nowMs) {
+export function pickupAlertTime(db,worker,limits,nowMs,waits=null) {
   const configured=limits.workerPickupAlertMs?.[worker], floor=limits.dispatchBoundMs??20*MINUTE;
   if(configured!==undefined)return {after_ms:configured,basis:'worker_pickup_alert_ms',pickups:null};
-  const waits=db.prepare(`SELECT * FROM pickup_deadlines WHERE worker=? AND closed_reason='claimed' AND closed_at>=? AND capacity_state='known'
-    ORDER BY closed_at DESC LIMIT ${HISTORY_ROWS}`).all(worker,new Date(nowMs-HISTORY_MS).toISOString())
-    .map(row=>eligibleWaitMs(row,Date.parse(row.closed_at))).filter(n=>Number.isFinite(n)&&n>=0).sort((a,b)=>a-b);
+  waits??=pickupWaits(db,worker,nowMs);
   if(waits.length<MIN_SAMPLES)return {after_ms:floor,basis:'dispatch_bound_ms',pickups:waits.length};
   return {after_ms:Math.max(floor,Math.min(MAX,waits[Math.ceil(waits.length*.95)-1])),basis:'pickups',pickups:waits.length};
+}
+/** How long this worker's own pickups of the last 14 days waited, in ms, shortest first (its newest 1,000 at most). */
+export function pickupWaits(db,worker,nowMs) {
+  return db.prepare(`SELECT * FROM pickup_deadlines WHERE worker=? AND closed_reason='claimed' AND closed_at>=? AND capacity_state='known'
+    ORDER BY closed_at DESC LIMIT ${HISTORY_ROWS}`).all(worker,new Date(nowMs-HISTORY_MS).toISOString())
+    .map(row=>eligibleWaitMs(row,Date.parse(row.closed_at))).filter(n=>Number.isFinite(n)&&n>=0).sort((a,b)=>a-b);
 }
 // {episode,settled,at,jobs,not_before?}: the alert that is open for this worker, or null. A damaged record cannot say which jobs were named. It then
 // stands for the jobs that are late now, which it may have named: silence about those, and about no job that becomes late afterwards when none is.

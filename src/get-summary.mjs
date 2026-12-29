@@ -7,6 +7,7 @@ import { shellId } from './answer-owner-receipt.mjs';
 import { decideLine } from './inbox.mjs';
 import { implementationPatchNote } from './implementation-completion-words.mjs';
 import { afterJobCost, showDecisionPrompt } from './after-job-cost.mjs';
+import { patchTargetLines, patchReviewHint } from './terminal-job-words.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -86,7 +87,11 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
       'This records "applied"; you can still apply it to your own folder.');
   }
   if (partial) lines.push('', `Partial patch: ${partial.size} bytes (the build is still blocked; review before applying).`);
-  const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : completedUnappliedPatch(job) ? `${cli} apply ${id}` : state === 'finished' ? decisionCommand(job, { id, cli })
+  if (partial || completedUnappliedPatch(job)) lines.push(...patchTargetLines(job));
+  if (state === 'queued' && !waiting.length) lines.push(`Queued: waiting for a worker to take this job. Inspect its state: ${cli} status --request ${id} --json`);
+  if (waiting.length) lines.push(`Open questions: ${cli} questions ${id} --json`);
+  if (state === 'finished' && ['blocked', 'failed', 'refused_by_provider'].includes(report?.outcome)) lines.push('The job ended without a successful report. Read it before deciding what to do.');
+  const next = correctionAction(job, cli) ?? (partial ? patchReviewHint(id, cli) : completedUnappliedPatch(job) ? patchReviewHint(id, cli) : state === 'finished' ? decisionCommand(job, { id, cli })
     : waiting.length ? waiting.map(q => q.human_only ? 'A human must take the required operator action.'
       : `${cli} answer ${id} ${q.question_id} "TEXT"`).join('\n      ')
     // Waiting alone does not move a job that Dalan has a word on: that word says what does.
@@ -208,9 +213,9 @@ export function formatGetEndNote(job, options) {
 function formatGetBaseNote(job, { id, cli }) {
   const correction = correctionAction(job, cli);
   if (correction) return `Next: ${correction}`;
-  if (partialPatch(job)) return `Partial patch (build still blocked): ${cli} apply ${id} --dir CHECKOUT`;
+  if (partialPatch(job)) return `Partial patch (build still blocked): ${patchReviewHint(id, cli)}`;
   const decide = job?.decision || job?.superseded_by || job?.revised_by ? null : `decide: ${decideLine(shellId(id), cli)}`;
-  if (completedUnappliedPatch(job)) return `Next: ${cli} apply ${id}${decide ? `\nor ${decide}` : ''}`;
+  if (completedUnappliedPatch(job)) return `Next: ${patchReviewHint(id, cli)}${decide ? `\nor ${decide}` : ''}`;
   return job?.status === 'finished' && hasSuccessfulReport(job) ? decide : null;
 }
 
