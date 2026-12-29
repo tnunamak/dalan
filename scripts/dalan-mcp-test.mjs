@@ -587,7 +587,7 @@ try {
   assert.equal(byName.dalan_forecast.annotations.readOnlyHint, true);
   assert.equal(byName.dalan_forecast.annotations.idempotentHint, true);
   assert.equal(byName.dalan_submit.annotations.destructiveHint, false);
-  assert.deepEqual(byName.dalan_wait.inputSchema.required, ['request_id']);
+  assert.equal(byName.dalan_wait.inputSchema.properties.request_ids.maxItems, 20);
   assert.equal(byName.dalan_wait.inputSchema.properties.timeout_seconds.maximum, 1800);
 
   assert.deepEqual(byName.dalan_questions.inputSchema.required, ['id']);
@@ -840,6 +840,11 @@ try {
   const early = await call('dalan_wait', { request_id: requestId, timeout_seconds: 1 });
   assert.notEqual(early.isError, true, 'a wait timeout is a state, not an error');
   assert.equal(textOf(early).status, 'timeout');
+  const several = await call('dalan_wait', { request_ids: [requestId, requestId], timeout_seconds: 1 });
+  assert.notEqual(several.isError, true, JSON.stringify(several));
+  assert.deepEqual(textOf(several), { status: 'timeout', jobs: [{ request_id: requestId, status: 'timeout' }], still_open: [requestId] });
+  for (const ids of [{}, { request_id: requestId, request_ids: [requestId] }])
+    assert.match((await call('dalan_wait', ids)).content[0].text, /request_id for one job or request_ids for several/);
   const notFinished = await call('dalan_result', { request_id: requestId });
   assert.notEqual(notFinished.isError, true);
   assert.notEqual(textOf(notFinished).status, 'finished');
@@ -950,6 +955,8 @@ try {
   const { claim_id: nextClaim } = await claimAsNext(requestId);
   await workerCall('consume_answer', { request_id: requestId, claim_id: nextClaim, question_id: questionId });
   await workerCall('finish', { request_id: requestId, claim_id: nextClaim, outcome: 'completed', summary: 'mcp roundtrip report', result: 'mcp roundtrip report' });
+  const both = textOf(await call('dalan_wait', { request_ids: [requestId], timeout_seconds: 20 }));
+  assert.deepEqual([both.status, both.jobs, both.still_open], ['finished', [{ request_id: requestId, status: 'finished' }], []]);
   const waited = await call('dalan_wait', { request_id: requestId, timeout_seconds: 20 });
   assert.notEqual(waited.isError, true, JSON.stringify(waited));
   assert.equal(textOf(waited).status, 'finished');

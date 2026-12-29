@@ -4378,7 +4378,10 @@ const adminServer=http.createServer(async(req,res)=>{
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):(existingRequest??store.get(payload.request_id)).destination_approval?.snapshot??null;
       const submissionWarnings=[...(keptNote?[keptNote]:[]),...(order?.warnings??[]),...publicTitleWarnings(payload),...implementationSubmissionWarnings(payload),
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
-      const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);};
+      // Only an owner's plan counts here: it says which checks prove a change of this repository.
+      const testedHere=()=>{try{return store.verificationRequirements(payload,'host',{warn:false})?.plan?.checks.length>0;}catch{return false;}};
+      const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);
+        else if(body.review!==true&&['worker','none'].includes(body.execution)&&testedHere())submissionWarnings.push(`This job comes back untested: --execution ${body.execution} switches off the check that this computer has for the repository. For a tested change, ask for --execution host.`);};
       const warnNoCommands=()=>{
         const disk=!retry?store.diskBuildHold(assignedWorker,payload):null;
         const commandState=!retry&&needsCommands(jobExecution)?store.cannotRunCommands(assignedWorker):null;

@@ -35,11 +35,17 @@ test('installed descriptions invite proactive repository handoff without moving 
     assert.match(description,/Use Dalan proactively/);
     assert.match(description,/self-contained GitHub repository/);
     assert.match(description,/code changes, reviews, investigations, or test runs/);
+    assert.match(description,/one big task cut into parts sent side by side/);
+    assert.ok(description.length<400,'description stays under 400 characters');
     assert.match(text,/local services, devices, secrets, or interactive back-and-forth/);
   }
   assert.match(skill,/even when the user does not name Dalan or ask for delegation/);
   assert.match(skill,/the parent opens the draft with `dalan_publish` after the owner.s check has passed/);
   assert.match(agent,/parent alone handles an authorized pull request/);
+  assert.match(skill,/## A big task: cut it, send the parts together, join the results/);
+  assert.match(skill,/never invent work to fill a worker/);
+  assert.match(agent,/You carry one part of a task/);
+  assert.match(agent,/do not cut it further/);
 });
 
 test('session start announces unread results through the shipped hook script',()=>{
@@ -227,6 +233,9 @@ if(f[a]===undefined) setTimeout(()=>{},60_000); else if(f[a]===null) process.exi
     assert.equal(start({away:called(4*DAY),closed:{...called(60_000),wake_mode:{runner:'stopped'}}}).said,'','nobody is there');
     assert.equal(start({near:called(60_000)},{repos:['fixture/other']}).said,'','another repository');
     assert.equal(start({near:called(60_000)},{env:{DALAN_WORKER_RUN:'1'}}).said,'','inside a job');
+    const plain=start({near:called(60_000)}).said, inT3=start({near:called(60_000)},{env:{T3CODE_THREAD_ID:'thread-1'}}).said;
+    for(const text of [plain,inT3]) assert.match(text,/Split what the person asked for into every part.*send them all at once before you start on it yourself\. Never invent work/);
+    assert.match(plain,/dalan:dalan agent in the background/); assert.match(inT3,/dalan_submit once for each part.*dalan wait ID ID/); assert.doesNotMatch(inT3,/dalan:dalan agent/);
     const from=url=>{ spawnSync('git',['-C',dir,'remote','set-url','origin',url]); return names(start({near:called(60_000)}).said); };
     for(const url of ['https://github.com/fixture/shop.git','https://token@github.com/fixture/shop/','ssh://git@github.com/fixture/shop','ssh://git@ssh.github.com:443/fixture/shop.git','github.com:fixture/shop.git'])
       assert.equal(from(url),'near',url);
@@ -236,10 +245,42 @@ if(f[a]===undefined) setTimeout(()=>{},60_000); else if(f[a]===null) process.exi
     const unread=start({near:called(60_000)},{answers:{inbox:{notice:'Dalan: 1 finished job.',items:[]}}}).said;
     assert.match(unread,/^Dalan: 1 finished job\. Tell the user/); assert.equal(names(unread),'near');
     const late=start({near:called(60_000)},{answers:{status:undefined}});
-    assert.equal(late.said,'','no answer in time'); assert.ok(late.ms<4000,`waited ${late.ms} ms`);
+    assert.equal(late.said,'','no answer in time'); assert.ok(late.ms<9000,`waited ${late.ms} ms`);
     const down=start({near:called(60_000)},{answers:{inbox:null,status:undefined,worker:undefined}});
     assert.equal(down.said,'','Dalan does not answer'); assert.ok(down.ms<950,`waited ${down.ms} ms although Dalan had refused at once`);
   } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('session start allows three concurrent slow discovery replies and keeps a notice on timeout',{skip:process.platform==='win32'},()=>{
+  const dir=mkdtempSync(join(tmpdir(),'dalan-slow-start-')), bin=join(dir,'bin'), script=join(root,'claude','session-start-inbox.mjs');
+  try {
+    mkdirSync(bin);
+    writeFileSync(join(bin,'git'),`#!${process.execPath}
+setTimeout(()=>console.log('https://github.com/fixture/shop.git'),2000);
+`,{mode:0o755});
+    writeFileSync(join(bin,'dalan'),`#!${process.execPath}
+const [a]=process.argv.slice(2), late=process.env.LATE==='1';
+if(a==='wake') process.exit(0);
+if(a==='inbox') console.log(JSON.stringify({notice:'Dalan: 1 finished job.'}));
+if(a==='worker') setTimeout(()=>console.log(JSON.stringify({workers:[{worker:'near',repos:['fixture/shop']}]})),2000);
+if(a==='status') setTimeout(()=>console.log(JSON.stringify({by_worker:{near:{last_call_at:new Date().toISOString()}}})),late?7000:2000);
+`,{mode:0o755});
+    const start=late=>{
+      const from=Date.now();
+      const run=spawnSync(process.execPath,[script],{cwd:dir,encoding:'utf8',timeout:12000,
+        input:JSON.stringify({session_id:'11111111-1111-4111-8111-111111111111'}),
+        env:{...process.env,PATH:bin+':'+process.env.PATH,HOME:dir,LATE:late?'1':'0'}});
+      assert.equal(run.status,0,run.stderr);
+      return {ms:Date.now()-from,said:JSON.parse(run.stdout).hookSpecificOutput.additionalContext};
+    };
+    const slow=start(false);
+    assert.match(slow.said,/workers?: near/,'all three two-second replies make the hint available');
+    assert.ok(slow.ms<6000,`parallel calls took ${slow.ms} ms`);
+    const late=start(true);
+    assert.match(late.said,/^Dalan: 1 finished job\./);
+    assert.doesNotMatch(late.said,/remote subagents may work/);
+    assert.ok(late.ms<10000,`timeout took ${late.ms} ms`);
+  } finally {rmSync(dir,{recursive:true,force:true});}
 });
 
 test('the marketplace of this repository offers the plugin from its folder',()=>{

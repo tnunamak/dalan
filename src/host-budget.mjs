@@ -168,7 +168,7 @@ export function resolveHostPreparedInputs(dir,{setupCache=null,executionInputSha
   return {dependencies,goModules,baseLockfileVerified:pinned&&!!(dependencies||goModules)};
 }
 
-async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, verifyDependencyInputs, checkRunId, receiptDir, setupCache = null, setupMaxBytes = null, preparedEnv = null, companionMount = null, changedFilesFile = null, toolchain = null, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
+async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, verifyDependencyInputs, checkRunId, receiptDir, setupCache = null, setupMaxBytes = null, preparedEnv = null, companionMount = null, changedFilesFile = null, toolchain = null, cancelled = () => false, onStarted, onOutputStarted, seat = 0, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
   if (!enabled) throw new Error('host_execution_disabled: set DALAN_HOST_CHECKS=1 to opt in');
   if (process.platform !== 'linux') throw new Error(`host budget backend unavailable on ${process.platform}`);
   budgets = parseHostBudget(budgets);
@@ -261,7 +261,9 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   // the suffix its suite set, or else a unit of its own, so it can never occupy the unit the live bridge needs.
   const suffix = process.env.NODE_ENV === 'production' ? undefined : (process.env.DALAN_HOST_CHECK_UNIT_SUFFIX || (processUnitSuffix ??= `proc-${process.pid}-${randomUUID()}`));
   if (suffix && !/^[a-zA-Z0-9-]{1,80}$/.test(suffix)) throw new Error('invalid DALAN_HOST_CHECK_UNIT_SUFFIX');
-  const unit = `dot-bridge-host-check${suffix ? '-' + suffix : ''}.service`;
+  if (!Number.isSafeInteger(seat) || seat < 0 || seat > 999) throw new Error('invalid host check seat');
+  // The first seat keeps the name that other bridge processes also reserve. Each further check beside it has its own (src/checker-lane.mjs).
+  const unit = `dot-bridge-host-check${suffix ? '-' + suffix : ''}${seat ? `-seat-${seat + 1}` : ''}.service`;
   const oomKey = `${unit}#${createHash('sha256').update(JSON.stringify({ dir: workingDir, phases, budgets })).digest('hex')}`;
   const oomKilledAt = oomKilledReservations.get(oomKey);
   if (oomKilledAt !== undefined && now() - oomKilledAt < HOST_CHECK_OOM_RETRY_DELAY_MS) return deferredOomReservation({ unit, budgets, killedAt: oomKilledAt, at: now() });

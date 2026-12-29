@@ -83,3 +83,29 @@ test('production Workspace wrapper coalesces across jobs before the native launc
   await Promise.all([a,bCancelled,c]);
   assert.deepEqual(started,['id-a','id-c']);
 });
+
+test('checks run side by side while the computer has room; the next one in turn is not passed by a smaller one',async()=>{
+  const { hasRoom }=await import('../src/checker-lane.mjs'), GB=2**30;
+  let free=40*GB; const starts=[], lane=await scheduler({room:(job,active)=>hasRoom(job,active,{free,cores:32})});
+  const add=(id,owner,memory,start=(ticket,seat)=>starts.push([id,seat,ticket]))=>lane.offer({owner,memory,now:0,start,reject:assert.fail});
+  const names=()=>starts.map(([id,seat])=>`${id}@${seat}`);
+  add('a','x',6*GB);add('b','x',6*GB);add('big','y',24*GB);add('c','z',2*GB);
+  assert.deepEqual(names(),['a@0','b@1'],'24 GB do not fit beside them, and c waits behind it');
+  lane.settle(starts[0][2],{stop},1);assert.deepEqual(names().slice(2),['big@0','c@2']);
+  lane.settle(starts[1][2],{stop},2);
+  lane.settle(starts[2][2],{stop},3);lane.settle(starts[3][2],{stop},4);assert.equal(lane.running,0);
+  free=GB;add('alone','x',16*GB);add('next','x',GB);assert.deepEqual(names().slice(4),['alone@0'],'the first one always starts, as before');
+  assert.equal(lane.settle(starts[4][2],{stop:{verified:false}},5),true);free=40*GB;lane.advance(6);
+  assert.deepEqual(names().slice(5),['next@1'],'a seat whose stop is not proved stays taken, with its whole memory');
+  assert.equal(hasRoom({memory:GB},[{memory:GB}],{free,cores:4}),false);assert.equal(hasRoom({},[{memory:GB}],{free,cores:32}),false);
+});
+
+test('a check that got no seat is busy, not failed, and it waits longer than the longest check may run',async()=>{
+  const { CHECKER_QUEUE_LIMITS, NO_SEAT }=await import('../src/checker-lane.mjs'), { HOST_BUDGET_CEILINGS }=await import('../src/host-budget.mjs');
+  assert.ok(CHECKER_QUEUE_LIMITS.waitMs>HOST_BUDGET_CEILINGS.wall_ms);
+  const { Workspace }=await import('../src/workspace.mjs');
+  const run=code=>Workspace.prototype.runConfined.call({store:{db:{prepare:()=>({get:()=>({owner_hash:`o-${code}`})})}},runAdmittedCheck:async()=>{ throw Object.assign(new Error(code),{code}); }},
+    'id','/unused',['unused'],{},{checkRunId:`check_${code}`,cancelled:()=>false});
+  for(const code of NO_SEAT) { const busy=await run(code); assert.deepEqual([busy.check_busy,busy.notStarted,busy.stop.verified,busy.error],[true,true,true,code]); }
+  await assert.rejects(run('something_else'),{code:'something_else'});
+});

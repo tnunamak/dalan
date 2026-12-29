@@ -53,7 +53,7 @@ while(events.length) {
   const event=events.shift();
   time=event.when;lane.advance(time);event.run();lane.advance(time);
 }
-lane.advance(time+120_000);
+lane.advance(time+lane.waitMs);
 if(lane.active||lane.waiting||active||maxActive!==1||began.length+Object.values(denied).reduce((a,b)=>a+b,0)!==730)
   throw new Error('bad accounting or unsettled synthetic reservations');
 const distribution=key=>Object.fromEntries([['p50',.5],['p95',.95]].map(([q,p])=>[q,fmt(began.map(row=>row[key]),p)]));

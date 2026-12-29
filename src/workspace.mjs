@@ -38,7 +38,7 @@ import { scheduleCommittedVerification } from './delegated-verification-followup
 import { canAcceptBusyFinish, readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
-import { runInCheckerLane } from './checker-lane.mjs';
+import { NO_SEAT, runInCheckerLane } from './checker-lane.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
 import { uploadedArtifactId, decodeUploadedPatch, uploadedChange, UPLOADED_PATCH_MAX_BYTES } from './uploaded-apply-patch.mjs';
 import { listPatchFiles, stackPatches, UNPACKED_MOST, unpackedSize, statIfPresent, switchFiles } from './patch-files.mjs';
@@ -3496,13 +3496,16 @@ export class Workspace {
     const owner=this.store.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(requestId)?.owner_hash;
     const cancelled=options.cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed');
     return runInCheckerLane({
-      owner:owner??'legacy-owner',cancelled,
+      owner:owner??'legacy-owner',memory:spec.host_budget?.memory_bytes,cancelled,
       verifyStop:()=>readVerifiedHostStop({receiptDir:path.join(root,'host-receipts'),checkRunId}),
-      run:()=>this.runAdmittedCheck(requestId,dir,command,spec,{...options,cancelled,singleAttempt:true}),
+      run:seat=>this.runAdmittedCheck(requestId,dir,command,spec,{...options,cancelled,singleAttempt:true,seat}),
+    }).catch(error=>{
+      if(!NO_SEAT.has(error?.code)) throw error;
+      return {check_busy:true,notStarted:true,busy_retries:0,error:error.code,phases:[],stop:{verified:true,reason:'host_not_started'},dependencies:null,timedOut:false,cancelled:false};
     });
   }
 
-  async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,verifyDependencyInputs,onStarted,singleAttempt=false,assertAuthority}={}) {
+  async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,verifyDependencyInputs,onStarted,singleAttempt=false,seat=0,assertAuthority}={}) {
     assertAuthority?.();
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
@@ -3529,7 +3532,7 @@ export class Workspace {
       if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
         throw new Error('first_party_build_authority_changed');
     }
-    return runHostBudget({dir,budgets,singleAttempt,verifyDependencyInputs,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,changedFilesFile:spec.changedFilesFile??null,
+    return runHostBudget({dir,budgets,singleAttempt,seat,verifyDependencyInputs,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,changedFilesFile:spec.changedFilesFile??null,
       onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
