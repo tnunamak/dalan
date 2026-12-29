@@ -416,8 +416,14 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   ];
   if (state === 'Dalan is working.' && forYou.length) todo = `look at what waits for you: ${cli} inbox --all`;
 
-  const lines = [state, `Address: ${url ?? 'unknown'}${/^http:\/\/127\.0\.0\.1[:/]/.test(`${url ?? ''}/`) ? ' (this computer only)' : ''}`, `Home:    ${home}${trial ? ' (trial)' : ''}`];
-  lines.push(...screenWorkerRows(workers,{age,waitingDetail,oldestMs,waitingCount:waiting.length}));
+  // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
+  const countedMs = Date.parse(status?.unconsumed_results_computed_at ?? ''), old = now - countedMs >= 90_000;
+  const attention = [`Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}${old ? ` (finished results counted ${age(now - countedMs)} ago)` : ''}`];
+  const untaken = noAgentTookLine(status?.waiting_for_person, cli, { steps: false, now });
+  if (untaken) attention.push(untaken);
+  const reminder=unreadReminderLine(status,cli); if(reminder) attention.push(reminder);
+  const lines = [state, ...attention, `Do now: ${todo}`, '', `Address: ${url ?? 'unknown'}${/^http:\/\/127\.0\.0\.1[:/]/.test(`${url ?? ''}/`) ? ' (this computer only)' : ''}`, `Home:    ${home}${trial ? ' (trial)' : ''}`];
+  lines.push(...screenWorkerRows(workers,{age,waitingDetail,oldestMs,waitingCount:waiting.length,cli}));
   // Nothing is broken here, so this is a line and never a message.
   for (const w of workers) if (!w.queued && !w.claimed && !w.silent && w.sinceAsk < DAY_MS && w.sinceJob >= DAY_MS) lines.push(`${w.name} asks for jobs and gets none: its last one was ${age(w.sinceJob)} ago.`);
   for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(w.noCommands.free_gb!==undefined?cannotRunWords(w.name,w.noCommands):`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
@@ -428,12 +434,6 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   lines.push(...(status?.worker_unclaimed_ready_looks??[]).map(row=>terminalSafeLine(formatReadyLook(row))));
   const cancelled = cancelledPlacesLine(status, cli, { steps: false });
   if (cancelled) lines.push(cancelled);
-  // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
-  const countedMs = Date.parse(status?.unconsumed_results_computed_at ?? ''), old = now - countedMs >= 90_000;
-  lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}${old ? ` (finished results counted ${age(now - countedMs)} ago)` : ''}`, `Do now: ${todo}`);
-  const untaken = noAgentTookLine(status?.waiting_for_person, cli, { steps: false, now });
-  if (untaken) lines.splice(-1, 0, untaken);
-  const reminder=unreadReminderLine(status,cli); if(reminder) lines.splice(-1,0,reminder);
   lines.push(...ownerLimitLines(status, now, { ordinary: false }));
   // An agent with an old plugin works with old instructions and may lack a tool. Nothing else would tell its owner.
   const review=pluginReview(status?.requester_plugins,cli);
