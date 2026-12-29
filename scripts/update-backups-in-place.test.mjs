@@ -371,3 +371,37 @@ test('what a killed update had copied is gone before the next one looks for room
   f.seams.freeBytes = () => { there ??= fs.existsSync(left); return 1e12; };
   await f.update(); assert.equal(there, false);
 });
+
+for (const mode of ['compatible','needs approval','missing builder']) {
+  test('go-back after first enabling plugins on the new release: '+mode, async t=>{
+    const { configureRequesterPlugins, requesterPluginStatus } = await import('../src/requester-plugins.mjs');
+    const { formatStatusScreen, formatStatusSummary } = await import('../src/status-summary.mjs');
+    const f = fixture(t,{format:true}), home=f.home;
+    if(mode!=='missing builder') {
+      fs.cpSync(path.join(root,'integrations/harnesses'),path.join(f.oldRepo,'integrations/harnesses'),{recursive:true});
+      fs.copyFileSync(path.join(root,'src/requester-wait-budget.mjs'),path.join(f.oldRepo,'src/requester-wait-budget.mjs'));
+      const tools=mode==='compatible'?['dalan_wait']:['dalan_wait','fixture_extra_tool'];
+      write(path.join(f.oldRepo,'src/mcp-stdio.mjs'),'export const advertisedToolNames=()=>'+JSON.stringify(tools));
+    }
+    const done=await f.update();
+    assert.equal(done.outcome,'updated');
+    await configureRequesterPlugins({home,candidate:root,version:'1.0.1',action:'on',account:home});
+    const current=path.join(home,'requester-integrations/local/current'), before=fs.readlinkSync(current);
+    assert.equal((await goBackService({home},f.seams)).outcome,'go_back_requires_yes');
+    assert.equal(fs.readlinkSync(current),before);
+    f.seams.probeService=backAt;
+    const result=await goBackService({home,yes:true},f.seams);
+    assert.equal(result.outcome,'went_back');
+    isBack(f,mode);
+    const plugins=requesterPluginStatus(home,'1.0.0',{account:home});
+    if(mode==='compatible') {
+      assert.match(fs.readlinkSync(current),/^1\.0\.0-/);
+      assert.doesNotMatch(result.message,/plugins (on|accept)/);
+    } else {
+      assert.equal(fs.readlinkSync(current),before);
+      const command=mode==='needs approval'?'dalan service plugins accept '+plugins.review.token:'dalan service plugins on';
+      for(const text of [result.message,...[formatStatusScreen,formatStatusSummary].map(format=>format({requester_plugins:plugins},{home}))])
+        assert.ok(text.includes(command),text);
+    }
+  });
+}

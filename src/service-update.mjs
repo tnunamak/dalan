@@ -15,7 +15,8 @@ import { pendingUpdate, keptUpdates, updaterRunning, beginAutomaticRecovery, aut
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
-import { configureRequesterPlugins, prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
+import { pluginReview } from './status-summary.mjs';
+import { configureRequesterPlugins, requesterPluginAttention, prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
 import { requireUpgradeCustody } from './service-recovery-custody.mjs';
 import { planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages, CONFIG_MIGRATIONS, compareVersions } from './config-migrations.mjs';
 import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, rebindRestoredServiceHome, verifyManagedServiceOwner } from './service-home-binding.mjs';
@@ -910,7 +911,10 @@ function restoreFiles(home, tx) {
   // A go-back selects the older release last (finishGoBack): until then the newer one, which knows this journal, finishes a go-back that was cut off.
   if (!tx.owner_go_back) select(home, tx.oldRepo);
   // A damaged plugin folder must never keep the service from going back.
-  try { switchRequesterPlugins(home, tx.requester_plugins, { rollback: true, goBack: tx.owner_go_back }); }
+  try {
+    if (tx.owner_go_back && tx.go_back_plugins) switchRequesterPlugins(home, tx.go_back_plugins, { goBack: true });
+    else switchRequesterPlugins(home, tx.requester_plugins, { rollback: true, goBack: tx.owner_go_back });
+  }
   catch (error) { console.error(`dalan: the plugin for Claude Code and Codex did not go back (${error.message}). Run dalan status.`); }
   if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
   // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
@@ -1811,6 +1815,16 @@ export async function goBackService({ home, yes = false }, seams = {}) {
     try { savedRelease = JSON.parse(fs.readFileSync(path.join(tx.oldRepo, 'package.json'), 'utf8')); }
     catch { fail('cannot verify the saved release version'); }
     if (typeof tx.oldVersion !== 'string' || !tx.oldVersion || savedRelease?.version !== tx.oldVersion) fail('saved release version does not match its update record');
+    // A plugin first enabled after this update has no previous selection.
+    // Stage the saved release before stopping and journal the ordinary comparison
+    // so recovery cannot treat a new permission as previously approved.
+    const priorPlugin = tx.requester_plugins?.[0];
+    if ((!priorPlugin?.old || priorPlugin.h) && !tx.go_back_plugins && tx.phase !== 'committed') {
+      try {
+        const plan = await prepareRequesterPlugins({home,candidate:tx.oldRepo,version:tx.oldVersion});
+        if (plan.length) tx.go_back_plugins = plan;
+      } catch { /* Keep the current pair. Report the selection after the service is back. */ }
+    }
     await control(tx.oldReceipt, 'stop');
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
     restoreFromJournal(home, tx);
@@ -1819,6 +1833,8 @@ export async function goBackService({ home, yes = false }, seams = {}) {
     if (live.version !== tx.oldVersion) fail(`the running service answers as ${live.version}, not ${tx.oldVersion}`);
     const kept = keptUpdates(home).filter(dir => formatChanged(keptJournal(dir))).at(-1);
     result = { outcome: 'went_back', version: tx.oldVersion, kept, message: `Release ${tx.oldVersion} runs again with your settings and data from before the update. The saved copy is still in ${kept}; delete that folder when you no longer need it.` };
+    const notice = pluginReview(requesterPluginAttention(home,tx.oldVersion));
+    if (notice) result.message += ' ' + notice;
     return result;
   } catch (error) {
     result = { outcome: 'go_back_failed', message: `${String(error.message).replace(/\.$/, '')}. Run dalan service go-back --yes again, or dalan service status --home ${home} to see what is left to do.` };
