@@ -32,7 +32,7 @@ const unavailable=(reason,fix,detail)=>Object.assign(new Error(reason===AUTO_CON
   ?`${AUTO_CONTINUATION_REFUSAL}: this release does not start a session by itself`:`${continuationUnavailableReason} (${reason}${typeof detail==='string'?`:${detail}`:''})`),
   {code:reason===AUTO_CONTINUATION_REFUSAL?AUTO_CONTINUATION_REFUSAL:reason==='route_unqualified'?'route_unqualified':CONTINUATION_UNAVAILABLE,
   fix:[...(fix?[fix]:[]),'read results with: dalan inbox --all (each finished job is kept there)']});
-const THREADS_USAGE='usage: dalan wake threads on [--questions] [--helpers] | off | status | limit --per-thread N --total N | never add|remove thread:ID|account:ID|model:NAME | only add|remove thread:ID';
+const THREADS_USAGE='usage: dalan wake threads on [--questions] [--helpers] | off | status | limit --per-thread N --total N | never add|remove thread:ID|account:ID|model:NAME | only add|remove thread:ID|created-by:agent';
 const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_hours --evidence REF [--clarify] | dalan wake w24 status';
 /** `dalan wake policy` cap flags and the policy cap each sets (src/w2-owner-policy.mjs POLICY_CAP_FIELDS). */
 const CAP_FLAGS=Object.freeze({'--max-per-chain':'chain','--max-per-binding-24h':'binding24h','--max-per-owner-24h':'owner24h','--max-attention-per-binding-24h':'attentionBinding24h','--max-attention-per-owner-24h':'attentionOwner24h'});
@@ -62,15 +62,15 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
     // Agents in T3 Code threads (src/thread-messages.mjs): the switch, whom Dalan never starts, and the only ones it starts.
     const [,sub='status',change,target]=parsed.positionals, flags={on:['--questions','--helpers'],limit:['--per-thread','--total']}[sub]??[];
     const extra=parsed.unknown.length>0||parsed.controls.some(flag=>flag!=='--json'&&!flags.includes(flag));
-    const list=sub==='never'||sub==='only', rule=/^(thread|account|model):(.+)$/.exec(target??'');
-    if(extra||!(['on','off','status','limit'].includes(sub)&&change===undefined||list&&['add','remove'].includes(change)&&rule&&(sub==='never'||rule[1]==='thread'))||parsed.positionals.length>4) throw new Error(THREADS_USAGE);
+    const list=sub==='never'||sub==='only', rule=/^(thread|account|model):(.+)$|^(created-by):(agent)$/.exec(target??'')?.filter(part=>part!==undefined);
+    if(extra||!(['on','off','status','limit'].includes(sub)&&change===undefined||list&&['add','remove'].includes(change)&&rule&&(rule[1]==='thread'||(rule[1]==='created-by')===(sub==='only')))||parsed.positionals.length>4) throw new Error(THREADS_USAGE);
     if(sub==='status') return ask('threads','GET');
     const number=flag=>value(flag)===undefined?{}:{[flag==='--total'?'total':'per_thread']:/^\d{1,6}$/.test(value(flag))?Number(value(flag)):null}; // null is refused
     const result=await ask('threads','POST',sub==='limit'?{limit:{...number('--per-thread'),...number('--total')}}:list?{rule:{list:sub,kind:rule[1],id:rule[2],add:change==='add'}}:{on:sub==='on',questions:parsed.has('--questions'),helpers:parsed.has('--helpers')});
     if(result?.ok!==true) throw Object.assign(new Error(`wake threads ${sub} was refused (${result?.reason??'bridge_refused'})`),{code:result?.reason??'bridge_refused',local_code:result?.reason??'bridge_refused',fix:result?.fix?[result.fix]:[]});
     // An entry that names nobody excludes nobody, so the owner hears it at once. It is kept: an account can get its first thread later.
     if(change!=='add') return result;
-    if(result.in_t3===false) return {...result,warning:`T3 lists no ${rule[1]==='thread'?`thread ${rule[2]}`:`thread on the ${rule[1]} ${rule[2]}`} now (it leaves archived threads out). The entry is kept, but if it has a typing mistake it ${sub==='only'?'lets nobody through':'excludes nothing'}. Names are compared exactly, with capital letters.`};
+    if(result.in_t3===false) return {...result,warning:`T3 lists no ${rule[1]==='thread'?`thread ${rule[2]}`:rule[1]==='created-by'?'thread that an agent started':`thread on the ${rule[1]} ${rule[2]}`} now (it leaves archived threads out). The entry is kept, but if it has a typing mistake it ${sub==='only'?'lets nobody through':'excludes nothing'}. Names are compared exactly, with capital letters.`};
     if(result.in_t3===null) return {...result,warning:`T3 did not answer, so Dalan could not check that ${rule[1]} ${rule[2]} exists. The entry is kept.`};
     return result;
   }

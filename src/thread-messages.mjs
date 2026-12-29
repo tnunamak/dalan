@@ -66,7 +66,9 @@ const SETTLED_RESULT=`(EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.reque
   OR EXISTS(SELECT 1 FROM job_deletions x WHERE x.request_id=a.request_id))`;
 
 // Reasons that seldom change: asked again after an hour at most. Every other one after ten minutes at most.
-const LASTING=new Set(['gone','never_thread','not_in_only','never_account','account_unknown','never_model','model_unknown','parent_unknown','thread_above_closed']);
+const LASTING=new Set(['gone','never_thread','not_in_only','creator_unknown','never_account','account_unknown','never_model','model_unknown','parent_unknown','thread_above_closed']);
+
+const AGENT_THREADS='only:created-by:agent'; // the one entry that stands for many threads
 
 // Loaded at the first visit: a bridge without T3 never loads its T3 code.
 const visitThread=async(...args)=>(await import('./t3-thread-messages.mjs')).visitThread(...args);
@@ -90,6 +92,11 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   const held=new Map(); // message -> {thread,reason}: a message that may have to go again, and why it does not go now
   const later=new Map(); // thread -> {at,wait,reason}: why its jobs were not told, and when T3 is asked again: less and less often
   const parents=new Map(); // thread -> the thread that started it as a helper, or null. T3 never changes it.
+
+  // Did an agent start this thread as one of its own (agentThread)? T3 never changes that. It is kept, so that a restart does not make a thread unknown.
+  const byAgent=id=>({1:true,0:false})[setting(`agent-thread:${id}`)];
+  const learnThread=(id,view)=>{ if(view.parent!==undefined) parents.set(id,view.parent);
+    if(typeof view.agentThread==='boolean'&&byAgent(id)!==view.agentThread) put(`agent-thread:${id}`,view.agentThread?1:0); };
 
   /** Called before each job is stored, with null when its sender named no thread, so no crash leaves a job without its thread and no job
    *  gets the thread of an earlier send of its ID that was refused. A job that is already stored keeps what its first sender said. */
@@ -146,7 +153,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     if(!helpersOn()) return {rows,whole:parents.get(threadId)===null||null};
     while(true) {
       const row=rows.at(-1);
-      if(row.id!==told||!parents.has(row.id)) await visit(row.id,async({view})=>{ row.view=view; if(view.parent!==undefined) parents.set(row.id,view.parent); });
+      if(row.id!==told||!parents.has(row.id)) await visit(row.id,async({view})=>{ row.view=view; learnThread(row.id,view); });
       const parent=parents.get(row.id);
       if(parent===undefined||parent===null) return {rows,whole:parent===null};
       if(rows.length>rules.helperDepth||rows.some(known=>known.id===parent)) return {rows,whole:false};
@@ -170,8 +177,11 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     // Whom the message starts: the thread itself, and each one above it up to the first that T3 does not start any more.
     const end=rows.findIndex((row,i)=>i>to&&row.view?.ended===true), starts=rows.slice(to,end<0?undefined:end);
     // A thread on the `only` list stands for its helpers too. So each one that starts must be on it or below one that is.
-    const allowed=id=>listed('only','thread',id);
-    if(entries('only').length&&starts.some((_,i)=>!rows.slice(to+i).some(row=>allowed(row.id)))) return whole?'not_in_only':'parent_unknown';
+    const agents=setting(AGENT_THREADS)!==null, allowed=id=>listed('only','thread',id)||agents&&byAgent(id)===true;
+    if(entries('only').length) {
+      const out=starts.map((_,i)=>rows.slice(to+i)).filter(line=>!line.some(row=>allowed(row.id)));
+      if(out.length) return !whole?'parent_unknown':agents&&out.some(line=>line.some(row=>byAgent(row.id)===undefined))?'creator_unknown':'not_in_only';
+    }
     const gate=continuationPolicyGate(db,{owner:W2_OWNER,now:at});
     if(!gate.ok) return gate.reason.replace(/^inbox_only:/,'');
     if(!asked) return null;
@@ -253,7 +263,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     const wait=later.get(threadId);
     // A question does not wait because of what stopped results: it may use the starts that are kept for it.
     if(wait&&wait.at>now()&&!(first.asks&&!wait.asks)) return null;
-    if(first.reason!==null&&first.reason!=='parent_unknown') { // decided without T3, so the next look may ask again at once
+    if(first.reason!==null&&!['parent_unknown','creator_unknown'].includes(first.reason)) { // decided without T3, so the next look may ask again at once
       if(first.reason!=='nothing_ready') later.set(threadId,{at:0,wait:wait?.wait,reason:first.reason,asks:first.asks});
       return first.reason;
     }
@@ -261,7 +271,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     /** One visit to `line.rows[to]`, which is told about the jobs that `threadId` sent. */
     const visitTo=(line,to)=>visit(line.rows[to].id,async({view,send})=>{
       const row=line.rows[to]; row.view=view;
-      if(view.parent!==undefined) parents.set(row.id,view.parent);
+      learnThread(row.id,view);
       store.inTransaction(()=>{
         const at=now(), all=ready(at,threadId);
         // A job with a route of its own keeps that one: only a job that nobody else is told about goes to a thread above.
@@ -374,19 +384,20 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
       return {ok:true,...status()};
     });
   }
-  /** `never`: a thread, an account or a model that gets no message. `only`: while it names a thread, no other thread gets one. */
+  /** `never`: a thread, an account or a model that gets no message. `only`: while it has an entry, no other thread gets one. Its entry
+   *  `created-by:agent` stands for every thread that an agent started as one of its own, also a later one. */
   function setRule({list='never',kind,id,add=true}) {
-    if(!(['never','only'].includes(list)&&(kind==='thread'?isThreadId(id):list==='never'&&typeof id==='string'&&(kind==='account'&&ACCOUNT.test(id)||kind==='model'&&MODEL.test(id)))))
-      return {ok:false,reason:'invalid_rule',fix:'dalan wake threads never add thread:ID, account:ID or model:NAME; dalan wake threads only add thread:ID'};
+    if(!(`${list}:${kind}:${id}`===AGENT_THREADS||['never','only'].includes(list)&&(kind==='thread'?isThreadId(id):list==='never'&&typeof id==='string'&&(kind==='account'&&ACCOUNT.test(id)||kind==='model'&&MODEL.test(id)))))
+      return {ok:false,reason:'invalid_rule',fix:'dalan wake threads never add thread:ID, account:ID or model:NAME; dalan wake threads only add thread:ID or created-by:agent'};
     return store.inTransaction(()=>{
       put(`${list}:${kind}:${id}`,add?1:null); later.clear();
       if(!add&&kind==='thread') for(const same of [`thread:${id}`,...(id.startsWith('thread:')?[id.slice('thread:'.length)]:[])]) put(`${list}:thread:${same}`,null); // the other spelling
       return {ok:true,...status()};
     });
   }
-  /** Whether T3 lists the thread, or a thread on the account or model, that a rule names: true, false, or null when T3 does not answer. */
+  /** Whether T3 lists the thread, or a thread on the account or model or one that an agent started, that a rule names: true, false, or null when T3 does not answer. */
   async function inT3({kind,id}) {
-    try { return (await list()).some(row=>kind==='account'?row.account===id:kind==='model'?row.model?.startsWith(id)===true:row.id===id||row.id===`thread:${id}`); } catch { return null; }
+    try { return (await list()).some(row=>kind==='created-by'?row.agentThread===true:kind==='account'?row.account===id:kind==='model'?row.model?.startsWith(id)===true:row.id===id||row.id===`thread:${id}`); } catch { return null; }
   }
   /** With helpers off nothing looks at the thread above a helper. So the status names each thread that the
    *  owner excluded or left out of `only`, and that T3 can start through a helper that may get a message. */
@@ -395,7 +406,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     const models=now.never.filter(entry=>entry.startsWith('model:')).map(entry=>entry.slice('model:'.length));
     try {
       const rows=await list(), byId=new Map(rows.map(row=>[row.id,row])), count=new Map();
-      const excluded=id=>{ const row=byId.get(id); return never('thread',id)||now.only.length>0&&!listed('only','thread',id)||!!row&&(never('account',row.account)||models.some(name=>row.model?.startsWith(name))); };
+      const excluded=id=>{ const row=byId.get(id); return never('thread',id)||now.only.length>0&&!listed('only','thread',id)&&!(setting(AGENT_THREADS)!==null&&row?.agentThread===true)||!!row&&(never('account',row.account)||models.some(name=>row.model?.startsWith(name))); };
       // A settled helper gets no message. One between a helper and the excluded thread does not end the walk: T3 still starts it.
       for(const row of rows) if(!row.settled&&!excluded(row.id))
         for(let id=row.parent,up=0;id&&up<rules.helperDepth;id=byId.get(id)?.parent,up++) if(excluded(id)) count.set(id,(count.get(id)??0)+1);

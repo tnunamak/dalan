@@ -122,7 +122,7 @@ try {
   await waitFor(async () => { try { await tool('claim', { request_id: held, claimant: 'fixture' }).then(({ claim_id }) => tool('finish', { request_id: held, claim_id, outcome: 'completed', summary: 'x', result: 'x' })); return true; } catch { return false; } }, 'the follow-up to run');
   await waitFor(() => waits('never_account'), 'the look at the excluded account'); assert.equal(told(prior) + told(held), 0, 'an excluded account'); assert.deepEqual((await dalan(['wake', 'threads', 'status'])).never, ['account:fixture-account']);
   await dalan(['wake', 'threads', 'never', 'remove', 'account:fixture-account']); await waitFor(() => told(prior) && told(held), 'the results after the account is allowed'); assert.equal(told(quiet), 0, 'a sender that said none');
-  for (const bad of [['only', 'add', 'account:fixture-account'], ['only', 'add'], ['never', 'add', 'model:']]) assert.notEqual((await dalan(['wake', 'threads', ...bad], { ok: false })).code, 0);
+  for (const bad of [['only', 'add', 'account:fixture-account'], ['only', 'add'], ['never', 'add', 'created-by:agent'], ['only', 'add', 'created-by:user'], ['never', 'add', 'model:']]) assert.notEqual((await dalan(['wake', 'threads', ...bad], { ok: false })).code, 0);
   await dalan(['wake', 'threads', 'only', 'add', 'thread:another-thread-0001']); const alone = await finish(await submit()), named = await finish(await submit({ ...session(1), T3CODE_THREAD_ID: 'another-thread-0001' }));
   await waitFor(() => t3.threads.get('another-thread-0001').messages.some(m => m.text.includes(named)), 'the later result of the named thread'); assert.equal(told(alone), 0, 'only the named thread');
   assert.equal((await dalan(['wake', 'threads', 'never', 'add', 'model:fixture-model'])).in_t3, true); assert.deepEqual((await dalan(['wake', 'threads', 'only', 'remove', 'thread:another-thread-0001'])).only, []);
@@ -149,6 +149,13 @@ try {
   t3.threads.get(helper).fields.archivedAt = '2026-01-01T00:00:00Z'; const orphan = await finish(await child()); await waitFor(() => told(orphan), 'the thread above is told');
   assert.match(texts().at(-1), /A helper that this thread started sent these jobs/); assert.ok(!inHelper(orphan)); assert.equal(told(orphan), 1);
   console.log('PASS the owner\'s limit holds messages, and the thread above a helper that is gone is told');
+
+  // One entry for every thread that an agent started. The person's own thread waits until the entry is gone.
+  await dalan(['wake', 'threads', 'on', '--questions']); t3.threads.get(thread).fields = { ...lineage(null, null), createdBy: 'user' }; t3.threads.get(helper).fields = { ...lineage(null, null), createdBy: 'agent' };
+  const byAgents = await dalan(['wake', 'threads', 'only', 'add', 'created-by:agent']); assert.deepEqual([byAgents.only, byAgents.in_t3, byAgents.warning], [['created-by:agent'], true, undefined]);
+  const ofPerson = await finish(await submit()), ofAgent = await finish(await child()); await waitFor(() => inHelper(ofAgent), 'the thread that an agent started'); await waitFor(() => waits('not_in_only'), 'the look at the person\'s thread'); assert.equal(told(ofPerson), 0);
+  assert.deepEqual((await dalan(['wake', 'threads', 'only', 'remove', 'created-by:agent'])).only, []); await waitFor(() => told(ofPerson), 'the person\'s thread without the entry');
+  console.log('PASS one entry stands for every thread that an agent started');
 
   // Days pass while Dalan is stopped: everything that it stored becomes older.
   const pass = async hours => { await stop(); const db = new DatabaseSync(join(data, 'bridge.db')), older = at => new Date(Date.parse(at) - hours * 3_600_000).toISOString(); try {

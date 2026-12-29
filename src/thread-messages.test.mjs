@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from './store.mjs';
 import {createThreadMessages,messageText,THREAD_MESSAGE_RULES as RULES} from './thread-messages.mjs';
-import {parentOf,threadView,turnOf} from './t3-thread-messages.mjs';
+import {agentThread,parentOf,threadView,turnOf} from './t3-thread-messages.mjs';
 import {returnThread} from './requester-thread.mjs';
 import {sealOwnerPolicy} from './w2-owner-policy.mjs';
 import {W2_OWNER} from './w2-effects.mjs';
@@ -31,7 +31,7 @@ function world(t,{quiet=[]}={}) {
   const visit=async(id,work)=>{
     if(t3.down) throw new Error('down'); t3.visits.push(id);
     const row=threads.get(id), seen=(row?.messages??[]).filter(x=>!x.hidden), turn=(list,m)=>{ const x=list.find(y=>y.messageId===m); return t3.shows&&x?x.started?'started':'joined':null; };
-    return work({view:row?{state:row.state==='held'?'held':['gone','archived'].includes(row.state)?'gone':'open',reason:null,account:row.account,model:row.model??null,parent:row.parent,ended:row.state==='archived'}:{state:'gone',reason:'not_found'},has:m=>seen.some(x=>x.messageId===m),
+    return work({view:row?{state:row.state==='held'?'held':['gone','archived'].includes(row.state)?'gone':'open',reason:null,account:row.account,model:row.model??null,parent:row.parent,agentThread:row.agentThread,ended:row.state==='archived'}:{state:'gone',reason:'not_found'},has:m=>seen.some(x=>x.messageId===m),
       turn:m=>turn(seen,m),
       send:async({allowed,...message})=>{
         await t3.beforeSend?.(message); if(!allowed()) throw Object.assign(new Error('closed'),{notSent:true});
@@ -42,7 +42,7 @@ function world(t,{quiet=[]}={}) {
         return turn(row.messages,message.messageId);
       }});
   };
-  const make=(extra={})=>createThreadMessages({store,visit,list:async()=>{ if(t3.down) throw new Error('down'); return [...threads].map(([id,row])=>({id,account:row.account,model:row.model??null,parent:row.parent??null,settled:row.state==='gone'})); },...extra});
+  const make=(extra={})=>createThreadMessages({store,visit,list:async()=>{ if(t3.down) throw new Error('down'); return [...threads].map(([id,row])=>({id,account:row.account,model:row.model??null,parent:row.parent??null,agentThread:row.agentThread===true,settled:row.state==='gone'})); },...extra});
   let part=make();
   const w={store,threads,thread,t3,make,at:ms=>{now+=ms;},texts:id=>threads.get(id).messages.map(m=>m.text),
     get part() { return part; }, restart:(extra={})=>{ part=make(extra); return part; },
@@ -404,6 +404,32 @@ test('a result that ended without a change is told once: its reader is recorded,
     assert.equal(receipt[0].result_digest,w.store.resultDigest(id),'the status compares the two');
   }
   await w.look(HOUR); assert.equal(w.texts(A).length,0,'it was read, so nothing is told');
+});
+
+const byAgent=(w,add=true)=>w.part.setRule({list:'only',kind:'created-by',id:'agent',add});
+
+test('one entry stands for every thread that an agent started; the threads of the person get nothing unless they are named',async t=>{
+  const w=world(t), D='thread-dddddddd', E='thread-eeeeeeee'; w.threads.get(A).agentThread=true; w.threads.get(B).agentThread=false; w.thread(D); // T3 does not say who started D
+  w.part.on(); assert.equal(byAgent(w).ok,true); assert.deepEqual(w.part.status().only,['created-by:agent']); assert.equal(await w.part.inT3({kind:'created-by',id:'agent'}),true); w.at(1);
+  const may=id=>w.store.transaction(()=>w.part.may(id)); assert.equal(may(A),false,'nobody asked T3 yet');
+  done(w); done(w); done(w,B); done(w,D); await w.look(RULES.graceMs);
+  assert.deepEqual([A,B,D].map(id=>w.texts(id).length),[1,0,0],'one message for the two results of A');
+  assert.deepEqual(w.part.status().waiting.map(row=>[row.thread,row.reason]).sort(),[[B,'not_in_only'],[D,'creator_unknown']]);
+  w.thread(E).agentThread=true; done(w,E); await w.look(RULES.graceMs); assert.equal(w.texts(E).length,1,'a thread that came later');
+  w.restart(); assert.deepEqual([may(A),may(B)],[true,false],'kept over a restart');
+  w.part.setRule({kind:'thread',id:A}); done(w); await w.look(HOUR); assert.equal(w.texts(A).length,1,'never goes first');
+  only(w,B); await w.look(2*HOUR); assert.equal(w.texts(B).length,1,'the person named this one');
+  assert.equal(byAgent(w,false).ok,true); assert.deepEqual(w.part.status().only,[`thread:${B}`]); done(w,E); await w.look(HOUR); assert.equal(w.texts(E).length,1);
+  for(const bad of [{list:'only',kind:'created-by',id:'user'},{list:'never',kind:'created-by',id:'agent'},{list:'only',kind:'account',id:'agent'}]) assert.equal(w.part.setRule(bad).reason,'invalid_rule');
+});
+
+test('a helper is not a thread of its own: it gets a message only with helpers on and below a thread that an agent started',async t=>{
+  for(const [above,helpers,told] of [[true,false,0],[false,false,0],[true,true,1],[false,true,0]]) {
+    const w=family(t); w.part.on({helpers}); byAgent(w); w.above.agentThread=above; w.child.agentThread=false;
+    done(w,C); await w.look(HOUR); assert.equal(w.t3.sends,told,`thread above by an agent: ${above}, helpers: ${helpers}`);
+  }
+  const row=(createdBy,relationshipToParent=null,parentThreadId=null)=>agentThread({createdBy,lineage:{relationshipToParent,parentThreadId}});
+  assert.deepEqual([row('agent'),row('user'),row('agent','subagent',A),row(undefined),row('a value from the future'),agentThread({createdBy:'agent'})],[true,false,false,undefined,undefined,undefined]);
 });
 
 /** A helper thread C that A started, with helpers on. T3 starts A again when a turn of C ends. */

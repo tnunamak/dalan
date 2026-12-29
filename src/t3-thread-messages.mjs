@@ -19,6 +19,14 @@ export function parentOf(thread) {
   return isThreadId(lineage.parentThreadId)?lineage.parentThreadId:undefined;
 }
 
+/** Did an agent start this thread as one of its own, and not as a helper or for the person? A helper is never one: T3 starts the thread above
+ *  it when its turn ends, and that one can be the person's. `undefined`: T3 did not say. */
+export function agentThread(thread) {
+  const parent=parentOf(thread);
+  if(parent===undefined||!['user','agent','system'].includes(thread.createdBy)) return undefined;
+  return parent===null&&thread.createdBy==='agent';
+}
+
 /** What a message would do in this thread now. `gone`: nobody works there. `held`: someone stopped it, it waits for a
  *  secret from the person, or T3 reports a status Dalan does not know. `open`: a message starts a turn or joins the one that runs; which of the two only T3's record shows afterwards (turnOf). */
 export function threadView(projection) {
@@ -27,7 +35,7 @@ export function threadView(projection) {
   const account=typeof thread.providerInstanceId==='string'?thread.providerInstanceId:null;
   // `ended`: T3 does not start it any more when one of its helpers ends. It still does that for a settled or stopped thread.
   const model=thread.modelSelection?.model, parent=parentOf(thread), ended=!!(thread.deletedAt||thread.archivedAt);
-  const view=(state,reason=null)=>({state,reason,account,parent,ended,model:typeof model==='string'?model:null});
+  const view=(state,reason=null)=>({state,reason,account,parent,agentThread:agentThread(thread),ended,model:typeof model==='string'?model:null});
   if(thread.deletedAt) return view('gone','deleted');
   if(thread.archivedAt) return view('gone','archived');
   if(thread.settledAt) return view('gone','settled');
@@ -60,7 +68,7 @@ export async function listThreads() {
   const target=await runtime(t3Home()), command=await cliCommand(target.serverVersion), session=await issueSession(command,target.baseDir);
   try {
     const shell=await authenticatedRequest(target.origin,session.token,'/api/orchestration/shell');
-    return (shell?.threads??[]).filter(row=>!row.deletedAt).map(row=>({id:row.id,account:row.providerInstanceId??null,model:row.modelSelection?.model??null,parent:parentOf(row)??null,settled:!!row.settledAt}));
+    return (shell?.threads??[]).filter(row=>!row.deletedAt).map(row=>({id:row.id,account:row.providerInstanceId??null,model:row.modelSelection?.model??null,parent:parentOf(row)??null,agentThread:agentThread(row)===true,settled:!!row.settledAt}));
   } finally { await revokeSession(command,target.baseDir,session.sessionId); }
 }
 
