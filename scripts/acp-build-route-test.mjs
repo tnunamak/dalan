@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { gitEnv } from '../src/git-env.mjs';
 import { parsePrompt, mentionedRepos, buildIneligible, prepareAssignmentWithContext, materializeBuildResult, sha256, isBuild } from '../src/acp-bridge.mjs';
 import { requirePublicationRoute } from '../src/delegated-frozen-requirements.mjs';
-import { envelope } from './acp-t3-fixtures.mjs';
+import { envelope, runtimeBlock } from './acp-t3-fixtures.mjs';
 import { promptText } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
 
 const ROLE = role => `Act as the ${role} sub-agent for this task.\n\n`;
@@ -45,6 +45,18 @@ test('a task in a T3 envelope of an unknown order is refused, never sent as anot
   assert.equal(parsePrompt(quoted).brief, quoted, 'a question about the rules is a question');
   assert.throws(()=>parsePrompt(`Explain this quoted text:\n${rules}`),error=>
     /Nothing was sent.*dalan submit/.test(error.message)&&!/Update Dalan/.test(error.message));
+});
+
+test('a sender line before a T3 envelope keeps T3 rules out of the worker brief',()=>{
+  const task=`${ROLE('implementation')}Add a test.`;
+  const first=`<user_request>\n${task}\n</user_request>\n\n<t3_code_instructions>\nrules\n\n[T3 Code 0123456789abcdef]\n</t3_code_instructions>`;
+  for(const wrapped of [envelope(task),first]) {
+    const text=promptText([{type:'text',text:`${ATTRIBUTION}${wrapped}\n\n${runtimeBlock}`}]);
+    assert.equal(parsePrompt(text).brief,'[dot-build]\nAdd a test.');
+  }
+  const changed=envelope(task).replaceAll('t3_code_instructions','t3_code_rules');
+  const ambiguous=promptText([{type:'text',text:`${ATTRIBUTION}${changed}\n\n${runtimeBlock}`}]);
+  assert.throws(()=>parsePrompt(ambiguous),/cannot tell the task/);
 });
 
 test('whole-repository links are counted; links into a repository are not', () => {
