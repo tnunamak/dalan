@@ -173,7 +173,7 @@ async function remindUnread(s, saved, thread, signal, say) {
         : `Dalan has unread results. Read them with these commands.\n${commands.join('\n')}\n\n`);
     }
   }
-  await check(saved);
+  await check({...saved,pending:null}); // this turn collects the pending job itself
   // T3 can open a new ACP session for the same thread. Its earlier jobs may be in another saved session.
   const entries=await fs.promises.opendir(P.stateDir);
   for await(const entry of entries) {
