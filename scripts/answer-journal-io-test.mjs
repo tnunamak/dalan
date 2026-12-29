@@ -111,6 +111,24 @@ test('reconcile reads and confirms saved state using injected io', async t => {
   assert.equal(calls.filter(c => c.op === 'fsyncSync').length, 2);
 });
 
+test('a rejected old revision is refreshed only after confirming the question is still open', async t => {
+  const { receiptsDir, file } = fixture(t);
+  const seen=[];
+  let revision=7;
+  await prepare(job,questionId,text,{receiptsDir,readRevision:async()=>revision});
+  revision=8;
+  await answerThroughJournal({job,questionId,text,receiptsDir,readRevision:async()=>revision,
+    readQuestion:async()=>({answer:null,park:{state:'parked'}}),
+    post:async envelope=>{
+      seen.push(envelope.expected_revision);
+      assert.equal(readJournal(file,job,questionId).expected_revision,envelope.expected_revision);
+      if(envelope.expected_revision!==revision)throw Object.assign(new Error('revision_conflict'),{kind:'http',http_status:400});
+      return exactAnswer(envelope);
+    }});
+  assert.deepEqual(seen,[7,8]);
+  assert.equal(readJournal(file,job,questionId).state,'committed');
+});
+
 test('reconcile reports an expired question as stale, not pending (M-210)', async t => {
   const { receiptsDir, file } = fixture(t);
   await prepare(job, questionId, text, { receiptsDir, readRevision: async () => 7 });
