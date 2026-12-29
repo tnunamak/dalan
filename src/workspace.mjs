@@ -1370,7 +1370,16 @@ export class Workspace {
   // Start again what a restart stopped or kept waiting. Called every second while Dalan is open; without such work it reads nothing.
   // `settled` gets the request id of each finished report whose check has now ended.
   resumeInterruptedChecks(settled=()=>{}) {
-    if(!this.resumeDue||this.restarting) return;
+    if(this.restarting) return;
+    // An interrupted setup has no queued successor. Watch for its late receipt even after the last resume.
+    // Retry the more expensive unit check at most once a minute per unresolved setup.
+    for(const [id,{requestId,recheckAt}] of this.pendingSetupStops??[]) {
+      if(Date.now()<recheckAt&&!readVerifiedHostStop({receiptDir:path.join(root,'host-receipts'),checkRunId:'setup_'+id}))continue;
+      this.pendingSetupStops.delete(id);
+      this.reconcileHostStops(requestId);
+      break;
+    }
+    if(!this.resumeDue) return;
     const rows=this.store.db.prepare(`SELECT id,request_id,claim_id,check_id,stop_evidence FROM check_jobs
       WHERE status='queued' AND stop_evidence IS NOT NULL AND json_extract(stop_evidence,'$.resume') IS NOT NULL ORDER BY started_at,rowid`).all();
     const close=(row,error)=>{
@@ -1427,7 +1436,7 @@ export class Workspace {
   // Restart loses the pipe and in-memory promises. Only the trusted service's
   // immutable start + matching empty-cgroup stop can release that durable guard.
   reconcileHostStops(requestId) {
-    const jobs=this.store.db.prepare("SELECT id,stop_evidence FROM check_jobs WHERE (? IS NULL OR request_id=?) AND status!='running' AND stop_verified IS NOT 1").all(requestId??null,requestId??null);
+    const jobs=this.store.db.prepare("SELECT id,request_id,stop_evidence FROM check_jobs WHERE (? IS NULL OR request_id=?) AND status!='running' AND stop_verified IS NOT 1").all(requestId??null,requestId??null);
     const results=[];
     for(const job of jobs) {
       const options={receiptDir:path.join(root,'host-receipts'),checkRunId:job.id};
@@ -1437,7 +1446,11 @@ export class Workspace {
         const setup={...options,checkRunId:'setup_'+job.id};
         const stopped=readVerifiedHostStop(setup)??reverifyHostStop(setup,this.stopReverify)??
           (evidence.setup.receipt_protocol===1?sealHostNotStarted(setup):null);
-        if(!stopped) {results.push({check_run_id:job.id,verified:false});continue;}
+        if(!stopped) {
+          (this.pendingSetupStops??=new Map()).set(job.id,{requestId:job.request_id,recheckAt:Date.now()+60_000});
+          results.push({check_run_id:job.id,verified:false});continue;
+        }
+        this.pendingSetupStops?.delete(job.id);
         this.store.recordSandboxStop(job.id,'setup',{verified:true,reason:stopped.notStarted?'setup_not_started':'setup_stopped',invocation_id:stopped.invocationId});
       }
       // An unverified or missing stop is re-checked against fresh evidence: a changed boot id, or an inactive unit with an empty cgroup.

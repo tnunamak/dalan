@@ -131,8 +131,11 @@ test('a durable preparation start holds checks and hand-ins through a restart un
   assert.notEqual(f.rows()[0].stop_verified,1,'no check start is no proof that setup stopped');
   for(const handIn of [false,true])assert.match((await retry(handIn)).reason,/host_stop_unverified/);
   assert.equal(calls,0);
+  workspace.resumeInterruptedChecks();
+  assert.equal(f.store.chargesWithoutStopProof('dot').length,1);
   writeHostStop({...receipt,verified:true,remaining_pids:[]});
-  workspace.reconcileHostStops(c.request_id);
+  workspace.resumeInterruptedChecks();
+  assert.equal(f.store.chargesWithoutStopProof('dot').length,0,'a late receipt frees the slot without manual verification');
   assert.equal(f.rows()[0].stop_verified,1);
   f.host.done=true;
   assert.equal((await f.check()).status,'completed');
