@@ -67,6 +67,11 @@ export function markBack(db, nowMs, absences) { db.prepare('UPDATE worker_watch 
 export const savedAbsences = db => JSON.parse(db.prepare('SELECT absences FROM worker_watch WHERE id=1').get()?.absences ?? '[]');
 export const lastSeenMs = db => watch(db)?.seen_ms ?? null;
 const watch = db => db.prepare('SELECT since_ms,seen_ms FROM worker_watch WHERE id=1').get();
+// The same for a reader: when Dalan was away for longer than that until just now, it has only begun to watch. Null without a record.
+export function watchedSinceMs(db, nowMs) {
+  const row = watch(db);
+  return !row ? null : nowMs - row.seen_ms > AWAY_MS || nowMs < row.seen_ms ? nowMs : row.since_ms;
+}
 export function watchTick(db, nowMs) {
   const row = watch(db), since = !row || nowMs - row.seen_ms > AWAY_MS || nowMs < row.seen_ms ? nowMs : row.since_ms;
   // Saved every third minute: that stays inside AWAY_MS, and a restart can only make the watch look shorter, never longer.

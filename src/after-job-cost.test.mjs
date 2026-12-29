@@ -30,6 +30,7 @@ test('timing is elapsed observed work, never a guessed duration or bill',()=>{
   assert.match(attempts([{first_substantive_at:null,ended_at:t(5)},{first_substantive_at:t(10),ended_at:t(20)}]),/worked 10 s/,'a claim given up before any work');
   assert.match(attempts([{first_substantive_at:t(20),ended_at:t(100)},{first_substantive_at:t(10),ended_at:t(90)}]),/worked 90 s/,'overlapping time counts once');
   assert.doesNotMatch(attempts([{first_substantive_at:null,ended_at:t(5)}]),/worked/);
+  assert.doesNotMatch(attempts([{first_substantive_at:t(3),ended_at:t(5)},{first_substantive_at:null,ended_at:t(90)}]),/worked/,'the time of the attempt that gave the result is not known');
   assert.doesNotMatch(afterJobCost({...job,created_at:t(5)}),/waited/);
   assert.equal(afterJobCost({...job,timing:{attempts:[null]}}),'Cost: tokens (worker reported): input 1200, output 300.');
 });

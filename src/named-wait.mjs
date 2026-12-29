@@ -1,8 +1,8 @@
 // Jobs that stay with their worker and wait for it much longer than that worker usually lets a job wait. Dalan never passes such a
 // job on, so only the owner can let another worker take it. Read-only: it reads what the bridge already records (the worker's own
 // pickups in pickup_deadlines, its own pauses in worker_pauses, and the job's ledger and history) and changes nothing.
-import { usualPauseMin } from './worker-rhythm.mjs';
-import { eligibleWaitMs } from './pickup-evidence.mjs';
+import { usualPauseMin, watchedSinceMs } from './worker-rhythm.mjs';
+import { eligibleWaitMs, lastScannedPickup } from './pickup-evidence.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 
 const MIN = 60_000;
@@ -11,6 +11,8 @@ const MIN_PICKUPS = 20;
 // "Much longer than usual": twice the usual wait and ten minutes more, as for a worker that stopped (src/worker-rhythm.mjs), and
 // never under a quarter of an hour.
 const GRACE_MS = 10 * MIN, LEAST_MS = 15 * MIN;
+// A worker that comes less than once a day has no habit that two weeks can show.
+const LONGEST_PAUSE_MIN = 24 * 60;
 
 /**
  * What is usual for this worker, from its own record, or null when the record is too short. waits: its pickup waits in ms,
@@ -21,7 +23,7 @@ export function namedWaitUsual(db, worker, nowMs, waits) {
   if (!(waits?.length >= MIN_PICKUPS)) return null;
   const pickups = waits[Math.ceil(waits.length * 0.95) - 1];
   let pause = 0;
-  try { pause = (usualPauseMin(db, worker, nowMs) ?? 0) * MIN; } catch {}
+  try { pause = Math.min(usualPauseMin(db, worker, nowMs) ?? 0, LONGEST_PAUSE_MIN) * MIN; } catch {}
   const usual = Math.max(pickups, pause);
   return { usual_ms: usual, late_after_ms: Math.max(LEAST_MS, 2 * usual + GRACE_MS), pickups: waits.length, basis: pause > pickups ? 'pauses' : 'pickups' };
 }
@@ -36,15 +38,18 @@ function passesOn(body) {
  * worker's claim would be given now (Store.deadlineEligibleJobs), so a job that waits for an answer, a parked question, a pull request
  * block or a copy of its repository is not counted, nor a job still held back (--after), which is not queued yet. usual: namedWaitUsual.
  * The wait is the one that the pickup alert uses (eligibleWaitMs): time in which Dalan was paused, or the worker had no free place or
- * could not have had the job, does not count. It is null when Dalan has no such record; then nothing is called late.
+ * could not have had the job, does not count. Nor does time before Dalan last came back from an absence: while it was away nobody
+ * could take a job. It is null when Dalan has no such record; then nothing is called late.
  * canTake: the worker has a free place now, as far as Dalan knows. A worker without one is not late.
  */
 export function namedJobWait(db, worker, jobs, usual, nowMs, canTake) {
   const ledger = db.prepare('SELECT body FROM same_job_attempt_ledgers WHERE job=?');
   const open = db.prepare("SELECT * FROM pickup_deadlines WHERE request_id=? AND closed_at IS NULL");
+  const since = watchedSinceMs(db, nowMs), last = lastScannedPickup(db);
   const waited = id => {
     const row = open.get(id);
-    return row?.worker === worker && row.capacity_state === 'known' ? eligibleWaitMs(row, nowMs) : null;
+    if (since === null || row?.worker !== worker || row.capacity_state !== 'known' || last !== null && row.id > last) return null;
+    return Math.min(eligibleWaitMs(row, nowMs), nowMs - since);
   };
   const staying = jobs.filter(row => { const held = ledger.get(row.request_id); return !held || !passesOn(held.body); })
     .map(row => ({ id: row.request_id, at: row.created_at, waited: waited(row.request_id) }))
@@ -66,9 +71,9 @@ const shellWord = value => /^[A-Za-z0-9_.:@%+=,\/-]+$/.test(value) ? value : `'$
 export function namedWaitLines(status, { cli = 'dalan' } = {}) {
   if (status?.paused === true) return [];
   return (Array.isArray(status?.named_job_waits) ? status.named_job_waits : []).filter(row => row?.late === true).map(row => {
-    const jobs = row.waiting === 1 ? '1 job waits' : `${row.waiting} jobs wait`;
-    return terminalSafeLine(`${jobs} for ${row.worker} alone much longer than usual: ${row.longest_request_id} for ${minutes(row.longest_wait_ms)} in which ${row.worker} could have taken it; `
-      + `${row.worker} usually takes a job within ${minutes(row.usual_ms)}. Dalan does not pass these on. For another worker: ${cli} cancel-if-queued ${shellWord(row.longest_request_id)}, `
-      + `then send it again with --worker NAME, or with --worker ${shellWord(row.worker)} --also-worker NAME to let either take it.`);
+    const others = row.waiting > 1 ? ` In all, ${row.waiting} jobs wait for ${row.worker} alone.` : '';
+    return terminalSafeLine(`${row.longest_request_id} waits for ${row.worker} alone much longer than usual: ${minutes(row.longest_wait_ms)} in which ${row.worker} could have taken it; `
+      + `${row.worker} usually takes a job within ${minutes(row.usual_ms)}. Dalan does not pass it on.${others} For another worker: ${cli} cancel-if-queued ${shellWord(row.longest_request_id)}. `
+      + `Only if that answers "cancelled": true, send it again with --worker NAME, or with --worker ${shellWord(row.worker)} --also-worker NAME to let either take it.`);
   });
 }

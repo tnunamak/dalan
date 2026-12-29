@@ -10,6 +10,7 @@ import { parseWorkers } from './workers.mjs';
 import { formatStatusScreen, formatStatusSummary } from './status-summary.mjs';
 import { pickupAlertTime } from './adaptive-pickup-alert.mjs';
 import { namedWaitUsual } from './named-wait.mjs';
+import { watchTick } from './worker-rhythm.mjs';
 
 const MIN = 60_000, origin = Date.parse('2026-12-10T08:00:00Z');
 function fixture(t, names = ['fern', 'muse']) {
@@ -18,9 +19,10 @@ function fixture(t, names = ['fern', 'muse']) {
   const identity = worker => ({ issuer: 'inert', subject: worker + '_subject', client_id: 'fixture' });
   const workers = parseWorkers({ workers: Object.fromEntries(names.map(worker => [worker, { connections: [identity(worker)] }])), default_execution: 'none' });
   const store = new Store(join(root, 'bridge.db'), { now: () => now, workers });
+  store.db.exec('PRAGMA synchronous=OFF'); // invented data: no write has to survive a power cut
   // Each worker calls for work by itself, so Dalan knows its free places and records since when it could have had a job.
   store.signalPollSubject = worker => worker + '_subject';
-  const look = () => { for (const worker of names) store.recordPickupPoll({ worker, freeSlots: 2 }); store.sweepDispatchDeadlines(); };
+  const look = () => { watchTick(store.db, now); for (const worker of names) store.recordPickupPoll({ worker, freeSlots: 2 }); store.sweepDispatchDeadlines(); };
   // Every place of the worker is taken: the bridge's own answer to that question.
   const placesTaken = store.allDeadlineLanesStarted.bind(store);
   store.allDeadlineLanesStarted = (worker, capacity) => full || placesTaken(worker, capacity);
@@ -30,6 +32,7 @@ function fixture(t, names = ['fern', 'muse']) {
   return {
     store, root,
     // Dalan's own look, once a minute, as the service does.
+    away: minutes => { now += minutes * MIN; },
     advance: minutes => { for (let i = 0; i < minutes; i++) { now += MIN; look(); } },
     full: value => { full = value; },
     at: () => now,
@@ -71,8 +74,8 @@ test('many quick pickups and one long one: the long one is not usual, and a job 
   assert.deepEqual({ ...entry(status, 'fern') }, { worker: 'fern', waiting: 1, longest_request_id: 'waits-long',
     longest_wait_ms: 20 * MIN, usual_ms: 2 * MIN, late_after_ms: 15 * MIN, pickups: 41, late: true });
   const line = screen(f, status).split('\n').find(l => /much longer than usual/.test(l));
-  assert.equal(line, '1 job waits for fern alone much longer than usual: waits-long for 20 min in which fern could have taken it; fern usually takes a job within 2 min. '
-    + 'Dalan does not pass these on. For another worker: dalan cancel-if-queued waits-long, then send it again with --worker NAME, or with --worker fern --also-worker NAME to let either take it.');
+  assert.equal(line, 'waits-long waits for fern alone much longer than usual: 20 min in which fern could have taken it; fern usually takes a job within 2 min. '
+    + 'Dalan does not pass it on. For another worker: dalan cancel-if-queued waits-long. Only if that answers "cancelled": true, send it again with --worker NAME, or with --worker fern --also-worker NAME to let either take it.');
   assert.ok(formatStatusSummary(status, { home: f.root, now: f.at() }).includes(line), 'dalan status --all has the same line');
 });
 
@@ -80,10 +83,10 @@ test('a new worker with too little history: counted in JSON, never called late',
   const f = fixture(t);
   f.pickups('muse', 1, 19);
   f.submit('for-new', 'muse');
-  f.advance(24 * 60);
+  f.advance(3 * 60);
   const status = f.store.status();
   assert.deepEqual({ ...entry(status, 'muse') }, { worker: 'muse', waiting: 1, longest_request_id: 'for-new',
-    longest_wait_ms: 24 * 60 * MIN, usual_ms: null, late_after_ms: null, pickups: null, late: false });
+    longest_wait_ms: 3 * 60 * MIN, usual_ms: null, late_after_ms: null, pickups: null, late: false });
   assert.doesNotMatch(screen(f, status), /much longer than usual/);
 });
 
@@ -100,7 +103,7 @@ test('an hourly worker is not late after 40 minutes, also when its last pickups 
   f.advance(90);
   status = f.store.status();
   assert.equal(entry(status, 'fern').late, true);
-  assert.match(screen(f, status), /hourly for 2 h in which fern could have taken it; fern usually takes a job within 58 min/);
+  assert.match(screen(f, status), /hourly waits for fern alone much longer than usual: 2 h in which fern could have taken it; fern usually takes a job within 58 min/);
 });
 
 test('two workers, one late: one line, for that one; a job Dalan may pass on is not counted', t => {
@@ -121,7 +124,7 @@ test('two workers, one late: one line, for that one; a job Dalan may pass on is 
   assert.equal(entry(status, 'muse').late, false);
   const lines = screen(f, status).split('\n').filter(l => /much longer than usual/.test(l));
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /^2 jobs wait for fern alone much longer than usual: fern-1 for 32 min in which fern could have taken it;/);
+  assert.match(lines[0], /^fern-1 waits for fern alone much longer than usual: 32 min in which fern could have taken it;.* In all, 2 jobs wait for fern alone\./);
 });
 
 test('paused: no line, and nothing counted', t => {
@@ -161,6 +164,37 @@ test('time in which the worker could not take the job is no wait: after a pause,
   assert.equal(entry(f.store.status(), 'fern').late, true, 'its own time counts');
 });
 
+test('time in which Dalan itself was away is no wait: at the first look after it, and later', t => {
+  const f = fixture(t);
+  f.pickups('fern', 2, 30);
+  f.submit('slept', 'fern');
+  f.advance(5);
+  f.away(60);
+  assert.equal(entry(f.store.status(), 'fern').late, false, 'before the first look');
+  f.advance(3);
+  let row = entry(f.store.status(), 'fern');
+  assert.equal(row.late, false);
+  assert.ok(row.longest_wait_ms <= 3 * MIN, String(row.longest_wait_ms));
+  f.advance(20);
+  row = entry(f.store.status(), 'fern');
+  assert.equal(row.late, true, 'then its own time counts again');
+});
+
+test('a wait record that the scan does not reach is not trusted', t => {
+  const f = fixture(t);
+  f.pickups('fern', 2, 30);
+  // Without a sweep: it would close the invented rows, which have no job.
+  f.store.sweepDispatchDeadlines = () => {};
+  const other = f.store.db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms) VALUES(?,'elsewhere','fixture','known',?,1200000)");
+  for (let i = 0; i < 205; i++) other.run(`before-${i}`, new Date(f.at()).toISOString());
+  f.submit('beyond', 'fern');
+  f.advance(60);
+  const row = entry(f.store.status(), 'fern');
+  assert.equal(row.waiting, 1);
+  assert.equal(row.longest_wait_ms, null);
+  assert.equal(row.late, false);
+});
+
 test('a job without a record of its wait is counted and never called late', t => {
   const f = fixture(t);
   f.pickups('fern', 2, 30);
@@ -189,6 +223,12 @@ test('a worker that comes twice a day is not late between its visits', t => {
   f.pickups('fern', 1, 30);
   f.pauses('fern', 720, 26);
   assert.equal(namedWaitUsual(f.store.db, 'fern', f.at(), Array(30).fill(MIN)).usual_ms, 720 * MIN);
+  // Two absences of six days between hourly visits do not make six days usual.
+  f.pickups('muse', 1, 30);
+  f.pauses('muse', 60, 10);
+  const insert = f.store.db.prepare('INSERT INTO worker_pauses(worker,started_minute,minutes) VALUES(?,?,?)');
+  for (const days of [13, 7]) insert.run('muse', Math.floor(f.at() / MIN) - days * 1440, 6 * 1440);
+  assert.equal(namedWaitUsual(f.store.db, 'muse', f.at(), Array(30).fill(MIN)).usual_ms, 1440 * MIN);
 });
 
 test('the status JSON gains named_job_waits and keeps every other field as it was', t => {

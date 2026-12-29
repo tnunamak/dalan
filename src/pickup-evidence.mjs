@@ -69,6 +69,10 @@ export function confirmedCapacityMs(row,now) {
   return (row.confirmed_capacity_ms??0)+live;
 }
 
+// The newest open row that the scan below still reads, or null when it reads them all. What a worker could not take is not
+// recorded for a row beyond it.
+export const lastScannedPickup=db=>db.prepare('SELECT id FROM pickup_deadlines WHERE closed_at IS NULL ORDER BY id LIMIT 1 OFFSET ?').get(SCAN_LIMIT-1)?.id??null;
+
 export class PickupEvidence {
   constructor(db) { this.db=db; }
   // Monotone for grant and start; poll and receipt overwrite each other but never a grant or start.
