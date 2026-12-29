@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { Store } from '../src/store.mjs';
 import { recordSubmitAdmission } from '../src/admission-accuracy.mjs';
+import { ownerReceiptFile } from '../src/paths.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 
 test('a correction with a bad prior token gets the same refusal for either request ID', async t => {
@@ -24,8 +25,16 @@ test('a correction with a bad prior token gets the same refusal for either reque
   const saved={...assignment,brief:'Edit the guide',scope_paths:['docs']};
   store.submit(saved,{mode:'none'},null,token,false,null,'normal',null,saved,null,'dot',null,'none');
   recordSubmitAdmission(store.db,id,null,{verdict:'admissible',scope_diff:{requested:{scope_paths:['docs']},omitted:{requested:0}}});
+  const legacy={request_id:'fixture-legacy-correction',schema_version:1,brief:'Update the readme',expected_output:'A patch',
+    execution_scope:'implementation',inputs,scope_paths:['.']};
+  store.submit(legacy,{mode:'none'},null,token,false,null,'normal',null,legacy,null,'dot','none','none',
+    ...Array(8).fill(null),{prior_id:prior,prior_token:token});
   store.settlement.drain();
   store.db.close();
+  const receipts=path.join(data,'receipts');
+  fs.mkdirSync(receipts,{mode:0o700});
+  for(const job of [{request_id:prior,token},{request_id:legacy.request_id,token,delivery:'none',body:JSON.stringify(legacy),revises:prior}])
+    fs.writeFileSync(ownerReceiptFile(receipts,job.request_id),JSON.stringify(job),{mode:0o600});
   const config=path.join(home,'.config/dot-bridge');
   fs.mkdirSync(config,{recursive:true});
   fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{dot:{
@@ -55,4 +64,21 @@ test('a correction with a bad prior token gets the same refusal for either reque
   const stored=await submit(id), fresh=await submit('fixture-free-id');
   assert.equal(fresh.status,400);
   assert.deepEqual(stored,fresh);
+
+  const {scope_paths,...omitted}=legacy;
+  const retry=async body=>{
+    const cli=spawn(process.execPath,['bin/dalan.mjs','submit','--stdin','--json','--revises',prior,'--worker','dot',
+      '--execution','none','--deliver','none','--consumer','owner-digest'],{cwd:path.resolve(import.meta.dirname,'..'),
+      env:{...process.env,HOME:home,DALAN_HOME:home},stdio:['pipe','pipe','pipe']});
+    let stdout='',stderr='';
+    cli.stdout.on('data',chunk=>stdout+=chunk);cli.stderr.on('data',chunk=>stderr+=chunk);
+    cli.stdin.end(JSON.stringify(body));
+    const [code]=await once(cli,'close');
+    return {code,stdout,stderr};
+  };
+  const repeated=await retry(omitted);
+  assert.equal(repeated.code,0,repeated.stderr);
+  assert.equal(JSON.parse(repeated.stdout).request_id,legacy.request_id);
+  assert.equal(JSON.parse(repeated.stdout).duplicate,true);
+  assert.match((await retry({...omitted,brief:'Different work'})).stderr,/request_id conflict with local receipt/);
 });

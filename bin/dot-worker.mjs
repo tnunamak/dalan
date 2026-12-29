@@ -1446,16 +1446,23 @@ async function main() {
       let fresh=!dryRun&&saved.token===token;
       // Receipts written by earlier releases may carry the old spelling of a source; compare the normalized form.
       const savedMeta=()=>{ try { return normalizeMeta(saved.meta); } catch { return {}; } };
-      const conflicts=()=>{ const savedDelivery=saved.delivery ?? (saved.thread ? `t3:${saved.thread}` : null);
-        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven; };
+      const conflicts=(assignment=body)=>{ const savedDelivery=saved.delivery ?? (saved.thread ? `t3:${saved.thread}` : null);
+        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(assignment))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven; };
       const conflict=()=>Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
       // A refused submit stores no assignment, so its receipt guards nothing. Replace it instead of refusing a corrected retry.
       if(((dryRun&&previewHasReceipt)||(!dryRun&&activeW2))&&conflicts()) throw conflict();
       if(!dryRun&&conflicts()) {
         const admission=await request('/admission?id='+encodeURIComponent(id)).catch(()=>null);
-        if(admission?.exists!==false) throw conflict();
-        fs.unlinkSync(receiptPath(id));saved=write();fresh=saved.token===token;
-        if(conflicts()) throw conflict();
+        // Before corrections inherited scope, the requester filled in the whole repository. For an admitted job replay
+        // that exact old body when today's correction only omits the default; the bridge still checks its full identity.
+        const oldDefault={...body,scope_paths:['.']};
+        if(admission?.exists===true&&revisesGiven!==null&&saved.revises===revisesGiven&&body.execution_scope==='implementation'&&
+          body.scope_paths===undefined&&body.read_paths===undefined&&body.read_list===undefined&&!conflicts(oldDefault)) body=oldDefault;
+        else {
+          if(admission?.exists!==false) throw conflict();
+          fs.unlinkSync(receiptPath(id));saved=write();fresh=saved.token===token;
+          if(conflicts()) throw conflict();
+        }
       }
       // A retry inherits what the receipt recorded for any flag it omits, so replaying a drainer request by hand stays one request.
       const meta=Object.fromEntries(metaFields.map(k=>[k,given[k]??savedMeta()[k]??(k==='source'?'agent':null)]));
