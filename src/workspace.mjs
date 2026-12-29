@@ -3406,15 +3406,13 @@ export class Workspace {
     }
     // pnpm inputs include the files named by the lock and any patch paths in the pinned root configuration.
     if(fs.existsSync(path.join(dir,'pnpm-lock.yaml'))) {
-      const pinned=name=>{
-        try {return baseBlob(dir,baseSha,name);}
-        catch {
-          const code='setup_input_unverified';
-          throw Object.assign(new Error(`${code}: could not verify ${name} against the pinned base commit`),{code});
-        }
+      const unverified=name=>{
+        const code='setup_input_unverified';
+        throw Object.assign(new Error(`${code}: could not verify ${name} against the pinned base commit`),{code});
       };
-      const lock=pinned('pnpm-lock.yaml');
-      if(!lock) changedByJob('pnpm-lock.yaml');
+      const pinned=name=>{ try {return baseBlob(dir,baseSha,name);} catch {unverified(name);} };
+      // An edit by the job was refused above. A lock that is still missing here means the base commit could not be read.
+      const lock=pinned('pnpm-lock.yaml')??unverified('pnpm-lock.yaml');
       const pnpmFiles=pnpmInputFiles(lock,pinned);
       // A matching cache identity only proves these working-tree inputs
       // match the cache; the job still has to prove agreement with its pin.
