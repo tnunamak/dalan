@@ -50,12 +50,13 @@ export function recordSender(store,requestId,{session=null,thread=null}) {
 }
 
 const PATCH="json_extract(r.workspace_evidence,'$.patch_artifact') IS NOT NULL";
-const READ_AT='coalesce((SELECT min(c.at) FROM consumption_receipts c WHERE c.request_id=a.request_id),(SELECT w.at FROM work_reads w WHERE w.request_id=a.request_id))';
+/** When the result of job `a` was read, or null; and whether it is closed. For every query that tells somebody about an unread result. */
+export const READ_AT='coalesce((SELECT min(c.at) FROM consumption_receipts c WHERE c.request_id=a.request_id),(SELECT w.at FROM work_reads w WHERE w.request_id=a.request_id))';
 // A patch is closed when it is decided, an answer also when one of its line reads it (`results`), both by a mark. A filing by Dalan's own sweep
 // closes nothing, and neither does the look of any other agent.
 // The mark that a correction leaves on its original counts as long as the correction does.
 const DECIDED=`EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND NOT (d.decision='stale' AND d.via IN ('sweep','revises')))`;
-const SETTLED=`(${DECIDED} OR ${correctedSql('a.request_id')} OR EXISTS(SELECT 1 FROM job_deletions x WHERE x.request_id=a.request_id)
+export const SETTLED=`(${DECIDED} OR ${correctedSql('a.request_id')} OR EXISTS(SELECT 1 FROM job_deletions x WHERE x.request_id=a.request_id)
   OR EXISTS(SELECT 1 FROM work_reads w WHERE w.request_id=a.request_id AND w.closed=1)
   OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND +e.type='consumed' AND e.reason='inbox-mark-read'))`; // a mark set in an older version
 const FIELDS=`a.request_id,a.consumer,s.session,coalesce((SELECT thread_id FROM thread_returns t WHERE t.request_id=a.request_id),s.thread) thread`;
