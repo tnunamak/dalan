@@ -6,7 +6,7 @@ An agent can hand out a big task in parts, and each change that comes back can b
 
 - **A big task goes out in parts.** Agents are told to cut a big task into parts that can run at the same time, send them all at once and join the results.
 - **One wait for several jobs.** `dalan wait ID ID` waits for up to 20 jobs side by side and comes back early when one of them has a question. The `dalan_wait` tool does the same with `request_ids`.
-- **Tests on your computer run side by side,** as far as memory and processor allow. Before, one ran at a time, and a job that waited two minutes for its turn got a failed test.
+- **Tests on your computer run side by side,** as far as memory and processor allow. Before, one ran at a time, and a job that waited two minutes for its turn got a failed test. Now a test that finds no place counts as not run.
 - **Dalan says when a job will come back untested** because it was sent with `--execution worker` or `none`, although your computer has a test for the repository.
 - **Threads in T3 that your agents started can be started again when a result arrives,** and your own are left alone: `dalan wake threads only add created-by:agent`.
 - **pnpm works in more cloud workspaces.** Dalan tells the worker where pnpm needs a folder that it may write to.
