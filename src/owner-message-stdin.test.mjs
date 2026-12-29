@@ -65,9 +65,9 @@ test('owner tell keeps its target metadata in argv and message in stdin',async()
 test('CLI note accepts stdin and positional text exclusively with original owner receipt',async()=>{
   const out=[];
   const start=cli.indexOf("case 'note':"),end=cli.indexOf("case 'questions':",start);
-  const run=new Function('args','readAnswerStdin','process','submissionLimits','positionalRequestId','request','receipt',
-    'return (async()=>{let result;switch("note"){'+cli.slice(start,end)+'}return result;})();');
-  const call=args=>run(args,async()=> '--literal\n', {stdin:{}},{note:4096},
+  const run=new Function('json','args','readAnswerStdin','process','submissionLimits','positionalRequestId','request','receipt',
+    'return (async()=>{let result,endNote;switch("note"){'+cli.slice(start,end)+'}return result;})();');
+  const call=args=>run(args.includes('--json'),args,async()=> '--literal\n', {stdin:{},stdout:{isTTY:true}},{note:4096},
     id=>id==='fixture-job',async (...args)=>{out.push(args);return {stored:true};},()=>({token:'fixture-receipt'}));
   assert.deepEqual(await call(['--json','fixture-job','--stdin']),{stored:true});
   assert.deepEqual(out.at(-1),['/note','POST',{id:'fixture-job',text:'--literal\n'},{'x-owner-capability':'fixture-receipt'}]);
