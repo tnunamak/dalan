@@ -4,7 +4,6 @@
 // (GitHub's runner does the same with RUNNER_TRACKING_ID). A read that fails proves nothing.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { randomUUID } from 'node:crypto';
 import { processCommand } from './process-inspection.mjs';
 
 export const RUN_MARKER = 'DALAN_WORKER_RUN';
@@ -55,14 +54,9 @@ function processTable(platform, marker, ps) {
         if (zombie || leaving) missed = true;
         if (leaving && mark === 'hidden') mark = 'other';
         if (thread) mark = markOf(`/proc/${name}/task/${thread}/environ`, marker);
-        const row = { pid: Number(name), group: Number(fields[2]), session: Number(fields[3]), zombie, mark };
+        const row = { pid: Number(name), group: Number(fields[2]), zombie, mark };
         // Read now, because it tells a stranger from the command's own also after that process has ended.
-        if (mark === 'hidden') {
-          row.cgroup = fs.readFileSync(`/proc/${name}/cgroup`, 'utf8');
-          row.start = Number(fields[19]);
-          row.uid = Number(/^Uid:\s+(\d+)/m.exec(fs.readFileSync(`/proc/${name}/status`, 'utf8'))?.[1]);
-          if (!Number.isSafeInteger(row.uid) || !Number.isSafeInteger(row.start)) return null;
-        }
+        if (mark === 'hidden') row.cgroup = fs.readFileSync(`/proc/${name}/cgroup`, 'utf8');
         rows.push(row);
       } catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ESRCH') return null; missed = true; }
     }
@@ -83,23 +77,6 @@ const isAService = (record, pid) => {
 // The control group of version 2, the "0::" line, or null. The lines of version 1 prove nothing about a process that is ending:
 // they then show "/", whatever group it was in.
 const unifiedOf = cgroup => /^0::(.*?)(?: \(deleted\))?$/m.exec(cgroup ?? '')?.[1] ?? null;
-// Only a delegated cgroup v2 subtree permits a new group. Do not ask for wider rights.
-function groupPath(record) {
-  const parent = unifiedOf(record.cgroup);
-  if (!parent?.startsWith('/') || parent.split('/').includes('..') || !/^[a-f0-9-]{36}$/.test(record.privateGroup)) return null;
-  return '/sys/fs/cgroup' + parent.replace(/\/$/, '') + '/dalan-worker-' + record.privateGroup;
-}
-function groupEvents(record) {
-  const dir = groupPath(record);
-  if (!dir) return null;
-  try { return fs.readFileSync(dir + '/cgroup.events', 'utf8'); }
-  catch (error) {
-    if (error.code === 'ENOENT') {
-      try { fs.lstatSync(dir); } catch (missing) { if (missing.code === 'ENOENT') return 'populated 0'; }
-    }
-    return null;
-  }
-}
 const cgroupOf = pid => { try { return fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8'); } catch { return null; } };
 // Linux: the present moment as /proc counts the start of a process, in hundredths of a second since the computer started. What
 // is started from now on is not older.
@@ -207,7 +184,7 @@ export function whatIsLeft(record, look = {}) {
 
 // One look, or null when the list was out of date before the look was over. { strangersGone: answer } when only programs of
 // other control groups ended meanwhile.
-function lookOnce(record, { own = false, platform = process.platform, inspect = processCommand, ps = macProcesses, list = processTable, groupEvents: events = groupEvents, ...mac }) {
+function lookOnce(record, { own = false, platform = process.platform, inspect = processCommand, ps = macProcesses, list = processTable, ...mac }) {
   const boot = bootId(platform);
   if (record.boot && boot && record.boot !== boot) return { state: 'ended' }; // the computer restarted since
   // The group first, then the list: a process born in between is then in the list.
@@ -244,17 +221,6 @@ function lookOnce(record, { own = false, platform = process.platform, inspect = 
     if (!left) return { state: 'unknown', pids: [], why: 'the system does not say which processes the command started' };
     return left.hidden.length ? { state: 'unknown', pids: left.hidden, why: 'the system does not show whether the command started it' } : { state: 'ended' };
   }
-  // A scope can move a hidden process outside the command's control group. A matching session
-  // is enough to hold the job, never enough to signal the process (a number may have been reused).
-  const escaped = table.filter(row => {
-    if (row.zombie || row.pid === process.pid || row.mark !== 'hidden' || !record.privateGroup && row.cgroup === record.cgroup) return false;
-    if (record.pid && row.session === record.pid) return true;
-    // A program can also start a new session. Age and owner can rule it out, but cannot identify it.
-    return row.uid === process.getuid() && row.start >= Number(record.start ?? record.after ?? 0);
-  });
-  if (escaped.length) return { state: 'unknown', pids: escaped.map(row => row.pid), why: 'a program outside the original group hides its environment and may belong to the command' };
-  if (record.privateGroup && !/^populated 0$/m.test(events(record) ?? ''))
-    return { state: 'unknown', pids: [], why: 'the command’s control group is still occupied or cannot be read' };
   const answers = table.filter(row => !row.zombie && row.pid !== process.pid && row.mark === 'hidden').map(row => [row.pid, canBeOf(record, row)]), are = answer => answers.filter(([, a]) => a === answer).map(([pid]) => pid);
   if (are('ours').length) return { state: 'running', pids: are('ours'), group };
   if (are('gone').length) return null;
@@ -280,19 +246,14 @@ export async function endCommand(record, { graceMs = 10_000, killMs = 10_000, ev
       if (signal === 'SIGKILL') told = new Set(); // repeat: a process can be born between two looks
     } while (left.state === 'running' && Date.now() < deadline && !(signal === 'SIGTERM' && hurry?.aborted));
   }
-  if (left.state === 'ended' && record.privateGroup && record.boot === bootId()) {
-    // A concurrent join makes rmdir fail. Leave both the group and the job in place.
-    try { fs.rmdirSync(groupPath(record)); }
-    catch (error) { if (error.code !== 'ENOENT') return { ended: false, pids: [], why: 'the command’s control group could not be removed' }; }
-  }
   return left.state === 'ended' ? { ended: true }
     : { ended: false, pids: left.pids, why: left.why ?? 'it did not stop when told to' };
 }
 
-// Starts `argv` as separate arguments, as the leader of a new process group, with no input. The record is what a later run
+// Starts `argv` without a shell, as the leader of a new process group, with no input. The record is what a later run
 // needs to find it again. `note` gets it before the start and again as soon as each part is known, so a caller that is
 // killed in between still finds what it started. `files` are open files that the command gets as its descriptors 3 and up.
-export function startCommand(argv, { cwd, env, marker, files = [], note = () => {}, launch = spawn }) {
+export function startCommand(argv, { cwd, env, marker, files = [], note = () => {} }) {
   const linux = process.platform === 'linux';
   const record = { pid: null, start: null, after: linux ? ticksNow() : null, boot: bootId(), marker, cgroup: linux ? cgroupOf('self') : null };
   if (process.platform === 'darwin') {
@@ -300,23 +261,8 @@ export function startCommand(argv, { cwd, env, marker, files = [], note = () => 
     const asked = macIdentities()?.at(-1);
     Object.assign(record, { serial: asked?.serial ?? null, coalition: asked?.coalition ?? null });
   }
-  // The group name is visible to other users. Keep it independent of the mark used to identify signal targets.
-  const privateGroup = linux && randomUUID();
-  const group = linux && groupPath({ ...record, privateGroup });
-  if (group) {
-    try { fs.mkdirSync(group); record.privateGroup = privateGroup; }
-    catch { /* No delegation. Keep the original group and environment checks. */ }
-  }
-  // The child moves itself before exec. No parent-side PID write can race an exit or let the program fork first.
-  if (record.privateGroup) argv = ['/bin/sh', '-c', 'printf "%s\\n" "$$" > "$1/cgroup.procs" || exit 125; shift; exec "$@"', 'worker', group, ...argv];
-  let child;
-  try {
-    note(record);
-    child = launch(argv[0], argv.slice(1), { cwd, env: { ...env, [RUN_MARKER]: marker }, detached: true, stdio: ['ignore', 'pipe', 'pipe', ...files] });
-  } catch (error) {
-    if (record.privateGroup) try { fs.rmdirSync(group); } catch {}
-    throw error;
-  }
+  note(record);
+  const child = spawn(argv[0], argv.slice(1), { cwd, env: { ...env, [RUN_MARKER]: marker }, detached: true, stdio: ['ignore', 'pipe', 'pipe', ...files] });
   record.pid = child.pid ?? null;
   note(record);
   const identity = child.pid ? processCommand(child.pid) : null;
