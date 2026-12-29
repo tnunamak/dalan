@@ -761,11 +761,11 @@ async function installServiceLocked(o, seams) {
       // Only an exact generated unit can be enrolled or retried after interruption: a former form, or today's form with the
       // path of a Node or a package that has moved since.
       else if (expected) replaceLegacyUnit = true;
-      // M-503: the exact update unit the previous release generated (old TimeoutStartSec) upgrades in place; any
+      // M-503: the exact update unit an earlier release generated (old TimeoutStartSec) upgrades in place; any
       // other differing text, including a hand edit of that older unit, is still refused.
-      else if (actual === previousAutoUpdateFiles({ home: o.home, unit: name, node })[filename]) replaceableUnits[filename] = actual;
+      else if (previousAutoUpdateFiles({ home: o.home, unit: name, node }).some(former => actual === former[filename])) replaceableUnits[filename] = actual;
       // The update unit names the package only through `current`, so in a generated one only the Node path can differ.
-      else if (previous && usable(oldNode) && [autoUpdateUnits({ home: o.home, unit: name, node: oldNode }).files, previousAutoUpdateFiles({ home: o.home, unit: name, node: oldNode })]
+      else if (previous && usable(oldNode) && [autoUpdateUnits({ home: o.home, unit: name, node: oldNode }).files, ...previousAutoUpdateFiles({ home: o.home, unit: name, node: oldNode })]
         .some(former => actual === former[filename])) replaceableUnits[filename] = actual;
       else fail(`${file} already exists with different contents; refusing to overwrite it`);
     }
