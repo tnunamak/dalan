@@ -123,3 +123,28 @@ test('this repository tracks no link', t => {
 });
 
 process.on('exit',()=>fs.rmSync(home,{recursive:true,force:true}));
+
+test('coverage gaps preserve a withheld exit without adding a test pass or failure',async()=>{
+  const {withCheckCoverage}=await import('../src/check-coverage.mjs');
+  const {withEvidence}=await import('../src/execution.mjs');
+  const digest='c'.repeat(64), scope_excluded=[{path:'suite.env'}];
+  for(const exit of [1,0,77]) {
+    const saved=withCheckCoverage({...row(exit),check_id:'spec',diff_sha256:digest,
+      evidence:{inputs_withheld:{count:1},input_phase:'check',input_diff_sha256:digest}},
+      'SKIP #1/2: scripts/small.mjs\nSKIPPED CHECK #2/2 count=2: optional — unavailable\n');
+    const check=withEvidence({...saved,evidence:JSON.stringify(saved.evidence)});
+    const job={assignment:{execution_scope:'implementation',scope_excluded},report:{outcome:'completed',
+      delegated_result:{verification:{state:'not_run',reason:'owner_plan_not_recorded'}},
+      workspace_evidence:{diff_sha256:digest,patch_artifact:{kind:'patch',sha256:digest},checks:[check]}}};
+    assert.equal(checkOutcome(saved,saved)[0],'check_skipped');
+    assert.equal(checkRunOutcome(check),'ran');
+    assert.equal(completionFacts(job).tests,'unconfirmed');
+    assert.equal(workerCheckedDelivered(job),false);
+    for(const text of [buildTestSummary(job),ownerBuildRead(job,{exactOwner:true}).test_summary,
+      withCheckOutcome(check).check_summary,describeHostCheckObservations([check],null,{scope_excluded}).checks_summary]) {
+      assert.ok(text.includes('ran, exit '+exit+'; 1 file was held back'),text);
+      assert.match(text,/1 skipped segment.*2 skipped checks/);
+    }
+    assert.match(ownerBuildRead(job,{exactOwner:true}).test_summary,/small\.mjs.*optional/);
+  }
+});

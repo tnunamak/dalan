@@ -1500,6 +1500,7 @@ function hostCheckSummary(requestId,report,scope_excluded) {
     CASE WHEN r.phase='check' AND json_valid(r.evidence) THEN CASE WHEN json_type(r.evidence,'$.owner_check')='object' THEN json_extract(r.evidence,'$.owner_check') END END AS owner_check,
     CASE WHEN json_valid(r.evidence) THEN json_extract(r.evidence,'$.blocker') END AS blocker,
     CASE WHEN json_valid(r.evidence) THEN json_extract(r.evidence,'$.inputs_withheld.count') END AS withheld,
+    CASE WHEN json_valid(r.evidence) THEN json_extract(r.evidence,'$.check_summary') END AS skips,
     CASE WHEN r.phase='check' AND json_valid(r.evidence) THEN
       CASE WHEN json_extract(r.evidence,'$.input_phase')='check' THEN json_extract(r.evidence,'$.input_diff_sha256') END
     END AS checked_diff
@@ -1510,7 +1511,7 @@ function hostCheckSummary(requestId,report,scope_excluded) {
     const ownerCheck=c.owner_check&&digest(delivered)&&c.diff_sha256===delivered&&report?.claim_id===c.claim_id?
       publicOwnerCheckReceipt(JSON.parse(c.owner_check),{base:snapshot?.base_sha}):null;
     return {check_id:c.check_id,status:c.status,phase:c.phase??null,exit_code:c.exit_code??null,
-    ...(c.withheld?{inputs_withheld:{count:c.withheld}}:{}),
+    ...(c.withheld?{inputs_withheld:{count:c.withheld},...(c.skips?{check_summary:c.skips}:{})}:{}),
     ...(ownerCheck?{owner_check:ownerCheck}:{}),
     timed_out:c.timed_out==null?null:!!c.timed_out,...(c.blocker?{blocker:c.blocker}:{}),duration_ms:c.duration_ms??null,
     claim_relation:report?.claim_id&&c.claim_id?(report.claim_id===c.claim_id?'report_claim':'prior_claim'):'unavailable',

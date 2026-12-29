@@ -1,3 +1,5 @@
+import { observedWithheldExit } from './delegated-result-fields.mjs';
+
 // Coverage comes from complete check output before preview truncation. Exit 77
 // also marks incomplete coverage when a command supplied no segment detail.
 const validCount=value=>Number.isSafeInteger(value)&&value>=0;
@@ -59,7 +61,9 @@ export function withCheckCoverage(row,output) {
   if(skipped_checks) summary.push(skipped_checks+' skipped check'+(skipped_checks===1?'':'s')+': '+(skipped_check_names.join(', ')||'check name unavailable'));
   const check_summary=summary.length?row.check_id+': '+summary.join('; '):null;
   let status=row.status;
-  if(summary.length&&status==='completed') {
+  // A withheld run already has a narrower meaning: an observed exit, never a
+  // test verdict. Keep that fact alongside any gaps reported by the runner.
+  if(summary.length&&status==='completed'&&!observedWithheldExit(row)) {
     const failed=![0,77].includes(row.exit_code)||row.timed_out||row.cancelled||evidence?.cancelled||(row.phase??evidence?.phase)==='install';
     status=failed?'failed':'skipped';
   }

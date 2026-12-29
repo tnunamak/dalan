@@ -1,4 +1,4 @@
-import { terminalSafeLine } from './terminal-safe.mjs';
+import { excerpt, quoted, terminalSafeLine } from './terminal-safe.mjs';
 
 // Additive delegated result facts (design delegated-builds-amendment, E5).
 // This module does not read a report, launch a check, or authorize an effect.
@@ -27,15 +27,29 @@ export function fullWorkspacePass(check) {
     !check.inputs_withheld&&!e?.inputs_withheld;
 }
 
+// Coverage gaps cannot turn a witnessed exit on an incomplete checkout into a test verdict.
+export const observedWithheldExit=check=>withheldCount(check)>0&&checkRunOutcome(check)==='ran'&&Number.isSafeInteger(check.exit_code);
+
 // Keep names out of the shared receipt. Only a reader with the original assignment supplies them.
-export function withheldExit(check,excluded) {
+function withheldRun(check,excluded) {
+  if(!observedWithheldExit(check)) return null;
   const count=withheldCount(check);
-  if(!count||checkRunOutcome(check)!=='ran'||!Number.isSafeInteger(check.exit_code)) return null;
   const names=Array.isArray(excluded)&&excluded.length===count?excluded.slice(0,10).map(({path})=>terminalSafeLine(path)):[];
   if(names.length&&names.length<count) names.push(`and ${count-names.length} more in scope_excluded`);
   const files=count===1?'1 file was':count+' files were';
   return `ran, exit ${check.exit_code}; ${files} held back${names.length?': '+names.join(', '):''}`+
     (check.exit_code?`; the failure may come from ${count===1?'that file':'those files'}`:'');
+}
+
+// Skip labels come from command output. A routed message gets counts only.
+export function withheldExit(check,excluded) {
+  const run=withheldRun(check,excluded);
+  if(!run) return null;
+  const evidence=hostEvidence(check)??check;
+  if(Array.isArray(excluded)&&evidence.check_summary)
+    return run+'; '+terminalSafeLine(quoted(excerpt(evidence.check_summary,300)));
+  const count=(n,what)=>Number.isSafeInteger(n)&&n>0?`; ${n} skipped ${what}${n===1?'':'s'}`:'';
+  return run+count(evidence.skipped_segments,'segment')+count(evidence.skipped_checks,'check');
 }
 
 // v3 W5.3: what a host check row proves. Only a completed, unstopped run in the check phase is a test result ('ran').
@@ -53,7 +67,7 @@ export function checkRunOutcome(check) {
   return 'ran';
 }
 export function withCheckOutcome(check,excluded) {
-  const outcome=checkRunOutcome(check), summary=withheldExit(check,excluded);
+  const outcome=checkRunOutcome(check), summary=withheldRun(check,excluded);
   return outcome?{...check,outcome,...(summary?{check_summary:[summary,check.check_summary].filter(Boolean).join('; ')}:{})}:check;
 }
 export const HOST_CHECK_EVIDENCE_SCOPE='workspace_observation_not_candidate_verification';
