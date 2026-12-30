@@ -72,7 +72,7 @@ export function completionFacts(job) {
   const done=['completed','done'].includes(job?.report?.outcome);
   const patchNote=implementationPatchNote(job?.report);
   const heading=reportSaysPartial(job?.report)?partialHeadingLine(job.report.result??job.report.report_result)??partialHeadingLine(job.report.summary??job.report.report_summary):null;
-  return {tests:done&&job.assignment?.execution_scope==='implementation'?testEvidence(job)?.state??'none':null,partial:partialQuote(job?.report)??(heading?terminalSafeLine(quoted(excerpt(heading,160))):null),...(patchNote?{patch_note:patchNote}:{})};
+  return {tests:done&&job.assignment?.execution_scope==='implementation'?testEvidence(job)?.state??'none':null,partial:partialQuote(job?.report)??(heading?terminalSafeLine(quoted(excerpt(String(redactOutput(heading)),160))):null),...(patchNote?{patch_note:patchNote}:{})};
 }
 
 // Only bridge evidence on the exact report; never infer what ran from the

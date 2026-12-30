@@ -455,6 +455,9 @@ test('a completed report that opens by calling itself partial does not look whol
     assert.match(formatGetSummary(job('Body.',line),options),/came back in part/,line);
   for(const line of ['Partially applied patches are now cleaned up.','Fixed the partial patch display.','Partial refunds are now supported.','Partial index added on jobs(status).','Tested the partial patch display.'])
     assert.doesNotMatch(formatGetSummary(job('Body.',line),options),/came back in part/,line);
+  const token=['ghp','Zk3vQ9sT1xLr7WmB5nHc2YdF8gJpA4eUq6Ro'].join('_');
+  const quote=completionFacts(job('Body.',`Tested partial: the adapter ${token} only.`)).partial;
+  assert.match(quote,/Tested partial: the adapter/); assert.ok(!quote.includes(token),'a secret in the quoted line is masked');
   // (c) The words only later in the text: today's output, unchanged.
   const later=job('All done.\nThis fixes the partial patch display.','Done.');
   assert.doesNotMatch(formatGetSummary(later,options),/came back in part|Partial patch:/);

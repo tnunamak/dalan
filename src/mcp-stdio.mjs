@@ -823,9 +823,9 @@ const failedCheck = check => !withheldCount(check) && check?.phase === 'check' &
 export function applyNext(job) {
   const delegated=job.report?.delegated_result??job.delegated_result, outcome=job.report?.outcome??job.outcome??delegated?.legacy_projection?.outcome;
   const partial=reportSaysPartial({outcome,summary:job.report?.summary??job.report_summary,result:job.report?.result??job.report_result});
+  const checkFailed=delegated?.verification?.state==='failed'||(Array.isArray(job.checks)&&job.checks.some(failedCheck));
   const problem=typeof outcome==='string'&&!['completed','done'].includes(outcome)?'This job did not complete'
-    :partial?`This job came back in part: the worker's report says so`
-    :delegated?.verification?.state==='failed'||(Array.isArray(job.checks)&&job.checks.some(failedCheck))?'A check of this change failed':null;
+    :partial?`This job came back in part, as the worker's report says${checkFailed?', and a check of this change failed':''}`:checkFailed?'A check of this change failed':null;
   return `${problem?`${problem}: tell your user that first. `:''}apply_command writes this change into a checkout and records it as applied for your user. Show your user what changed and ask first; if they have already asked you to apply it, that counts. With --dry-run it lists the files and writes nothing. If you have no shell, give the command to your user.`;
 }
 const applyFields = (id, job) => ({apply_command:applyCommand(id), apply_next:applyNext(job)});

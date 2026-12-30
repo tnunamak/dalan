@@ -1145,7 +1145,7 @@ const RETURN_HOURS=24, RETURN_THRESHOLD=3;
 export function workerReturnQueries(store,{worker,consumer,scope}) {
   const since=new Date(store.nowMs()-RETURN_HOURS*3_600_000).toISOString(), admitted=new Date(store.nowMs()-7*86_400_000).toISOString();
   return [
-    [`SELECT r.outcome,r.summary,r.failure_type,r.created_at at FROM assignments a JOIN reports r USING(request_id)
+    [`SELECT r.outcome,r.summary,r.failure_type,r.created_at at,CASE WHEN json_valid(r.workspace_evidence) THEN json_extract(r.workspace_evidence,'$.patch_artifact.size') END patch_size FROM assignments a JOIN reports r USING(request_id)
       WHERE a.status='finished' AND a.consumer=? AND a.created_at>=? AND a.cancelled_at IS NULL
       AND r.created_at>=? AND r.worker=? AND json_extract(a.payload,'$.execution_scope')=?`,consumer,admitted,since,worker,scope],
     [`SELECT e.request_id,e.claim_id,e.at FROM lifecycle_events e JOIN assignments a ON a.request_id=e.request_id
@@ -1157,7 +1157,8 @@ function workerReturns(store,who) {
   const [reports,moved]=workerReturnQueries(store,who).map(([sql,...args])=>store.db.prepare(sql).all(...args));
   // A refusal is not counted: nothing here may lead a sender, or Dalan's own choice, round it.
   const refused=r=>!['used_up',null].includes(keepsJob({outcome:r.outcome,summary:r.summary,failureType:r.failure_type}));
-  const blocked=reports.filter(r=>r.outcome==='blocked'&&!JOB_FAULTS.has(blockedReportReason(r.summary))&&!refused(r)),
+  // A blocked report with a patch is work handed in, not a job given back.
+  const blocked=reports.filter(r=>r.outcome==='blocked'&&!(r.patch_size>0)&&!JOB_FAULTS.has(blockedReportReason(r.summary))&&!refused(r)),
     without=blocked.length+moved.length;
   if(without<RETURN_THRESHOLD) return null;
   const last=[...blocked.map(r=>({at:r.at,said:()=>r.summary})),
