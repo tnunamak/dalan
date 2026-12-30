@@ -4,6 +4,7 @@ import {EventEmitter} from 'node:events';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import {createHash} from 'node:crypto';
+import {waitThroughRestart} from '../src/admin-http-client.mjs';
 import {adminRequestContext,requesterTransportFields,safeRequesterAdvice} from '../src/requester-advice.mjs';
 
 // The CLI entry point has side effects on load; evaluate only its transport
@@ -11,7 +12,7 @@ import {adminRequestContext,requesterTransportFields,safeRequesterAdvice} from '
 const source=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
 function fakeSocket(writeFileSync=()=>{}, {supportMode=false}={}) {
   const req=new EventEmitter();
-  let respond, timer;
+  let respond, timer; const deadlines=[];
   req.end=()=>{};
   req.destroy=error=>req.emit('error',error);
   req.setTimeout=(ms,expire)=>{timer={ms,expire};};
@@ -23,11 +24,12 @@ function fakeSocket(writeFileSync=()=>{}, {supportMode=false}={}) {
     socket:'/tmp/synthetic-admin.sock',
     http:{request:(_options,response)=>{respond=response;return req;}},
     adminSocketPathError:()=>null, bridgeNotRunning:error=>error,
-    adminRequestContext,requesterTransportFields,safeRequesterAdvice, supportMode,
+    adminRequestContext,requesterTransportFields,safeRequesterAdvice, supportMode, waitThroughRestart, clearTimeout:()=>{},
+    setTimeout:(expire,ms)=>{deadlines.push({ms,expire});return deadlines.length;},
     readerQuery:()=>'', warnAnonymousRead:()=>{}, receipt:()=>({token:'fixture-only'}), Buffer, createHash,
     artifactIdPattern:/^art_[-\w]{8,128}$/, fs:{writeFileSync(...args){writes+=1;writeFileSync(...args);}},
   });
-  return {...helpers, writes:()=>writes, timer:()=>timer, req, start(body,{status=200,raw=false,headers={}}={}) {
+  return {...helpers, writes:()=>writes, timer:()=>timer, deadlines, req, start(body,{status=200,raw=false,headers={}}={}) {
     const res=new EventEmitter();
     res.statusCode=status;
     res.headers=headers;
@@ -118,13 +120,14 @@ test('support status timeout and socket failure report a generic error without t
   await rejected;
 });
 
-test('assignment wait opts out of the default timeout and resolves only on response',async()=>{
+test('assignment wait has its own time plus 20 seconds instead of the default timeout, and resolves only on response',async()=>{
   const fake=fakeSocket();
   const pending=fake.waitForAssignment('fixture',null);
   let received=false;
   pending.then(()=>{received=true;});
   await Promise.resolve();
   assert.equal(fake.timer(),undefined);
+  assert.deepEqual(fake.deadlines.map(row=>row.ms),[320000]);
   assert.equal(received,false);
   fake.reply({status:'finished'});
   assert.equal((await pending).status,'finished');
