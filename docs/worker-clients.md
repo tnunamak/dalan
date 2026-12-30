@@ -115,13 +115,13 @@ opencode run --auto "PROMPT"
 
 ### Let Dalan start it for each job
 
-opencode does not start by itself. On the bridge computer, this waits for jobs and starts it for each one:
+opencode does not start by itself. On the bridge computer, this waits for jobs and starts it for each one. It then has your own rights, and can edit files and run any command without asking:
 
 ```sh
 dalan worker run NAME -- opencode run --standalone --auto
 ```
 
-This does not use the folder above: opencode runs in the job's folder, with your own opencode settings and your own rights, and can edit files and run commands. OpenCode 1.x does not know `--standalone`; leave it out there, and use Dalan 0.9.112 or newer. Read [worker run](worker-run.md) first. For a worker on another computer, see [waking a worker](pull-workers.md).
+This does not use the folder above: opencode runs in the job's folder, with your own opencode settings. OpenCode 1.x does not know `--standalone`; leave it out there, and use Dalan 0.9.112 or newer. Read [worker run](worker-run.md) first. For a worker on another computer, see [waking a worker](pull-workers.md).
 
 To remove the worker, run `opencode mcp logout local` in its folder, then delete the folder.
 

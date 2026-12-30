@@ -42,7 +42,7 @@ export function testsNeedPermission(command, { shutIn = false } = {}) {
     if (['--allowedTools', '--allowed-tools'].includes(name) && value.split(/[\s,]+/).some(tool => /^Bash\b/.test(tool))) return null;
   }
   return 'Claude Code cannot run the project\'s tests with this command, unless its own settings allow commands: it asks first, and nobody is there to answer.\n'
-    + `You can let it. ${agentMay(shutIn)} Stop this with Ctrl-C and start it again with this after the two dashes:\n  ${AGENTS.find(agent => agent.program === 'claude').run}`;
+    + `You can let it. ${agentMay(shutIn)} Stop this with Ctrl-C, add "--allowedTools Bash" in front of another option of your command, and start it again, for example:\n  ${AGENTS.find(agent => agent.program === 'claude').run}`;
 }
 
 // The sender's wait ends with this text. It is fixed, so that the bridge knows it from anything that a worker wrote itself.

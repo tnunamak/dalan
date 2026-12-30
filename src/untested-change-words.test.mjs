@@ -26,10 +26,13 @@ test('what the worker ran is named with its outcome, as its own word', () => {
 });
 
 test('a job without a change is not told to test one, and a check on earlier work is not denied', () => {
-  for (const nothing of [job({}, { state: 'not_run', reason: 'no_change_to_check', checks: [] }), { ...job(), report: { ...job().report, outcome: 'blocked' } }]) {
+  for (const nothing of [job({}, { state: 'not_run', reason: 'no_change_to_check', checks: [] }), { ...job(), report: { ...job().report, outcome: 'blocked' } },
+    { ...job(), report: { ...job().report, outcome: 'failed', workspace_evidence: { patch_artifact: { kind: 'patch', size: 0 } } } }]) {
     const line = buildTestSummary(nothing);
     assert.match(line, /^Tests: not run \([a-z_]+\)\.$/); assert.ok(!untestedByDalan(line));
   }
+  for (const evidence of [{ patch_artifact: { kind: 'patch', size: 9 } }, { patch_association_note: 'ambiguous_sealed_patches' }])
+    assert.ok(untestedByDalan(buildTestSummary({ ...job(), report: { ...job().report, outcome: 'blocked', workspace_evidence: evidence } })), 'a blocked job with a change');
   for (const reason of ['worker_started_check_only', 'check_still_running', 'required_checks_not_run'])
     assert.doesNotMatch(buildTestSummary(job({}, { state: 'not_run', reason, checks: [] })), /ran none|ran no test|nobody has tested/);
 });
@@ -55,7 +58,7 @@ test('the printed Claude Code line lets the worker run tests, and what it may do
 
 test('a runner started with the older line says how to let the worker test; others are left alone', () => {
   const say = line => testsNeedPermission(line.split(' '), {});
-  assert.match(say('/opt/bin/claude -p --permission-mode acceptEdits'), /cannot run the project's tests[^]*any command on this computer as you[^]*after the two dashes:\n {2}claude -p --allowedTools Bash --permission-mode acceptEdits$/);
+  assert.match(say('/opt/bin/claude -p --permission-mode acceptEdits'), /cannot run the project's tests[^]*any command on this computer as you[^]*add \"--allowedTools Bash\"[^]*for example:\n {2}claude -p --allowedTools Bash --permission-mode acceptEdits$/);
   for (const fine of [AGENTS.find(agent => agent.program === 'claude').run, 'claude -p --allowedTools=Bash,Edit', 'claude -p --allowedTools Bash(npm *)', 'claude -p --permission-mode bypassPermissions',
     'claude -p --dangerously-skip-permissions', 'claude -p --settings mine.json', 'claude -p --permission-prompt-tool mine', 'opencode run --auto', 'codex exec']) assert.equal(say(fine), null, fine);
   for (const cannot of ['claude -p --disallowedTools Bash', 'claude -p --append-system-prompt Bash', 'claude -p --tools Bash']) assert.ok(say(cannot), cannot);
