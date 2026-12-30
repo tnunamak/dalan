@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { formatGetSummary, formatGetEndNote } from './get-summary.mjs';
+import { formatGetSummary, formatGetEndNote, formatWaitLine } from './get-summary.mjs';
+import { IMPLEMENTATION_PATCH_GUIDANCE } from './implementation-patch-guidance.mjs';
 import { buildTestSummary, completionFacts } from './build-test-summary.mjs';
 
 async function trialHomeCli(t, { trialMode = true } = {}) {
@@ -426,4 +427,47 @@ test('presentation: failed or blocked report without a patch has two next steps'
     assert.match(formatGetSummary(job,options),/dalan decide job-original not_useful/);
     assert.match(formatGetEndNote(job,options)??'',/dalan submit --follows job-original/);
   }
+});
+
+test('a completed report that opens by calling itself partial does not look whole', () => {
+  const artifact={artifact_id:'art_partial',size:123};
+  const job=(result,summary='Parser done.',outcome='completed')=>({status:'finished',
+    assignment:{execution_scope:'implementation',inputs:[{github_repo:'example/project'}]},
+    report:{outcome,summary,result,workspace_evidence:{patch_artifact:artifact}}});
+  // (a) An explicit opening heading: said in the first lines, and the patch gets the --dir form, not the plain apply line.
+  const partial=job('PARTIAL PATCH — parser only; the rest is left.\nMore.');
+  const shown=formatGetSummary(partial,options);
+  assert.ok(shown.split('\n').slice(0,3).some(line=>line.includes("came back in part: the worker's report says so")),shown);
+  assert.match(shown,/Partial patch: 123 bytes \(the worker's report says only part is done; review before applying\)\./);
+  assert.match(shown,/Next: dalan apply job-original --dir CHECKOUT/);
+  assert.doesNotMatch(shown,/Next: dalan apply job-original$/m);
+  assert.equal(formatGetEndNote(partial,options),
+    "Repository for patch: example/project\nPartial patch (the worker's report says only part is done): dalan apply job-original --dir CHECKOUT");
+  assert.match(formatWaitLine({status:'finished',outcome:'completed',report_summary:'Parser done.',report_result:'PARTIAL PATCH — parser only.'},options),
+    /came back in part: the worker's report says so/);
+  // (b) The same after Markdown marks, in the summary.
+  const marked=job('Body.','## **Partial patch**');
+  assert.match(formatGetSummary(marked,options),/came back in part: the worker's report says so/);
+  assert.match(formatGetSummary(marked,options),/Next: dalan apply job-original --dir CHECKOUT/);
+  // How workers really open such a report.
+  for(const line of ['Partial: the limit arithmetic, 3 passing tests; not enforced in jobs.','Partial implementation: the adapter; not enabled.',
+    'Tested partial: metadata and title.','Sealed partial patch, tests written.','Tested presentation partial: the warning block.','PARTIAL against the given base.','Partial, tested export fix.'])
+    assert.match(formatGetSummary(job('Body.',line),options),/came back in part/,line);
+  for(const line of ['Partially applied patches are now cleaned up.','Fixed the partial patch display.','Partial refunds are now supported.','Partial index added on jobs(status).','Tested the partial patch display.'])
+    assert.doesNotMatch(formatGetSummary(job('Body.',line),options),/came back in part/,line);
+  const token=['ghp','Zk3vQ9sT1xLr7WmB5nHc2YdF8gJpA4eUq6Ro'].join('_');
+  const quote=completionFacts(job('Body.',`Tested partial: the adapter ${token} only.`)).partial;
+  assert.match(quote,/Tested partial: the adapter/); assert.ok(!quote.includes(token),'a secret in the quoted line is masked');
+  // (c) The words only later in the text: today's output, unchanged.
+  const later=job('All done.\nThis fixes the partial patch display.','Done.');
+  assert.doesNotMatch(formatGetSummary(later,options),/came back in part|Partial patch:/);
+  assert.match(formatGetSummary(later,options),/Next: dalan apply job-original$/m);
+  // (d) Blocked with a patch: unchanged.
+  const blocked=job('PARTIAL PATCH — parser only.','Parser done.','blocked');
+  assert.doesNotMatch(formatGetSummary(blocked,options),/came back in part/);
+  assert.match(formatGetSummary(blocked,options),/Partial patch: 123 bytes \(the build is still blocked; review before applying\)\./);
+  assert.match(formatGetSummary(blocked,options),/Next: dalan apply job-original --dir CHECKOUT/);
+  // (e) The worker text carries the rule once.
+  assert.equal(IMPLEMENTATION_PATCH_GUIDANCE.split('means everything the brief asked for').length,2);
+  assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/If only a part is done, go on; if you cannot go on, finish blocked, with the patch and a list of what is left\./);
 });

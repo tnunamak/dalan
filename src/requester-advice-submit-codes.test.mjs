@@ -206,6 +206,10 @@ test('the text beside apply_command asks the user first, and says first when the
     assert.match(text, /Show your user what changed and ask first; if they have already asked you to apply it, that counts\. With --dry-run it lists the files and writes nothing\./);
     assert.doesNotMatch(text, /\bRun apply_command\b/);
   }
+  const part = { outcome: 'completed', summary: 'Partial: the parser only.' };
+  assert.match(applyNext({ report: part }), /^This job came back in part, as the worker's report says: tell your user that first\. /);
+  assert.match(applyNext({ report: { ...part, delegated_result: { verification: { state: 'failed' } } } }),
+    /^This job came back in part, as the worker's report says, and a check of this change failed: tell your user that first\. /);
 });
 
 test('a send refused for a cause without its own code still says the cause, under the same code', () => {

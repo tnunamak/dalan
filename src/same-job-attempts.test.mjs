@@ -1104,6 +1104,11 @@ test('a sender is told when the chosen worker has been giving their jobs back, c
     const plan=f.store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map(r=>r.detail);
     assert.equal(plan.some(step=>/^SCAN /.test(step)),false,plan.join(' | '));
   }
+  const patched=value=>f.store.db.prepare("UPDATE reports SET workspace_evidence=? WHERE request_id='job_back_1'").run(value);
+  patched(JSON.stringify({patch_artifact:{size:120}}));
+  assert.equal(ask({request_id:'job_asked'}),null,'a part handed in as a patch is not a job given back');
+  patched(null);
+  assert.equal(ask({request_id:'job_asked'}).without_result,3);
   f.tick(86_400_000+1000);
   assert.equal(ask(),null,'only the last day counts');
 });

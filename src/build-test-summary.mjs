@@ -46,6 +46,17 @@ function partialQuote(report) {
   return null;
 }
 
+// The report's or the summary's opening line, when it calls the work partial; workers also write "Tested partial: ...".
+// A later line does not count here. This is a hint for a person, never a decision: the stored outcome does not change.
+function partialHeadingLine(text) {
+  const line=typeof text==='string'?text.split(/[\r\n\u000b\u000c\u0085\u2028\u2029]/).map(raw=>raw.trim()).find(Boolean):undefined;
+  return line&&saysPartial(line.replace(/^[#>*_+\- \t]+/,'').replace(/^(?:tested|sealed)\s+(?:(?!(?:the|an?|this)\b)[\w-]+\s+)?(?=partial\b)/i,''))?line:null;
+}
+export function reportSaysPartial(report) {
+  if(!['completed','done'].includes(report?.outcome)) return false;
+  return Boolean(partialHeadingLine(report.result??report.report_result)??partialHeadingLine(report.summary??report.report_summary));
+}
+
 // The one checks line `get`, the MCP result and ACP show: what Dalan itself saw of the tests, then, apart from it, the quote.
 // A delivery can carry the entire job to a different thread. Only an authorized
 // read supplies the names of withheld files, independently of that job.
@@ -60,7 +71,8 @@ export function buildTestSummary(job,excluded) {
 export function completionFacts(job) {
   const done=['completed','done'].includes(job?.report?.outcome);
   const patchNote=implementationPatchNote(job?.report);
-  return {tests:done&&job.assignment?.execution_scope==='implementation'?testEvidence(job)?.state??'none':null,partial:partialQuote(job?.report),...(patchNote?{patch_note:patchNote}:{})};
+  const heading=reportSaysPartial(job?.report)?partialHeadingLine(job.report.result??job.report.report_result)??partialHeadingLine(job.report.summary??job.report.report_summary):null;
+  return {tests:done&&job.assignment?.execution_scope==='implementation'?testEvidence(job)?.state??'none':null,partial:partialQuote(job?.report)??(heading?terminalSafeLine(quoted(excerpt(String(redactOutput(heading)),160))):null),...(patchNote?{patch_note:patchNote}:{})};
 }
 
 // Only bridge evidence on the exact report; never infer what ran from the

@@ -7,6 +7,7 @@ import { shellId } from './answer-owner-receipt.mjs';
 import { decideLine } from './inbox.mjs';
 import { implementationPatchNote } from './implementation-completion-words.mjs';
 import { afterJobCost, showDecisionPrompt } from './after-job-cost.mjs';
+import { reportSaysPartial } from './build-test-summary.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -15,6 +16,9 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   const report = job.report ?? null;
   const waiting = job.waiting_on_answers ?? (job.waiting_on_answer ? [job.waiting_on_answer] : []);
   const lines = [`Job ${id}: ${waiting[0]?.message ?? state}`, ...waiting.slice(1).map(q => `  ${q.message}`)];
+  // A completed report that opens by calling itself partial must not read as whole at the top.
+  const cameBackInPart = state === 'finished' && reportSaysPartial(report);
+  if (cameBackInPart) lines.push(`This job came back in part: the worker's report says so.`);
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
   if (job.moved_notice) lines.push(job.moved_notice);
@@ -74,6 +78,7 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   const use = state === 'finished' ? formatUseStates(job.use_states) : null;
   if (use) lines.push('', use);
   const partial = partialPatch(job);
+  const completedPartial = cameBackInPart && completedUnappliedPatch(job) ? report.workspace_evidence.patch_artifact : null;
   const untestedMac = platform === 'darwin' && (partial || completedUnappliedPatch(job)) &&
     (report?.delegated_result?.verification?.state === 'not_run' ||
       (!report?.delegated_result && !job.checks?.length));
@@ -87,7 +92,8 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
       'This records "applied"; you can still apply it to your own folder.');
   }
   if (partial) lines.push('', `Partial patch: ${partial.size} bytes (the build is still blocked; review before applying).`);
-  const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : completedUnappliedPatch(job) ? `${cli} apply ${id}` : state === 'finished' ? decisionCommand(job, { id, cli })
+  else if (completedPartial) lines.push('', `Partial patch: ${completedPartial.size} bytes (the worker's report says only part is done; review before applying).`);
+  const next = correctionAction(job, cli) ?? (partial || completedPartial ? `${cli} apply ${id} --dir CHECKOUT` : completedUnappliedPatch(job) ? `${cli} apply ${id}` : state === 'finished' ? decisionCommand(job, { id, cli })
     : waiting.length ? waiting.map(q => q.human_only ? 'A human must take the required operator action.'
       : `${cli} answer ${id} ${q.question_id} "TEXT"`).join('\n      ')
     // Waiting alone does not move a job that Dalan has a word on: that word says what does.
@@ -229,6 +235,8 @@ function formatGetBaseNote(job, { id, cli }) {
   const pin = job.assignment?.inputs?.find(input => input.github_repo);
   const destination = pin ? `Repository for patch: ${pin.github_repo}${pin.base_ref ? ` (${pin.base_ref})` : ''}\n` : '';
   if (partialPatch(job)) return `${destination}Partial patch (build still blocked): ${cli} apply ${id} --dir CHECKOUT`;
+  if (job?.status === 'finished' && reportSaysPartial(job.report) && completedUnappliedPatch(job))
+    return `${destination}Partial patch (the worker's report says only part is done): ${cli} apply ${id} --dir CHECKOUT`;
   const decide = job?.decision || job?.superseded_by || job?.revised_by ? null : `decide: ${decideLine(shellId(id), cli)}`;
   if (completedUnappliedPatch(job)) return `${destination}Next: ${cli} apply ${id}${decide ? `\nor ${decide}` : ''}`;
   return job?.status === 'finished' && hasSuccessfulReport(job) ? decide : failedNext(job, {id, cli});
@@ -253,5 +261,7 @@ function formatWaitBase(result, { id, cli, seconds }) {
   const label=state==='finished'&&settled&&Object.hasOwn(EVIDENCE_WORDS,verified.evidence)
     ? ` (owner check ${verified.state}; ${verified.evidence})` : '';
   const evidence=verificationSummary(result?.verification_evidence);
-  return `Job ${id}: ${state}${label}${evidence?` (${evidence})`:''}${tail}${result?.no_pull_request ? `\n${result.no_pull_request}` : ''}${result?.implementation_patch_note ? `\n${result.implementation_patch_note}` : ''}${result?.worker_unclaimed_ready_look?.message ? `\n${result.worker_unclaimed_ready_look.message}` : ''}${state!=='cancelled'&&result?.dalan_notice ? `\n${result.dalan_notice}` : ''}${moved}`;
+  const outcome=result?.outcome??result?.delegated_result?.legacy_projection?.outcome;
+  const cameBackInPart=state==='finished'&&reportSaysPartial({outcome,summary:result?.report_summary,result:result?.report_result});
+  return `Job ${id}: ${state}${cameBackInPart?` \u2014 came back in part: the worker's report says so`:''}${label}${evidence?` (${evidence})`:''}${tail}${result?.no_pull_request ? `\n${result.no_pull_request}` : ''}${result?.implementation_patch_note ? `\n${result.implementation_patch_note}` : ''}${result?.worker_unclaimed_ready_look?.message ? `\n${result.worker_unclaimed_ready_look.message}` : ''}${state!=='cancelled'&&result?.dalan_notice ? `\n${result.dalan_notice}` : ''}${moved}`;
 }

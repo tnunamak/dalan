@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.147
+
+Half-finished work is called half-finished, and two dead ends are gone.
+
+- **A job that came back in part says so at the top.** When a worker's report opens by calling itself a partial patch, `dalan get` says the job came back in part and shows the patch as one to review before applying, instead of looking finished. Workers are told that "completed" means everything you asked for.
+- **A very large repository that can't be sent whole now gets a useful answer.** Dalan asks you to name the files or folders the job needs, instead of telling you to remove one path.
+- **A worker gets back a place that an old cancelled job kept.** For some jobs, `dalan retire decide` said that the place would come free by itself, but it never did. Now your decision frees it.
+
 ## 0.9.146
 
 An agent can hand out a big task in parts, and each change that comes back can be tested.
