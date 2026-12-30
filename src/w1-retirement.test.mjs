@@ -202,6 +202,22 @@ test('a held run whose old epoch is now fenced with no outside effect needs no r
   assert.equal(s.db.prepare("SELECT count(*) n FROM w1_debt_reviews WHERE state='retired_risk_accepted'").get().n,0);
 });
 
+test('a cancelled job held for a reason that no longer counts can be retired, because the sweep keeps its lane', ()=>{
+  const {s,clock}=fixture();
+  held(s,clock,'a'); enable(s); clock.now+=HOUR;
+  s.cancel('a','the run went quiet'); clock.now+=HOUR; // past the cooling floor, which the cancel restarts
+  delete s.fenceRefusal;
+  // Stored by an earlier version: today nothing speaks against the release, but the sweep still reads the stored reason.
+  s.db.prepare("UPDATE stop_unproved_holds SET fence_refused='reason_of_an_earlier_version' WHERE request_id='a'").run();
+  s.sweepCancelledHolds(10);
+  assert.equal(hold(s,'a').resolved_at,null,'nothing frees it by itself');
+  assert.equal(lane(s),2);
+  s.retire(review(s,'a').review_id,{actor:'operator',issuer:ISSUER,generation:1});
+  assert.equal(hold(s,'a').resolution,'owner_released');
+  assert.equal(status(s,'a'),'cancelled');
+  assert.equal(lane(s),3,'the owner\'s decision frees exactly that lane');
+});
+
 test('one limits.json setting, held_run_retirement, turns retirement on for a worker without a code change', ()=>{
   const file=join(home,'limits.json');
   const write=value=>writeFileSync(file,JSON.stringify(value),{mode:0o600});

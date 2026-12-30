@@ -296,7 +296,10 @@ export function retirementDecisionInTransaction(store,hold,by) {
   // revoked), the sweep releases the lane on that basis (epoch_fenced_no_outside_effect, a release basis, never stop
   // proof); a retirement would spend the allowance for nothing.
   const live=store.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(hold.request_id,hold.claim_id);
-  if(live&&store.leaseExpired(live)&&store.expiredEpochReleasable(live))
+  // For a job that was cancelled, the sweep also reads the reason stored when it was held. Where that keeps the lane, only
+  // this decision can free it, so it is not refused as needless.
+  const cancelled=jobOf(store,hold.request_id)?.status==='cancelled';
+  if(live&&store.leaseExpired(live)&&store.expiredEpochReleasable(live)&&(!cancelled||store.heldLaneFreesAlone({...live,fence_refused:hold.fence_refused})))
     throw refuse('epoch_fenced_no_outside_effect','The old epoch is fenced and has no outside effect, so the bridge releases this lane on its next sweep. That release is not proof the run stopped. No retirement is needed.',fields);
   let review=openReviewFor(store,hold);
   if(!review) {
