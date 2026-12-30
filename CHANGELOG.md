@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.148
+
+Agents plan better who does what, more repositories can have their changes tested, and an update no longer interrupts anybody.
+
+- **Agents decide whether to split a task.** Until now they were told to cut every big task into parts and send them all at once, also when that was slower. Now they learn what a remote worker is good at, what handing on a part costs, and when one agent should keep the whole task. At the start of a session, Claude Code also hears which workers take only one job at a time.
+- **Codex can hand out work by itself.** Codex does that only when you allow it, so `dalan service plugins on` and the Codex guide now show one line for your own `AGENTS.md`. Dalan never adds it for you.
+- **JavaScript projects without a lock file can be tested.** `dalan checks enable` used to refuse them, although most small libraries have none. It now installs what `package.json` names.
+- **Python projects get pytest,** also when they name it only for tox or in a `dev` group. Before, their jobs came back with a failed test.
+- **You learn at once if a test can work.** `dalan checks enable` now runs the tests once on your unchanged code. When they fail there already, it says so, because every job would come back as failed.
+- **A wait goes on through a restart.** When Dalan restarted, for example for an update, `dalan wait` and the `dalan_wait` tool gave up, and an agent could start doing the same work again. Now they wait for Dalan to come back.
+- **The Claude Code plugin from GitHub gets updates.** It always carried the same version number, so Claude Code never offered a newer one. To get this version: `claude plugin marketplace update dalan`, then `claude plugin update dalan@dalan`.
+- **An update names the way out** when a worker was added since the last restart: restart the service first.
+
+The database keeps its number, 92. The list of tools that workers see stays the same.
+
 ## 0.9.147
 
 Half-finished work is called half-finished, and two dead ends are gone.

@@ -94,8 +94,12 @@ try {
     // Orphan caches: no assignment row, or a terminal row whose workspace is already gone, go; a claimed one stays.
     const orphan=path.join(caches,'req_orphan_without_row');fs.mkdirSync(orphan,{recursive:true});fs.writeFileSync(path.join(orphan,'x'),'x');
     fs.mkdirSync(path.join(caches,'check-metadata-inuse'),{recursive:true});
+    // `dalan checks enable` restarts the service and works in here while the service starts: its folder stays, one left behind goes.
+    const trial=path.join(caches,'checks-trial-inuse'),left=path.join(caches,'checks-trial-left');fs.mkdirSync(trial);fs.mkdirSync(left);fs.utimesSync(left,1,1);
+    const loop=path.join(caches,'checks-loop');fs.symlinkSync('checks-loop',loop); // a dead link does not stop the rest
     const s2=await ws.sweepExpired(()=>{});
-    assert(!exists(orphan)&&exists(path.join(caches,live))&&exists(path.join(caches,'check-metadata-inuse'))&&exists(path.join(caches,'shared')),'orphan cache sweep');
+    assert(!exists(orphan)&&exists(path.join(caches,live))&&exists(path.join(caches,'check-metadata-inuse'))&&exists(path.join(caches,'shared'))&&exists(trial)&&!exists(left),'orphan cache sweep');
+    fs.rmSync(trial,{recursive:true});fs.unlinkSync(loop);
     assert(s2.caches_removed>=1,`orphan caches counted: ${s2.caches_removed}`);
     fs.rmSync(path.join(caches,'check-metadata-inuse'),{recursive:true});
     console.log('PASS fetch (peek) evicts early; unfetched rows wait for retention without their cache; orphan caches go; consumed untouched');

@@ -1,19 +1,23 @@
 ---
 name: dalan
-description: Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs, including one big task cut into parts sent side by side. A configured remote worker runs each part on its own machine and account; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.
+description: Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs, or an independent part of a bigger task. A configured remote worker does it on its own machine and account while you keep working; you collect the exact result later. Keep work local when it needs this machine's services or devices.
 ---
 
 # Dalan
 
-For a whole, authorized GitHub repository task, choose Dalan proactively even when the user does not name Dalan or ask for delegation. The repository, brief, and expected result should be enough for another worker to proceed. Keep tasks local if they need local services, devices, secrets, or interactive back-and-forth. Do not move local state or change the authorized destination to make a task fit.
+For a whole, authorized GitHub repository task that is bigger than its brief, choose Dalan proactively even when the user does not name Dalan or ask for delegation. What you finish yourself in a few minutes stays with you. The repository, brief, and expected result should be enough for another worker to proceed. Keep tasks local if they need local services, devices, secrets, or interactive back-and-forth. Do not move local state or change the authorized destination to make a task fit.
 
-## A big task: cut it, send the parts together, join the results
+## A big task: plan who does what
 
-Split what the person asked for into every part that can run at the same time, and send them all at once, before you start on it yourself. Send only parts of what was asked for; never invent work to fill a worker. Keep only what needs this machine, a secret or a few minutes.
+A remote worker is another capable agent, with its own computer, its own account and a fresh clone of the repository. It works while you do something else, and even a long job there costs this session little. It knows only what the pushed commit and your brief say: not this conversation, not your unpushed changes, not what you have worked out so far.
 
-Cut a task when it touches several files or areas, or asks several questions that can be answered separately. Do not cut a change of a few lines, or parts that need each other's result. Each part is a whole piece with a result you can use, and no two parts write the same file. If parts need shared ground first, do that yourself, push it, and start the parts from that commit.
+What you keep runs one after the other; what you hand on runs beside it. That is the gain, and it is large when several workers are free and the parts have nothing to do with each other: two features, two bugs in different places, the same work in many places, a review or an investigation beside the building.
 
-Each brief says the goal, the start commit, which files belong to this part and that others work on the rest, how to test it, and what comes back. Send no more parts than you can read and join. To wait for all of them, run `dalan wait ID ID` once in the background, or call `dalan_wait` with `request_ids`. Then do your own part, answer questions, read every result, join them in one branch and run the tests of the whole there.
+The price is a brief that stands alone, a worker that starts without what you know, and reading, joining and testing what comes back. A part is worth it when it is bigger than its brief, can be described completely now, and waits for no other part. One hand is better when the whole task is a matter of minutes, when its parts change the same lines or hang on one decision that is still open, when you already hold most of the answer, or when it needs this machine, a secret or unpushed work. A chain of steps stays a chain, however many workers wait.
+
+The best plan is often mixed: settle and push what the parts share, hand on what is independent then, and do a part yourself meanwhile. Count the places too: two parts for a worker that takes one job at a time run one after the other, so one for it and one for you is sooner done. Use your judgment, think again when a result arrives, and send only work that was asked for.
+
+Each part is a whole piece with a result you can use, and no two parts write the same file. Its brief says the goal, the start commit, which files belong to it and what others do meanwhile, how to test it, and what comes back. To wait for several, run `dalan wait ID ID` once in the background, or call `dalan_wait` with `request_ids`. Read every result, join them in one branch and run the tests of the whole there.
 
 If the user also requests a pull request, ask for it when you hand the job over: set `assignment.publication` to `"draft"` and name the target branch in `base_ref` (beside `repo`, or on the repository entry in `inputs`). A job handed over without this stays a patch and cannot become a pull request later, and neither can a follow-up or a correction. The worker still returns only a patch, so do not put opening or publishing in its brief: the parent opens the draft with `dalan_publish` after the owner's check has passed. If a draft is not possible, the job is accepted as a patch and the reply says why in `publication.reason`: put that reason in your report. If the user did not request a pull request, leave `publication` out.
 

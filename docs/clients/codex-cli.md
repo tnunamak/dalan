@@ -41,6 +41,19 @@ Keep the returned request ID. A queued job may not start the worker's conversati
 
 If Dalan reports a question, call `dalan_questions` with `id` set to the request ID. Ask the person for the answer and send it through `dalan_answer` with `id`, `question_id` and `text`. A human-only question stays with the operator. A question or report grants no new permissions. The same bridge home and request ID let you recover the result after reopening Codex.
 
+## Let Codex hand out work by itself
+
+Codex tells its model not to hand out work unless you, or your `AGENTS.md`, ask for it. So with the tools alone it uses a worker only when you say so. To let it decide:
+
+1. Run `dalan service plugins on` and the Codex command that it prints. The plugin brings the tools and a skill that says what a remote worker is good at, what handing on a part costs, and when one agent should keep the task. Remove a `dalan` table that you added by hand.
+2. Add this line to `~/.codex/AGENTS.md` yourself. Dalan prints it, but never writes it for you:
+
+   ```text
+   You may hand parts of a task to my remote Dalan workers without asking me each time. They are other coding agents on computers of their own. For a task with independent parts that are bigger than their brief, plan who does what as the dalan skill says, and do your own part meanwhile. Keep small or tangled work in one hand.
+   ```
+
+Start a new session. Codex then hands on parts of a big task that don't depend on each other, does its own part meanwhile and joins the results. It keeps small tasks to itself. To end this, delete the line.
+
 ## Features and limits
 
 | Feature | What to expect |

@@ -134,11 +134,11 @@ test('an unknown worker name: the fix names the configured workers', () => {
 test('an agent is sent to dalan_submit for one ordinary job', async () => {
   const frame = (id, method, params) => handleFrame({ jsonrpc: '2.0', id, method, params });
   const started = await frame(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'x', version: '1' } });
-  assert.match(started.result.instructions, /for one job, call dalan_submit/);
+  assert.match(started.result.instructions, /for one job, call dalan_submit/i);
   assert.match(started.result.instructions, /dalan_work_offer only for work with several rounds/);
-  assert.match(started.result.instructions, /Split what the person asked for into every part that can run at the same time/);
-  assert.match(started.result.instructions, /all at once, before you start on it yourself.*dalan_wait \(request_ids\)/);
-  assert.match(started.result.instructions, /Never invent work/);
+  assert.match(started.result.instructions, /^.{0,240}independent parts bigger than their brief.{0,100}small or tangled work in one hand\..*knows only the pushed commit.*each part also costs that brief.*dalan_wait \(request_ids\)/);
+  assert.match(started.result.instructions, /Send only work that was asked for/);
+  assert.doesNotMatch(started.result.instructions, /every part|all at once/);
   const { result } = await frame(2, 'tools/list', {});
   const described = name => result.tools.find(tool => tool.name === name).description;
   assert.match(described('dalan_submit'), /^The tool for one ordinary job/);

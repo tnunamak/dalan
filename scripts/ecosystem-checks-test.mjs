@@ -25,13 +25,33 @@ try {
   c = detect({ 'pyproject.toml': '[project]\nname="x"\n', 'requirements.txt': 'pytest\n', 'requirements-dev.txt': 'ruff\n' });
   assert.equal(c.ecosystem, 'python');
   assert.deepEqual(c.argv, ['/cache/venv/bin/python', '-m', 'pytest', '-q']);
-  assert.deepEqual(c.setup.argv, ['/usr/bin/sh', '-c', 'python3 -m venv /cache/venv && /cache/venv/bin/pip install -r requirements.txt -r requirements-dev.txt && /cache/venv/bin/pip install -e .']);
+  assert.deepEqual(c.setup.argv, ['/usr/bin/sh', '-c', 'python3 -m venv /cache/venv && /cache/venv/bin/pip install pytest && /cache/venv/bin/pip install -r requirements.txt -r requirements-dev.txt && /cache/venv/bin/pip install -e .']);
   assert.deepEqual(c.setup.inputs, ['requirements.txt', 'requirements-dev.txt', 'pyproject.toml']);
 
   c = detect({ 'requirements.txt': 'pytest\n' });
-  assert.equal(c.setup.argv[2], 'python3 -m venv /cache/venv && /cache/venv/bin/pip install -r requirements.txt', 'no -e . without a project');
+  assert.equal(c.setup.argv[2], 'python3 -m venv /cache/venv && /cache/venv/bin/pip install pytest && /cache/venv/bin/pip install -r requirements.txt', 'no -e . without a project');
   c = detect({ 'pyproject.toml': '[tool.pytest.ini_options]\n' });
   assert.match(c.setup.argv[2], /pip install pytest$/, 'a tool-only pyproject installs pytest');
+  // Many projects name pytest only for tox or their CI; without it here, every job on them came back as failed.
+  c = detect({ 'pyproject.toml': '[build-system]\nrequires = []\n[project]\nname="x"\n' });
+  assert.equal(c.setup.argv[2], 'python3 -m venv /cache/venv && /cache/venv/bin/pip install pytest && /cache/venv/bin/pip install -e .');
+  c = detect({ 'pyproject.toml': '[project]\nname="x"\n[project.optional-dependencies]\ndocs = ["sphinx"]\ntest = [\n  "hypothesis",\n]\n[dependency-groups]\n"dev" = ["mypy"]\nrelease = ["twine"]\n[tool.other]\ntests = 1\n' });
+  assert.match(c.setup.argv[2], /install -U pip pytest && .*install -e '\.\[test\]' && .*install --group dev$/, 'test extras and groups by their usual names, nothing else');
+
+  c = detect({ 'pyproject.toml': '[project]\nname="x"\n[project.optional-dependencies] # for tox\ntest = ["hypothesis"]\n[dependency-groups]  # PEP 735\ndev = ["mypy"]\n' });
+  assert.match(c.setup.argv[2], /install -e '\.\[test\]' && .*install --group dev$/, 'a comment after a table name hides nothing');
+
+  // JavaScript without a lock file: setup installs from package.json, the check links the result.
+  const lib = { scripts: { test: 'mocha' }, devDependencies: { mocha: '^10.0.0' } };
+  c = detect({ 'package.json': JSON.stringify(lib) });
+  assert.deepEqual([c.ecosystem, c.setup.inputs, c.install_argv], ['node', ['package.json'], undefined]);
+  assert.match(c.setup.argv[2], /^mkdir \/cache\/npm && cp package\.json .* install --ignore-scripts --package-lock=false/);
+  assert.match(c.argv[2], /^if \[ -d \/cache\/npm\/node_modules \]; then .*ln -s -t node_modules .*; fi; exec .*npm-cli\.js test$/, 'npm makes no folder when there is nothing to install');
+  assert.equal(detect({ 'package.json': JSON.stringify(lib), 'package-lock.json': '{}' }).setup, null, 'with a lock file the npm preparer stays');
+  assert.equal(detect({ 'package.json': JSON.stringify({ scripts: { test: 'node --test' } }) }).setup, null, 'nothing to install');
+  assert.ok(detect({ 'package.json': JSON.stringify(lib), 'yarn.lock': '' }).setup, 'npm installs what a yarn project names');
+  for (const other of [{ ...lib, scripts: { test: 'bunx --bun uvu test' } }, { ...lib, scripts: { test: 'yarn lint && mocha' } }, { ...lib, workspaces: ['packages/*'] }])
+    assert.equal(detect({ 'package.json': JSON.stringify(other) }).setup, null, 'a layout that npm install alone cannot prepare is still refused by checks enable');
 
   c = detect({ 'Cargo.toml': '', 'Cargo.lock': '' });
   assert.deepEqual([c.argv, c.setup.argv, c.inputs], [['cargo', 'test', '--offline'], ['cargo', 'fetch', '--locked'], ['Cargo.toml', 'Cargo.lock']]);
@@ -104,7 +124,7 @@ try {
   assert.deepEqual(c.setup.inputs, ['requirements-prod.txt'], 'requirements-only repo proposes valid setup inputs');
   assert.match(c.setup.argv[2], /pip install -r requirements-prod\.txt/);
   assert.doesNotThrow(() => normalizeOwnerCheck({ argv: c.argv, setup: c.setup }, 'default'));
-  c = detect({ 'package.json': JSON.stringify({ scripts: { test: 'node --test' } }), 'yarn.lock': '' });
+  c = detect({ 'package.json': JSON.stringify({ scripts: { test: 'yarn lint && node --test' } }), 'yarn.lock': '' });
   assert.match(c.note, /yarn.*not prepared/i, 'yarn note does not claim an npm/pnpm preparer');
   assert.match(detect({ 'Cargo.toml': '' }).note, /Cargo\.lock/, 'cargo without a lockfile notes it is unpinned');
   assert.match(detect({ 'pom.xml': '' }).note, /not pinned|may change/i, 'maven setup notes unpinned resolution');

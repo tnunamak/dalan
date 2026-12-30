@@ -228,6 +228,7 @@ export function renderTomlFragment(profile, entry) {
   const header = [...profile.config.key, 'dalan'].map(tomlKey).join('.');
   const lines = [
     '# Copy these tables into your Codex config.toml. Nothing has been written.',
+    '# This gives Codex the tools. To let it hand out work by itself, use the plugin instead: dalan service plugins on',
     '# If dalan is already configured, merge the settings or choose a different server name.',
     ...(entry.command === DEFAULT_COMMAND ? ['# Replace "dalan" with its absolute executable path if Codex cannot find it.'] : []),
     `[${header}]`,

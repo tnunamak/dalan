@@ -39,15 +39,17 @@ async function remoteSubagents(signal) {
   const repo=GITHUB_REMOTE.exec(origin)?.[1].toLowerCase();
   const workers=parsed(list)?.workers, seen=parsed(status)?.by_worker;
   if(!repo||!Array.isArray(workers)||!seen) return null;
-  const names=workers.filter(row=>/^[\w-]{1,64}$/.test(row?.worker)&&row.repos?.some?.(name=>String(name).toLowerCase()===repo)&&Object.hasOwn(seen,row.worker)&&present(seen[row.worker],Date.now())).map(row=>row.worker);
-  if(!names.length) return null;
-  return `Dalan: remote subagents may work on this repository (${names.length>1?'workers':'worker'}: ${names.join(', ')}). The person installed them so that whole tasks go to them without being asked each time. `
-    +'Split what the person asked for into every part that can run at the same time, and send them all at once before you start on it yourself. Never invent work to fill a worker. '
+  const found=workers.filter(row=>/^[\w-]{1,64}$/.test(row?.worker)&&row.repos?.some?.(name=>String(name).toLowerCase()===repo)&&Object.hasOwn(seen,row.worker)&&present(seen[row.worker],Date.now())).map(row=>row.worker);
+  if(!found.length) return null;
+  // `dalan worker run` takes one job after the other, so a plan that gives it two parts gains nothing.
+  const names=found.map(name=>seen[name].wake_mode?.runner==='running'?`${name} (one job at a time)`:name), many=found.length>1, t3=process.env.T3CODE_THREAD_ID;
+  return `Dalan: remote subagents may work on this repository (${many?'workers':'worker'}: ${names.join(', ')}). The person installed them so that you use them on your own judgment, without being asked each time. `
+    +'Each is another capable agent with its own computer; it knows only the pushed commit and your brief. Plan who does what. What you keep runs one after the other; what you hand on runs beside it. So a part that is bigger than its brief, can be described completely now and waits for nothing else is often sooner done there. '
+    +'Each part also costs that brief, what you already know, and the joining. Keep in one hand what is small, tangled or still open, and what needs this computer, a secret or unpushed changes. Send only work that was asked for. '
     // T3 lets no agent run in the background, so there one command waits for all parts.
-    +(process.env.T3CODE_THREAD_ID?'Call dalan_submit once for each part, then run one background command that waits for all of them: dalan wait ID ID. '
-      :'Start one dalan:dalan agent in the background for each part, and work on another part meanwhile. ')
-    +(names.length>1?`Name one of these workers ${process.env.T3CODE_THREAD_ID?'for each part':'in each prompt'}, and share separate parts among them. `:`Name the worker ${names[0]} ${process.env.T3CODE_THREAD_ID?'for each part':'in the prompt'}. `)
-    +'Keep for yourself: small edits, work that builds on changes that are not pushed, and what needs this computer.';
+    +(t3?'To hand on parts, call dalan_submit once for each, then run one background command that waits for all of them: dalan wait ID ID. '
+      :'To hand on a part, start one dalan:dalan agent for it in the background. ')
+    +`Name ${many?'one of these workers':`the worker ${found[0]}`} ${t3?'for each part':'in its prompt'}. Join and test what comes back yourself.`;
 }
 
 if(sessionId) {

@@ -222,6 +222,9 @@ export async function installRelease(home, input, options = {}) {
   } catch (error) { fs.rmSync(staging, { recursive: true, force: true }); throw error; }
 }
 
+// The running service reads its workers at the start, so one that was added since is missing there. The remedy is safe in every other case.
+const WORKERS_DIFFER = 'service self-check worker set does not match configuration: a worker was added or removed since the service started. Restart the service, then try again';
+
 function validateProbe(value, { expectedWorkers, expectedVersion } = {}) {
   if (!value || typeof value !== 'object' || typeof value.version !== 'string' || value.update_protocol !== 1 || !Number.isInteger(value.port) || value.port < 1 || value.port > 65535 || value.self_check !== true ||
       !value.catalogs || typeof value.catalogs !== 'object' || Array.isArray(value.catalogs) || !Object.keys(value.catalogs).length) fail('service self-check response is incomplete');
@@ -232,7 +235,7 @@ function validateProbe(value, { expectedWorkers, expectedVersion } = {}) {
       names.add(tool.name); return false;
     })) fail('service self-check returned an invalid worker catalog');
   }
-  if (expectedWorkers && JSON.stringify(Object.keys(value.catalogs).sort()) !== JSON.stringify([...expectedWorkers].sort())) fail('service self-check worker set does not match configuration');
+  if (expectedWorkers && JSON.stringify(Object.keys(value.catalogs).sort()) !== JSON.stringify([...expectedWorkers].sort())) fail(WORKERS_DIFFER);
   if (expectedVersion && value.version !== expectedVersion) fail('service self-check version does not match selected package');
   return value;
 }
@@ -381,7 +384,7 @@ async function requireCatalogGuard(repo, env, receipt, options, stopProbe) {
 const SAFE_CANDIDATE_PROBE_FAILURES = new Set([
   'service self-check response is incomplete',
   'service self-check returned an invalid worker catalog',
-  'service self-check worker set does not match configuration',
+  WORKERS_DIFFER,
   'service self-check version does not match selected package',
   'worker configuration is invalid for service self-check',
   'service operator key is invalid',

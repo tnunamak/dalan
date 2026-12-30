@@ -125,6 +125,9 @@ const registered=(home,h,settings)=>entries(h,ownText(fileFor(settings,h))).flat
   }
   return [{...row,market}];
 });
+// Codex tells its model not to hand out work unless the user, or an AGENTS.md file, asks for it. No plugin, hook or tool text may lift
+// that, so the user gets the line and adds it. Dalan never writes it.
+export const CODEX_DELEGATION_LINE='You may hand parts of a task to my remote Dalan workers without asking me each time. They are other coding agents on computers of their own. For a task with independent parts that are bigger than their brief, plan who does what as the dalan skill says, and do your own part meanwhile. Keep small or tangled work in one hand.';
 // Codex resolves the marketplace path when registering it. Keep that directory real and move only the link inside.
 // Both clients see the same generation. The client's own registration and cache stay entirely under its control.
 const local=home=>path.join(root(home),'local');
@@ -346,6 +349,8 @@ export async function configureRequesterPlugins({home,candidate,version,action,t
   return ['Later Dalan updates also update this plugin. Register the folder once in each client you use.',
     'Claude Code: claude plugin marketplace add '+folder+' && claude plugin install '+shellQuote('dalan@'+names.claude_code),
     'Codex: '+replace+'codex plugin marketplace add '+folder+' && codex plugin add '+shellQuote('dalan@'+names.codex),
+    'Codex hands out work by itself only if you allow it. If you want that, add this line to ~/.codex/AGENTS.md yourself:',
+    '  '+CODEX_DELEGATION_LINE,
     'Review any approval requests in the client. Codex saves a copy. Run dalan status after updates.'].join('\n');
 }
 
