@@ -7,7 +7,7 @@ import { isServiceHomeEntry, serviceMain, uninstallService } from '../src/servic
 import { handleFrame } from '../src/mcp-stdio.mjs';
 import { pluginChange } from '../src/requester-plugin-policy.mjs';
 import { codexFiles } from '../integrations/harnesses/codex/generate.mjs';
-import { configureRequesterPlugins, prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins, requesterPluginStatus } from '../src/requester-plugins.mjs';
+import { configureRequesterPlugins, prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins, requesterPluginStatus, CODEX_DELEGATION_LINE } from '../src/requester-plugins.mjs';
 
 import { formatStatusScreen, formatStatusSummary } from '../src/status-summary.mjs';
 import { claudeFiles } from '../integrations/harnesses/generate-claude.mjs';
@@ -79,6 +79,18 @@ test('register once, switch both plugins together, undo and retry, keep old regi
   assert.equal(plugin('claude'),'1.0.1');
   assert.doesNotMatch(screen('1.0.2'),/plugin add|plugins on/);
   assert.ok(fs.existsSync(source('codex')));
+}));
+
+test('turning the plugins on shows the line that lets Codex hand out work, and never writes it',fixture(async({home,put})=>{
+  put('.codex/AGENTS.md','my own rules\n');
+  const said=await configureRequesterPlugins({home,candidate,version:'0.8.0',account:home,action:'on'});
+  assert.match(said,/only if you allow it\. If you want that, add this line to ~\/\.codex\/AGENTS\.md yourself:/);
+  assert.ok(said.split('\n').includes('  '+CODEX_DELEGATION_LINE));
+  assert.match(CODEX_DELEGATION_LINE,/without asking me each time/);
+  assert.match(CODEX_DELEGATION_LINE,/Keep small or tangled work in one hand/);
+  assert.equal(fs.readFileSync(path.join(home,'.codex/AGENTS.md'),'utf8'),'my own rules\n');
+  const guide=fs.readFileSync(path.join(candidate,'docs/clients/codex-cli.md'),'utf8');
+  assert.ok(guide.includes(CODEX_DELEGATION_LINE),'the guide shows the same line');
 }));
 
 test('new scope waits for acceptance of this installed release, even when on is repeated',fixture(async({home,put})=>{

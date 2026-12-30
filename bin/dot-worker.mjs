@@ -363,7 +363,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
       // Marks a request that got no answer in time, so the doctor can name a busy service. A symbol never reaches printed error fields; a
       // registered one (Symbol.for), not a module constant, because tests evaluate this function on its own.
       const expire=()=>req.destroy(Object.assign(new Error(`admin request timed out after ${timeoutMs} ms`),{code:'ETIMEDOUT',[Symbol.for('dalan.admin_timed_out')]:true}));
-      if(wallDeadline) { const deadline=setTimeout(expire,timeoutMs); req.once('close',()=>clearTimeout(deadline)); }
+      if(wallDeadline) { const deadline=setTimeout(expire,timeoutMs); deadline.unref?.(); req.once('close',()=>clearTimeout(deadline)); }
       else req.setTimeout(timeoutMs,expire);
     }
     if(signal) { const gone=()=>req.destroy(Object.assign(new Error('admin request abandoned'),{code:'ETIMEDOUT',[Symbol.for('dalan.admin_timed_out')]:true})); if(signal.aborted) gone(); else signal.addEventListener('abort',gone,{once:true}); }
