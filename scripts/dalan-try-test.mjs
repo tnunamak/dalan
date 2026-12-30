@@ -937,7 +937,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     const jobId = (await run.until(/Job (req_[-\w]+) is queued for your worker/))[1];
     await run.until(/Waiting for your worker/);
     // One thing to do comes first. What only a connection by hand needs is not in the way.
-    assert.match(run.stdout, /Job req_[-\w]+ is queued for your worker\. Now let a real agent do it\. The agent can then run any command and change files in the folder of its job without asking you, so that it can run the project's tests\. Open a second terminal and run:\n {2}DALAN_HOME=\S+ .* worker run local -- opencode run --standalone --auto\n/);
+    assert.match(run.stdout, /Job req_[-\w]+ is queued for your worker\. Now let a real agent do it\. The agent can then run any command and change files in the folder of its job, and use the network and servers on this computer, without asking you, so that it can run the project's tests\. Open a second terminal and run:\n {2}DALAN_HOME=\S+ .* worker run local -- opencode run --standalone --auto\n/);
     assert.doesNotMatch(run.stdout, /secret hidden|Callbacks:|send it:/);
     // The demo worker is disconnected before the user's worker arrives, so no approval needs --replace.
     const listed = spawnSync(process.execPath, [dalanBin, 'connect', 'list'], { env: { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(port) }, cwd: runCwd, encoding: 'utf8' });

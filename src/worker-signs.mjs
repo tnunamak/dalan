@@ -23,19 +23,26 @@ export const AGENTS = [
   { program: 'claude', name: 'Claude Code', run: 'claude -p --allowedTools Bash --permission-mode acceptEdits', instead: 'If you are signed in to it, it can do the job instead; it then uses your own plan.' },
 ];
 
-/** What the printed commands let an agent do, for the person to read before running one. `shutIn`: a trial keeps it in its job's folder. */
+/** What the printed commands let an agent do. It stands before the command, for the person to read first. `shutIn`: a trial keeps
+ * the agent in its job's folder. */
 export const agentMay = shutIn => shutIn
-  ? 'The agent can then run any command and change files in the folder of its job without asking you, so that it can run the project\'s tests.'
+  ? 'The agent can then run any command and change files in the folder of its job, and use the network and servers on this computer, without asking you, so that it can run the project\'s tests.'
   : 'The agent can then run any command on this computer as you, without asking, so that it can run the project\'s tests.';
 
 /** Claude Code, started by a line that lets it run nothing: older versions of Dalan printed that one. Its settings can allow
  * commands too, and nobody here can see that, so this only says what to look for. Null for any other command. */
-export function testsNeedPermission(command, { start, shutIn = false }) {
+export function testsNeedPermission(command, { shutIn = false } = {}) {
   if (programOf(command) !== 'claude') return null;
-  const words = command.slice(1).flatMap(word => word.split(/[\s,=]+/));
-  if (words.some(word => /^Bash\b/.test(word) || word === 'bypassPermissions' || word === 'auto' || word === '--dangerously-skip-permissions' || word === '--settings')) return null;
+  let option = '';
+  for (const word of command.slice(1)) {
+    const [name, value] = /^--[^=]+=/.test(word) ? [word.slice(0, word.indexOf('=')), word.slice(word.indexOf('=') + 1)] : word.startsWith('-') ? [word, ''] : [option, word];
+    option = name;
+    if (['--dangerously-skip-permissions', '--settings', '--permission-prompt-tool'].includes(name)) return null;
+    if (name === '--permission-mode' && ['bypassPermissions', 'auto'].includes(value)) return null;
+    if (['--allowedTools', '--allowed-tools'].includes(name) && value.split(/[\s,]+/).some(tool => /^Bash\b/.test(tool))) return null;
+  }
   return 'Claude Code cannot run the project\'s tests with this command, unless its own settings allow commands: it asks first, and nobody is there to answer.\n'
-    + `To let it, stop this with Ctrl-C and run:\n  ${start} -- ${AGENTS.find(agent => agent.program === 'claude').run}\n${agentMay(shutIn)}`;
+    + `You can let it. ${agentMay(shutIn)} Stop this with Ctrl-C and start it again with this after the two dashes:\n  ${AGENTS.find(agent => agent.program === 'claude').run}`;
 }
 
 // The sender's wait ends with this text. It is fixed, so that the bridge knows it from anything that a worker wrote itself.

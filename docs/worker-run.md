@@ -6,14 +6,14 @@
 dalan worker run NAME -- COMMAND...
 ```
 
-`NAME` is a worker of your Dalan, and the command runs on the same computer as the Dalan service. For Claude Code and for OpenCode:
+`NAME` is a worker of your Dalan, and the command runs on the same computer as the Dalan service. For Claude Code and for OpenCode, the two lines are below. Both lines let the agent run any command on this computer as you, without asking, so that it can run the project's tests.
 
 ```sh
 dalan worker run NAME -- claude -p --allowedTools Bash --permission-mode acceptEdits
 dalan worker run NAME -- opencode run --standalone --auto
 ```
 
-Both lines let the agent run any command on this computer as you, without asking, so that it can run the project's tests. **Did you start Claude Code before Dalan 0.9.149?** The line then had no `--allowedTools Bash`, and every test was refused, because nobody is there to answer. Nothing changes by itself: to let it test, stop the runner with Ctrl-C and start it with the line above. Leave `--allowedTools Bash` out if you do not want it to run commands; its changes then come back untested.
+**Did you start Claude Code before Dalan 0.9.149?** The line then had no `--allowedTools Bash`, and every test was refused, because nobody is there to answer. Nothing changes by itself: to let it test, stop the runner with Ctrl-C and start it with the line above. Leave `--allowedTools Bash` out if you do not want it to run commands; its changes then come back untested.
 
 OpenCode 1.x does not know `--standalone`; leave it out there. `dalan try --local` prints the line for OpenCode or Claude Code, whichever it finds, and for OpenCode when it finds both; for OpenCode it prints one line for each version. OpenCode 1.x needs Dalan 0.9.112 or newer: with 0.9.111 it works in the folder where you started the runner and can change your files there. On OpenCode 2 keep `--standalone`: without it the work runs in OpenCode's background program, which the runner cannot stop.
 

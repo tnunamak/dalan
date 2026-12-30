@@ -4,10 +4,10 @@
 
 A worker on your own computer can run your project's tests, and a change that nobody tested says so.
 
-- **Claude Code as a worker can now run the tests.** The command that Dalan printed for it let it change files, but every test was refused, because nobody was there to say yes. The new command lets it run commands without asking: `claude -p --allowedTools Bash --permission-mode acceptEdits`. It can then run any command on your computer as you, and Dalan says so before it shows you the line.
+- **Claude Code as a worker can now run the tests.** The command that Dalan printed for it let it change files, but every test was refused, because nobody was there to say yes. The new command lets it run commands without asking: `claude -p --allowedTools Bash --permission-mode acceptEdits`. It can then run any command on your computer as you, and Dalan tells you so before you start it.
 - **An installed worker keeps its command until you change it.** To let it run tests, stop it with Ctrl-C and start it again with `dalan worker run NAME -- claude -p --allowedTools Bash --permission-mode acceptEdits`. When you start the old command, Dalan shows you the new one. For opencode nothing changes.
-- **Every worker is asked to run the tests,** and to say which it ran and what came out, or why it ran none.
-- **A change without a test says so in plain words.** Your agent now reads that Dalan ran no test on your computer, which tests the worker says it ran, and that it should run them when it joins the change. Before, it read only `Tests: not run (host_execution_not_used)`.
+- **Every agent that Dalan starts for a job is asked to run the tests,** and to say which it ran and what came out, or why it ran none.
+- **A change without a test says so in plain words.** Your agent now reads that Dalan has no test result for the change, which commands the worker says it ran, and that it should run the tests when it joins the change. Before, it read only `Tests: not run (host_execution_not_used)`. The messages that T3 Code gets keep those short words.
 
 The database keeps its number, 92. The list of tools that workers see stays the same.
 

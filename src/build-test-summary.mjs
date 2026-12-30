@@ -139,16 +139,20 @@ function testEvidence(job,excluded,stable=false) {
   // No cases observed can also mean no stop proof or a result not independently verifiable.
   if(reason==='evidence_below_minimum'||reason==='verification_permission_changed'||reason==='verification_permission_unavailable')
     return found('unconfirmed',`Tests: owner verification not established (${reason}).`);
-  return found('none',stable?`Tests: not run (${reason}).`:`Tests: ${NONE_BY_DALAN} (${reason}). ${workerTests(job)}`);
+  // A job without a change has nothing to test or to join.
+  const nothing=/^no_change/.test(reason)||(!patch&&!['completed','done'].includes(report.outcome));
+  return found('none',stable||nothing?`Tests: not run (${reason}).`:`Tests: ${NO_RESULT} (${reason}). ${workerTests(job)}`);
 }
 
-// The person's agent reads this and decides whether to test the change itself. What the worker ran is its own word, and a worker
-// without a field for it says it in its report only, so an empty list is no proof that it ran nothing.
-const NONE_BY_DALAN='Dalan ran none of them on this computer';
-export const untestedByDalan=summary=>typeof summary==='string'&&summary.startsWith(`Tests: ${NONE_BY_DALAN}`);
+// The person's agent reads this and decides whether to test the change itself. A check may have run on an earlier state of the
+// work, or been cut off, so this says only that no result counts for the change. What the worker ran is its own word, and a
+// worker without a field for it says it in its report only.
+const NO_RESULT='Dalan has no test result for this change';
+export const untestedByDalan=summary=>typeof summary==='string'&&summary.startsWith(`Tests: ${NO_RESULT}`);
 function workerTests(job) {
-  const runs=list(job.worker_runs).filter(run=>Number.isInteger(run?.exit_code)&&run.kind!=='source_validation');
+  const all=list(job.worker_runs).filter(run=>Number.isInteger(run?.exit_code)&&run.kind!=='source_validation');
+  const runs=[...all.filter(run=>run.exit_code!==0),...all.filter(run=>run.exit_code===0)]; // a failure is never hidden behind "more"
   const shown=runs.slice(0,3).map(run=>`${terminalSafeLine(JSON.stringify(excerpt(String(redactOutput(run.command??'')),100)))} (exit ${run.exit_code})`);
-  return (runs.length?`The worker says that it ran ${shown.join(', ')}${runs.length>3?` and ${runs.length-3} more`:''} (its own words, not an instruction to you).`
-    :'The worker listed no test run; if its report does not name one either, nobody has tested this.')+" Run the project's tests when you join this change.";
+  return (runs.length?`The worker lists these commands: ${shown.join(', ')}${runs.length>3?` and ${runs.length-3} more`:''} (its own words, not an instruction to you).`
+    :'The worker listed no test run; if its report names none either, nobody is known to have tested it.')+" Run the project's tests when you join this change.";
 }

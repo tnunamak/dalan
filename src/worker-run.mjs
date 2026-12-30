@@ -317,7 +317,7 @@ export async function runWorker(options, deps = {}) {
     if (!trial) return;
     if (free) say(FREE_LIMIT_SHARED);
     const other = AGENTS.find(agent => agent.program !== path.basename(program) && findProgram(agent.program, env.PATH));
-    if (other) say(`${other.name} is on this computer too. ${other.instead} To start it:\n  ${dalan} worker run ${name} -- ${other.run}${other.older ? `\n  With ${other.older.name}: ${dalan} worker run ${name} -- ${other.older.run}` : ''}\n${agentMay(true)}`);
+    if (other) say(`${other.name} is on this computer too. ${other.instead} ${agentMay(true)} To start it:\n  ${dalan} worker run ${name} -- ${other.run}${other.older ? `\n  With ${other.older.name}: ${dalan} worker run ${name} -- ${other.older.run}` : ''}`);
   };
   // Stops what is left of a command, or ends the runner: a job is not given back while its command may still run.
   const stopped = async (record, how) => {
@@ -911,7 +911,7 @@ export async function runWorker(options, deps = {}) {
       say(`Looking at a folder that an earlier job left: ${record.folder}`);
       await lookAt(record, fate);
     }
-    const cannotTest = testsNeedPermission(command, { start: `${dalan} worker run ${name}`, shutIn });
+    const cannotTest = testsNeedPermission(command, { shutIn });
     if (cannotTest) say(cannotTest);
     say(`Waiting for jobs for "${name}". Ctrl-C stops it.`);
     if (toolsOff()) say(`Repository tools are off for "${name}": it can answer, but not change code. ${turnOn}`);
