@@ -63,3 +63,36 @@ test('a read that fails ends the wait with that error, and one ID given twice is
   assert.equal(twice.asked.length, 1);
   assert.equal(twice.value.jobs.length, 1);
 });
+
+test('a restart of Dalan in the middle does not end the wait, for one job or several', { timeout: 60_000 }, async () => {
+  for (const ids of [[IDS[0]], IDS.slice(0, 2)]) {
+    // The first call of each job loses its connection, as when the bridge stops; the next one gets the answer.
+    const calls = new Map(), flaky = id => (res, asked) => { calls.set(id, (calls.get(id) ?? 0) + 1); if (calls.get(id) === 1) res.destroy(); else say('cancelled', id)(res, asked); };
+    const out = await wait(Object.fromEntries(ids.map(id => [id, flaky(id)])), ids);
+    assert.equal(out.value?.status, 'cancelled', out.stderr);
+    assert.deepEqual([...calls.values()], ids.map(() => 2));
+  }
+});
+
+test('a Dalan that is not running at the start is reported at once', { timeout: 30_000 }, () => {
+  const home = path.join(tmp, 'off'); fs.mkdirSync(home);
+  const env = { ...process.env, HOME: home, DALAN_HOME: home, NO_COLOR: '1' }; delete env.npm_command;
+  const root = spawnSync(process.execPath, ['bin/dalan.mjs', 'paths', '--data-root'], { env, encoding: 'utf8' }).stdout.trim();
+  fs.mkdirSync(path.join(root, 'receipts'), { recursive: true, mode: 0o700 });
+  for (const id of IDS) fs.writeFileSync(path.join(root, 'receipts', createHash('sha256').update(id).digest('hex') + '.json'), JSON.stringify({ request_id: id, token: 't'.repeat(64), body: '', delivery: 'none' }) + '\n', { mode: 0o600 });
+  for (const ids of [IDS.slice(0, 1), IDS]) {
+    const from = Date.now(), run = spawnSync(process.execPath, ['bin/dalan.mjs', 'wait', ...ids, '--timeout', '60'], { env, encoding: 'utf8' });
+    assert.notEqual(run.status, 0); assert.ok(Date.now() - from < 5000, `took ${Date.now() - from} ms`);
+  }
+});
+
+test('waiting through a restart keeps to its own time and to what a restart needs', async () => {
+  const { waitThroughRestart } = await import('../src/admin-http-client.mjs');
+  let time = 0; const clock = { now: () => time, sleep: async ms => { time += ms; } }, lost = code => Object.assign(new Error('gone'), { kind: 'transport', code });
+  await assert.rejects(waitThroughRestart(async () => { throw lost('ECONNREFUSED'); }, 600, clock), /gone/); assert.equal(time, 0, 'not running at the start: said at once');
+  const left = []; let n = 0;
+  assert.equal(await waitThroughRestart(async seconds => { left.push(seconds); if (!n++) { time += 400_000; throw lost(); } if (n < 5) throw lost('ECONNREFUSED'); return 'done'; }, 600, clock), 'done');
+  assert.deepEqual(left, [600, 198, 196, 194, 192], 'it asks again with the time that is left');
+  time = 0; n = 0; await assert.rejects(waitThroughRestart(async () => { if (!n++) time += 400_000; throw lost(); }, 3600, clock), /gone/); assert.equal(time, 550_000, 'two and a half minutes away is not a restart');
+  time = 0; await assert.rejects(waitThroughRestart(async () => { throw Object.assign(new Error('not yours'), { kind: 'http', http_status: 403 }); }, 600, clock), /not yours/); assert.equal(time, 0);
+});

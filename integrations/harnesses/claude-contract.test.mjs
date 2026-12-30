@@ -35,17 +35,26 @@ test('installed descriptions invite proactive repository handoff without moving 
     assert.match(description,/Use Dalan proactively/);
     assert.match(description,/self-contained GitHub repository/);
     assert.match(description,/code changes, reviews, investigations, or test runs/);
-    assert.match(description,/one big task cut into parts sent side by side/);
+    assert.match(description,/an independent part of a bigger task/);
     assert.ok(description.length<400,'description stays under 400 characters');
     assert.match(text,/local services, devices, secrets, or interactive back-and-forth/);
   }
   assert.match(skill,/even when the user does not name Dalan or ask for delegation/);
   assert.match(skill,/the parent opens the draft with `dalan_publish` after the owner.s check has passed/);
   assert.match(agent,/parent alone handles an authorized pull request/);
-  assert.match(skill,/## A big task: cut it, send the parts together, join the results/);
-  assert.match(skill,/never invent work to fill a worker/);
-  assert.match(agent,/You carry one part of a task/);
-  assert.match(agent,/do not cut it further/);
+  // The texts say what a remote worker is and what handing on a part costs. They order no split: a plan is the agent's own judgment.
+  assert.match(skill,/## A big task: plan who does what/);
+  assert.match(skill,/knows only what the pushed commit and your brief say/);
+  assert.match(skill,/What you keep runs one after the other; what you hand on runs beside it/);
+  assert.match(skill,/One hand is better when the whole task is a matter of minutes/);
+  assert.match(skill,/send only work that was asked for/);
+  assert.doesNotMatch(skill,/into every part|all at once|before you start on it/);
+  assert.match(agent,/You carry one job, as the parent gave it; do not split it/);
+});
+test('Claude Code sees a new plugin version with each Dalan version, or an installed plugin would never be updated',()=>{
+  const {version}=JSON.parse(readFileSync(join(root,'..','..','package.json'),'utf8'));
+  assert.equal(JSON.parse(claudeFiles()['.claude-plugin/plugin.json']).version,version);
+  assert.equal(JSON.parse(readFileSync(join(root,'claude','.claude-plugin','plugin.json'),'utf8')).version,version,'run node integrations/harnesses/generate-claude.mjs after a version change');
 });
 
 test('session start announces unread results through the shipped hook script',()=>{
@@ -227,15 +236,15 @@ if(f[a]===undefined) setTimeout(()=>{},60_000); else if(f[a]===null) process.exi
       assert.equal(run.status,0,run.stderr); assert.equal(run.stderr,'');
       return {ms:Date.now()-from,said:run.stdout?JSON.parse(run.stdout).hookSpecificOutput.additionalContext:''};
     };
-    const DAY=86_400_000, names=text=>/\((?:worker|workers): ([^)]*)\)/.exec(text)?.[1];
+    const DAY=86_400_000, names=text=>/\((?:worker|workers): (.*?)\)\. The person/.exec(text)?.[1];
     assert.equal(names(start({near:called(60_000),away:called(4*DAY),never:{}}).said),'near','one is there, the others are away');
-    assert.equal(names(start({a:called(60_000),b:{...called(4*DAY),event_subscription:{verified_live_subscriptions:1}},c:{...called(4*DAY),wake_mode:{runner:'running'}}}).said),'a, b, c');
+    assert.equal(names(start({a:called(60_000),b:{...called(4*DAY),event_subscription:{verified_live_subscriptions:1}},c:{...called(4*DAY),wake_mode:{runner:'running'}}}).said),'a, b, c (one job at a time)','a runner takes one job after the other, and the plan needs to know');
     assert.equal(start({away:called(4*DAY),closed:{...called(60_000),wake_mode:{runner:'stopped'}}}).said,'','nobody is there');
     assert.equal(start({near:called(60_000)},{repos:['fixture/other']}).said,'','another repository');
     assert.equal(start({near:called(60_000)},{env:{DALAN_WORKER_RUN:'1'}}).said,'','inside a job');
     const plain=start({near:called(60_000)}).said, inT3=start({near:called(60_000)},{env:{T3CODE_THREAD_ID:'thread-1'}}).said;
-    for(const text of [plain,inT3]) assert.match(text,/Split what the person asked for into every part.*send them all at once before you start on it yourself\. Never invent work/);
-    assert.match(plain,/dalan:dalan agent in the background/); assert.match(inT3,/dalan_submit once for each part.*dalan wait ID ID/); assert.doesNotMatch(inT3,/dalan:dalan agent/);
+    for(const text of [plain,inT3]) { assert.match(text,/knows only the pushed commit and your brief\. Plan who does what\..*Each part also costs that brief.*Keep in one hand what is small, tangled or still open.*Send only work that was asked for/); assert.doesNotMatch(text,/every part|all at once/); }
+    assert.match(plain,/start one dalan:dalan agent for it in the background/); assert.match(inT3,/dalan_submit once for each,.*dalan wait ID ID/); assert.doesNotMatch(inT3,/dalan:dalan agent/);
     const from=url=>{ spawnSync('git',['-C',dir,'remote','set-url','origin',url]); return names(start({near:called(60_000)}).said); };
     for(const url of ['https://github.com/fixture/shop.git','https://token@github.com/fixture/shop/','ssh://git@github.com/fixture/shop','ssh://git@ssh.github.com:443/fixture/shop.git','github.com:fixture/shop.git'])
       assert.equal(from(url),'near',url);

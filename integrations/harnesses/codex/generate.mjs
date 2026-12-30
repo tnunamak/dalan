@@ -3,6 +3,7 @@ import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 const here=import.meta.dirname;
+const {version}=JSON.parse(readFileSync(join(here,'..','..','..','package.json'),'utf8'));
 export function codexFiles({toolTimeoutSec=335,sharedDir=join(here,'..','shared')}={}){
   if(!Number.isInteger(toolTimeoutSec)||toolTimeoutSec<32||toolTimeoutSec>requesterWaitHostMaxSec)throw Error('toolTimeoutSec must be 32..'+requesterWaitHostMaxSec);
   const c=JSON.parse(readFileSync(join(sharedDir,'contract.json'),'utf8'));
@@ -25,9 +26,9 @@ env_vars = ${JSON.stringify(envVars)}
 tool_timeout_sec = ${toolTimeoutSec}
 enabled_tools = ${JSON.stringify(c.tools)}
 `;
-  const description="Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine, with that agent's own account and limits; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.";
+  const description="Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs, or an independent part of a bigger task. A configured remote worker does it on its own machine and account while you keep working; you collect the exact result later. Keep work local when it needs this machine's services or devices.";
   return {
-    '.codex-plugin/plugin.json':json({name:'dalan',version:'1.0.0',description,skills:'./skills/',mcpServers:'./.mcp.json'}),
+    '.codex-plugin/plugin.json':json({name:'dalan',version,description,skills:'./skills/',mcpServers:'./.mcp.json'}),
     '.mcp.json':json({mcpServers:{dalan:server}}),
     '.codex/agents/dalan.toml':`name = "dalan"
 description = "${description}"

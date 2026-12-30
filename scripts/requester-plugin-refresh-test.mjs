@@ -85,6 +85,7 @@ test('new scope waits for acceptance of this installed release, even when on is 
   const version=JSON.parse(fs.readFileSync(path.join(candidate,'package.json'))).version;
   const first=path.join(home,'first');
   fs.cpSync(path.join(candidate,'integrations/harnesses'),path.join(first,'integrations/harnesses'),{recursive:true});
+  fs.copyFileSync(path.join(candidate,'package.json'),path.join(first,'package.json'));
   put('first/src/mcp-stdio.mjs','export const advertisedToolNames=()=>["dalan_wait"];');
   fs.copyFileSync(path.join(candidate,'src/requester-wait-budget.mjs'),path.join(first,'src/requester-wait-budget.mjs'));
   await configureRequesterPlugins({home,candidate:first,version:'0.8.0',account:home,action:'on'});

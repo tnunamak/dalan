@@ -76,7 +76,7 @@ import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
 import { FORGE_FOLLOW_MAX_MS } from '../src/forge-follow.mjs';
 import {forgeObservationHttpErrorFields, readForgeChecksBounded, readJobVerificationWithRecovery, resolveOwnerJobVerification, verificationEvidence, forgeObservationRouteMissing} from '../src/forge-verification.mjs';
 import {readW2InboxViaOwner,readW2ReportViaOwner,readW2AdmissionViaOwner,formatW2Inbox,formatW2Admission} from '../src/w2-owner-inbox.mjs';
-import {adminRequest} from '../src/admin-http-client.mjs'; import {sendAfterClockStop} from '../src/w4-clock.mjs';
+import {adminRequest,waitThroughRestart} from '../src/admin-http-client.mjs'; import {sendAfterClockStop} from '../src/w4-clock.mjs';
 import {entryRouteHeader} from '../src/requester-route.mjs';
 import {w2ReturnStatement} from '../src/w2-return-journal.mjs';
 import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt,assertW2OrdinarySubmission} from '../src/w2-submit-consent.mjs';
@@ -326,7 +326,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
       }
       const detail=requesterTransportFields(context,{mayHaveReachedBridge:!beforeConnect,stopped});
       const diagnosed=stopped?bridgeNotRunning(error):error;
-      reject(Object.assign(diagnosed,{...detail,kind:'transport',message:stopped?`${diagnosed.message}\n${detail.error}`:detail.error,
+      reject(Object.assign(diagnosed,{...detail,kind:'transport',never_connected:beforeConnect,message:stopped?`${diagnosed.message}\n${detail.error}`:detail.error,
         fix:stopped?diagnosed.fix:detail.fix,local_code:diagnosed.local_code??detail.code}));
     };
     const socketPathError=adminSocketPathError(socket); if(socketPathError) return reject(socketPathError);
@@ -559,7 +559,8 @@ async function jobVerification(job,headers,{recordForge=false}={}) {
 async function waitForAssignment(id, timeout) {
   const seconds=timeout===null?300:Number(timeout);
   if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('wait timeout must be an integer from 1 to 3600 seconds');
-  const result=await request(`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}${readerQuery()}`,'GET',null,{'x-owner-capability':receipt(id).token},0); // The server owns the long-poll deadline.
+  const token=receipt(id).token;
+  const result=await waitThroughRestart(left=>request(`/wait?id=${encodeURIComponent(id)}&timeout=${left}${readerQuery()}`,'GET',null,{'x-owner-capability':token},0),seconds); // The server owns the long-poll deadline.
   warnAnonymousRead(result);
   const starts=result?.status==='timeout'?await howItStarts(id):null;
   return starts?{...result,how_it_starts:starts}:result;
@@ -573,7 +574,7 @@ async function waitForSeveral(ids,timeout) {
   const stop=new AbortController();
   const settled=await Promise.allSettled(wanted.map(async id=>{
     try {
-      const {status}=await adminRequest(socket,`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}&peek=1`,{token:tokens.get(id),signal:stop.signal,timeoutMs:(seconds+20)*1000}); // A late reply of one job must not drop the states of the others.
+      const {status}=await waitThroughRestart(left=>adminRequest(socket,`/wait?id=${encodeURIComponent(id)}&timeout=${left}&peek=1`,{token:tokens.get(id),signal:stop.signal,timeoutMs:(left+20)*1000}),seconds,{signal:stop.signal}); // A late reply of one job must not drop the states of the others.
       if(Object.hasOwn(requesterWaitExitCodes,status)) states.set(id,{request_id:id,status});
       if(status==='question'||status==='blocker') stop.abort();
     } catch(error) { if(!stop.signal.aborted) { stop.abort(); throw error; } }
@@ -2660,9 +2661,15 @@ async function main() {
       const written=applyEnable(plan,files);
       const step=hostChecksStep({platform,home,restart:args.includes('--yes')});
       const warning=folderWarning();
-      result=json?{written:true,repo,check_id:plan.check_id,...written,host_checks:step,...(warning?{warning}:{})}
+      const {tryCheck,describeTrial}=await import('../src/checks-trial.mjs');
+      let trial=null;
+      if(!['unsupported','prerequisites_missing'].includes(step.state)) {
+        console.error(`Written. Now running the tests of ${repo} once on its unchanged code, for at most ten minutes. Stopping this changes nothing.`);
+        trial=await tryCheck({repo,dir:need('--dir')??null,spec:plan.spec});
+      }
+      result=json?{written:true,repo,check_id:plan.check_id,...written,host_checks:step,...(trial?{trial}:{}),...(warning?{warning}:{})}
         :[...(warning?[`WARNING: ${warning}`]:[]),written.already_enabled?`already enabled: ${repo} ${plan.check_id} (nothing changed)`:`enabled ${repo} ${plan.check_id}${[written.checks.backup,written.allowlist.backup].filter(Boolean).map(b=>`\n  backup: ${b}`).join('')}`,
-          `host checks: ${step.message}`,...(step.restart?[`restart the service to apply: ${step.restart}`]:[]),...(step.restarted?['service restarted']:[]),...(step.restarted||(step.state==='on'&&!(args.includes('--yes')&&step.restart))?[]:[`jobs on this repository return untested patches until host checks are on`])].join('\n');
+          `host checks: ${step.message}`,...(step.restart?[`restart the service to apply: ${step.restart}`]:[]),...(step.restarted?['service restarted']:[]),...(step.restarted||(step.state==='on'&&!(args.includes('--yes')&&step.restart))?[]:[`jobs on this repository return untested patches until host checks are on`]),...(trial?[describeTrial(trial,repo)]:[])].join('\n');
       plainOutput=!json; break;
     }
     default: throw new Error(`unknown command "${command}"`);

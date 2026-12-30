@@ -210,3 +210,23 @@ export async function adminRequestThroughRestart(socket, route, options = {}, { 
     }
   }
 }
+
+// One long wait for a job across a restart of the bridge, such as an update. The job goes on or keeps its place meanwhile, so an agent
+// that is told "Dalan stopped answering" would do the same work twice. `read(seconds)` asks once, with the time that is left. A bridge that
+// was not there at the first call is reported at once; one that goes away later has the usual restart time to come back.
+const neverConnected = error => error.kind === 'transport' && (error.never_connected ?? failedConnectCodes.has(error.code));
+export async function waitThroughRestart(read, seconds, { now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), awayMs = 150000, stepMs = 2000, signal } = {}) {
+  const until = now() + seconds * 1000;
+  for (let away = null, first = true; ; first = false) {
+    const asked = now();
+    try { return await read(Math.max(1, Math.ceil((until - asked) / 1000))); }
+    catch (error) {
+      const gone = error?.kind === 'transport' || error?.http_status === 503 && [error.code, error.local_code].includes('bridge_quiescing');
+      if (!gone || first && neverConnected(error) || signal?.aborted) throw error;
+      // It answered again for a while in between: a new absence starts.
+      if (away === null || now() - asked > 2 * stepMs) away = now();
+      if (now() + stepMs > Math.min(until, away + awayMs)) throw error;
+      await sleep(stepMs);
+    }
+  }
+}

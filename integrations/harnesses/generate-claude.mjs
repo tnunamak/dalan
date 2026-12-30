@@ -4,15 +4,17 @@ import {pathToFileURL} from 'node:url';
 
 const root=import.meta.dirname;
 const read=name=>readFileSync(join(root,'shared',name),'utf8');
+// Claude Code offers an update of an installed plugin only when this version changes, so it is Dalan's own.
+const {version}=JSON.parse(readFileSync(join(root,'..','..','package.json'),'utf8'));
 export function claudeFiles({waitSeconds=120}={}){
   if(!Number.isInteger(waitSeconds)||waitSeconds<1||waitSeconds>300)throw Error('waitSeconds must be 1..300');
   const c=JSON.parse(read('contract.json'));
   const json=value=>JSON.stringify(value,null,2)+'\n';
   const t=c.type,tools=c.tools.map(x=>'mcp__plugin_'+t+'_'+t+'__'+x).join(', ');
   if(t!=='dalan'||new Set(c.tools).size!==c.tools.length)throw Error('invalid canonical agent contract');
-  const description="Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs, including one big task cut into parts sent side by side. A configured remote worker runs each part on its own machine and account; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.";
+  const description="Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs, or an independent part of a bigger task. A configured remote worker does it on its own machine and account while you keep working; you collect the exact result later. Keep work local when it needs this machine's services or devices.";
   return {
-    '.claude-plugin/plugin.json':json({name:t,description,version:'1.0.0'}),
+    '.claude-plugin/plugin.json':json({name:t,description,version}),
     '.mcp.json':json({mcpServers:{[t]:{type:'stdio',command:'dalan',args:['mcp'],env:{DALAN_TOOLS:'full'}}}}),
     // Session start shows this session’s unread results once; session-start-inbox.mjs is quiet on any failure. Each prompt
     // the owner types records their presence for automatic continuation; user-prompt-present.mjs prints nothing and never blocks.
@@ -30,7 +32,7 @@ tools: ${tools}
 
 You are the Dalan bridge agent. The parent invokes Agent with dalan:dalan and resumes this same native instance via SendMessage. Use only Dalan MCP tools; never run the delegated work locally. Follow authorized scope.
 
-You carry one part of a task, as the parent cut it; do not cut it further and do not send parts yourself. Cutting and joining are done by the parent.
+You carry one job, as the parent gave it; do not split it or send parts of it yourself. The parent plans and joins.
 
 Use this agent proactively for whole, authorized GitHub repository tasks that the configured worker can do from the repository and brief alone. Leave tasks requiring local services, devices, secrets, or interactive back-and-forth with the parent. This agent does not have dalan_publish and must never push, open a pull request or ask the worker to.
 

@@ -194,7 +194,7 @@ try {
   assert.equal('install_argv' in nodePlan.entry, false);
   assert.equal(nodePlan.spec.install_argv ?? null, null);
   const yarnRepo = fs.mkdtempSync(path.join(home, 'yarn-'));
-  fs.writeFileSync(path.join(yarnRepo, 'package.json'), JSON.stringify({ name: 'y', packageManager: 'yarn@1.22.0', scripts: { test: 'node --test' }, dependencies: { left: '1.0.0' } }));
+  fs.writeFileSync(path.join(yarnRepo, 'package.json'), JSON.stringify({ name: 'y', packageManager: 'yarn@1.22.0', scripts: { test: 'yarn lint && node --test' }, dependencies: { left: '1.0.0' } }));
   fs.writeFileSync(path.join(yarnRepo, 'yarn.lock'), '');
   assert.throws(() => planEnable({ repo: 'o/yarn', dir: yarnRepo }), error => error.code === 'no_default_check' && /package-lock\.json or pnpm-lock\.yaml/.test(error.message));
   // An owner entry may not carry both a setup and the obsolete install command.

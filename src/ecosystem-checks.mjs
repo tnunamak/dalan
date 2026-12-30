@@ -83,9 +83,24 @@ function mavenModulePoms(dir) {
   return poms;
 }
 
+// Most small JavaScript libraries commit no lock file, or one of another tool. Setup installs what package.json names into /cache; the check
+// links it, so `node_modules` itself stays writable for tools that keep a cache there. Null: a layout this cannot prepare.
+const NPM = '/runtime/node /runtime/npm/bin/npm-cli.js';
+function nodeWithoutLock(dir) {
+  const { workspaces, scripts, packageManager = '' } = JSON.parse(text(dir, 'package.json'));
+  const runs = ['pretest', 'test', 'posttest'].map(name => scripts?.[name] ?? '').join(' && ');
+  if (workspaces || isFile(dir, 'pnpm-workspace.yaml') || /(?:^|[\s;&|(])(?:bunx?|deno|yarn|pnpm|pnpx)(?:\s|$)/.test(runs) || /^(?:bun|pnpm)@/.test(packageManager)) return null;
+  const setup = `mkdir /cache/npm && cp package.json /cache/npm/ && cd /cache/npm && ${NPM} install --ignore-scripts --package-lock=false --no-audit --no-fund`;
+  const check = `mkdir -p node_modules && find /cache/npm/node_modules -mindepth 1 -maxdepth 1 -exec ln -s -t node_modules {} + && exec ${NPM} test`;
+  return result('node', [SH, '-c', check], [SH, '-c', setup], ['package.json'],
+    'no package-lock.json or pnpm-lock.yaml, so versions are not pinned: setup installs the newest ones that package.json allows, and a job that edits package.json is not tested');
+}
+
 function node(dir) {
   const spec = isFile(dir, 'package.json') ? detectFromFiles(dir, 'default') : null;
   if (!spec || !/^(?:\/runtime\/node|npm|pnpm|yarn)$/.test(spec.argv[0])) return null;
+  const unlocked = spec.install_argv && !spec.install_argv.includes('ci') && spec.install_argv[0] !== 'pnpm' ? nodeWithoutLock(dir) : null;
+  if (unlocked) return unlocked;
   // install_argv is retained only so checks-enable can refuse layouts with no preparer (yarn, lockless npm);
   // the note must not claim those dependencies are prepared.
   const prepared = !spec.install_argv || spec.install_argv.includes('ci') || spec.install_argv[0] === 'pnpm';
@@ -94,6 +109,12 @@ function node(dir) {
     : spec.argv[0] === 'yarn' ? 'yarn dependencies are not prepared by Dalan; commit package-lock.json or pnpm-lock.yaml, or pass --argv and --setup'
     : 'no package-lock.json, so npm dependencies are not pinned or prepared by Dalan; commit package-lock.json or pnpm-lock.yaml, or pass --argv and --setup';
   return { ...result('node', spec.argv, null, present(dir, ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock']), note), install_argv: spec.install_argv };
+}
+
+// The names under a table of pyproject.toml that hold what the tests need, by the usual names.
+function testNames(pyproject, table) {
+  const body = pyproject.match(new RegExp(`^\\s*\\[${table.replace('.', '\\.')}\\]\\s*$([\\s\\S]*?)(?=^\\s*\\[[A-Za-z]|(?![\\s\\S]))`, 'm'))?.[1] ?? '';
+  return ['test', 'tests', 'testing', 'dev'].filter(name => new RegExp(`^\\s*["']?${name}["']?\\s*=`, 'm').test(body));
 }
 
 function python(dir) {
@@ -106,12 +127,13 @@ function python(dir) {
   const installable = isFile(dir, 'setup.py') || /^\s*\[(?:project|build-system)\]/m.test(pyproject);
   const preferred = ['requirements.txt', 'requirements-dev.txt', 'requirements-test.txt'].filter(n => reqs.includes(n));
   const wanted = preferred.length ? preferred : reqs.slice(0, MAX_INPUTS - 4);
-  const pip = ['/cache/venv/bin/pip install', ...wanted.map(n => `-r ${n}`)].join(' ');
-  const steps = ['python3 -m venv /cache/venv', ...(wanted.length ? [pip] : []), ...(installable ? ['/cache/venv/bin/pip install -e .'] : []),
-    ...(!wanted.length && !installable ? ['/cache/venv/bin/pip install pytest'] : [])];
+  // Setup asks for pytest itself: many projects name it only for tox or their CI. A version that the project names wins, because it comes later.
+  const pip = '/cache/venv/bin/pip install', extras = testNames(pyproject, 'project.optional-dependencies'), groups = testNames(pyproject, 'dependency-groups');
+  const steps = ['python3 -m venv /cache/venv', groups.length ? `${pip} -U pip pytest` : `${pip} pytest`, ...(wanted.length ? [`${pip} ${wanted.map(n => `-r ${n}`).join(' ')}`] : []),
+    ...(installable ? [`${pip} -e ${extras.length ? `'.[${extras}]'` : '.'}`] : []), ...(groups.length ? [`${pip} ${groups.map(n => `--group ${n}`).join(' ')}`] : [])];
   return result('python', ['/cache/venv/bin/python', '-m', 'pytest', '-q'], [SH, '-c', steps.join(' && ')],
     present(dir, [...wanted, 'pyproject.toml', 'setup.py', 'setup.cfg', 'poetry.lock', 'Pipfile.lock']),
-    'no uv.lock, so dependencies are not locked; the check needs pytest among the installed packages');
+    'no uv.lock, so dependencies are not locked; setup installs the newest versions that the project allows');
 }
 
 function cargo(dir) {
