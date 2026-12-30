@@ -526,7 +526,7 @@ test('finish preserves a usable build and reads one typed line when the host did
   assert.equal(report.outcome,'completed');
   assert.ok(report.workspace_evidence.patch_artifact);
   const text=buildResultText(row,report.result,Buffer.from('a sealed candidate'));
-  assert.equal(text.split('\n').filter(line=>line.startsWith('Tests:')).join('\n'),'Tests: not run (host_busy).');
+  assert.equal(text.split('\n').filter(line=>line.startsWith('Tests:')).join('\n'),'Tests: Dalan ran none of them on this computer (host_busy). The worker listed no test run; if its report does not name one either, nobody has tested this. Run the project\'s tests when you join this change.');
   assert.doesNotMatch(text,/\bblocked\b/i);
 });
 
@@ -1673,7 +1673,7 @@ test('exact stopped workspace observations distinguish a red and green test and 
 });
 test('wrong diff, setup and unproved stop do not become test results; zero tests is not a pass',()=>{
   for(const job of [workspaceSummaryFixture({phase:'install'}),workspaceSummaryFixture({hash:'c'.repeat(64)}),workspaceSummaryFixture({stop:null})])
-    assert.match(buildTestSummary(job),/^Tests: not run \([a-z_]+\)\.$/);
+    assert.match(buildTestSummary(job),/^Tests: Dalan ran none of them on this computer \([a-z_]+\)\. /);
   assert.equal(buildTestSummary(workspaceSummaryFixture({stop:false})), 'Tests: outcome unconfirmed (host_stop_unverified).');
   assert.match(buildTestSummary(workspaceSummaryFixture({tests:0})),/selected no tests \(no_tests_ran\)/);
 });

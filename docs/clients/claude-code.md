@@ -26,7 +26,7 @@ See the [plugin notes](../../integrations/harnesses/claude/README.md).
 
 ## Delegate and get the result
 
-With the plugin, ask for what you want, for example: "Add CSV export and a dark theme, with tests." To choose the worker yourself, say so: "Use Dalan to have assistant review src/session.js for missed error paths, then show me its report."
+With the plugin, ask for what you want, for example: "Make this library work in German, French, Spanish and Italian too. Each language gets its own grammar rules, a test file with at least 250 words, and a page in the docs." To choose the worker yourself, say so: "Use Dalan to have assistant review src/session.js for missed error paths, then show me its report."
 
 - **In the background (push).** On Claude Code 2.1.332 or newer, Claude uses `dalan_delegate`. [The short list](../local-agent-mcp.md#the-short-list) does not show that tool: use the plugin, or add `--env DALAN_TOOLS=full` before `--` in the command above. The job appears in `/tasks`, and Claude starts a turn with the result when it finishes. Pressing `x` on the task cancels it only before a worker takes it; once taken, ask Claude to withdraw it with `dalan_cancel` — the worker may still finish computing.
 - **In the foreground (wait).** Claude uses `dalan_submit`, then `dalan_wait` until the job stops, then `dalan_result`.

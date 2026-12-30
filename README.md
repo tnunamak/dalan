@@ -2,7 +2,7 @@
 
 **Your coding agent gets more done at once. It hands parts of your request to other AI agents in the cloud, and their finished work comes back to it.**
 
-For example, you ask: "Add CSV export and a dark theme, with tests." Your coding agent builds the dark theme, while another agent in the cloud builds the export. The export comes back as a patch, and your agent adds it to your project, ready for you to look at.
+For example, you ask: "Make this library work in German, French, Spanish and Italian too. Each language gets its own grammar rules, a test file with at least 250 words, and a page in the docs." Your coding agent builds two of the languages, while another agent in the cloud builds the other two. They come back as a patch, and your agent adds them to your project, ready for you to look at.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/feature-phone-dark.png">
@@ -46,7 +46,7 @@ npm install -g @tnunamak/dalan
 **2. Connect a subagent.** Choose where it runs:
 
 - **In the cloud:** a hosted subagent reaches Dalan through a public web address. [Connect Muse, ChatGPT or another cloud agent](docs/whole-repositories.md). Those steps include step 3, so go on with step 4 here. After you paste one text, Muse can look for jobs every 15 minutes; a check can run late. ChatGPT takes a job when you ask it: "Take the next Dalan job."
-- **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files. With [opencode](https://opencode.ai) 2, once you have installed it and checked the version that runs in your shell:
+- **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files and run commands without asking. With [opencode](https://opencode.ai) 2, once you have installed it and checked the version that runs in your shell:
 
   ```sh
   dalan service install --worker helper --local --enable-workspace
@@ -64,7 +64,7 @@ claude plugin install dalan --marketplace tnunamak/dalan
 
 **4. Work as always.** Start a new Claude Code session in that repository, because an open one does not hand out work yet, and ask for something, for example:
 
-> Add CSV export and a dark theme, with tests.
+> Make this library work in German, French, Spanish and Italian too. Each language gets its own grammar rules, a test file with at least 250 words, and a page in the docs.
 
 You don't have to mention Dalan. Claude Code does small edits itself, hands out whole parts, and tells you when the work is back. Meanwhile, the list under the prompt shows what is out.
 

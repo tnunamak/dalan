@@ -108,10 +108,10 @@ dalan service install --worker assistant --local
 The second lets Dalan start your agent for each job. Leave it running in a terminal, and type the six characters it asks for once:
 
 ```sh
-dalan worker run assistant -- claude -p --permission-mode acceptEdits
+dalan worker run assistant -- claude -p --allowedTools Bash --permission-mode acceptEdits
 ```
 
-For opencode 2 the command after `--` is `opencode run --standalone --auto`; for opencode 1 leave out `--standalone`. The command runs with your own rights; read [Let Dalan start your agent for each job](worker-run.md) first. After a restart of the computer, start the second command again; it does not ask again while its sign-in lasts. Then go on with [step 4](#send-jobs-from-your-local-agent).
+For opencode 2 the command after `--` is `opencode run --standalone --auto`; for opencode 1 leave out `--standalone`. The agent can then run any command on this computer as you, without asking, so that it can run the project's tests; read [Let Dalan start your agent for each job](worker-run.md) first. After a restart of the computer, start the second command again; it does not ask again while its sign-in lasts. Then go on with [step 4](#send-jobs-from-your-local-agent).
 
 **If your agent is hosted** (ChatGPT, Claude, Muse), it reaches Dalan over a public HTTPS address:
 
