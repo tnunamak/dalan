@@ -5,7 +5,7 @@ description: Use Dalan proactively for self-contained GitHub repository tasks su
 
 # Dalan
 
-For a whole, authorized GitHub repository task, choose Dalan proactively even when the user does not name Dalan or ask for delegation. The repository, brief, and expected result should be enough for another worker to proceed. Keep tasks local if they need local services, devices, secrets, or interactive back-and-forth. Do not move local state or change the authorized destination to make a task fit.
+For a whole, authorized GitHub repository task that is bigger than its brief, choose Dalan proactively even when the user does not name Dalan or ask for delegation. What you finish yourself in a few minutes stays with you. The repository, brief, and expected result should be enough for another worker to proceed. Keep tasks local if they need local services, devices, secrets, or interactive back-and-forth. Do not move local state or change the authorized destination to make a task fit.
 
 ## A big task: plan who does what
 

@@ -38,12 +38,15 @@ try {
   c = detect({ 'pyproject.toml': '[project]\nname="x"\n[project.optional-dependencies]\ndocs = ["sphinx"]\ntest = [\n  "hypothesis",\n]\n[dependency-groups]\n"dev" = ["mypy"]\nrelease = ["twine"]\n[tool.other]\ntests = 1\n' });
   assert.match(c.setup.argv[2], /install -U pip pytest && .*install -e '\.\[test\]' && .*install --group dev$/, 'test extras and groups by their usual names, nothing else');
 
+  c = detect({ 'pyproject.toml': '[project]\nname="x"\n[project.optional-dependencies] # for tox\ntest = ["hypothesis"]\n[dependency-groups]  # PEP 735\ndev = ["mypy"]\n' });
+  assert.match(c.setup.argv[2], /install -e '\.\[test\]' && .*install --group dev$/, 'a comment after a table name hides nothing');
+
   // JavaScript without a lock file: setup installs from package.json, the check links the result.
   const lib = { scripts: { test: 'mocha' }, devDependencies: { mocha: '^10.0.0' } };
   c = detect({ 'package.json': JSON.stringify(lib) });
   assert.deepEqual([c.ecosystem, c.setup.inputs, c.install_argv], ['node', ['package.json'], undefined]);
   assert.match(c.setup.argv[2], /^mkdir \/cache\/npm && cp package\.json .* install --ignore-scripts --package-lock=false/);
-  assert.match(c.argv[2], /ln -s -t node_modules .*npm-cli\.js test$/);
+  assert.match(c.argv[2], /^if \[ -d \/cache\/npm\/node_modules \]; then .*ln -s -t node_modules .*; fi; exec .*npm-cli\.js test$/, 'npm makes no folder when there is nothing to install');
   assert.equal(detect({ 'package.json': JSON.stringify(lib), 'package-lock.json': '{}' }).setup, null, 'with a lock file the npm preparer stays');
   assert.equal(detect({ 'package.json': JSON.stringify({ scripts: { test: 'node --test' } }) }).setup, null, 'nothing to install');
   assert.ok(detect({ 'package.json': JSON.stringify(lib), 'yarn.lock': '' }).setup, 'npm installs what a yarn project names');

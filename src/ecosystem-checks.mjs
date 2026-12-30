@@ -91,7 +91,7 @@ function nodeWithoutLock(dir) {
   const runs = ['pretest', 'test', 'posttest'].map(name => scripts?.[name] ?? '').join(' && ');
   if (workspaces || isFile(dir, 'pnpm-workspace.yaml') || /(?:^|[\s;&|(])(?:bunx?|deno|yarn|pnpm|pnpx)(?:\s|$)/.test(runs) || /^(?:bun|pnpm)@/.test(packageManager)) return null;
   const setup = `mkdir /cache/npm && cp package.json /cache/npm/ && cd /cache/npm && ${NPM} install --ignore-scripts --package-lock=false --no-audit --no-fund`;
-  const check = `mkdir -p node_modules && find /cache/npm/node_modules -mindepth 1 -maxdepth 1 -exec ln -s -t node_modules {} + && exec ${NPM} test`;
+  const check = `if [ -d /cache/npm/node_modules ]; then mkdir -p node_modules && find /cache/npm/node_modules -mindepth 1 -maxdepth 1 -exec ln -s -t node_modules {} + || exit; fi; exec ${NPM} test`;
   return result('node', [SH, '-c', check], [SH, '-c', setup], ['package.json'],
     'no package-lock.json or pnpm-lock.yaml, so versions are not pinned: setup installs the newest ones that package.json allows, and a job that edits package.json is not tested');
 }
@@ -113,7 +113,7 @@ function node(dir) {
 
 // The names under a table of pyproject.toml that hold what the tests need, by the usual names.
 function testNames(pyproject, table) {
-  const body = pyproject.match(new RegExp(`^\\s*\\[${table.replace('.', '\\.')}\\]\\s*$([\\s\\S]*?)(?=^\\s*\\[[A-Za-z]|(?![\\s\\S]))`, 'm'))?.[1] ?? '';
+  const body = pyproject.match(new RegExp(`^\\s*\\[${table.replace('.', '\\.')}\\][ \\t]*(?:#.*)?$([\\s\\S]*?)(?=^\\s*\\[[A-Za-z]|(?![\\s\\S]))`, 'm'))?.[1] ?? '';
   return ['test', 'tests', 'testing', 'dev'].filter(name => new RegExp(`^\\s*["']?${name}["']?\\s*=`, 'm').test(body));
 }
 

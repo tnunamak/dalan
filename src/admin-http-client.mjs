@@ -142,6 +142,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{},
             value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.verdict==='defer'?{}:{retry_after_seconds:value.retry_after_seconds}) } : {},
             ['unconfirmed','declined'].includes(certainty)?{request_certainty:certainty}:{},
+            // A wait goes on after an update (waitThroughRestart).
+            url.pathname==='/wait'&&res.statusCode===503&&value.code==='service_updating'?{code:value.code}:{},
             quiescing||quiescingRead?{code:'bridge_quiescing',...(value.retryable===false?{retryable:false}:{})}:{},
             isContinuingSelectionCode(value.code)?{code:value.code,...(typeof value.detail==='string'?{detail:value.detail.slice(0,400)}:{}),...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
             value.code==='subagent_offer_unresolved'&&url.pathname==='/submit'&&res.statusCode===409&&certainty==='declined'&&typeof value.unresolved_request_id==='string'?{code:value.code,unresolved_request_id:value.unresolved_request_id.slice(0,128),remedies:['wait','stop','overlap']}:{},
@@ -221,7 +223,7 @@ export async function waitThroughRestart(read, seconds, { now = Date.now, sleep 
     const asked = now();
     try { return await read(Math.max(1, Math.ceil((until - asked) / 1000))); }
     catch (error) {
-      const gone = error?.kind === 'transport' || error?.http_status === 503 && [error.code, error.local_code].includes('bridge_quiescing');
+      const gone = error?.kind === 'transport' || error?.http_status === 503 && ['bridge_quiescing', 'service_updating'].some(code => [error.code, error.local_code].includes(code));
       if (!gone || first && neverConnected(error) || signal?.aborted) throw error;
       // It answered again for a while in between: a new absence starts.
       if (away === null || now() - asked > 2 * stepMs) away = now();

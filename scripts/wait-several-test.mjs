@@ -13,7 +13,7 @@ process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
 const IDS = ['req_several_01', 'req_several_02', 'req_several_03'];
 let count = 0;
 // answers: ID -> function that writes the reply. A missing one never answers, like a job that is still running.
-async function wait(answers, ids = IDS) {
+async function wait(answers, ids = IDS, seconds = '60') {
   const home = path.join(tmp, `h${count++}`); fs.mkdirSync(home);
   const env = { ...process.env, HOME: home, DALAN_HOME: home, NO_COLOR: '1' }; delete env.npm_command;
   const root = spawnSync(process.execPath, ['bin/dalan.mjs', 'paths', '--data-root'], { env, encoding: 'utf8' }).stdout.trim();
@@ -28,7 +28,7 @@ async function wait(answers, ids = IDS) {
     answers[id]?.(res, asked);
   });
   await new Promise(resolve => server.listen(path.join(root, 'admin.sock'), resolve));
-  const child = spawn(process.execPath, ['bin/dalan.mjs', 'wait', ...ids, '--timeout', '60', '--json'], { env });
+  const child = spawn(process.execPath, ['bin/dalan.mjs', 'wait', ...ids, '--timeout', seconds, '--json'], { env });
   let stdout = '', stderr = '';
   child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
   const code = await new Promise(resolve => child.on('close', resolve));
@@ -36,6 +36,9 @@ async function wait(answers, ids = IDS) {
   return { code, stderr, asked, value: stdout ? JSON.parse(stdout) : null };
 }
 const say = (status, id, more = {}) => res => res.end(JSON.stringify({ request_id: id, status, ...more }));
+
+// Started here, because it takes 21 seconds: the other tests run meanwhile.
+const silentFrom = Date.now(), silent = wait({}, [IDS[0]], '1').then(out => ({ ...out, ms: Date.now() - silentFrom }));
 
 test('it asks for every job at once, marks nothing read and returns states without worker text', async () => {
   // No reply before all three have asked: a wait that goes one by one would hang here.
@@ -66,11 +69,12 @@ test('a read that fails ends the wait with that error, and one ID given twice is
 
 test('a restart of Dalan in the middle does not end the wait, for one job or several', { timeout: 60_000 }, async () => {
   for (const ids of [[IDS[0]], IDS.slice(0, 2)]) {
-    // The first call of each job loses its connection, as when the bridge stops; the next one gets the answer.
-    const calls = new Map(), flaky = id => (res, asked) => { calls.set(id, (calls.get(id) ?? 0) + 1); if (calls.get(id) === 1) res.destroy(); else say('cancelled', id)(res, asked); };
+    // The first call of each job loses its connection, as when the bridge stops. Then Dalan says twice that it is not ready yet.
+    const calls = new Map(), flaky = id => (res, asked) => { calls.set(id, (calls.get(id) ?? 0) + 1); const n = calls.get(id); if (n === 1) res.destroy();
+      else if (n < 4) { res.statusCode = 503; res.end(JSON.stringify({ code: n === 2 ? 'bridge_quiescing' : 'service_updating', error: 'wait a moment' })); } else say('cancelled', id)(res, asked); };
     const out = await wait(Object.fromEntries(ids.map(id => [id, flaky(id)])), ids);
     assert.equal(out.value?.status, 'cancelled', out.stderr);
-    assert.deepEqual([...calls.values()], ids.map(() => 2));
+    assert.deepEqual([...calls.values()], ids.map(() => 4));
   }
 });
 
@@ -95,4 +99,9 @@ test('waiting through a restart keeps to its own time and to what a restart need
   assert.deepEqual(left, [600, 198, 196, 194, 192], 'it asks again with the time that is left');
   time = 0; n = 0; await assert.rejects(waitThroughRestart(async () => { if (!n++) time += 400_000; throw lost(); }, 3600, clock), /gone/); assert.equal(time, 550_000, 'two and a half minutes away is not a restart');
   time = 0; await assert.rejects(waitThroughRestart(async () => { throw Object.assign(new Error('not yours'), { kind: 'http', http_status: 403 }); }, 600, clock), /not yours/); assert.equal(time, 0);
+});
+
+test('a wait for one job ends by itself when Dalan takes the call and never answers', { timeout: 60_000 }, async () => {
+  const out = await silent;
+  assert.notEqual(out.code, 0); assert.match(out.stderr, /did not answer/); assert.ok(out.ms < 40_000, `took ${out.ms} ms`);
 });

@@ -25,5 +25,5 @@ test('goose recipe is the dalan type with only the Dalan MCP extension',()=>{
   assert.match(y,/dalan_work_follow/); assert.match(y,/prior_request_id/);
   assert.doesNotMatch(y,/integrations\/harnesses\/shared/);
   for(const tool of TOOLS)assert.match(y,new RegExp('available_tools:[\\s\\S]*- '+tool));
-  assert.doesNotMatch(y,/hooks:|developer|computer/);
+  assert.doesNotMatch(y,/hooks:|developer|computercontroller|name: computer/);
 });

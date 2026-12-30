@@ -7,9 +7,10 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-trial-'));
-process.env.DALAN_WORKSPACE_ROOT = path.join(home, 'work');
+process.env.DALAN_WORKSPACE_ROOT = path.join(home, 'work'); process.env.HOME = process.env.DALAN_HOME = home;
 process.on('exit', () => fs.rmSync(home, { recursive: true, force: true }));
 const { tryCheck, describeTrial } = await import('./checks-trial.mjs');
+const { Workspace } = await import('./workspace.mjs');
 
 const dir = path.join(home, 'repo'), git = (...args) => assert.equal(spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args]).status, 0);
 fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'a.txt'), 'committed'); git('init', '-q'); git('add', '.'); git('commit', '-qm', 'a');
@@ -40,4 +41,30 @@ test('a trial that ran out of time or never started is not called a failed test'
   assert.deepEqual([trial.outcome, trial.reason], ['not_run', 'no box']);
   assert.match(describeTrial(trial, 'o/r'), /could not start: no box[\s\S]*come back untested/);
   assert.deepEqual(fs.readdirSync(path.join(home, 'work', 'caches')), []);
+});
+
+test('a file that the owner marked as sensitive is hidden from the setup and from the tests', async t => {
+  const policy = path.join(home, '.config/dot-bridge/submission-policy.json');
+  fs.mkdirSync(path.dirname(policy), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(policy, JSON.stringify({ version: 1, sensitive_paths: ['a.txt'], exceptions: [] }), { mode: 0o600 });
+  try {
+    const asked = {}, withSetup = { ...spec, setup: { argv: ['/usr/bin/true'], inputs: ['a.txt'] } };
+    // The step that every job uses too; the box itself has its own tests.
+    t.mock.method(Workspace.prototype, 'prepareOwnerSetup', async ({ masks, maskPaths, cancelled }) => { asked.setup = [masks, maskPaths(dir), cancelled()]; return { state: 'built', treePath: home }; });
+    const trial = await tryCheck({ repo: 'o/r', dir, spec: withSetup }, { run: async options => { asked.check = options.maskPaths; return done(0); } });
+    assert.equal(trial.outcome, 'passed', trial.reason);
+    assert.deepEqual(asked, { setup: [['a.txt'], ['a.txt'], false], check: ['a.txt'] });
+  } finally { fs.rmSync(policy); }
+});
+
+test('Ctrl-C stops the box and leaves no copy behind', async () => {
+  const before = process.listenerCount('SIGINT');
+  const trial = await tryCheck({ repo: 'o/r', dir, spec }, { run: async options => {
+    assert.equal(options.cancelled(), false); process.emit('SIGINT'); assert.equal(options.cancelled(), true);
+    return { phases: [], error: 'cancelled' };
+  } });
+  assert.equal(trial.outcome, 'stopped');
+  assert.match(describeTrial(trial, 'o/r'), /was stopped: the check is on/);
+  assert.equal(process.listenerCount('SIGINT'), before);
+  assert.deepEqual(fs.readdirSync(path.join(home, 'work', 'caches')).filter(name => name.startsWith('checks-trial')), []);
 });
