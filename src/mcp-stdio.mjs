@@ -57,6 +57,7 @@ import { programFile } from './follow-current.mjs';
 import { RUN_MARKER } from './worker-command.mjs';
 import { INSIDE_JOB } from './inside-job.mjs';
 import { shortListHandler, shortListOn, toolsSettingWarning } from './mcp-short-list.mjs';
+import { reportSaysPartial } from './build-test-summary.mjs';
 
 const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
@@ -821,7 +822,9 @@ const applyCommand = id => `${dalanCommand(process.env,CLI)} apply ${id}`;
 const failedCheck = check => !withheldCount(check) && check?.phase === 'check' && check.diff_relation === 'delivered' && (check.timed_out === true || Number.isSafeInteger(check.exit_code) && check.exit_code !== 0);
 export function applyNext(job) {
   const delegated=job.report?.delegated_result??job.delegated_result, outcome=job.report?.outcome??job.outcome??delegated?.legacy_projection?.outcome;
+  const partial=reportSaysPartial({outcome,summary:job.report?.summary??job.report_summary,result:job.report?.result??job.report_result});
   const problem=typeof outcome==='string'&&!['completed','done'].includes(outcome)?'This job did not complete'
+    :partial?`This job came back in part: the worker's report says so`
     :delegated?.verification?.state==='failed'||(Array.isArray(job.checks)&&job.checks.some(failedCheck))?'A check of this change failed':null;
   return `${problem?`${problem}: tell your user that first. `:''}apply_command writes this change into a checkout and records it as applied for your user. Show your user what changed and ask first; if they have already asked you to apply it, that counts. With --dry-run it lists the files and writes nothing. If you have no shell, give the command to your user.`;
 }

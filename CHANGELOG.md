@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **A job that came back in part says so at the top.** When a worker's report opens by calling itself a partial patch, `dalan get` says the job came back in part and shows the patch as one to review before applying, instead of looking finished. Workers are told that "completed" means everything you asked for.
+- **A very large repository that can't be sent whole now gets a useful answer.** Dalan asks you to name the files or folders the job needs, instead of telling you to remove one path.
+
 ## 0.9.146
 
 An agent can hand out a big task in parts, and each change that comes back can be tested.

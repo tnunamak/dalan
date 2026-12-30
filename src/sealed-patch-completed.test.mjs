@@ -30,6 +30,7 @@ test('a sealed patch finished blocked for a caveat is turned back once, then sto
   assert.equal(first.terminal,false);
   assert.equal(first.reason,'sealed_patch_is_completed');
   assert.equal(first.guidance,SEALED_PATCH_TURN_BACK);
+  assert.match(first.guidance,/If it does only a part, go on with the rest\. If you cannot, .*finish blocked again with your reason and a list of what is left; that finish is stored\./);
   assert.equal(calls.rolledBack,1,'the evidence captured for the turned-back finish is rolled back');
   assert.equal(f.s.get(f.id).status,'claimed');
   assert.equal(f.s.get(f.id).report,null);
@@ -64,9 +65,9 @@ test('blocked finishes without a sealed patch, or for a reason no patch can fix,
   }
 });
 
-test('guidance tells implementation workers that a sealed patch is a completed result', ()=>{
-  assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/A sealed patch is a completed result: finish completed even when a check could not run/);
-  assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/Finish blocked only when you return no usable patch/);
+test('guidance tells implementation workers that completed means the whole brief', ()=>{
+  assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/"completed" means everything the brief asked for is done\. If only a part is done, go on; if you cannot go on, finish blocked, with the patch and a list of what is left\./);
+  assert.equal(IMPLEMENTATION_PATCH_GUIDANCE.split('means everything the brief asked for').length,2,'the rule is said once');
   assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/The bridge seals the patch itself: when you finish, it saves the exact workspace diff\. Do not copy, upload, export or hash the patch/);
   assert.equal(hasSealedWorkspacePatch(sealed),true);
   assert.equal(hasSealedWorkspacePatch(empty),false);
