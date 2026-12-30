@@ -2206,8 +2206,9 @@ export class Workspace {
       if(name==='shared'||name.startsWith('check-metadata-')||this.activeChecks.has(name)||live.get(name)) continue;
       const dir=path.join(caches,name);
       // `dalan checks enable` works in here from outside the service, right after it restarted the service. What a stopped one left goes after an hour.
-      if(name.startsWith('checks-')&&Date.now()-(fs.statSync(dir,{throwIfNoEntry:false})?.mtimeMs??0)<3600000) continue;
-      try{await removeCache(dir);if(!fs.existsSync(dir)) removed++;}catch(error){console.error(`cache cleanup failed for ${dir}: ${error.message}`);}
+      try{
+        if(name.startsWith('checks-')) { const at=fs.lstatSync(dir);if(at.isDirectory()&&Date.now()-at.mtimeMs<3600000) continue; }
+        await removeCache(dir);if(!fs.existsSync(dir)) removed++;}catch(error){console.error(`cache cleanup failed for ${dir}: ${error.message}`);}
     }
     return removed;
   }
