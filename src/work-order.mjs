@@ -121,6 +121,10 @@ export function reasonsFromError(error) {
       ...(error.code==='invalid_acceptance_checks'?{acceptance_check:safeAcceptanceCheckDetail(error.acceptance_check)}:{})}];
   if(error?.code==='w1_configuration_unverified')
     return [{verdict:'reject',code:error.code,field:'assignment',message,fix:'ask the bridge owner to look at dalan status and restart Dalan'}];
+  // Its text also starts with "sensitive scope path", but taking one path out does not help: the job has to name what it needs.
+  if(error?.code==='scope_representation_limit')
+    return [{verdict:'clarify',code:error.code,field:'scope_paths',message:'the repository is too large to send with its protected files left out',
+      fix:'name the files or directories the job needs in scope_paths'}];
   if(error?.code==='publication_route_unqualified')
     return [{verdict:'reject',code:error.code,field:'publication',message,fix:error.fix}];
   if(error?.code==='invalid_publication')

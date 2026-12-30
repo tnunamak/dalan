@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { validateSubmission } from './submission-policy.mjs';
 import { keptFromCorrected } from './correction-repository.mjs';
-import { compileWorkOrder } from './work-order.mjs';
+import { compileWorkOrder, reasonsFromError } from './work-order.mjs';
+import { adviceFromVerdict } from './requester-advice.mjs';
 
 const oneListLimit = 1024 * 1024;
 const withheldFixture = 'safe/not-in-this-fixture-grant.txt';
@@ -143,4 +144,21 @@ test('a later paged correction can recheck a file omitted solely for secret cont
   assert.ok(!result.scope_paths.includes(keptOut),'a file withheld for an unproven reason stays out');
   assert.ok(!admit({...diff,paged_secret_path_digests:undefined}).scope_paths.includes(restored),'an old record with no proof stays closed');
   assert.ok(!admit(diff,pin=>({...scanInput(pin),read:()=>{throw new Error('unreadable');}})).scope_paths.includes(restored));
+});
+
+test('a repository that is too large without its protected files asks for scope_paths, not for one path to go', () => {
+  // Every folder holds a protected file, so leaving them out takes more scope entries than a job may carry.
+  const files = Array.from({length: 250}, (_, i) => [`part-${i}/.envrc`, `part-${i}/main.txt`]).flat();
+  let refusal;
+  try {
+    validateSubmission(task(['.']),
+      {worker: 'dot', excludeSensitive: true, scanInput: () => ({files, regularFiles: files, diffFiles: [], diff: '', symlinks: []})});
+  } catch (error) { refusal = error; }
+  assert.equal(refusal?.code, 'scope_representation_limit');
+  const reasons = reasonsFromError(refusal);
+  assert.deepEqual(reasons.map(r => r.code), ['scope_representation_limit']);
+  assert.match(reasons[0].fix, /in scope_paths/);
+  const [advice] = adviceFromVerdict({verdict: 'clarify', reasons});
+  assert.match(advice.fix, /Name the files or directories the job needs in scope_paths/);
+  assert.doesNotMatch(JSON.stringify([reasons, advice]), /[Rr]emove/);
 });
