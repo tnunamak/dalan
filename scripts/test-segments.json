@@ -540,6 +540,7 @@
   "node scripts/pull-catalog-hash-test.mjs",
   "node --test src/store-stale-claims.test.mjs",
   "node --test src/owner-limit-observations.test.mjs",
+  "node --test src/git-never-asks.test.mjs",
   "node --test src/h0339-defect.test.mjs",
   "node --test scripts/service-launchd-test.mjs",
   "node --test scripts/ack-ledger-concurrent-test.mjs",

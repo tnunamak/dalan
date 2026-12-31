@@ -6,7 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { removeAgentFolder } from './agent-confinement.mjs';
 import { writeAtomic } from './as-files.mjs';
-import { SKIP_FOLDERS, binaryAttribute, gitEnv, skipInput, submoduleFolders, unreadableParts } from './git-env.mjs';
+import { SKIP_FOLDERS, binaryAttribute, gitEnv, neverAsk, skipInput, submoduleFolders, unreadableParts } from './git-env.mjs';
 import { plainFolder, plainObjects, plainText, pointers } from './plain-git-folder.mjs';
 import { artifactSecretPlace, artifactSecretRule } from './redaction.mjs';
 import { isAgentSettings } from './runs-later.mjs';
@@ -58,7 +58,8 @@ export async function prepareFolder(assignment, folder, env, { allowAgentSetting
   async function checkOut() {
     // SSH must not stop to ask for a password or a new host either; a command of your own for it is left as it is.
     const sshIsYours = env.GIT_SSH_COMMAND || env.GIT_SSH || await out(folder, ['config', '--get', 'core.sshCommand'], {}, env).catch(() => '');
-    const mine = { ...env, GIT_TERMINAL_PROMPT: '0', ...(sshIsYours ? {} : { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' }) };
+    // Nor may Git open a password window; a sign-in helper that you named yourself still answers.
+    const mine = { ...neverAsk(env, env.GIT_ASKPASS), ...(sshIsYours ? {} : { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' }) };
     // A job that looks at a change and changes nothing also gets the changed commit.
     const reads = assignment.review || assignment.execution_scope !== 'implementation';
     const commits = [input.base_sha, ...(input.head_sha && reads ? [input.head_sha] : [])];

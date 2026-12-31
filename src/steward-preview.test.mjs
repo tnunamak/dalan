@@ -41,7 +41,7 @@ test('preview reads exact enrolled literal HTTPS only from private scratch',()=>
   for(const required of [url,'protocol.allow=never','protocol.https.allow=always','http.followRedirects=false','credential.helper='])
     assert.ok(call.args.includes(required),required);
   assert.equal(call.env.GIT_TERMINAL_PROMPT,'0');
-  assert.equal(Object.hasOwn(call.env,'GIT_ASKPASS'),false);
+  assert.equal(call.env.GIT_ASKPASS,'/usr/bin/false');
   assert.equal(Object.hasOwn(call.env,'SSH_AUTH_SOCK'),false);
 });
 

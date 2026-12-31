@@ -9,6 +9,9 @@ import { completeRequest, pinRepositoryInputs, resolveGithubCommit } from './req
 import { requesterErrorFields } from './requester-advice.mjs';
 import { createRequesterWorkRoute, handleFrame, workOfferRepositoryRefusal } from './mcp-stdio.mjs';
 import { isCommitSha } from './assignment-input.mjs';
+import { callerHome } from './default-home.mjs';
+import { ghLoginHome } from './gh-env.mjs';
+import { neverAsk } from './git-env.mjs';
 import { bindingMismatch, validPrBase } from './publication-binding.mjs';
 
 const SHA = 'b'.repeat(40);
@@ -21,6 +24,7 @@ function fallbackFixture(gitRows, ghReply = null, { ghStderr = '', gitStderr = '
   const shaImport = "import { isCommitSha } from './assignment-input.mjs';";
   const baseImport = "import { validPrBase } from './publication-binding.mjs';";
   const policyImport = "import { requesterRepositoryAllowance } from './requester-repo-policy.mjs';";
+  const envImports = /^import \{ (?:callerHome|ghLoginHome|neverAsk) \} from .*$/gm;
   const localImport = "import { completeShortCommit, inspectLocalWork, shownFolder, workingTreeDiff, INPUT_PATCH_MAX_BYTES } from './local-work.mjs';";
   assert.equal(source.split(importLine).length, 2);
   assert.equal(source.split(shaImport).length, 2);
@@ -34,8 +38,8 @@ function fallbackFixture(gitRows, ghReply = null, { ghStderr = '', gitStderr = '
     callback(reply === null ? Object.assign(new Error('fixture command unavailable'), { killed }) : null, reply, file === 'gh' ? ghStderr : gitStderr);
   };
   const { resolve, change } = runInNewContext(
-    source.replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(policyImport, '').replace(localImport, '').replace(/^export /gm, '') + '\n({ resolve: resolveGithubCommit, change: resolveGithubPullRequestChange });',
-    { execFile, isCommitSha, validPrBase, completeShortCommit: async () => null, process: { env: {} } },
+    source.replace(envImports, '').replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(policyImport, '').replace(localImport, '').replace(/^export /gm, '') + '\n({ resolve: resolveGithubCommit, change: resolveGithubPullRequestChange });',
+    { execFile, isCommitSha, validPrBase, completeShortCommit: async () => null, callerHome, ghLoginHome, neverAsk, process: { env: {} } },
   );
   return { calls, resolve, change };
 }
@@ -651,7 +655,7 @@ test('the installed requester policy loader applies owner and repo exclusion ind
 test('a short commit name that the network cannot complete is completed in the checkout, or the refusal says what to send', async () => {
   const withLocal = (answer, gitRows = () => null) => {
     const source = readFileSync(new URL('./requester-defaults.mjs', import.meta.url), 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '');
-    return runInNewContext(source + '\nresolveGithubCommit', { execFile: (file, args, _options, callback) => callback(new Error('no gh here'), gitRows(args)), isCommitSha, completeShortCommit: answer, process: { env: {} } });
+    return runInNewContext(source + '\nresolveGithubCommit', { execFile: (file, args, _options, callback) => callback(new Error('no gh here'), gitRows(args)), isCommitSha, completeShortCommit: answer, callerHome, ghLoginHome, neverAsk, process: { env: {} } });
   };
   assert.equal(await withLocal(async () => ({ sha: SHA }))('o/r', 'abc1234'), SHA);
   for (const [answer, why] of [[null, /o\/r to a pushed commit: send/], [{ problem: 'abc1 names 2 commits in ~/r' }, /\(abc1 names 2 commits in ~\/r\): send/]])

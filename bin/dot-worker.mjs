@@ -248,7 +248,7 @@ const quotePath=value=>/^[\w@%+=:,./-]+$/.test(value)?value:shellQuote(value);
 const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-result'), JOB_EXAMPLE_URL=FIRST_JOB_URL;
 // The commands that plain output tells the user to run next use the form they ran: `npx @tnunamak/dalan`, `dalan` or node and a path.
 // --json output keeps `dalan`, so scripts see the same text as before.
-const cli=json?'dalan':cliCommand(process.argv[1]); const ONLINE_FIX='check the internet connection of this computer, then run the same command again';
+const cli=json?'dalan':cliCommand(process.argv[1]); const ONLINE_FIX='check the internet connection of this computer, then run the same command again'; const SIGN_IN_FIX='run `gh auth login`, or correct the repository name, then run the same command again';
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
 // One line naming where a job's patch would be published (M-509): the branch selected at submit, or none. A branch or draft job with
 // none was admitted on the owner's enrolled pr_base for the repository, which publication reads itself.
@@ -1251,7 +1251,7 @@ async function main() {
         let completed;
         try { completed=await completeRequest({repo,...(revision!==undefined?{base:revision}:{}),assignment:{...body,...(parsedArgs.has('--change')?{execution_scope:'implementation'}:{})}},{correction,say:value=>`--base ${value}`,preview:parsedArgs.has('--dry-run')}); }
         catch(e) { if(e.code==='build_input_unpublished') e.message+='\nIf you sent this job before, it may exist already: look with `'+cli+' jobs --json`.';
-          if(!e.code||e.request_certainty==='not_sent') throw e; throw jobFix(`${e.message}; nothing was sent`, e.unreachable?ONLINE_FIX:'check the repository and branch name, or name a branch that is pushed with --base BRANCH'); }
+          if(!e.code||e.request_certainty==='not_sent') throw e; throw jobFix(`${e.message}; nothing was sent`, e.unreachable?ONLINE_FIX:e.sign_in?SIGN_IN_FIX:'check the repository and branch name, or name a branch that is pushed with --base BRANCH'); }
         const {assignment,...plain}=completed.args;
         body=plain.repo===undefined?assignment:{...assignment,inputs:[repositoryInput(plain)]};
         excludeSensitive=completed.excludeSensitive===true; filledIn=completed.filled;
@@ -1292,7 +1292,7 @@ async function main() {
         try { pinned=await pinRepositoryInputs(body.inputs,{change:body.execution_scope==='implementation',preview:parsedArgs.has('--dry-run'),jobFile:true,
           accepted:async()=>typeof body.request_id==='string'&&(await request('/admission?id='+encodeURIComponent(body.request_id)).catch(()=>null))?.exists===true}); }
         catch(e) { if(!['base_unresolved','invalid_repo','invalid_base'].includes(e.code)) throw e;
-          throw jobFix(`${e.message}; nothing was sent`, e.unreachable?ONLINE_FIX:'check the repository and branch name and that the branch is pushed, or set base_sha to the full 40-character commit SHA'); }
+          throw jobFix(`${e.message}; nothing was sent`, e.unreachable?ONLINE_FIX:e.sign_in?SIGN_IN_FIX:'check the repository and branch name and that the branch is pushed, or set base_sha to the full 40-character commit SHA'); }
         body.inputs=pinned.inputs;
         for(const line of pinned.filled) if(!sharing(line)) process.stderr.write(`dalan: pinned ${line}\n`); else shared.push(`dalan: pinned ${line}\n`);
         // A working-tree input of a job file: its review gets the whole repository, secret files left out.
