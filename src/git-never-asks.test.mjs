@@ -61,6 +61,9 @@ test('a private repository is found with the sign-in of the person, not looked f
   d.program('gh', `[ -f "$HOME/.config/gh/hosts.yml" ] && echo ${sha} || exit 1`);
   assert.equal((await lookup(d)).out.trim(), sha);
   assert.equal(d.asked(), '');
+  // Somebody whose gh is set to a company's server still asks github.com, so no other server learns the name.
+  d.program('gh', `[ "$GH_HOST" = github.com ] && echo ${sha} || exit 1`);
+  assert.equal((await lookup(d, { ...d.env, GH_HOST: 'github.example.com' })).out.trim(), sha);
 });
 
 test('without a sign-in the refusal says so in words, and no window opens', async t => {

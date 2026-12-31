@@ -27,7 +27,8 @@ const NO_SIGN_IN = /could not read (?:username|password)|authentication failed|r
 function lookupEnv(file) {
   const env = process.env, home = callerHome(env);
   const own = file === 'gh' ? ghLoginHome(env, () => home) : home;
-  return neverAsk({ ...env, ...(own ? { HOME: own } : {}), GH_PROMPT_DISABLED: '1' });
+  // Repositories are always those of github.com: a GH_HOST of the caller must not get their names.
+  return neverAsk({ ...env, ...(own ? { HOME: own } : {}), GH_PROMPT_DISABLED: '1', GH_HOST: 'github.com' });
 }
 // `failures` collects, per command, whether the network failed; `failures.signIn` says that the last one lacked a sign-in.
 function run(file, args, failures = [], timeout = 20000) {

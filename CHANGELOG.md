@@ -2,7 +2,7 @@
 
 ## 0.9.151
 
-Dalan never opens a password window on your desktop, and Codex goes on by itself when a remote agent has finished.
+Sending a job for a private repository no longer opens a password window on your desktop, and Codex goes on by itself when a remote agent has finished.
 
 - **No more window that asks for your GitHub user name.** On a Linux desktop, sending a job for a private repository could open one, although you were signed in, and Dalan then said that it could not find the repository. Now it uses the GitHub sign-in that you already have. If there is none, it says so in words and names the command to sign in.
 - **Codex goes on by itself.** Codex can hand work to a remote agent and end its turn. When the work is finished, or the other agent has a question, your open Codex session goes on without you. Each message uses one turn of your own Codex plan; jobs that stop together share one. It needs a Codex with the command `codex queue`. If you use the Dalan plugin in Codex already, accept its changed start settings once: [the steps](docs/clients/codex-cli.md#continue-when-a-job-stops).
