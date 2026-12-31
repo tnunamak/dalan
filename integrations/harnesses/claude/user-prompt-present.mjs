@@ -9,8 +9,11 @@ import {execFile,spawn} from 'node:child_process';
 import fs from 'node:fs';
 try { spawn('dalan',['wake','present','--json'],{detached:true,stdio:'ignore'}).on('error',()=>{}).unref(); } catch {}
 let session=null;
-try { session=JSON.parse(fs.readFileSync(0,'utf8')).session_id; } catch {}
-if(typeof session==='string'&&/^[0-9a-f-]{36}$/i.test(session)) execFile('dalan',['inbox','--turn','--json'],{timeout:1000,maxBuffer:1<<20,env:{...process.env,CLAUDE_CODE_SESSION_ID:session}},(_error,stdout)=>{
+try {
+  const input=JSON.parse(fs.readFileSync(0,'utf8'));
+  if(!input.agent_id) session=input.session_id;
+} catch {}
+if(typeof session==='string'&&/^[0-9a-f-]{36}$/i.test(session)) execFile('dalan',['inbox','--turn','--json'],{timeout:1000,maxBuffer:1<<20,env:{...process.env,CLAUDE_CODE_SESSION_ID:session,DALAN_TYPED_PROMPT:'1'}},(_error,stdout)=>{
   let notice=null;
   try { notice=JSON.parse(stdout).notice; } catch {}
   if(typeof notice==='string'&&notice) process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'UserPromptSubmit',additionalContext:notice}})+'\n');

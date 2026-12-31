@@ -2,7 +2,7 @@
 // a result is sent, the consumer says who is expected to take it in. A result read by anyone else is not consumed.
 //
 // A name is one of:
-//   session:<harness>:<id>   an agent session (harness claude or codex, from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID)
+//   session:<harness>:<id>   an agent session (from CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID or OPENCODE_SESSION_ID)
 //   subagent:<handle>        a continuing subagent, when no session variable is set
 //   t3:<thread>              a T3 Code thread
 //   steward                  the owner-side steward process
@@ -20,7 +20,7 @@ export const CONSUMER_CONTRACT_VERSION = 2;
 // The server passes legacyOpen = !w1LegacyAdmissionClosed(); the default refuses. Jobs admitted before keep unnamed-legacy.
 export const CONSUMER_REQUIRED = 'consumer_required';
 const tail = '[A-Za-z0-9._%-]{1,256}';
-const namePattern = new RegExp(`^(?:session:(?:claude|codex):${tail}|subagent:${tail}|t3:[A-Za-z0-9._:%-]{1,1024}|steward|owner-digest)$`);
+const namePattern = new RegExp(`^(?:session:(?:claude|codex):${tail}|session:opencode:ses_[A-Za-z0-9_-]{4,124}|subagent:${tail}|t3:[A-Za-z0-9._:%-]{1,1024}|steward|owner-digest)$`);
 
 // DD5: a read-only answer its named consumer took in is accepted by rule (a decisions row with actor kind policy). That is
 // taking in, not use: every display of a job's decision shows it as this value, and no person-or-agent count includes it.
@@ -35,11 +35,12 @@ const claudeNoticeSession=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 export function isSessionNoticeConsumer(name) {
   if (!isConsumerName(name) || consumerPlaceholder(name)) return false;
   if (name.startsWith('session:claude:')) return claudeNoticeSession.test(name.slice('session:claude:'.length));
-  return name.startsWith('session:codex:');
+  return name.startsWith('session:codex:') || name.startsWith('session:opencode:');
 }
 export function sessionNoticeConsumer(env=process.env) {
   const name=env.CLAUDE_CODE_SESSION_ID!==undefined? 'session:claude:'+env.CLAUDE_CODE_SESSION_ID
-    : env.CODEX_THREAD_ID!==undefined? 'session:codex:'+env.CODEX_THREAD_ID : null;
+    : env.CODEX_THREAD_ID!==undefined? 'session:codex:'+env.CODEX_THREAD_ID
+    : env.OPENCODE_SESSION_ID!==undefined? 'session:opencode:'+env.OPENCODE_SESSION_ID : null;
   return isSessionNoticeConsumer(name)?name:null;
 }
 
@@ -51,6 +52,7 @@ export function consumerCandidates({ explicit = null, thread = null, env = proce
   if (env.DALAN_CONSUMER) found.push(env.DALAN_CONSUMER);
   if (env.CLAUDE_CODE_SESSION_ID) found.push(`session:claude:${env.CLAUDE_CODE_SESSION_ID}`);
   if (env.CODEX_THREAD_ID) found.push(`session:codex:${env.CODEX_THREAD_ID}`);
+  if (env.OPENCODE_SESSION_ID) found.push(`session:opencode:${env.OPENCODE_SESSION_ID}`);
   return [...new Set(found.filter(isConsumerName))];
 }
 
@@ -97,7 +99,7 @@ const plainPlaceholder = value => typeof value === 'string' && !value.includes('
   (consumerPlaceholder(value) || /^(?:(?:the|my|this|current|own)[ _-]+)+(?:agent[ _-]+)?(?:session|thread|agent|caller)(?:[ _-]?id)?$/i.test(value.trim()));
 export const invalidConsumerError = () => Object.assign(
   new Error(`${INVALID_CONSUMER}: that consumer is a placeholder or is not a valid name, and no agent session was detected to use instead`),
-  { code: INVALID_CONSUMER, fix: ['omit consumer to use the current agent session, or pass a real one: t3:THREAD_ID, subagent:HANDLE, steward or owner-digest; an agent session is written as three words joined by colons: session, then claude or codex, then its ID'] });
+  { code: INVALID_CONSUMER, fix: ['omit consumer to use the current agent session, or pass a real one: t3:THREAD_ID, subagent:HANDLE, steward or owner-digest; an agent session is written as three words joined by colons: session, then claude, codex or opencode, then its ID'] });
 /** The consumer an MCP or CLI caller's explicit choice stands for: undefined when none was given, the explicit name when real,
  *  the detected session when the choice is a placeholder or names another session of the same kind, else a typed refusal. */
 // otherSession: false keeps an explicit session name that differs from this process's own. Recovery uses it: the reader
@@ -105,7 +107,7 @@ export const invalidConsumerError = () => Object.assign(
 // other name, so a session woken under a different id can still count the read for the session that asked.
 export function resolveExplicitConsumer(explicit, env = process.env, { otherSession = 'replace' } = {}) {
   if (explicit === undefined || explicit === null || explicit === '' || plainPlaceholder(explicit)) return undefined;
-  const session = typeof explicit === 'string' ? /^session:(claude|codex):/.exec(explicit) : null;
+  const session = typeof explicit === 'string' ? /^session:(claude|codex|opencode):/.exec(explicit) : null;
   if (!isConsumerName(explicit) || consumerPlaceholder(explicit)) {
     const detected = detectedSession(session?.[1], env);
     if (detected) return detected;
@@ -119,7 +121,7 @@ export function resolveExplicitConsumer(explicit, env = process.env, { otherSess
 }
 
 export const CONSUMER_UPDATE_FIX = 'update the Dalan plugin and the dalan command: an older client does not name who takes the result';
-export const CONSUMER_FIX = 'name who takes the result: run it from an agent session (Claude Code or Codex), or pass --consumer owner-digest (you read it yourself), --consumer steward (the steward process reads it), or --thread T3_THREAD_ID';
+export const CONSUMER_FIX = 'name who takes the result: run it from an agent session (Claude Code, Codex or OpenCode), or pass --consumer owner-digest (you read it yourself), --consumer steward (the steward process reads it), or --thread T3_THREAD_ID';
 
 export const consumerRequiredError = () => Object.assign(
   new Error(`${CONSUMER_REQUIRED}: this job names no consumer, so nobody is expected to take its result`),
@@ -137,7 +139,7 @@ export function assertSameConsumer(admitted, sent) {
 // `legacyOpen` says the running release is before the cutover.
 export function admissionConsumer(sent, version, legacyOpen = false) {
   if (sent !== undefined && sent !== null) {
-    if (!isConsumerName(sent)) throw Object.assign(new Error(`invalid consumer ${JSON.stringify(String(sent).slice(0, 80))}; expected t3:THREAD_ID, subagent:HANDLE, steward or owner-digest; an agent session is written as three words joined by colons: session, then claude or codex, then its ID`), { code: 'invalid_consumer' });
+    if (!isConsumerName(sent)) throw Object.assign(new Error(`invalid consumer ${JSON.stringify(String(sent).slice(0, 80))}; expected t3:THREAD_ID, subagent:HANDLE, steward or owner-digest; an agent session is written as three words joined by colons: session, then claude, codex or opencode, then its ID`), { code: 'invalid_consumer' });
     // M-147: a well-formed placeholder (session:claude:current, t3:<thread>) names nobody. The bridge cannot stand in a session for it, so it refuses.
     if (consumerPlaceholder(sent)) throw Object.assign(new Error(`${INVALID_CONSUMER}: consumer ${JSON.stringify(String(sent).slice(0, 80))} is a placeholder, not a real name; nothing was admitted`), { code: INVALID_CONSUMER, fix: invalidConsumerError().fix });
     return sent;

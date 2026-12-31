@@ -27,7 +27,7 @@ for(const [file,body] of Object.entries(codexFiles()))codexGenerated['codex/'+fi
 // scripts. Anything else in a host directory must be generator output.
 const NOT_DEFINITIONS=new Set([
   'amp/README.md','amp/QUALIFICATION.md','claude/README.md','claude/hold-runbook.md','claude/hold-observation.mjs',
-  'claude/session-start-inbox.mjs','claude/user-prompt-present.mjs','codex/README.md','codex/generate.mjs','codex/hold-receipt.mjs',
+  'claude/session-start-inbox.mjs','claude/user-prompt-present.mjs','claude/listen.sh','codex/README.md','codex/generate.mjs','codex/hold-receipt.mjs',
   'copilot/README.md','copilot/QUALIFICATION.md','cursor/README.md','factory/README.md','gemini/README.md','gemini/QUALIFICATION.md',
   'goose/README.md','kiro/README.md','opencode/README.md','opencode/QUALIFICATION.md','pi/README.md','pi/QUALIFICATION.md']);
 // Hand-written but reads shared/contract.json and shared/SKILL.md at load time.
@@ -73,11 +73,12 @@ const MCP={
   kiro:[['kiro/agents/dalan.json',j=>j.mcpServers]],
   opencode:[['opencode/mcp.example.json',j=>j.mcp.servers]],
 };
-// The only hooks a host may ship: Claude's two inbox/presence hooks. They
-// announce unread results and record presence; neither touches Agent/Task.
+// Only inbox, presence and the session listener. None touches Agent/Task.
+const listener='sh "${CLAUDE_PLUGIN_ROOT}/listen.sh"';
 const ALLOWED_CLAUDE_HOOKS={
-  SessionStart:'node "${CLAUDE_PLUGIN_ROOT}/session-start-inbox.mjs"',
-  UserPromptSubmit:'node "${CLAUDE_PLUGIN_ROOT}/user-prompt-present.mjs"',
+  SessionStart:['node "${CLAUDE_PLUGIN_ROOT}/session-start-inbox.mjs"',listener],
+  Stop:[listener],
+  UserPromptSubmit:['node "${CLAUDE_PLUGIN_ROOT}/user-prompt-present.mjs"'],
 };
 // The one credential reference: Gemini's remote card names an environment
 // variable for the requester bearer of the same Dalan bridge (no value shipped).
@@ -137,13 +138,13 @@ test('(b) exactly one Dalan agent/type/profile per host, named dalan',()=>{
   assert.equal(contract.type,'dalan');
 });
 
-test('(c) no redirect hook: only Claude\'s inbox and presence hooks exist',()=>{
+test('(c) no redirect hook: only the Claude inbox, presence and listener hooks exist',()=>{
   assert.deepEqual(contract.tools.filter(tool=>/hook/.test(tool)),[]);
   const hooks=JSON.parse(generated['claude/hooks/hooks.json']).hooks;
   assert.deepEqual(Object.keys(hooks).sort(),Object.keys(ALLOWED_CLAUDE_HOOKS).sort());
-  for(const [event,command] of Object.entries(ALLOWED_CLAUDE_HOOKS)){
+  for(const [event,commands] of Object.entries(ALLOWED_CLAUDE_HOOKS)){
     assert.equal(hooks[event].length,1);
-    assert.deepEqual(hooks[event][0].hooks.map(hook=>hook.command),[command]);
+    assert.deepEqual(hooks[event][0].hooks.map(hook=>hook.command),commands);
     assert.equal(hooks[event][0].matcher,undefined,event+' hook must not match a tool or subagent name');
   }
   for(const host of HOSTS){
@@ -159,8 +160,8 @@ test('(c) no redirect hook: only Claude\'s inbox and presence hooks exist',()=>{
       }
     }
   }
-  // The two Claude scripts only observe: they never read or rewrite a tool call.
-  for(const script of ['claude/session-start-inbox.mjs','claude/user-prompt-present.mjs'])
+  // The Claude scripts only observe: they never read or rewrite a tool call.
+  for(const script of ['claude/session-start-inbox.mjs','claude/user-prompt-present.mjs','claude/listen.sh'])
     assert.doesNotMatch(text(script),/tool_input|tool_name|updatedInput|permissionDecision|decision/,script);
   const plugin=JSON.parse(generated['claude/.claude-plugin/plugin.json']);
   assert.equal(plugin.hooks,undefined);
