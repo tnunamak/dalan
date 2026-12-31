@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {Store} from './store.mjs';
 import {agentMessages} from './agent-messages.mjs';
-import {createAgentCalls,placeKey} from './agent-calls.mjs';
+import {createAgentCalls,isFolder,placeKey} from './agent-calls.mjs';
 import {createWorkOwner} from './work-owner.mjs';
 import {sealOwnerPolicy} from './w2-owner-policy.mjs';
 import {W2_OWNER} from './w2-effects.mjs';
@@ -183,4 +183,10 @@ test('a session can be called only through an open door that may ring, or with a
   b.calls.remember(at(A,'/work/shop')); assert.equal(b.calls.callable(A),true); b.calls.remember(at(C,'/work/shop',{process:null})); assert.equal(b.calls.callable(C),false);
   b.folders(false); assert.equal(b.calls.callable(A),false,'its folder is gone'); b.folders(true);
   void b.calls.door(at(A,'/work/shop',{can_ring:false})); assert.equal(b.calls.callable(A),false,'it is open and cannot be started from outside');
+});
+
+test('only a folder that can be read is one: not a file, a loop of links or nothing, and none of them is an error',t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'agent-folder-')), at=name=>path.join(home,name); t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  fs.writeFileSync(at('file'),''); fs.symlinkSync(at('loop'),at('loop'));
+  assert.deepEqual([home,at('file'),at('loop'),at('none'),at('file/below')].map(isFolder),[true,false,false,false,false]);
 });
