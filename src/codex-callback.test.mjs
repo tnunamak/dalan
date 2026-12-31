@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createInterface } from 'node:readline';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setInterval } from 'node:timers/promises';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { ownerReceiptFile } from './paths.mjs';
@@ -18,12 +18,15 @@ const child = '00000000-0000-7000-8000-000000000002';
 const clientProfile = requesterClientProfile('codex-cli');
 const list = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
 const wait = async profile => (await handleFrame(list, { clientProfile: profile })).result.tools.find(t => t.name === 'dalan_wait');
+const handle = 'sg_0123456789012345678901';
 const one = { request_id: 'req_first', call_me_back: true };
 
 test('only the Codex requester can ask for a callback', async () => {
   const tool = await wait(clientProfile);
   assert.equal(tool.inputSchema.properties.call_me_back?.type, 'boolean');
   assert.equal(tool.annotations.readOnlyHint, false);
+  assert.equal(tool.annotations.destructiveHint, false);
+  assert.equal(tool.annotations.openWorldHint, false);
   assert.match(tool.description, /turn.*plan/);
   for (const profile of [undefined, ...REQUESTER_CLIENTS.filter(row => row.id !== 'codex-cli')]) {
     assert.equal((await wait(profile)).inputSchema.properties.call_me_back, undefined);
@@ -35,11 +38,10 @@ test('only the Codex requester can ask for a callback', async () => {
 });
 
 async function until(check) {
-  for (let i = 0; i < 500; i++) {
+  if (check()) return;
+  for await (const _ of setInterval(10, null, { signal: AbortSignal.timeout(5000) })) {
     if (check()) return;
-    await delay(10);
   }
-  assert.fail('Did not see ' + check);
 }
 
 async function fixture(t, options = {}) {
@@ -49,10 +51,12 @@ async function fixture(t, options = {}) {
   const before = process.env;
   process.env = { ...before, DALAN_HOME: home, DALAN_NO_FOLLOW: '1' };
   delete process.env.DOT_ACP_SOCKET;
+  process.env.DOT_ACP_SECRET_FILE = join(home, 'fixture-secret');
   const env = { PATH: home, HOME: home, CODEX_HOME: join(home, 'custom'), ...options };
   const log = join(home, 'calls');
   writeFileSync(log, '');
-  writeFileSync(join(home, 'codex'), `#!${process.execPath}
+  symlinkSync('original', join(home, 'codex'));
+  writeFileSync(join(home, 'original'), `#!${process.execPath}
     require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify([process.env.CODEX_HOME, ...process.argv.slice(2)])+'\\n');
     console.error('private error message');
     if (process.argv[3] === '--help') {
@@ -61,25 +65,43 @@ async function fixture(t, options = {}) {
   `, { mode: 0o700 });
   const calls = () => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
   const messages = () => calls().filter(row => row[2] === '--thread');
-  const waiting = new Map(), reads = [], requests = [];
-  const server = createServer((req, res) => {
-    const url = new URL(req.url, 'http://localhost'), id = url.searchParams.get('id');
-    requests.push(url.pathname);
-    assert.equal(req.headers['x-owner-capability'], 'token-' + id);
-    if (url.pathname === '/get') {
-      reads.push(id);
-      res.end(JSON.stringify({ request_id: id, status: 'finished', report: { outcome: 'completed', result: 'PRIVATE' } }));
-      return;
+  const states = new Map(), requests = [], offers = new Map();
+  let disconnect = false, afterRead;
+  const server = createServer(async (req, res) => {
+    if (req.url.startsWith('/subagent?')) {
+      const subagent_id = new URL(req.url, 'http://fixture').searchParams.get('id');
+      return res.end(JSON.stringify({ subagent_id, work: [] }));
     }
-    assert.equal(url.pathname, '/wait');
-    assert.equal(url.searchParams.get('peek'), '1');
-    waiting.set(id, res);
-    res.on('close', () => { if (waiting.get(id) === res) waiting.delete(id); });
+    assert.equal(req.method, 'POST');
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    if (req.url === '/submit') {
+      const { assignment: { request_id }, subagent_id, owner_token } = JSON.parse(body);
+      offers.set(request_id, owner_token);
+      return res.end(JSON.stringify({ request_id, subagent_id, status: 'queued' }));
+    }
+    assert.equal(req.url, '/owner-states');
+    const { items } = JSON.parse(body);
+    requests.push(items.map(item => item.id));
+    if (disconnect) return res.destroy();
+    const rows = items.map(({ id, capability }) => {
+      assert.equal(capability, offers.get(id) ?? 'token-' + id);
+      return { request_id: id, status: 'claimed', inbox: {}, ...states.get(id) };
+    });
+    res.end(JSON.stringify({ states: rows }));
+    afterRead?.();
   });
   server.listen(adminSocketPath(data));
   await once(server, 'listening');
   const input = new PassThrough(), output = new PassThrough();
   const frames = createInterface({ input: output })[Symbol.asyncIterator]();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  // Node's mock clock starts async callbacks but does not wait for their HTTP replies.
+  const schedule = globalThis.setTimeout, pending = [];
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => schedule(() => {
+    const result = fn(...args);
+    if (result instanceof Promise) pending.push(result);
+  }, ms));
   const running = main({ input, output, clientProfile, env });
   const close = async () => { input.end(); await running; };
   t.after(async () => {
@@ -92,76 +114,207 @@ async function fixture(t, options = {}) {
   let seq = 0;
   const send = frame => input.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
   const call = async (args = one, meta = { sessionId: root }, name = 'dalan_wait') => {
-    for (const id of args.request_ids ?? [args.request_id])
+    for (const id of args.request_ids ?? [args.request_id]) {
+      if (!id || offers.has(id)) continue;
       writeFileSync(ownerReceiptFile(receipts, id), JSON.stringify({ request_id: id, token: 'token-' + id }), { mode: 0o600 });
+    }
     send({ method: 'tools/call', id: ++seq, params: { name, arguments: args, _meta: meta } });
     const reply = JSON.parse((await frames.next()).value);
     assert.equal(reply.id, seq);
     assert.ok(reply.result, JSON.stringify(reply));
     return reply.result;
   };
-  async function stop(id, status, returnedId = id) {
-    await until(() => waiting.has(id));
-    waiting.get(id).end(JSON.stringify({ request_id: returnedId, status, report_result: 'PRIVATE $(whoami)', blocker_text: '--thread evil' }));
-    await until(() => !waiting.has(id));
-    await delay(10);
+  async function tick(ms) {
+    const count = requests.length;
+    t.mock.timers.tick(ms);
+    await Promise.all(pending.splice(0));
+    assert.equal(requests.length, count + 1, 'one owner read per tick');
   }
-  return { call, calls, messages, stop, close, reads, waiting, requests, send, env };
+  return { call, calls, messages, close, states, requests, send, env, tick,
+    disconnect(value) { disconnect = value; }, afterRead(fn) { afterRead = fn; } };
 }
 
-test('an open session gets a single fixed message, even after MCP cancellation and a second wait', async t => {
+const finished = { status: 'finished', inbox: { consumed: false, brief: 'PRIVATE $(whoami)' } };
+const question = id => ({ inbox: { waiting_on_answers: [{ question_id: id, message: '--thread evil' }] } });
+
+test('only the main session arms, without running a probe or taking a notification in the child', async t => {
   const f = await fixture(t);
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const meta = { sessionId: root, threadId: child, 'x-codex-turn-metadata': { session_id: root, thread_id: child } };
-  const reply = await f.call(one, meta);
-  assert.match(reply.content[0].text, /You may end your turn/);
-  assert.deepEqual(f.calls(), [[f.env.CODEX_HOME, 'queue', '--help']]);
-  f.send({ method: 'notifications/cancelled', params: { requestId: 1 } });
-  await f.stop(one.request_id, 'finished');
-  t.mock.timers.tick(29_999);
-  assert.deepEqual(f.messages(), []);
-  t.mock.timers.tick(1);
-  await until(() => f.messages().length);
-  await f.call();
-  t.mock.timers.tick(30_000);
-  assert.deepEqual(f.requests, ['/wait']);
-  assert.deepEqual(f.messages(), [[f.env.CODEX_HOME, 'queue', '--thread', root, '--message', 'Dalan job req_first stopped (finished). Call dalan_result.']]);
-  assert.deepEqual(f.reads, []);
+  const reply = await f.call(one, { sessionId: root, threadId: child, 'x-codex-turn-metadata': { session_id: root, thread_id: child } });
+  assert.equal(reply.isError, true);
+  assert.match(reply.content[0].text, /main Codex session.*request IDs.*call_me_back/);
+  assert.deepEqual(f.calls(), []);
+  assert.deepEqual(f.requests, []);
 });
 
-test('separate calls and a batch share a fixed window, a question flushes only its own session', async t => {
-  const f = await fixture(t, { CODEX_HOME: undefined });
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+test('one fixed message after cancellation, even if PATH now points to a different program', async t => {
+  const f = await fixture(t);
+  const reply = await f.call(one, { sessionId: root, threadId: root, 'x-codex-turn-metadata': { session_id: root } });
+  assert.match(reply.content[0].text, /You may end your turn/);
+  assert.deepEqual(f.calls(), [[f.env.CODEX_HOME, 'queue', '--help']]);
+  unlinkSync(join(f.env.HOME, 'codex'));
+  f.send({ method: 'notifications/cancelled', params: { requestId: 1 } });
+  f.states.set(one.request_id, finished);
+  await f.tick(20_000);
+  await f.tick(29_999);
+  assert.deepEqual(f.messages(), []);
+  await f.tick(1);
+  await until(() => f.messages().length);
+  assert.deepEqual(f.messages(), [[f.env.CODEX_HOME, 'queue', '--thread', root, '--message',
+    'Dalan job stopped (finished). Call dalan_result with request_id req_first.']]);
+  f.states.set(one.request_id, { status: 'finished', inbox: { consumed: true } });
+  assert.match((await f.call()).content[0].text, /stopped.*dalan_result/);
+  f.states.delete(one.request_id);
+  await f.call();
+  f.states.set(one.request_id, finished);
+  await f.tick(20_000);
+  t.mock.timers.tick(60_000);
+  assert.equal(f.messages().length, 1);
+});
+
+test('two jobs already finished at arming are returned now and cost no turns', async t => {
+  const f = await fixture(t);
+  f.states.set('req_first', finished);
+  f.states.set('req_other', finished);
+  const reply = await f.call({ request_ids: ['req_first', 'req_other'], call_me_back: true });
+  assert.match(reply.structuredContent.message, /stopped.*dalan_result.*req_first.*stopped.*dalan_result.*req_other/s);
+  assert.doesNotMatch(reply.structuredContent.message, /end your turn|gets a message|PRIVATE/);
+  t.mock.timers.tick(60_000);
+  assert.equal(f.requests.length, 1);
+  assert.deepEqual(f.messages(), []);
+});
+
+test('only jobs still running are armed when the same call finds a question', async t => {
+  const f = await fixture(t);
+  f.states.set('req_first', question('ask'));
+  const reply = await f.call({ request_ids: ['req_first', 'req_other'], call_me_back: true });
+  assert.match(reply.structuredContent.message, /dalan_questions with id req_first.*message.*req_other/s);
+  f.states.set('req_other', finished);
+  await f.tick(20_000);
+  await f.tick(30_000);
+  await until(() => f.messages().length);
+  assert.deepEqual(f.requests.at(-1), ['req_other']);
+  assert.doesNotMatch(f.messages()[0][5], /req_first/);
+});
+
+test('two completions observed together across separate calls queue one turn after 30 seconds', async t => {
+  const f = await fixture(t);
+  await f.call();
+  await f.call({ ...one, request_id: 'req_other' });
+  f.states.set('req_first', finished);
+  f.states.set('req_other', finished);
+  await f.tick(20_000);
+  await f.tick(29_999);
+  assert.deepEqual(f.messages(), []);
+  await f.tick(1);
+  await until(() => f.messages().length);
+  assert.equal(f.messages().length, 1);
+  assert.match(f.messages()[0][5], /req_first.*req_other/s);
+  t.mock.timers.tick(60_000);
+  assert.equal(f.requests.length, 5);
+});
+
+test('one batch checks separate waits, a question flushes only its own session, empty home uses the default', async t => {
+  const f = await fixture(t, { CODEX_HOME: '' });
   await f.call();
   await f.call({ request_ids: ['req_other', 'req_other', 'req_third'], call_me_back: true });
   await f.call({ ...one, request_id: 'req_fourth' }, { sessionId: child });
-  await f.stop('req_fourth', 'worker_break');
-  await f.stop('req_first', 'finished');
-  t.mock.timers.tick(20_000);
-  await f.stop('req_other', 'blocker');
-  await f.stop('req_third', 'question');
+  f.states.set('req_fourth', { worker_break: true });
+  f.states.set('req_first', finished);
+  await f.tick(20_000);
+  assert.deepEqual(f.requests.at(-1), ['req_first', 'req_other', 'req_third', 'req_fourth']);
+  f.states.set('req_other', { inbox: { unanswered_blocker: { at: 'time', text: 'BLOCKED: private' } } });
+  f.states.set('req_third', question('ask'));
+  await f.tick(20_000);
+  await f.tick(0);
   await until(() => f.messages().length === 1);
   assert.deepEqual(f.messages()[0], [join(f.env.HOME, '.codex'), 'queue', '--thread', root, '--message',
-    'Dalan job req_first stopped (finished). Call dalan_result.\nDalan job req_other stopped (blocker). Call dalan_result.\nDalan job req_third stopped (question). Call dalan_questions.']);
-  t.mock.timers.tick(10_000);
+    'Dalan job stopped (finished). Call dalan_result with request_id req_first.\nDalan job stopped (blocker). Call dalan_result with request_id req_other.\nDalan job stopped (question). Call dalan_questions with id req_third.']);
+  await f.tick(10_000);
   await until(() => f.messages().length === 2);
-  assert.deepEqual(f.messages()[1].slice(3), [child, '--message', 'Dalan job req_fourth stopped (worker_break). Call dalan_result.']);
-  assert.equal(f.requests.length, 4);
+  assert.deepEqual(f.messages()[1].slice(3), [child, '--message', 'Dalan job stopped (worker_break). Call dalan_result with request_id req_fourth.']);
 });
 
-test('a read during the window removes only the result the session took', async t => {
+test('the final look excludes results taken by any reader, including a shell, and read cancellations', async t => {
   const f = await fixture(t);
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  await f.call({ request_ids: ['req_first', 'req_second'], call_me_back: true });
-  await f.stop('req_first', 'finished');
-  t.mock.timers.tick(10_000);
-  await f.stop('req_second', 'cancelled');
-  const read = await f.call({ request_id: 'req_first' }, { sessionId: root }, 'dalan_result');
-  assert.equal(read.structuredContent?.status, 'finished', JSON.stringify(read));
-  t.mock.timers.tick(20_000);
+  await f.call({ request_ids: ['req_first', 'req_second', 'req_third'], call_me_back: true });
+  f.states.set('req_first', finished);
+  f.states.set('req_second', { status: 'cancelled' });
+  f.states.set('req_third', { status: 'cancelled' });
+  await f.tick(20_000);
+  f.states.set('req_first', { status: 'finished', inbox: { consumed: true } });
+  f.states.set('req_third', { status: 'cancelled', inbox: { read: true } });
+  await f.tick(30_000);
   await until(() => f.messages().length);
-  assert.deepEqual(f.messages().map(row => row[5]), ['Dalan job req_second stopped (cancelled). Call dalan_result.']);
-  assert.deepEqual(f.reads, ['req_first']);
+  assert.deepEqual(f.messages().map(row => row[5]), ['Dalan job stopped (cancelled). Call dalan_result with request_id req_second.']);
+  assert.match((await f.call()).content[0].text, /stopped.*dalan_result/);
+});
+
+test('a busy turn reads both results before the final look and gets no extra turn', async t => {
+  const f = await fixture(t);
+  const ids = ['req_first', 'req_other'];
+  await f.call({ request_ids: ids, call_me_back: true });
+  for (const id of ids) f.states.set(id, finished);
+  await f.tick(20_000);
+  for (const id of ids) f.states.set(id, { status: 'finished', inbox: { consumed: true } });
+  await f.tick(30_000);
+  t.mock.timers.tick(60_000);
+  assert.equal(f.requests.length, 3);
+  assert.deepEqual(f.messages(), []);
+});
+
+test('asking again during grouping returns the stop and retires the earlier watch', async t => {
+  const f = await fixture(t);
+  await f.call();
+  f.states.set(one.request_id, finished);
+  await f.tick(20_000);
+  const reply = await f.call();
+  assert.match(reply.structuredContent.message, /stopped.*dalan_result/);
+  assert.doesNotMatch(reply.structuredContent.message, /end your turn/);
+  t.mock.timers.tick(30_000);
+  assert.equal(f.requests.length, 3);
+  assert.deepEqual(f.messages(), []);
+});
+
+test('an answer before dispatch cancels the question, and a new question has its own identity', async t => {
+  const f = await fixture(t);
+  await f.call();
+  f.states.set('req_first', question('first'));
+  f.afterRead(() => f.states.delete('req_first'));
+  await f.tick(20_000);
+  await f.tick(0);
+  assert.deepEqual(f.messages(), []);
+  f.afterRead(null);
+  f.states.set('req_first', question('second'));
+  await f.tick(20_000);
+  await f.tick(0);
+  await until(() => f.messages().length);
+  assert.match((await f.call()).content[0].text, /stopped.*dalan_questions/);
+  f.states.delete('req_first');
+  assert.match((await f.call()).content[0].text, /end your turn/);
+  f.states.set('req_first', question('third'));
+  await f.tick(20_000);
+  await f.tick(0);
+  await until(() => f.messages().length === 2);
+});
+
+test('the generated plugin uses the two continuing-work tools and both IDs', async t => {
+  const { codexFiles } = await import('../integrations/harnesses/codex/generate.mjs');
+  const { env, enabled_tools } = JSON.parse(codexFiles()['.mcp.json']).mcpServers.dalan;
+  const f = await fixture(t, env);
+  for (const request_id of ['req_first', 'req_other']) {
+    const reply = await f.call({ subagent_id: handle, execution: 'none', assignment: {
+      schema_version: 1, request_id, brief: 'Read the note.', inputs: [], expected_output: 'A note.', execution_scope: 'read-only',
+    } }, { sessionId: root, threadId: child }, 'dalan_work_offer');
+    assert.equal(reply.structuredContent?.cli_receipt, 'saved', JSON.stringify(reply));
+  }
+  await f.call({ request_ids: ['req_first', 'req_other'], call_me_back: true });
+  f.states.set('req_first', question('ask'));
+  f.states.set('req_other', finished);
+  await f.tick(20_000);
+  await f.tick(0);
+  await until(() => f.messages().length);
+  for (const name of ['dalan_work_questions', 'dalan_work_recover']) assert.ok(enabled_tools.includes(name));
+  assert.equal(f.messages()[0][5], `Dalan job stopped (question). Call dalan_work_questions with request_id req_first and subagent_id ${handle}.\nDalan job stopped (finished). Call dalan_work_recover with request_id req_other and subagent_id ${handle}.`);
 });
 
 test('missing, malformed, contradictory and model-supplied session IDs never launch a program', async t => {
@@ -186,32 +339,60 @@ test('an old Codex refuses before starting a wait', async t => {
   assert.deepEqual(f.requests, []);
 });
 
-test('end of input drops pending messages and closes live waits without taking the results', async t => {
+test('end of input drops all pending messages without taking results', async t => {
   const f = await fixture(t);
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.states.set('req_first', finished);
   await f.call({ request_ids: ['req_first', 'req_second'], call_me_back: true });
-  await f.stop('req_first', 'finished');
-  await until(() => f.waiting.has('req_second'));
   await f.close();
-  await until(() => !f.waiting.size);
-  t.mock.timers.tick(30_000);
+  t.mock.timers.tick(60_000);
   assert.deepEqual(f.messages(), []);
-  assert.deepEqual(f.reads, []);
+  assert.equal(f.requests.length, 1);
 });
 
-test('queue failure and unexpected wait replies leave the report unread and log no private text', async t => {
+test('a permanent refusal or wrong ID fails the whole call before arming', async t => {
+  const f = await fixture(t);
+  f.states.set('req_first', finished);
+  for (const row of [{ error: 'not_owned' }, { request_id: 'req_wrong' }]) {
+    f.states.set('req_other', row);
+    const reply = await f.call({ request_ids: ['req_first', 'req_other'], call_me_back: true });
+    assert.equal(reply.isError, true);
+    assert.match(reply.content[0].text, /could not check.*without call_me_back/);
+  }
+  t.mock.timers.tick(60_000);
+  assert.equal(f.requests.length, 2);
+});
+
+test('connection failures at the start and before sending retry on the same slow timer', async t => {
+  const f = await fixture(t);
+  f.disconnect(true);
+  assert.match((await f.call()).content[0].text, /end your turn/);
+  await f.tick(20_000);
+  f.disconnect(false);
+  f.states.set('req_first', { error: 'temporarily_unavailable' });
+  await f.tick(20_000);
+  f.states.set('req_first', finished);
+  await f.tick(20_000);
+  f.disconnect(true);
+  await f.tick(30_000);
+  assert.deepEqual(f.messages(), []);
+  f.disconnect(false);
+  await f.tick(20_000);
+  await until(() => f.messages().length === 1);
+});
+
+test('queue failure leaves the report unread, logs no private text and does not retry', async t => {
   const f = await fixture(t, { FAIL: 'yes' });
   let log = '';
   t.mock.method(process.stderr, 'write', text => { log += text; return true; });
-  await f.call({ request_ids: ['req_first', 'req_second', 'req_third'], call_me_back: true });
-  await f.stop('req_first', 'PRIVATE');
-  await f.stop('req_second', 'question', 'req_different');
-  await f.stop('req_third', 'question');
+  await f.call();
+  f.states.set('req_first', finished);
+  await f.tick(20_000);
+  await f.tick(30_000);
   await until(() => log.includes('codex queue failed'));
   assert.doesNotMatch(log, /private|req_|token-|--thread/i);
-  assert.equal((await f.call({ ...one, request_id: 'req_third' })).isError, true);
+  assert.match((await f.call()).content[0].text, /stopped.*dalan_result/);
+  t.mock.timers.tick(60_000);
   assert.equal(f.messages().length, 1);
-  assert.deepEqual(f.reads, []);
 });
 
 test('a relative Codex home cannot select a different session store', async t => {
@@ -220,18 +401,13 @@ test('a relative Codex home cannot select a different session store', async t =>
   assert.deepEqual(f.calls(), []);
 });
 
-test('an ordinary timeout keeps waiting, and the 24-hour limit ends the wait', async t => {
+test('the 24-hour limit ends the watch even during an outage', async t => {
   const f = await fixture(t);
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.disconnect(true);
   await f.call();
-  await until(() => f.waiting.has('req_first'));
-  const first = f.waiting.get('req_first');
-  first.end(JSON.stringify({ request_id: 'req_first', status: 'timeout' }));
-  await until(() => f.waiting.has('req_first') && f.waiting.get('req_first') !== first);
   t.mock.timers.tick(24 * 60 * 60_000);
-  await until(() => !f.waiting.size);
+  assert.equal(f.requests.length, 1);
   assert.deepEqual(f.messages(), []);
-  assert.deepEqual(f.reads, []);
 });
 
 test('the generated plugin can still request a 30-minute ordinary wait', async () => {
@@ -243,6 +419,8 @@ test('the generated plugin can still request a 30-minute ordinary wait', async (
   await main({ input, output, clientProfile, env });
   const tool = JSON.parse((await frames.next()).value).result.tools.find(tool => tool.name === 'dalan_wait');
   assert.equal(tool.inputSchema.properties.timeout_seconds.maximum, 1800);
+  assert.match(tool.description, /dalan_work_questions.*dalan_work_answer/);
+  assert.doesNotMatch(tool.description, /dalan_questions|dalan_answer/);
   assert.equal(tool.inputSchema.properties.call_me_back.type, 'boolean');
 });
 
@@ -250,7 +428,9 @@ test('a job running as a worker cannot ask for a turn', async t => {
   const before = process.env;
   process.env = { ...before, DALAN_WORKER_RUN: 'test' };
   t.after(() => { process.env = before; });
-  assert.equal((await wait(clientProfile)).inputSchema.properties.call_me_back, undefined);
+  const worker = requesterClientProfile('codex-cli');
+  assert.doesNotMatch(worker.instructions, /call_me_back/);
+  assert.equal((await wait(worker)).inputSchema.properties.call_me_back, undefined);
   const reply = await handleFrame({ ...list, method: 'tools/call', params: {
     name: 'dalan_wait', arguments: one, _meta: { sessionId: root },
   } }, { clientProfile });
@@ -258,24 +438,13 @@ test('a job running as a worker cannot ask for a turn', async t => {
 });
 
 test('the process refuses a batch that would put it over 64 jobs and can reuse a slot after a read', async t => {
-  const { codexCallbacks } = await import('./codex-callback.mjs');
-  const { env } = await fixture(t);
-  let started = 0;
-  const callbacks = codexCallbacks(env, () => ({
-    savedOwnerCredential: () => 'token',
-    call: (_route, { signal }) => new Promise((_, reject) => {
-      started++;
-      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-    }),
-  }));
-  t.after(() => callbacks.close());
+  const f = await fixture(t);
   const ids = Array.from({ length: 65 }, (_, i) => 'req_bound_' + i);
-  for (let i = 0; i < 64; i += 16) assert.equal(await callbacks.arm(root, ids.slice(i, i + 16)), null);
-  assert.match(await callbacks.arm(root, ids.slice(63)), /Too many/);
-  assert.equal(started, 64);
-  callbacks.read(child, ids[0], 'finished');
-  assert.match(await callbacks.arm(root, ids.slice(63)), /Too many/);
-  callbacks.read(root, ids[0], 'finished');
-  assert.equal(await callbacks.arm(root, ids.slice(63)), null);
-  assert.equal(started, 65);
+  const arm = request_ids => f.call({ request_ids, call_me_back: true });
+  for (let i = 0; i < 64; i += 16) assert.match((await arm(ids.slice(i, i + 16))).content[0].text, /end your turn/);
+  assert.match((await arm(ids.slice(63))).content[0].text, /Too many/);
+  f.states.set(ids[0], { status: 'finished', inbox: { consumed: true } });
+  await f.tick(20_000);
+  assert.equal(f.requests.at(-1).length, 64);
+  assert.match((await arm(ids.slice(63))).content[0].text, /end your turn/);
 });

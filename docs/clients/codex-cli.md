@@ -8,11 +8,11 @@ Install [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) and Node.js 24 or 
 
 ## 2. Add only the Dalan entry
 
-For an installed service, you can instead [register a local plugin that follows Dalan updates](../service-setup.md#keep-the-local-plugin-up-to-date) with `dalan service plugins on`. Use only one Dalan entry.
+For an installed service, you can instead [register a local plugin that follows Dalan updates](../service-setup.md#keep-the-local-plugin-up-to-date) with `dalan service plugins on`. Use only one Dalan entry. For the plugin, skip the manual setup and [use the plugin tools](#continue-when-a-job-stops).
 
 Run `dalan setup --client codex-cli`. It prints a TOML snippet and writes no files. Codex stores its servers in TOML, which Dalan prints but does not edit, so `--write` is refused for this client. Copy the Dalan tables into `$CODEX_HOME/config.toml` (normally `~/.codex/config.toml`). Leave other servers alone. If the `dalan` table already exists, merge the settings into it or pick an unused server name; do not paste a duplicate table. The [Codex configuration guide](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#configure-with-config-toml) also describes trusted project-level `.codex/config.toml`; do not commit private bridge paths.
 
-- Keep `env_vars = ["CODEX_HOME"]` in the server table. If you use a separate Codex home, set `CODEX_HOME` to its absolute path before starting Codex. Dalan uses the same home to send messages.
+- Keep `env_vars = ["CODEX_HOME", "DALAN_WORKER_RUN"]` in the server table. The second name keeps workers from asking for a turn. If you use a separate Codex home, set `CODEX_HOME` to its absolute path before starting Codex. Dalan uses the same home to send messages.
 - If Codex does not find `dalan` on its PATH, run setup with `--command "$(command -v dalan)"`.
 - For a trial or manually started bridge, run setup with `--home` set to the exact absolute path printed by the running bridge (or with `DALAN_HOME` set); the snippet's `env` table then includes `DALAN_HOME` for that path. For an installed service using its remembered home, set nothing.
 - `tool_timeout_sec = 340` gives a `dalan_wait` enough time to finish: Codex stops a tool call at that timeout, so on this client `dalan_wait` lists a maximum of 330 seconds (120 by default) and lowers a longer request to it. Keep normal Codex approvals in effect.
@@ -44,11 +44,16 @@ If Dalan reports a question, call `dalan_questions` with `id` set to the request
 
 ## Continue when a job stops
 
-Ask Codex to call `dalan_wait` with the job’s `request_id` and `call_me_back: true`. For several jobs, use `request_ids`. This works without a settings change on a current installation. Once Dalan confirms, Codex can end its turn. Keep the session open. Codex then uses one more turn of your own plan for each finished job, or one for several that finish together.
+If you already have the plugin, run `dalan status`. Review the changed start settings. To accept them, run `dalan service plugins accept CODE` with the code shown. Run `dalan status` again and refresh the copy Codex saved with `codex plugin add 'dalan@dalan-local'`. Open a new Codex session.
 
-Dalan groups jobs that stop within 30 seconds of the first one. A question goes to the main session immediately. If Codex is busy, it takes the message after the current turn. The message names the jobs and tells Codex how to read them. It contains no worker text.
+Ask the main Codex session to call `dalan_wait` with the job’s `request_id` and `call_me_back: true`. For several jobs, use `request_ids`. A sub-agent gives its IDs to the main session. Dalan returns jobs that have already stopped in the same reply. Codex reads them now. Only pending jobs get a message. Once Dalan confirms, Codex can end its turn. Keep the session open. Codex then uses one more turn of your own plan for each finished job, or one for several that finish together.
 
-Dalan waits for up to 24 hours. Closing the session ends the wait. If you close it or a message fails, use `dalan_inbox` when you return. If Dalan says it cannot call you back, use `dalan_wait` without `call_me_back`.
+Dalan checks about every 20 seconds for up to 24 hours. It groups jobs for 30 seconds after it sees the first stop. A question skips that delay. Dalan skips results already read and questions already answered when it checks again just before sending. If Codex is busy, it takes the message after the current turn. Reading a result after Dalan sends the message cannot recall it. The message names the jobs and tells Codex how to read them. It contains no worker text.
+
+- With the plugin, send work with `dalan_work_offer`. Save both `request_id` and `subagent_id`. Give both to `dalan_work_recover` for results or `dalan_work_questions` for questions. Use `dalan_work_answer` with both IDs, `question_id` and `text` to reply.
+- With manual setup, use `dalan_result` with `request_id` or `dalan_questions` with `id` set to the request ID.
+
+Closing the session ends the wait. If you close it or a message fails, unread results stay in Dalan. Find them with `dalan_jobs` in the plugin or `dalan_inbox` with manual setup. If Dalan cannot call you back, use `dalan_wait` without `call_me_back`.
 
 ## Let Codex hand out work by itself
 
