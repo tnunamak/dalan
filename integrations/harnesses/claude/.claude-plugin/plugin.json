@@ -1,5 +1,5 @@
 {
   "name": "dalan",
   "description": "Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs, or an independent part of a bigger task. A configured remote worker does it on its own machine and account while you keep working; you collect the exact result later. Keep work local when it needs this machine's services or devices.",
-  "version": "0.9.150"
+  "version": "0.9.151"
 }
