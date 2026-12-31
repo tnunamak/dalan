@@ -129,7 +129,8 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     // What a remote agent wrote about a job of this thread. Its ID stands where a question has its own, so it is named once, too.
     const notes=(store.agentCalls?.aboutJobs()??[]).map(row=>({thread_id:threadOf(row.request_id),request_id:row.request_id,question_id:row.message_id,delivery:'none',note:true,question:false,worker:row.worker,since:row.created_at}))
       .filter(row=>row.thread_id!==null&&(threadId===null||row.thread_id===threadId)&&!db.prepare('SELECT 1 FROM thread_message_items WHERE request_id=? AND question_id=?').get(row.request_id,row.question_id));
-    return [...notes,...questions.map(q=>({...q,question:true,human:q.purpose!=='clarification'})),...results.map(r=>({...r,question_id:'',question:false})),...again];
+    // Notes come last: those that find no room are told as a number, so they never keep a question or a result out.
+    return [...questions.map(q=>({...q,question:true,human:q.purpose!=='clarification'})),...results.map(r=>({...r,question_id:'',question:false})),...again,...notes];
   }
   /** Jobs that need no message any more leave the open list, so each look stays small. */
   function close(at) {
@@ -151,10 +152,10 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     return starts(at,threadId,except)>=most.thread-(asks?0:most.threadKept)||starts(at,null,except)+(store.agentCalls?.rung(at)??0)>=most.total-(asks?0:most.totalKept); };
   /** A thread and the threads above it, nearest first, with what T3 says of each now. `whole` is false when T3 did not show them all:
    *  then it is not known whom a message would start. With helpers off nothing above a thread is looked at, and `whole` is null: that is
-   *  enough only while they stay off. The caller visits `told` itself. */
-  async function lineOf(threadId,told=threadId) {
+   *  enough only while they stay off; `all` looks at them in any case. The caller visits `told` itself. */
+  async function lineOf(threadId,told=threadId,all=helpersOn()) {
     const rows=[{id:threadId,view:null}];
-    if(!helpersOn()) return {rows,whole:parents.get(threadId)===null||null};
+    if(!all) return {rows,whole:parents.get(threadId)===null||null};
     while(true) {
       const row=rows.at(-1);
       if(row.id!==told||!parents.has(row.id)) await visit(row.id,async({view})=>{ row.view=view; learnThread(row.id,view); });
@@ -446,23 +447,29 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   /** And is the thread still there, as far as T3 said at the last look? */
   const reaches=threadId=>may(threadId)&&!LASTING.has(later.get(threadId)?.reason);
   // A message without a job goes to its thread from src/owner-attention.mjs, through the same exclusions (`barred`). T3 is asked first (`look`).
-  const seen=new Map();
-  /** `shut` is the reason of now. A message that waits for the owner or for a thread that is gone brings no new question to T3 each minute. */
-  async function look(threadId,shut) {
-    if((shut==='off'||shut==='gone')&&seen.get(threadId)?.at>now()-10*60_000) return;
-    let view=null, line=null;
-    try {
-      await visit(threadId,async visited=>{ view=visited.view; learnThread(threadId,view); });
-      line=await lineOf(threadId); line.rows[0].view=view;
-    } finally { seen.set(threadId,{...(line??{rows:[{id:threadId,view}],whole:helpersOn()?false:null}),at:now()}); }
+  const seen=new Map(), looking=new Map();
+  /** T3 starts the threads above a helper as well, so this looks at all of them, whatever `--helpers` says. `shut` is the reason of now: a
+   *  message that waits for the owner, or for a thread that is gone, brings no new question to T3 each minute. A new message (`fresh`) does.
+   *  Messages at the same moment share one look. */
+  async function look(threadId,{shut=null,fresh=false}={}) {
+    if(!fresh&&(shut==='off'||shut==='gone')&&seen.get(threadId)?.at>now()-10*60_000) return;
+    if(!looking.has(threadId)) looking.set(threadId,(async()=>{
+      let view=null, line=null;
+      try {
+        await visit(threadId,async visited=>{ view=visited.view; learnThread(threadId,view); });
+        line=await lineOf(threadId,threadId,true); line.rows[0].view=view;
+      } finally { looking.delete(threadId); seen.set(threadId,{...(line??{rows:[{id:threadId,view}],whole:false}),at:now()}); }
+    })());
+    await looking.get(threadId);
   }
   /** Why no such message may go to this thread: 'gone', 'off' (the owner excluded it), 'thread' (T3 did not say enough), or null. */
   function noteShut(threadId) {
     const line=seen.get(threadId)??{rows:[{id:threadId,view:null}],whole:null}, [told,...above]=startsIn(line.rows,0);
     if(told.view?.state==='gone') return 'gone';
     const why=barred(line); if(why!==null) return why==='parent_unknown'||why==='creator_unknown'?'thread':'off';
-    // With helpers on, T3 starts the threads above it as well: all of them must be known and open.
-    if(!(line.whole??!helpersOn())||above.some(row=>row.view?.state!=='open')) return 'thread';
+    if(told.view&&told.view.state!=='open') return 'thread'; // held in T3
+    // T3 starts the threads above it as well. Where the owner excluded something, or asked for this with `--helpers`, all of them must be known and open.
+    if((helpersOn()||entries('only').length||entries('never').length)&&(!(line.whole??!helpersOn())||above.some(row=>row.view?.state!=='open'))) return 'thread';
     const unknown=kind=>entries('never').some(key=>key.startsWith(`${kind}:`))&&line.rows.some(row=>!row.view?.[kind]);
     return unknown('account')||unknown('model')?'thread':null;
   }

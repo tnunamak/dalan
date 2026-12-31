@@ -232,14 +232,17 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
     db.prepare("UPDATE agent_calls SET state='refused' WHERE call_id=?").run(id); db.prepare('DELETE FROM agent_call_items WHERE call_id=?').run(id);
     for(const item of items) if(item.kind==='message') notCalled(item.id);
   });
+  /** Can Dalan start a turn in this session at all: through its open door, or with the command that opens it again? */
+  const canStart=row=>isOpen(row.address)?doors.get(row.address).canRing:row.process!==null;
+  const callable=address=>{ const row=address&&db.prepare('SELECT * FROM owner_agents WHERE address=?').get(address); return !!row&&canStart(row); };
   const later=new Map(); // address -> when a closed session is tried again
   async function call(row) {
     const door=doors.get(row.address), open=isOpen(row.address);
-    if(open&&!(door.answer&&door.canRing)||!open&&(row.process===null||later.get(row.address)>now())) return;
+    if(!canStart(row)||(open?!door.answer:later.get(row.address)>now())) return;
     const taken=store.inTransaction(()=>{
       const all=waitingFor(row.address), mail=all.filter(item=>item.kind==='message'), work=all.filter(item=>item.kind!=='message');
-      // Every message is told in this call, by name or as a number. Results that find no room come with the next one.
-      const items=[...mail,...work.slice(0,Math.max(0,rules.itemsPerBell-mail.length))], asks=items.some(item=>item.kind==='question');
+      // Questions and results first, by name; those that find no room come with the next call. Every message is told in this one, by name or as a number.
+      const items=[...work.filter(item=>item.kind==='question'),...work.filter(item=>item.kind==='result')].slice(0,rules.itemsPerBell).concat(mail), asks=items.some(item=>item.kind==='question');
       if(!items.length||closedFor(row.address,asks)!==null) return null;
       const last=db.prepare("SELECT max(at_ms) at FROM agent_calls c WHERE address=? AND state='rung' AND EXISTS(SELECT 1 FROM agent_call_items i WHERE i.call_id=c.call_id AND i.kind='result')").get(row.address).at;
       if(last!==null&&now()-last<rules.spacingMs&&items.every(item=>item.kind==='result')) return null;
@@ -304,5 +307,5 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
     // Who writes another thread into limits.json and restarts Dalan means the waiting messages too. A choice while Dalan runs moves none.
     if(setting('choice')===null&&thread) db.prepare(`UPDATE agent_message_places SET place=? WHERE place LIKE '["t3",%' AND called_ms IS NULL AND handed_ms IS NULL AND message_id IN
       (SELECT message_id FROM agent_messages WHERE read_at IS NULL AND state IN ('stored','held'))`).run(placeKey({client:'t3',thread})); });
-  return {remember,seen,knows,rung,isQuiet,aboutJobs,isUnread,chosenThread,place:placeOf,line,door,tick,wake,isOn,choice,choose,destination,admit,messagesFor,openMessages,unanswered,forPerson,handed,close,called,callTime,notCalled,threadShut,elsewhere,receipt,status};
+  return {remember,seen,knows,callable,rung,isQuiet,aboutJobs,isUnread,chosenThread,place:placeOf,line,door,tick,wake,isOn,choice,choose,destination,admit,messagesFor,openMessages,unanswered,forPerson,handed,close,called,callTime,notCalled,threadShut,elsewhere,receipt,status};
 }

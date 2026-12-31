@@ -168,3 +168,18 @@ test('a result waits for the last call about a result, not for one about a messa
   b.say(); assert.ok((await ring()).bell); done('req_one'); assert.match((await ring()).bell.line_cli,/req_one: completed/);
   done('req_two'); assert.equal(await ring(),'still open'); b.pass(8*MIN); assert.match((await ring()).bell.line_cli,/req_two: completed/);
 });
+
+test('many messages keep no question and no result out: these come first by name, and a question may use the starts kept for it',async t=>{
+  const b=bench(t,{limits:{thread:2,total:100,threadKept:1,totalKept:0}}), ring=async()=>{ const door=b.calls.door(at(A,'/work/shop',{can_ring:true})); await b.calls.tick(); return now(door); };
+  b.calls.remember(at(A,'/work/shop',{typed:true})); b.say(); assert.ok((await ring()).bell);
+  const mail=Array.from({length:21},(_,i)=>b.say(`agent${i%7}`)); assert.equal(await ring(),'still open','only a question may use the last start');
+  const job=jobs(b), when=b.store.stamp(); job('job_done',when); job('job_asks',when); Object.assign(b.work.find(row=>row.request_id==='job_asks'),{question_id:'q1',human:false}); b.pass(2*MIN);
+  const {bell}=await ring(); assert.match(bell.line_cli,/^Dalan: 23 waiting for you: job_asks: the worker asks something .*job_done: completed .*and 3 more messages/);
+  assert.ok(mail.every(id=>b.calls.receipt(id).state==='called'));
+});
+
+test('a session can be called only through an open door that may ring, or with a command that opens it again',async t=>{
+  const b=bench(t); assert.equal(b.calls.callable(A),false); assert.equal(b.calls.callable(undefined),false);
+  b.calls.remember(at(A,'/work/shop')); assert.equal(b.calls.callable(A),true); b.calls.remember(at(C,'/work/shop',{process:null})); assert.equal(b.calls.callable(C),false);
+  void b.calls.door(at(A,'/work/shop',{can_ring:false})); assert.equal(b.calls.callable(A),false,'it is open and cannot be started from outside');
+});

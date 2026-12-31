@@ -500,14 +500,14 @@ export function ownerAttention({db,threadId,notesThreadId:firstNotesThread=threa
     });
   }
   /** The thread for messages may get one now. T3 is asked first where the owner excluded an account or a model. */
-  async function notesOpen() {
+  async function notesOpen(fresh=false) {
     const asked=notesThreadId; if(!asked||!available()||paused()) return false;
-    try { await lookAt(asked); } catch(error) { log?.({kind:'agent_message_look_error',reason:String(error?.message).slice(0,200)}); }
+    try { await lookAt(asked,fresh); } catch(error) { log?.({kind:'agent_message_look_error',reason:String(error?.message).slice(0,200)}); }
     return asked===notesThreadId&&available()&&!paused()&&!notesShut(asked);
   }
-  async function deliverNotes(worker) {
+  async function deliverNotes(worker,fresh=false) {
     // Nothing is tried without a way out, so nothing is counted and the messages go out as soon as there is one.
-    if(!await notesOpen()) return;
+    if(!await notesOpen(fresh)) return;
     let event,rows;
     transact(()=>{
       rows=messages.waiting(worker,placeKey({client:'t3',thread:notesThreadId}));
@@ -534,14 +534,14 @@ export function ownerAttention({db,threadId,notesThreadId:firstNotesThread=threa
     // Without a caller key, identical text about the same job is one message per window, not one message forever.
     const dedupe=digest(key??`text:${digest(message)}:${about.requestId?`${about.requestId}:`:''}${Math.floor(Date.parse(at)/NOTE_DEDUPE_WINDOW_MS)}`);
     const {row,added}=transact(()=>{ const kept=messages.store(worker,message,dedupe,at); if(kept.added) admit(kept.row.message_id,about); return kept; });
-    if(added) { const mine=deliverNotes(worker); trying.set(worker,mine); try { await mine; } finally { if(trying.get(worker)===mine) trying.delete(worker); } }
+    if(added) { const mine=deliverNotes(worker,true); trying.set(worker,mine); try { await mine; } finally { if(trying.get(worker)===mine) trying.delete(worker); } }
     else await trying.get(worker);
     // Another message of this agent, or the same words at the same moment, may have taken it along.
     const now=messages.get(row.message_id); if(now.state==='sending') await inFlight.get(now.delivery_event);
     return agentReceipt(messages.get(row.message_id),where(row.message_id));
   }
   /** The daily message about unread results (src/unread-return.mjs), on the route of the workers' notes. */
-  const unreadRoute={ready:()=>!!notesThreadId&&available()&&!paused(),open:notesOpen,
+  const unreadRoute={ready:()=>!!notesThreadId&&available()&&!paused(),open:()=>notesOpen(),
     state:event=>{ const state=ledgerState(event); return state==='held'?'stored':state; },
     tell:async(event,text)=>{ const {message}=sanitize('Dalan message',text); await effect(event,message,workerNotesRoute(notesThreadId),'',false,false,null,notesThreadId); return unreadRoute.state(event); }};
   let started=false;

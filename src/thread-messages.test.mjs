@@ -589,5 +589,15 @@ test('a message without a job: every thread that T3 would start must be known, a
   const w=family(t), shut=()=>w.part.noteShut(C); only(w,C); await w.part.look(C); assert.equal(shut(),'off','the thread above it is not on the list');
   w.part.setRule({list:'only',kind:'thread',id:C,add:false}); await w.part.look(C); assert.equal(shut(),null);
   w.t3.down=true; await assert.rejects(w.part.look(C)); assert.equal(shut(),'thread','what T3 does not say is a no'); w.t3.down=false;
-  w.part.setRule({kind:'thread',id:C}); await w.part.look(C); assert.equal(shut(),'off'); const visits=w.t3.visits.length; await w.part.look(C,'off'); assert.equal(w.t3.visits.length,visits);
+  w.part.setRule({kind:'thread',id:C}); await w.part.look(C); assert.equal(shut(),'off'); const visits=w.t3.visits.length; await w.part.look(C,{shut:'off'}); assert.equal(w.t3.visits.length,visits);
+  w.child.state='archived'; await w.part.look(C,{shut:'off',fresh:true}); assert.equal(shut(),'gone','a new message learns at once that the thread is gone');
+  const before=w.t3.visits.length; await Promise.all([1,2,3].map(()=>w.part.look(C,{shut:'gone',fresh:true}))); assert.equal(w.t3.visits.length,before+2,'one look at the thread and the one above it for all three');
+});
+
+test('a message without a job looks above a helper also while helpers are off, and waits while T3 holds the thread',async t=>{
+  const w=family(t), shut=()=>w.part.noteShut(C); w.part.on({questions:true}); assert.equal(w.part.status().helpers,false);
+  only(w,C); await w.part.look(C); assert.equal(shut(),'off','T3 would start the thread above it, which is not on the list'); only(w,A); assert.equal(shut(),null);
+  w.t3.down=true; await assert.rejects(w.part.look(C)); assert.equal(shut(),'thread'); w.t3.down=false;
+  for(const id of [A,C]) w.part.setRule({list:'only',kind:'thread',id,add:false}); w.above.state='held'; await w.part.look(C); assert.equal(shut(),null,'the owner excluded nothing');
+  w.child.state='held'; await w.part.look(C); assert.equal(shut(),'thread'); w.child.state='idle'; await w.part.look(C); assert.equal(shut(),null);
 });
