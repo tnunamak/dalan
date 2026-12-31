@@ -61,7 +61,7 @@ test('out-of-range, noninteger and nonnumeric settlement limits are rejected', t
 });
 
 const MIN = 60_000;
-const admitJob = (store, id) => store.submit({ schema_version: 1, request_id: id, brief: `limits ${id}`, inputs: [], expected_output: 'findings', execution_scope: 'read-only' }, { mode: 'none' }, '', 'owner');
+const admitJob = (store, id) => store.submit({ schema_version: 1, request_id: id, brief: `limits ${id}`, inputs: [], expected_output: 'findings', execution_scope: 'read-only' }, { mode: 'none' }, '', 'owner', ...Array(24).fill(undefined), 'owner-digest');
 const refusal = fn => { try { fn(); } catch (error) { return error; } return null; };
 
 // M-182 (v3 W4.1 line 332, Amendment 2 line 38): a held scope confirmation for a job that is not admitted yet is new intake, so the version pause
@@ -113,12 +113,13 @@ test('status intake names the recovery backlog while it refuses submits, and reo
   // An honest elapsed clock makes the rows overdue by the 10 minutes the host was down; the raised oldest-due bound keeps the
   // service-age watchdog out of the way, so this test is about the recovery backlog (the bound is the service reference maximum).
   const settlement = { intervalMs: 0, horizonMs: 10 * MIN, budget: 2, maxOldestDueAgeMs: 1_000_000 };
-  const first = new Store(file, { elapsedNow: () => 0, settlement });
+  const start = Date.now();
+  const first = new Store(file, { elapsedNow: () => 0, now: () => start, bootId: 'boot-a', settlement });
   for (const id of ['due-1', 'due-2', 'due-3']) admitJob(first, id);
   first.settlement.drain(); // the bridge that wrote this database anchored its clock
   first.db.close();
   // The host was down for 20 minutes on the same boot: elapsed time and wall time both moved on by that much.
-  const later = Date.now() + 20 * MIN;
+  const later = start + 20 * MIN;
   const store = new Store(file, { elapsedNow: () => 20 * MIN, now: () => later, bootId: first.leaseBootId, settlement });
   try {
     store.settlement.drain();
