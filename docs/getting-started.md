@@ -287,7 +287,7 @@ The same grant lets a job return a patch. Save this as `change-job.json`, with y
 dalan submit --worker assistant --consumer owner-digest --file change-job.json --wait
 ```
 
-The worker changes files, may run tests on its own machine, and hands in a patch. Leave `--execution` out. On Linux, an approved check for this repository then runs on your computer only when the job's scope lets the check read the whole repository (for example `scope_paths: ["."]`), or when you have widened that repository's check read scope. With `scope_paths: ["README.md"]` as above, Dalan instead warns that the patch is untested. `--execution none` only skips Dalan's checks there; it forbids the worker nothing. If no command may run at all, say so in the brief. To get changes back tested by Dalan, [turn on tested results](features/tested-results.md).
+The worker changes files, may run tests on its own machine, and hands in a patch. Leave `--execution` out. On Linux, an approved check for this repository then runs on your computer only when the job's scope lets the check read the whole repository (for example `scope_paths: ["."]`), or when you have widened that repository's check read scope. With `scope_paths: ["README.md"]` as above, Dalan instead warns that the patch is untested. `--execution none` only skips Dalan's checks there; it does not stop the worker from running commands. If no command may run at all, say so in the brief. To get changes back tested by Dalan, [turn on tested results](features/tested-results.md).
 
 ### Apply or publish a patch
 
@@ -405,7 +405,7 @@ Press Ctrl-C in the `dalan worker run` terminal to stop the runner. In the trial
 | Feature | What it does | Guide |
 |---|---|---|
 | Questions | The worker asks; you or your agent answer; the job continues. A worker that `dalan worker run` starts cannot ask. | [Questions and messages](features/messaging.md) |
-| Messaging | Send a note to a running job, or a message to a worker. `dalan worker run` does not pass notes on. | [Questions and messages](features/messaging.md) |
+| Messaging | Send a note to a running job, or a message to a worker. A worker that `dalan worker run` starts gets no notes sent after it began. | [Questions and messages](features/messaging.md) |
 | Chaining | Follow one job with another, on the same worker or a new one. | [Chain jobs](features/chaining.md) |
 | Host tools | Give a worker a tool that runs a command on your computer, such as a test suite. | [Host tool calls](features/host-tools.md) |
 | Tested results | Let jobs on a repository run its tests on your computer, so results come back tested. | [Turn on tested results](features/tested-results.md) |

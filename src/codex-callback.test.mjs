@@ -139,7 +139,7 @@ async function fixture(t, options = {}) {
     await Promise.all(pending.splice(0));
     assert.equal(requests.length, count + 1, 'one owner read per tick');
   }
-  return { call, calls, messages, close, states, requests, send, env, tick,
+  return { next: async () => JSON.parse((await frames.next()).value), call, calls, messages, close, states, requests, send, env, tick,
     disconnect(value) { disconnect = value; }, afterRead(fn) { afterRead = fn; } };
 }
 
@@ -406,6 +406,43 @@ test('one lasting worker break costs one turn, even when a note covers it for a 
   await f.tick(20_000);
   await f.tick(20_000);
   assert.equal(f.messages().length, 1);
+});
+
+test('a break that ends behind a known blocker is over, and the next break is told', async t => {
+  const f = await fixture(t);
+  const note = { unanswered_blocker: { at: 'time', text: 'BLOCKED: private' } };
+  const again = async () => { f.disconnect(true); await f.call(); f.disconnect(false); };
+  const told = async (state, count) => {
+    f.states.set('req_first', state);
+    await f.tick(20_000);
+    await f.tick(30_000);
+    await until(() => f.messages().length === count);
+    assert.equal(f.messages().length, count);
+  };
+  await f.call();
+  await told({ worker_break: true }, 1);
+  await again();
+  await told({ worker_break: true, inbox: note }, 2);
+  await again();
+  f.states.set('req_first', { inbox: note });
+  await f.tick(20_000);
+  assert.equal(f.messages().length, 2);
+  await told({ worker_break: true }, 3);
+});
+
+test('a wait for several jobs and a call without arguments leave every watch alone', async t => {
+  const f = await fixture(t);
+  await f.call({ request_id: 'undefined', call_me_back: true });
+  for (const id of ['req_first', 'req_other']) f.states.set(id, finished);
+  const several = await f.call({ request_ids: ['req_first', 'req_other'] });
+  assert.equal(several.structuredContent?.status, 'finished', JSON.stringify(several));
+  f.send({ method: 'tools/call', id: 900, params: { name: 'dalan_work_recover', _meta: mainOf(root) } });
+  assert.equal((await f.next()).result.isError, true);
+  f.states.set('undefined', finished);
+  await f.tick(20_000);
+  await f.tick(30_000);
+  await until(() => f.messages().length === 1);
+  assert.match(f.messages()[0][5], /request_id undefined\.$/);
 });
 
 test('a question written as a note points to the job, which shows it, not to the empty question list', async t => {

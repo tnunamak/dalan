@@ -1726,6 +1726,13 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
           return hasTasks ? ok(await invokeTool(delegateTool, params.arguments, tasks.delegate)) : missingTasks();
         }
         const session = callbacks && codexSession(meta);
+        // The main session read one job, so it needs no message about it. inspect_only and a wait for several jobs show no report.
+        const noteRead = reply => {
+          const {request_id,inspect_only} = params.arguments ?? {};
+          if (session && !session.child && !reply?.isError && typeof request_id === 'string' && inspect_only !== true &&
+              ['dalan_result','dalan_wait','dalan_work_recover'].includes(params.name))
+            callbacks.read(session.root,request_id,reply?.structuredContent?.status);
+        };
         const workTool = workTools.find(tool=>tool.name===params.name);
         if(workTool) {
           if(workTool.name==='dalan_work_artifact'&&[params.arguments,params._meta].some(value=>isRecord(value)&&requestsOnwardProjection(value))) {
@@ -1742,15 +1749,13 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
             const {contract_version,...operation}=args;
             return requesterWork(workTool.name,operation);
           });
-          if(session&&!session.child&&workTool.name==='dalan_work_recover'&&params.arguments.inspect_only!==true&&!reply.isError) // inspect_only shows no report
-            callbacks.read(session.root,params.arguments.request_id,reply.structuredContent?.status);
+          noteRead(reply);
           return ok(reply);
         }
         const waitCap=params.name==='dalan_wait'&&isRecord(params.arguments)&&Number.isInteger(params.arguments.timeout_seconds)?requesterWaitMaxFor(clientProfile):WAIT_MAX;
         const callArgs=waitCap<params.arguments?.timeout_seconds?{...params.arguments,timeout_seconds:waitCap}:params.arguments;
         const result = await callTool(params.name, callArgs,{signal,clientProfile,callbacks,root:session?.child?null:session?.root,child:session?.child});
-        if (session && !session.child && !result?.isError && ['dalan_result','dalan_wait'].includes(params.name))
-          callbacks.read(session.root,params.arguments?.request_id,result?.structuredContent?.status);
+        noteRead(result);
         return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
       }
       default: return rpcError(id, -32601, `method not found: ${method}`);

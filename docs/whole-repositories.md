@@ -6,7 +6,7 @@ These steps are for Muse. For ChatGPT, type `chatgpt` wherever a command says `m
 
 ## Install it
 
-Before you begin, check the [CLI prerequisites](getting-started.md#1-install), including Git and Python 3.8 or newer on Dalan’s service PATH. If you did the trial, first [stop and remove it](connect-muse-or-chatgpt.md#stop).
+Before you begin, check the [CLI prerequisites](getting-started.md#1-install), including Git and Python 3.8 or newer on Dalan’s service PATH. If you did the public trial, first [save the results you want to keep](service-setup.md#move-from-a-trial-to-a-service), then [stop and remove it](connect-muse-or-chatgpt.md#stop).
 
 **1. Know what the web address needs.** An agent in the cloud reaches Dalan through a public web address that stays the same. The installer offers to set one up. It names the provider and says what that costs and who can read the traffic, before you agree. The usual offer is free for personal use; you need an account with that provider and its app on this computer. If you already have an HTTPS address that leads to this computer, use the second command in step 2.
 

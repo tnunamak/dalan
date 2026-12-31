@@ -119,8 +119,6 @@ export function codexCallbacks(env, workLink, plugin = false) {
       if (job.due <= Date.now()) job.due = job.poll;
       return;
     }
-    // A break has no identity of its own. Once it is over, the next one is news.
-    if (!state.broken) sent.get(job.key)?.delete('worker_break');
     if (state.status === 'question') job.due = Date.now();
     else if (state.status) job.due = Math.min(job.due, Date.now() + GROUP_MS);
     else job.due = Infinity;
@@ -161,6 +159,8 @@ export function codexCallbacks(env, workLink, plugin = false) {
     for (const [i, job] of batch.entries()) {
       if (jobs.get(job.key) !== job) continue; // An arming call may have returned this stop already.
       const state = states[i];
+      // A break has no identity of its own. Once it is over, the next one is news.
+      if (state.broken === false) sent.get(job.key)?.delete('worker_break');
       const old = alreadySent(job, state), ended = ENDED.has(state.status);
       if (state.refused || job.expires <= Date.now() || (old && ended)) {
         jobs.delete(job.key);
@@ -203,7 +203,7 @@ export function codexCallbacks(env, workLink, plugin = false) {
       for (const key of retire) jobs.delete(key);
       const now = Date.now();
       for (const job of fresh) jobs.set(job.key, { ...job, expires: now + DAY, poll: now + POLL_MS, due: Infinity });
-      for (const [i, job] of batch.entries()) if (!states[i].retry && !states[i].broken) sent.get(job.key)?.delete('worker_break');
+      for (const [i, job] of batch.entries()) if (states[i].broken === false) sent.get(job.key)?.delete('worker_break');
       schedule();
       if (waiting.length) {
         const notice = lines.length ? 'This session gets a message for pending jobs ' + waiting.map(job => job.id).join(', ') + '.' :
