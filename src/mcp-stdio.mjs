@@ -761,7 +761,9 @@ async function submit(rawArgs, extraFlags = [], {forecast = false, canCallBack =
   const { run, value, error } = sent;
   // Only of a job that is there: a refusal can come as a value too, and then the command does not end with 0.
   if (run.code === 0 && !args.dry_run && !forecast) {
-    if (canCallBack) instead.result_return = `Call dalan_wait with request_id ${assignment.request_id} and call_me_back true to check whether this session can receive a message. Each message uses one turn of your own Codex plan. If unavailable, wait without call_me_back.`;
+    // The bridge knows this session: it says itself whether it calls it.
+    if (value?.your_session) { instead.result_return = value.your_session; delete value.your_session; }
+    else if (canCallBack) instead.result_return = `Call dalan_wait with request_id ${assignment.request_id} and call_me_back true to check whether this session can receive a message. Each message uses one turn of your own Codex plan. If unavailable, wait without call_me_back.`;
     else if (unwoken) instead.result_return = `Nobody is woken when the result is there. Call dalan_wait with request_id ${assignment.request_id} now, or read it later with dalan_result.`;
   }
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.

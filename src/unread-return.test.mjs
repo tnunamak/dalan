@@ -73,7 +73,7 @@ test('the sender hears of it when it is ready, once more after a day, and after 
 });
 
 test('a job whose sender wants no call is not said again to its thread; the person hears of it after a day',async t=>{
-  const w=world(t), id=w.finish({thread:A}), other=w.finish({thread:A}); w.store.agentCalls={isQuiet:asked=>asked===id,aboutJobs:()=>[],rung:()=>0};
+  const w=world(t), id=w.finish({thread:A}), other=w.finish({thread:A}); w.store.agentCalls={isQuiet:asked=>asked===id,aboutJobs:()=>[],rung:()=>0,callTime:()=>0};
   await w.pass(25*HOUR); const said=w.threads.get(A).texts.join('\n'); assert.ok(said.includes(other));
   assert.equal(w.threads.get(A).texts.filter(text=>text.includes('not read')&&text.includes(id)).length,0); assert.equal(w.person.filter(text=>text.includes(id)).length,1);
 });

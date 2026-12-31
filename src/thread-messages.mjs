@@ -294,9 +294,11 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
         const message_id=createHash('sha256').update(newId()).digest('hex').slice(0,32);
         stored={message_id,thread_id:row.id,created_ms:at,text:messageText(message_id,items,{helper:to>0,more:rest.length,againMore:rest.filter(item=>item.again).length})};
         db.prepare("INSERT INTO thread_messages VALUES(?,?,?,?,'sending',1,?,?)").run(message_id,row.id,stored.text,at,at,at+rules.lookAgainMs);
-        for(const item of items) if(!item.again) {
+        const callAt=store.agentCalls?.callTime();
+        // More notes than one message names are told as a number, and call nobody again.
+        for(const item of [...items,...rest.filter(item=>item.note)]) if(!item.again) {
           db.prepare('INSERT INTO thread_message_items VALUES(?,?,?)').run(item.request_id,item.question_id,message_id);
-          if(item.note) store.agentCalls?.called(item.question_id);
+          if(item.note) store.agentCalls.called(item.question_id,callAt);
         }
         for(const item of [...items,...rest]) if(item.again) store.unreadReturn.said(item.request_id,message_id);
       });
@@ -445,19 +447,24 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   const reaches=threadId=>may(threadId)&&!LASTING.has(later.get(threadId)?.reason);
   // A message without a job goes to its thread from src/owner-attention.mjs, through the same exclusions (`barred`). T3 is asked first (`look`).
   const seen=new Map();
-  async function look(threadId) {
-    if(noteShut(threadId)!==null&&seen.get(threadId)?.at>now()-10*60_000) return; // it waits: no new question to T3 each minute
-    seen.delete(threadId); let view=null;
-    await visit(threadId,async visited=>{ view=visited.view; learnThread(threadId,view); });
-    const line=await lineOf(threadId); line.rows[0].view=view; seen.set(threadId,{...line,at:now()});
+  /** `shut` is the reason of now. A message that waits for the owner or for a thread that is gone brings no new question to T3 each minute. */
+  async function look(threadId,shut) {
+    if((shut==='off'||shut==='gone')&&seen.get(threadId)?.at>now()-10*60_000) return;
+    let view=null, line=null;
+    try {
+      await visit(threadId,async visited=>{ view=visited.view; learnThread(threadId,view); });
+      line=await lineOf(threadId); line.rows[0].view=view;
+    } finally { seen.set(threadId,{...(line??{rows:[{id:threadId,view}],whole:helpersOn()?false:null}),at:now()}); }
   }
-  /** Why no such message may go to this thread: 'off' (the owner excluded it), 'gone', 'thread' (T3 did not say enough), or null. */
+  /** Why no such message may go to this thread: 'gone', 'off' (the owner excluded it), 'thread' (T3 did not say enough), or null. */
   function noteShut(threadId) {
-    const line=seen.get(threadId)??{rows:[{id:threadId,view:null}],whole:null}, {view}=line.rows[0], why=barred(line);
-    if(why!==null&&why!=='parent_unknown'&&why!=='creator_unknown') return 'off';
-    if(view?.state==='gone') return 'gone';
+    const line=seen.get(threadId)??{rows:[{id:threadId,view:null}],whole:null}, [told,...above]=startsIn(line.rows,0);
+    if(told.view?.state==='gone') return 'gone';
+    const why=barred(line); if(why!==null) return why==='parent_unknown'||why==='creator_unknown'?'thread':'off';
+    // With helpers on, T3 starts the threads above it as well: all of them must be known and open.
+    if(!(line.whole??!helpersOn())||above.some(row=>row.view?.state!=='open')) return 'thread';
     const unknown=kind=>entries('never').some(key=>key.startsWith(`${kind}:`))&&line.rows.some(row=>!row.view?.[kind]);
-    return why!==null||unknown('account')||unknown('model')?'thread':null;
+    return unknown('account')||unknown('model')?'thread':null;
   }
   return {record,threadOf,noteShut,look,startsNow:()=>({total:starts(now()),limits:limits()}),tick,on,off,setRule,setLimit,inT3,status,overview,isOn,may,reaches,
     /** True when this part tells the thread about this job, so the older route must not. */

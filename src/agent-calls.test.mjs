@@ -141,11 +141,12 @@ test('a message for an agent that is gone is on the list of the person at once',
   const id=b.say(); assert.equal(b.calls.receipt(id).reason,'gone'); assert.equal(b.calls.forPerson()[0].message_id,id);
 });
 test('a call names all that waits from a remote agent and counts once; what nobody can hear takes no call away',async t=>{
-  const b=bench(t); b.calls.remember(at(A,'/work/shop',{typed:true})); const ids=Array.from({length:8},()=>{ b.pass(1); return b.say(); });
+  const b=bench(t); b.calls.remember(at(A,'/work/shop',{typed:true})); const ids=Array.from({length:20},()=>{ b.pass(1); return b.say(); }), more=[0,0,0].map(()=>{ b.pass(1); return b.say(); });
   for(let i=0;i<6;i++) b.say('fern',{requestId:`req_nobody_${i}`});
-  const ring=async()=>{ b.pass(1); const door=b.calls.door(at(A,'/work/shop',{can_ring:true})); await b.calls.tick(); return now(door); };
+  const ring=async()=>{ const door=b.calls.door(at(A,'/work/shop',{can_ring:true})); await b.calls.tick(); return now(door); };
   const {bell}=await ring(); for(const id of ids) { assert.match(bell.line_cli,new RegExp(id)); assert.equal(b.calls.receipt(id).state,'called'); }
-  for(let i=0;i<5;i++) { b.say(); assert.ok((await ring()).bell); }
+  assert.match(bell.line_cli,/^Dalan: 23 waiting .*; and 3 more messages \(dalan messages\)\. /); for(const id of more) assert.equal(b.calls.receipt(id).state,'called');
+  for(let i=0;i<5;i++) { b.say(); assert.ok((await ring()).bell,'also in one millisecond, each is a call'); }
   const last=b.say(); assert.equal(await ring(),'still open'); assert.deepEqual(b.calls.receipt(last),{state:'waiting',reason:'limit'});
 });
 test('a no of the person closes also the thread that limits.json names',t=>{

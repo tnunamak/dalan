@@ -584,3 +584,10 @@ test('the thread above a helper, as T3 names it',()=>{
   assert.equal(of(undefined),undefined); assert.equal(of({parentThreadId:null,relationshipToParent:'subagent'}),undefined); assert.equal(of(helper,{delegatedFrom:{environmentId:'other'}}),undefined,'a thread on another machine'); assert.equal(parentOf({lineage:helper,delegatedFrom:null}),A);
   const ended=field=>threadView({thread:{id:C,providerInstanceId:'one',[field]:'2026-01-01T00:00:00Z'}}).ended; assert.deepEqual(['deletedAt','archivedAt','settledAt'].map(ended),[true,true,false]);
 });
+
+test('a message without a job: every thread that T3 would start must be known, allowed and open; T3 is asked once while it waits',async t=>{
+  const w=family(t), shut=()=>w.part.noteShut(C); only(w,C); await w.part.look(C); assert.equal(shut(),'off','the thread above it is not on the list');
+  w.part.setRule({list:'only',kind:'thread',id:C,add:false}); await w.part.look(C); assert.equal(shut(),null);
+  w.t3.down=true; await assert.rejects(w.part.look(C)); assert.equal(shut(),'thread','what T3 does not say is a no'); w.t3.down=false;
+  w.part.setRule({kind:'thread',id:C}); await w.part.look(C); assert.equal(shut(),'off'); const visits=w.t3.visits.length; await w.part.look(C,'off'); assert.equal(w.t3.visits.length,visits);
+});

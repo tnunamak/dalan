@@ -148,7 +148,7 @@
       "live": "not_run"
     },
     "unresolved_assumptions": [
-      "Without negotiated Tasks the server refuses dalan_delegate with -32021 (src/mcp-stdio.mjs:1698-1699#3d2c0a1c9190); the ordinary tools carry the route.",
+      "Without negotiated Tasks the server refuses dalan_delegate with -32021 (src/mcp-stdio.mjs:1700-1701#3d2c0a1c9190); the ordinary tools carry the route.",
       "Activation is not claimed: a stdio server cannot wake its client. An open Codex session is the exception, through the codex queue command (docs/clients/codex-cli.md)."
     ]
   },
