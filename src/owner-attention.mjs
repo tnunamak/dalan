@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { waitIsOverSql } from './destinations/preparation-wait.mjs';
 import { unseenView, statusUnseenCounts } from './owner-unseen.mjs';
 import { agentMessages, agentReceipt, deliveryText, noteEvent } from './agent-messages.mjs';
+import { placeKey } from './agent-calls.mjs';
 
 const prefix='attention:receipt:';
 const digest=text=>createHash('sha256').update(text).digest('hex');
@@ -211,7 +212,7 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
  * must run in one. A send is reserved, marked `sending` before the T3 call, then settled from the T3 outcome. An unconfirmed
  * send stays `uncertain` and is never retried. With no enabled attention binding nothing is sent (default zero).
  */
-export function ownerAttention({db,threadId,notesThreadId:firstNotesThread=threadId,admit=()=>{},where=()=>({state:'waiting',reason:null}),send,available=()=>true,paused=()=>false,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER,statusRead=exactRead}) {
+export function ownerAttention({db,threadId,notesThreadId:firstNotesThread=threadId,admit=()=>{},where=()=>({state:'waiting',reason:null}),notesShut=()=>null,send,available=()=>true,paused=()=>false,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER,statusRead=exactRead}) {
   if(!effects) throw new Error('owner attention requires the W2 action ledger');
   // The T3 thread for the messages of agents. The owner may choose another one, or another client, while Dalan runs.
   let notesThreadId=firstNotesThread;
@@ -500,10 +501,10 @@ export function ownerAttention({db,threadId,notesThreadId:firstNotesThread=threa
   }
   async function deliverNotes(worker) {
     // Nothing is tried without a way out, so nothing is counted and the messages go out as soon as there is one.
-    if(!notesThreadId||!available()||paused()) return;
+    if(!notesThreadId||!available()||paused()||notesShut(notesThreadId)) return;
     let event,rows;
     transact(()=>{
-      rows=messages.waiting(worker);
+      rows=messages.waiting(worker,placeKey({client:'t3',thread:notesThreadId}));
       event=noteEvent(worker,notesThreadId,rows);
       messages.begin(rows,event);
     });
@@ -540,9 +541,9 @@ export function ownerAttention({db,threadId,notesThreadId:firstNotesThread=threa
   async function flushNotes() {
     // A send that an earlier process began: the ledger says whether it can have arrived.
     for(const event of messages.begun()) if(!inFlight.has(event)) settleNotes(event,ledgerState(event));
-    if(!notesThreadId||!available()||paused()) return;
+    if(!notesThreadId||!available()||paused()||notesShut(notesThreadId)) return;
     if(!started) { transact(()=>messages.tryAllNow()); started=true; }
-    for(const worker of messages.dueWorkers(nowMs())) await deliverNotes(worker);
+    for(const worker of messages.dueWorkers(nowMs(),placeKey({client:'t3',thread:notesThreadId}))) await deliverNotes(worker);
   }
   return {status,alert,alertResult,notify,chooseNotesThread,flushNotes,unreadRoute,beginGroupPass,flushGroups};
 }

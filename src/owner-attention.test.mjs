@@ -5,7 +5,7 @@ import { formatStatusSummary, formatStatusScreen } from './status-summary.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
 import { migrateW2Effects, createW2Effects } from './w2-effects.mjs';
 import { migrateAgentMessages } from './agent-messages.mjs';
-import { migrateAgentCalls } from './agent-calls.mjs';
+import { migrateAgentCalls, placeKey } from './agent-calls.mjs';
 
 const ledgerFor=db=>{
   migrateW2Effects(db);
@@ -20,7 +20,7 @@ function fixture(t,threadId) {
   const calls=[],logs=[];
   let reply={written:true}, paused=false, ahead=0, available=()=>true;
   const led=ledgerFor(db);
-  const create=id=>(bindOwnerAttention(db,led.effects,id),ownerAttention({...led,db,where:id=>({state:db.prepare('SELECT state FROM agent_messages WHERE message_id=?').get(id).state==='delivered'?'handed_over':'waiting',reason:null}),threadId:id,log:x=>logs.push(x),sanitize:(title,message)=>({title,message}),
+  const create=id=>(bindOwnerAttention(db,led.effects,id),ownerAttention({...led,db,where:id=>({state:db.prepare('SELECT state FROM agent_messages WHERE message_id=?').get(id).state==='delivered'?'handed_over':'waiting',reason:null}),admit:message=>db.prepare('INSERT INTO agent_message_places(message_id,place) VALUES(?,?)').run(message,id===null?null:placeKey({client:'t3',thread:id})),threadId:id,log:x=>logs.push(x),sanitize:(title,message)=>({title,message}),
     stamp:()=>new Date(Date.now()+ahead).toISOString(),available:()=>available(),paused:()=>paused,send:async args=>{calls.push(args);if(reply instanceof Error)throw reply;return reply;}}));
   t.after(()=>db.close());
   return {db,create,calls,logs,availability:fn=>{available=fn;},later:ms=>{ahead+=ms;},pause:value=>{paused=value;},route:create(threadId),reply:x=>{reply=x;}};

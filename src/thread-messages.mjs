@@ -225,6 +225,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   }
   const forget=messageId=>store.inTransaction(()=>{ // nothing was sent: the jobs are ready again
     db.prepare("UPDATE thread_returns SET closed=NULL WHERE closed='told' AND request_id IN (SELECT request_id FROM thread_message_items WHERE message_id=?)").run(messageId);
+    for(const {question_id} of db.prepare("SELECT question_id FROM thread_message_items WHERE message_id=? AND question_id LIKE 'amsg_%'").all(messageId)) store.agentCalls?.notCalled(question_id);
     db.prepare('DELETE FROM thread_message_items WHERE message_id=?').run(messageId);
     store.unreadReturn?.forget(messageId);
     db.prepare("DELETE FROM thread_messages WHERE message_id=? AND state='sending'").run(messageId);
@@ -286,7 +287,10 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
         const message_id=createHash('sha256').update(newId()).digest('hex').slice(0,32);
         stored={message_id,thread_id:row.id,created_ms:at,text:messageText(message_id,items,{helper:to>0,more:rest.length,againMore:rest.filter(item=>item.again).length})};
         db.prepare("INSERT INTO thread_messages VALUES(?,?,?,?,'sending',1,?,?)").run(message_id,row.id,stored.text,at,at,at+rules.lookAgainMs);
-        for(const item of items) if(!item.again) db.prepare('INSERT INTO thread_message_items VALUES(?,?,?)').run(item.request_id,item.question_id,message_id);
+        for(const item of items) if(!item.again) {
+          db.prepare('INSERT INTO thread_message_items VALUES(?,?,?)').run(item.request_id,item.question_id,message_id);
+          if(item.note) store.agentCalls?.called(item.question_id);
+        }
         for(const item of [...items,...rest]) if(item.again) store.unreadReturn.said(item.request_id,message_id);
       });
       if(stored) later.delete(threadId); // a refusal by T3 sets it again
@@ -432,7 +436,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   const may=threadId=>isOn()&&!LASTING.has(mayStart(now(),false,{rows:[{id:threadId,view:null}],whole:parents.get(threadId)===null||null},0,false));
   /** And is the thread still there, as far as T3 said at the last look? */
   const reaches=threadId=>may(threadId)&&!LASTING.has(later.get(threadId)?.reason);
-  return {record,threadOf,startsNow:()=>({total:starts(now()),limits:limits()}),tick,on,off,setRule,setLimit,inT3,status,overview,isOn,may,reaches,
+  return {record,threadOf,neverThread:threadId=>never('thread',threadId),startsNow:()=>({total:starts(now()),limits:limits()}),tick,on,off,setRule,setLimit,inT3,status,overview,isOn,may,reaches,
     /** True when this part tells the thread about this job, so the older route must not. */
     owns:(requestId,kind='t3')=>(kind==='blocker'?questionsOn():isOn())&&threadOf(requestId)!==null};
 }

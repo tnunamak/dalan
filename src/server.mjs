@@ -68,7 +68,7 @@ import { archiveReaderQualified, boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHI
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHeldWakeRelease } from './held-wake-release.mjs';
-import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, wakeRouteDecision, RETURN_BINDING_NOT_RESUMABLE, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
+import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, wakeRouteDecision, RETURN_BINDING_NOT_RESUMABLE, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
 import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
 import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
@@ -546,7 +546,7 @@ let ownerT3=redeliveryLimits.ownerThreadId||redeliveryLimits.workerNotesThreadId
 const desktopResultNotice=createDesktopResultNotice({db:store.db,configDir,held:()=>sealing()||quiescing()||updateWindowOpen(),transact:fn=>store.inTransaction(fn),now:()=>store.nowMs(),log});
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
 store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId,undefined,redeliveryLimits.workerNotesThreadId));
-const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,notesThreadId:redeliveryLimits.workerNotesThreadId,admit:(...args)=>agentCalls.admit(...args),where:id=>agentCalls.receipt(id),log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
+const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,notesThreadId:redeliveryLimits.workerNotesThreadId,admit:(...args)=>agentCalls.admit(...args),where:id=>agentCalls.receipt(id),notesShut:thread=>agentCalls.threadShut(thread),log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
   statusRead:(key,compute,options)=>store.cachedStatusRead(key,compute,options),
   available:()=>ownerT3?.t3Available()===true,sanitize:sanitizeAlertFields,
   paused:()=>store.paused(),
@@ -1702,6 +1702,7 @@ store.workOwner=workOwner;
 // Every other client of the owner: the places of their agents, the messages of remote agents, and the one bell for all that waits.
 const agentCalls=createAgentCalls({store,workOwner,log,rules:{...CALL_RULES,...JSON.parse(readFixtureEnv('DALAN_TEST_AGENT_CALL_RULES')||'{}')},starts:()=>threadMessages.startsNow(),stopping:()=>sealing()||updateWindowOpen(),
   thread:redeliveryLimits.agentMessagesNobody?null:redeliveryLimits.workerNotesThreadId??undefined,
+  threadMay:threadId=>!threadMessages.neverThread(threadId),perWorker:redeliveryLimits.agentMessagesDaily?.value,
   onChoice:thread=>{ ownerNotices.chooseNotesThread(thread); if(thread!==null&&!ownerT3) void import('./t3.mjs').then(module=>{ ownerT3=module; }); },
   openClosed:asked=>import('./agent-doors.mjs').then(doors=>doors.openClosed(asked),()=>({accepted:false,reason:'not_supported'}))});
 store.agentCalls=agentCalls;
@@ -4524,6 +4525,9 @@ const adminServer=http.createServer(async(req,res)=>{
       // A retry validates nothing, so the narrowing it reports comes from the stored assignment.
       const stored=result.duplicate?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(payload.request_id).payload):payload;
       if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded_count:stored.scope_excluded.length});
+      // The sender wants no call for this job. It is still said at the next turn, and stands on the list.
+      const quiet=body.return_binding_reason===RETURN_BINDING_OPTED_OUT;
+      if(quiet&&!result.duplicate) agentCalls.elsewhere(payload.request_id);
       const observedAdmission=result.admission??store.admissionForQueuedRequest(payload.request_id)??admission();
       const storedExecution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution;
       // Two sends of one new job at the same moment: the later one may have looked at the checks before the first was stored
@@ -4546,7 +4550,7 @@ const adminServer=http.createServer(async(req,res)=>{
             try { automaticDraft=store.automaticDraft(payload.request_id); }
             catch(error) { log({kind:'automatic_draft_note_failed',error:String(error?.message).slice(0,200)}); }
             const sentTo=!trialWorker?null:result.duplicate?takerOfJob(payload.request_id,agent):agent&&shownAgent(agent);
-            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(handOver?{hand_over:handOver}:{}),...(openResults?{open_results:openResults}:{}),...((stamped?.delivery??'none')==='none'&&agentCalls.knows(stamped?.consumer)?{your_session:agentCalls.isOn()?'Dalan calls this session when the job stops or its worker asks.':'This session hears of the result or a question at its next turn, or with its next answer from Dalan. Dalan starts no turn for it.'}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...(automaticDraft?{automatic_draft:automaticDraft}:{}),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
+            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(handOver?{hand_over:handOver}:{}),...(openResults?{open_results:openResults}:{}),...((stamped?.delivery??'none')==='none'&&agentCalls.knows(stamped?.consumer)?{your_session:agentCalls.isOn()&&!quiet?'Dalan calls this session when the job stops or its worker asks.':'This session hears of the result or a question at its next turn, or with its next answer from Dalan. Dalan starts no turn for it.'}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...(automaticDraft?{automatic_draft:automaticDraft}:{}),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row||hasHeldFollowup(store.db,requestId),...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
@@ -5088,7 +5092,8 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       return json(res,200,store.ownerTellReceipt(store.tell(text,body.worker===undefined&&workers.workers.has('dot')?'dot':submitTarget(workers,body.worker)??assertTarget(workers,'dot'))));
     }
-    if(url.pathname==='/agent-messages'&&req.method==='GET') { // what agents wrote to the owner with notify_owner
+    // Reading marks nothing here: the text is on its way, and only /handed says that it left the command. So an older command leaves it unread.
+    if(url.pathname==='/agent-messages'&&req.method==='GET') {
       adminOperator(req);
       const message=url.searchParams.get('id');
       if(message===null&&url.searchParams.get('page')==='1') {
@@ -5098,7 +5103,7 @@ const adminServer=http.createServer(async(req,res)=>{
         return json(res,200,agentMessages(store.db).unreadPage(at===null?null:{created_at:at,message_id:mid}));
       }
       return json(res,200,message===null?agentMessages(store.db).unread():
-        store.transaction(()=>agentMessages(store.db).open(id(message,'message_id'),store.stamp(),{peek:url.searchParams.get('peek')==='1'||url.searchParams.get('confirm')==='1'})));
+        store.transaction(()=>agentMessages(store.db).open(id(message,'message_id'),store.stamp(),{peek:true})));
     }
     if(url.pathname==='/owner-agents'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); const state=agentCalls.status(); return json(res,200,{...state,asked:state.asked||threadMessages.isOn(),unanswered:agentCalls.unanswered().map(row=>({message_id:row.message_id,worker:row.worker,since:row.created_at}))}); }
     if(url.pathname.startsWith('/owner-agents/')&&req.method==='POST') {

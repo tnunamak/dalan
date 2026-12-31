@@ -9,12 +9,12 @@ const fetch=fetchForPublicHost('dot-bridge.example.test');
 // The stable and questions-v1 pins include the direct checkpoint tool and the release text that points to it.
 // The questions-v1 and protocol-v0 pins include the parked-question wording of the ask and consume tools (678b3aea).
 const hashes={
-  'stable/t3-0':'f0f0e055d66087413f2dd0006ae6195cfc8754e70eaf5e115f1749a246e9a01e',
-  'stable/t3-1':'a89b204167af812aabd99456bcdf056fea3b83134388ed50fda4eaaae7f6e64c',
-  'questions-v1/t3-0':'91c148f7b898e9c1fa820e2ba50d3c15b7a3f41da135b2dde8f813da5b8886e0',
-  'questions-v1/t3-1':'52c023ab5b88d9cb5f371c23b1d1a32ad784d862c3416d886157b4666d69a6df',
-  'protocol-v0/t3-0':'b6c1b395208ea5bcd789758f4e0ddc848083ac94ed992470689b2054d595fc7c',
-  'protocol-v0/t3-1':'ef4c2c1d6a4e3d24980d3c0a969fd6f2152f793cf57ea9c62c8eebcbbb8b68d0',
+  'stable/t3-0':'3035199ce2a7902b111d19179698043a185e132cd01b5d38aff2c967f50c0d48',
+  'stable/t3-1':'76b1402c63b8244700f9a65f8cecd4b1e30be2f9cdefd73b34cc73bd007bc7e3',
+  'questions-v1/t3-0':'f2409bd9950164a873ec687720758a370b8eeed57afb6c9814e78c29a1c5fea5',
+  'questions-v1/t3-1':'124fad9a75caf4a97884fab7775fb0f1f617264e341d9e07969f412a54d70fd4',
+  'protocol-v0/t3-0':'5faa967310fd1f23a188621d64d3effdce85a81dc1cea7312c1a086f60bfbf96',
+  'protocol-v0/t3-1':'b7abf082d934c473df4330a8aabce0ac72e50b6bb462de88bf9bb98cd29a73c3',
   'legacy-v46/t3-0':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
   'legacy-v46/t3-1':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
 };

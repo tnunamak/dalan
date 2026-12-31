@@ -51,6 +51,14 @@
     "imports": [],
     "tokens": 0
   },
+  "src/agent-calls.mjs": {
+    "imports": [],
+    "tokens": 12
+  },
+  "src/agent-doors.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
   "src/alerts.mjs": {
     "imports": [],
     "tokens": 0
@@ -396,7 +404,7 @@
   },
   "src/owner-attention.mjs": {
     "imports": [],
-    "tokens": 7
+    "tokens": 9
   },
   "src/owner-http-contract.test.mjs": {
     "imports": [],
@@ -598,7 +606,7 @@
   },
   "src/server.mjs": {
     "imports": [],
-    "tokens": 51
+    "tokens": 53
   },
   "src/service-auto-update.mjs": {
     "imports": [],
@@ -775,5 +783,13 @@
   "src/workspace.mjs": {
     "imports": [],
     "tokens": 0
+  },
+  "src/agent-calls.test.mjs": {
+    "imports": [],
+    "tokens": 2
+  },
+  "src/owner-attention.test.mjs": {
+    "imports": [],
+    "tokens": 1
   }
 }

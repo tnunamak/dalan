@@ -44,7 +44,8 @@ export function messagesText(state) {
 /** `place` says where this command runs, or null outside an agent. */
 export async function messagesCommand(parsed,{request,place}) {
   const words=parsed.positionals, [verb,value]=words;
-  if(parsed.unknown.length||parsed.controls.some(flag=>flag!=='--json')||words.length>2||(verb!==undefined&&!['to','close'].includes(verb))||(verb!==undefined&&!value)) throw new Error(MESSAGES_USAGE);
+  if(parsed.unknown.length||parsed.controls.some(flag=>flag!=='--json')||words.length>2||(verb!==undefined&&!['to','close','handed'].includes(verb))||(verb!==undefined&&!value)) throw new Error(MESSAGES_USAGE);
+  if(verb==='handed') { await request(`/agent-messages/${encodeURIComponent(value)}/handed`,'POST',{}); return request('/owner-agents','GET'); } // from `dalan mcp`, after its reply
   if(verb==='close') { await request(`/agent-messages/${encodeURIComponent(value)}/close`,'POST',{}); return request('/owner-agents','GET'); }
   if(verb==='to') {
     if(!['here','last','nobody'].includes(value)) throw new Error(MESSAGES_USAGE);

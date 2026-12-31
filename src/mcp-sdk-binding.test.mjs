@@ -270,6 +270,7 @@ test('native continuing offer and follow advertise the full assignment and refus
     {assignment:{request_id:id,brief:original.brief,inputs:[]},local_context_file:'inert.md',require_local_context:true}),
     action(3,'dalan_work_follow',{subagent_id:'sg_'+'a'.repeat(22),prior_request_id:'fixture-initial',
       assignment:{...original,execution_scope:'unknown'}})],{requesterWork:route});
+  invalid.sort((a,b)=>a.id-b.id); // two calls run side by side
   for(const reply of invalid){
     assert.equal(reply.result.isError,true);
     assert.equal(reply.result.structuredContent.request_certainty,'not_sent');

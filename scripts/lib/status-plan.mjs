@@ -10,6 +10,7 @@ import { statSync } from 'node:fs';
 import * as unseen from '../../src/owner-unseen.mjs';
 import * as chooser from '../../src/w1-chooser.mjs';
 import { OPEN_SQL } from '../../src/work-owner.mjs';
+import { OPEN_MESSAGES_SQL } from '../../src/agent-calls.mjs';
 import { KNOWN_READS } from './status-known-reads.mjs';
 
 // Every table in the bridge schema is a history table unless BOUNDED_TABLES names it with a reason: a table nobody listed is
@@ -123,6 +124,9 @@ export const ALLOWED = [
   // (DALAN_W1_LIVE=1), so the entry exists only then; otherwise the unused-entry check would refuse it.
   ...(chooser.w1Live?.() ? [{ table: 'stop_unproved_holds', sql: 'SELECT request_id,subject FROM stop_unproved_holds WHERE worker=? AND resolved_at IS NULL',
     cache: null, reason: 'open stop-unproved holds per pool (W1-46): the partial index stop_unproved_holds_open holds only unresolved holds; each keeps one seat charged, so a worker has at most its pool cap K of them' }] : []),
+  // What no agent took of the messages (src/agent-calls.mjs): one statement, three tables.
+  ...Object.entries({ agent_messages: 'the partial index of unread messages: at most 50 for each worker', agent_message_places: 'the partial index of open messages whose receiver was unclear',
+    messages: 'the answers to one of these messages by the partial index messages_in_reply_to' }).map(([table, reason]) => ({ table, cache: null, sql: exact(OPEN_MESSAGES_SQL), reason })),
   // What no agent took (src/work-owner.mjs): 20 ms for all of them on live 2026-12-25, with 1,467 reports in a day and 113 open results.
   { table: 'reports', cache: null, sql: exact(OPEN_SQL.reports), reason: 'results that are open: the reports of the last day by the index recent_owner_reports; only the first look after a start goes further back' },
   { table: 'assignments', cache: null, sql: exact(OPEN_SQL.ended), reason: 'jobs that ended without a worker: the cancellations of the last day by the index recent_owner_cancellations' },

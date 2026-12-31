@@ -146,7 +146,7 @@ describe('the app ends an approval', () => {
     await call('progress', { request_id: id, claim_id, note: 'its job goes on as before' });
     assert.deepEqual(saved(), []);
     const own = await openSession(`${world.origin}/${world.secret()}/mcp`, await pairHostedWorker(world, 'local'));
-    assert.equal((await own('notify_owner', { text: 'from my own agent' })).state, 'stored');
+    assert.equal((await own('notify_owner', { text: 'from my own agent' })).state, 'waiting');
     assert.deepEqual(saved(), [{ worker: 'local', text: 'from my own agent' }]);
   });
 

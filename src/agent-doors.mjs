@@ -106,7 +106,7 @@ async function commandFor({ client, folder }, env, signal) {
 }
 
 // The last process belongs to the door, not to a later /seen request. A disconnected socket proves nothing.
-export async function openClosed({ address, place, environment, process: last = place?.process, line }) {
+export async function openClosed({ address, place, environment, process: last = place?.process, line, still = () => true }) {
   if (!Number.isSafeInteger(last?.pid) || last.pid <= 1 || typeof last.start !== 'string' || !last.start.trim() ||
       process.platform === 'linux' && !/^\d+$/.test(last.start)) return refused('process_unknown');
   if (processAlive(last.pid, last.start)) return refused('client_running');
@@ -119,7 +119,10 @@ export async function openClosed({ address, place, environment, process: last = 
   try { if (!fs.statSync(place.folder).isDirectory()) return refused('folder_missing'); }
   catch { return refused('folder_missing'); }
   const command = await commandFor(place, environmentFor(environment, place));
-  return typeof command === 'function' ? command(id, line) : command;
+  // The look for the client took a while. The person may have said no since, or opened the session.
+  if (typeof command !== 'function') return command;
+  if (!still()) return refused('switched_off');
+  return processAlive(last.pid, last.start) ? refused('client_running') : command(id, line);
 }
 
 function privateFolder(dataDir) {

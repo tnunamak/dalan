@@ -44,13 +44,23 @@ export function migrateAgentCalls(db,nowMs) {
     CREATE TABLE IF NOT EXISTS agent_call_items(kind TEXT NOT NULL CHECK(kind IN ('result','question','message')), id TEXT NOT NULL, call_id TEXT, PRIMARY KEY(kind,id)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS agent_message_places( -- unclear: there were several agents, and nobody could say which one is meant
       message_id TEXT PRIMARY KEY, place TEXT, request_id TEXT, unclear INTEGER NOT NULL DEFAULT 0, called_ms INTEGER, handed_ms INTEGER, closed_ms INTEGER) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS agent_message_places_unclear ON agent_message_places(unclear) WHERE closed_ms IS NULL;
+    CREATE INDEX IF NOT EXISTS agent_message_places_called ON agent_message_places(called_ms) WHERE called_ms IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS agent_message_places_handed ON agent_message_places(handed_ms) WHERE closed_ms IS NULL;
     CREATE TABLE IF NOT EXISTS agent_call_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID`);
   db.prepare("INSERT OR IGNORE INTO agent_call_settings VALUES('since',?)").run(String(nowMs));
 }
 
+const MESSAGES=`SELECT m.message_id,m.worker,m.created_at,m.state,m.read_at,p.place,p.request_id,p.called_ms,p.handed_ms,p.closed_ms,
+      EXISTS(SELECT 1 FROM messages a WHERE a.in_reply_to=m.message_id) answered FROM agent_messages m JOIN agent_message_places p USING(message_id)`;
+/** Read with every `dalan status`; scripts/lib/status-plan.mjs says why that is cheap. */
+export const OPEN_MESSAGES_SQL=`${MESSAGES} WHERE p.closed_ms IS NULL AND m.message_id IN (SELECT message_id FROM agent_messages WHERE read_at IS NULL
+      UNION ALL SELECT message_id FROM agent_message_places WHERE unclear=1 AND closed_ms IS NULL) ORDER BY m.created_at,m.message_id`;
+
 /** `openClosed` carries on a session whose client is not running. `starts` gives the starts of T3 threads in the last day, and the limits.
- *  `thread` is the T3 thread that limits.json names for messages, null when it says nobody, and undefined when it says nothing. */
-export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoice=()=>{},openClosed=async()=>({accepted:false,reason:'not_supported'}),rules=CALL_RULES,log=()=>{},stopping=()=>false}) {
+ *  `thread` is the T3 thread that limits.json names for messages, null when it says nobody, and undefined when it says nothing.
+ *  `threadMay` is false for a thread that the owner excluded. `perWorker`: how many messages of one remote agent may call somebody in a day. */
+export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoice=()=>{},openClosed=async()=>({accepted:false,reason:'not_supported'}),threadMay=()=>true,perWorker=6,rules=CALL_RULES,log=()=>{},stopping=()=>false}) {
   const db=store.db, now=()=>store.nowMs();
   store.inTransaction(()=>migrateAgentCalls(db,now()));
   const setting=key=>db.prepare('SELECT value FROM agent_call_settings WHERE key=?').get(key)?.value??null;
@@ -104,29 +114,46 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
     db.prepare('INSERT OR IGNORE INTO agent_message_places(message_id,place,request_id,unclear) VALUES(?,?,?,?)').run(messageId,to.place,requestId,Number(to.reason==='several'));
     if(!ring) db.prepare("INSERT OR IGNORE INTO agent_call_items VALUES('message',?,NULL)").run(messageId);
   }
-  const MESSAGES=`SELECT m.message_id,m.worker,m.created_at,m.state,m.read_at,p.place,p.request_id,p.called_ms,p.handed_ms,
-      EXISTS(SELECT 1 FROM messages a WHERE a.in_reply_to=m.message_id) answered FROM agent_messages m JOIN agent_message_places p USING(message_id)`;
-  /** Everything that nobody has taken. Where the receiver was unclear, only an answer or the owner ends it. */
-  const openMessages=()=>db.prepare(`${MESSAGES} WHERE p.closed_ms IS NULL AND (m.read_at IS NULL OR p.unclear=1) ORDER BY m.created_at,m.message_id`).all()
-    .filter(row=>!row.answered);
+  /** Everything that nobody has taken; what T3 Code took is handed over. Where the receiver was unclear, only an answer or the owner ends it. */
+  const openMessages=()=>db.prepare(OPEN_MESSAGES_SQL).all().filter(row=>!row.answered&&row.state!=='delivered');
   /** What an agent hears of: what was sent to its place, what belongs to a job of its own, and what nobody could place. */
   function messagesFor({address,thread=null}) {
     const place=thread!==null?placeKey({client:'t3',thread}):db.prepare('SELECT place FROM owner_agents WHERE address=?').get(address)?.place??null;
-    return openMessages().filter(row=>row.state!=='delivered').filter(row=>row.request_id!==null?workOwner.isFor?.(row.request_id,{consumer:address,thread})
+    return openMessages().filter(row=>row.request_id!==null?workOwner.isFor?.(row.request_id,{consumer:address,thread})
       :row.place===null?choice().to!=='nobody':row.place===place);
   }
+  /** For a T3 thread that the owner does not choose any more: it keeps the message, and nothing is sent there. */
+  const leftBehind=place=>placeOf(place).client==='t3'&&placeOf(place).thread!==chosenThread();
+  /** Nothing of it left yet. An older version that ran in between may have sent what is `uncertain`, so it is only said. */
+  const unsent=row=>['stored','held'].includes(row.state);
   /** On the person's own list: what nobody read in half an hour, and at once what went to no agent. */
-  const forPerson=()=>openMessages().filter(row=>Date.parse(row.created_at)<=now()-rules.personMs||row.request_id===null&&row.place===null)
+  const forPerson=()=>openMessages().filter(row=>Date.parse(row.created_at)<=now()-rules.personMs||row.request_id===null&&(row.place===null||(placeOf(row.place).client==='t3'?leftBehind(row.place):!sessionAt(row.place))))
     .map(row=>({message_id:row.message_id,worker:row.worker,since:row.created_at}));
   /** Messages about a job, for the T3 thread that sent it (src/thread-messages.mjs). One that must call nobody is left out. */
-  const aboutJobs=()=>openMessages().filter(row=>row.request_id!==null&&row.state!=='delivered'&&!told('message',row.message_id));
+  const aboutJobs=()=>openMessages().filter(row=>row.request_id!==null&&unsent(row)&&!told('message',row.message_id)&&mayCall(row.worker));
   const isUnread=messageId=>openMessages().some(row=>row.message_id===messageId);
   /** The text went out to the program that asked for it. */
   function handed(messageId) {
     db.prepare('UPDATE agent_message_places SET handed_ms=coalesce(handed_ms,?) WHERE message_id=?').run(now(),messageId);
     db.prepare('UPDATE agent_messages SET read_at=coalesce(read_at,?) WHERE message_id=?').run(store.stamp(),messageId);
   }
-  const close=messageId=>{ handed(messageId); db.prepare('UPDATE agent_message_places SET closed_ms=? WHERE message_id=?').run(now(),messageId); };
+  /** The owner takes it off the list. That says nothing about the text: only `handed` does. */
+  function close(messageId) {
+    db.prepare('UPDATE agent_message_places SET closed_ms=coalesce(closed_ms,?) WHERE message_id=?').run(now(),messageId);
+    db.prepare('UPDATE agent_messages SET read_at=coalesce(read_at,?) WHERE message_id=?').run(store.stamp(),messageId);
+  }
+  /** A message called an agent, by whatever client. In the transaction that stores the bell: an older version does not send it then. */
+  function called(messageId) {
+    db.prepare('UPDATE agent_message_places SET called_ms=? WHERE message_id=?').run(now(),messageId);
+    db.prepare("UPDATE agent_messages SET state='uncertain' WHERE message_id=? AND state IN ('stored','held')").run(messageId);
+  }
+  /** The bell certainly did not leave. */
+  function notCalled(messageId) {
+    db.prepare('UPDATE agent_message_places SET called_ms=NULL WHERE message_id=?').run(messageId);
+    db.prepare("UPDATE agent_messages SET state='stored' WHERE message_id=? AND state='uncertain'").run(messageId);
+  }
+  /** Whether a message of this remote agent may still call somebody today. */
+  const mayCall=worker=>db.prepare('SELECT count(*) n FROM agent_message_places p JOIN agent_messages m USING(message_id) WHERE p.called_ms>? AND m.worker=?').get(now()-rules.windowMs,worker).n<perWorker;
   /** Handed over and never answered: nobody knows whether it was read. */
   const unanswered=()=>db.prepare(`${MESSAGES} WHERE p.handed_ms>? AND p.closed_ms IS NULL ORDER BY m.created_at DESC`).all(now()-rules.handedMs).filter(row=>!row.answered);
 
@@ -147,12 +174,19 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
   // ---- the bell
   const isOn=()=>setting('on')!==null;
   function wake(on) { store.inTransaction(()=>{ put('asked',1); if(!on||!isOn()) put('on',on?now():null); }); return status(); }
-  /** Why no bell may ring now, or null. */
-  function closedFor(address,asks) {
+  /** What the owner said, apart from the numbers: why nothing may start now, or null. */
+  function shut() {
     if(!isOn()) return 'off';
     if(stopping()||store.paused()) return 'paused';
     const gate=continuationPolicyGate(db,{owner:W2_OWNER,now:now()});
-    if(!gate.ok) return gate.reason.replace(/^inbox_only:/,'');
+    return gate.ok?null:gate.reason.replace(/^inbox_only:/,'');
+  }
+  /** May a message go to the T3 thread that gets the messages? A thread that limits.json names has the owner's yes since before; one that was
+   *  chosen with `dalan messages to` needs the yes to start agents. */
+  const threadShut=threadId=>!threadMay(threadId)||setting('choice')!==null&&!isOn()?'off':null;
+  /** Why no bell may ring now, or null. */
+  function closedFor(address,asks) {
+    const why=shut(); if(why!==null) return why;
     const {total,limits}=starts(), from=now()-rules.windowMs, count=(own='')=>db.prepare(`SELECT count(*) n FROM agent_calls WHERE state='rung' AND at_ms>?${own?' AND address=?':''}`).get(from,...(own?[own]:[])).n;
     return count(address)>=limits.thread-(asks?0:limits.threadKept)||count()+total>=limits.total-(asks?0:limits.totalKept)?'limit':null;
   }
@@ -164,7 +198,7 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
   function waitingFor(address) {
     const old=now()-rules.graceMs, work=workOwner.unreadFor({consumer:address}).filter(row=>Date.parse(row.at)<=old&&!sentBefore(row.request_id)&&!told('result',row.request_id)&&(row.question_id||Date.parse(row.at)>=Number(setting('on')))) // what ended before the yes only stays on the list
       .map(row=>row.question_id?{kind:'question',id:`${row.request_id}/${row.question_id}`,request_id:row.request_id,human:row.human===true}:{kind:'result',id:row.request_id,request_id:row.request_id,outcome:row.outcome});
-    const mail=messagesFor({address}).filter(row=>row.place!==null||row.request_id!==null).filter(row=>row.place===null||sessionAt(row.place)?.address===address)
+    const mail=messagesFor({address}).filter(row=>row.place!==null||row.request_id!==null).filter(row=>row.place===null||sessionAt(row.place)?.address===address).filter(row=>unsent(row)&&mayCall(row.worker))
       .map(row=>({kind:'message',id:row.message_id,worker:row.worker,job:row.request_id}));
     return [...mail,...work].filter(item=>!told(item.kind,item.id));
   }
@@ -180,16 +214,14 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
     db.prepare("INSERT INTO agent_calls VALUES(?,?,'rung',?)").run(id,address,at);
     for(const item of items) {
       db.prepare('INSERT INTO agent_call_items VALUES(?,?,?)').run(item.kind,item.id,id);
-      if(item.kind!=='message') continue;
-      db.prepare('UPDATE agent_message_places SET called_ms=? WHERE message_id=?').run(at,item.id);
-      db.prepare("UPDATE agent_messages SET state='uncertain' WHERE message_id=? AND state IN ('stored','held')").run(item.id);
+      if(item.kind==='message') called(item.id);
     }
     return id;
   }
   /** Nothing left this computer, so nothing was told. */
   const undo=(id,items)=>store.inTransaction(()=>{
     db.prepare("UPDATE agent_calls SET state='refused' WHERE call_id=?").run(id); db.prepare('DELETE FROM agent_call_items WHERE call_id=?').run(id);
-    for(const item of items) if(item.kind==='message') { db.prepare('UPDATE agent_message_places SET called_ms=NULL WHERE message_id=?').run(item.id); db.prepare("UPDATE agent_messages SET state='stored' WHERE message_id=? AND state='uncertain'").run(item.id); }
+    for(const item of items) if(item.kind==='message') notCalled(item.id);
   });
   const later=new Map(); // address -> when a closed session is tried again
   async function call(row) {
@@ -206,7 +238,7 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
     const words=bell(taken.items);
     if(open) { door.answer({bell:{id:taken.id,...words}}); return; }
     let sent;
-    try { sent=await openClosed({address:row.address,place:placeOf(row.place),process:JSON.parse(row.process),environment:JSON.parse(row.environment??'{}'),line:words.line_cli}); }
+    try { sent=await openClosed({address:row.address,place:placeOf(row.place),process:JSON.parse(row.process),environment:JSON.parse(row.environment??'{}'),line:words.line_cli,still:()=>store.inTransaction(shut)===null}); }
     catch(error) { log({kind:'agent_call_error',reason:String(error?.message??error).slice(0,200)}); return; } // it may have begun, so it stays rung
     if(sent?.accepted!==true) { undo(taken.id,taken.items); later.set(row.address,now()+10*MINUTE); }
   }
@@ -238,14 +270,16 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
   /** What the remote agent hears about its message. */
   const receipt=messageId=>store.inTransaction(()=>{
     const row=db.prepare(`${MESSAGES} WHERE m.message_id=?`).get(messageId); if(!row) throw new Error('message not found');
-    if(row.handed_ms!==null||row.read_at!==null) return {state:'handed_over',reason:null};
+    if(row.handed_ms!==null||row.state==='delivered') return {state:'handed_over',reason:null};
+    if(row.closed_ms!==null) return {state:'waiting',reason:'closed_by_owner'};
+    if(row.read_at!==null) return {state:'handed_over',reason:null}; // answered, or read before this version
     if(row.called_ms!==null) return {state:'called',reason:null};
     if(row.place===null&&row.request_id===null) return {state:'waiting',reason:choice().to==='nobody'?'nobody':destination().reason??'several'};
     if(row.place===null) return {state:'waiting',reason:'with_the_job'};
-    if(placeOf(row.place).client==='t3') return row.state==='delivered'?{state:'handed_over',reason:null}:row.state==='uncertain'?{state:'waiting',reason:'unsure'}:{state:'waiting',reason:row.state==='held'?'limit':'thread'};
+    if(placeOf(row.place).client==='t3') return row.state==='uncertain'?{state:'waiting',reason:'unsure'}:{state:'waiting',reason:row.state==='held'?'limit':leftBehind(row.place)?'gone':threadShut(placeOf(row.place).thread)??'thread'};
     const session=sessionAt(row.place); if(!session) return {state:'waiting',reason:'gone'};
     const asked=closedFor(session.address,false), openNow=isOpen(session.address);
-    return {state:'waiting',reason:asked??(openNow&&!doors.get(session.address).canRing||!openNow&&session.process===null?'cannot_be_called':openNow?'soon':'closed')};
+    return {state:'waiting',reason:asked??(!mayCall(row.worker)?'limit':openNow&&!doors.get(session.address).canRing||!openNow&&session.process===null?'cannot_be_called':openNow?'soon':'closed')};
   });
   function status() {
     const places=db.prepare('SELECT place,max(typed_ms) typed_ms,max(seen_ms) seen_ms FROM owner_agents WHERE seen_ms>? GROUP BY place ORDER BY coalesce(max(typed_ms),0) DESC,max(seen_ms) DESC').all(now()-rules.knownMs)
@@ -253,5 +287,11 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
     const chosen=choice();
     return {choice:{...chosen,...(chosen.place?{label:placeLabel(chosen.place)}:{})},wake:isOn(),asked:setting('asked')!==null,places,waiting:openMessages().map(row=>({message_id:row.message_id,worker:row.worker,since:row.created_at,...(row.request_id?{request_id:row.request_id}:{}),place:row.place===null?null:placeLabel(row.place)}))};
   }
-  return {remember,seen,knows,rung,aboutJobs,isUnread,chosenThread,place:placeOf,line,door,tick,wake,isOn,choice,choose,destination,admit,messagesFor,openMessages,unanswered,forPerson,handed,close,elsewhere,receipt,status};
+  // Messages from before places, or that an older version saved in between: they get a place now, so their sender can ask about them.
+  store.inTransaction(()=>{ for(const {message_id} of db.prepare(`SELECT message_id FROM agent_messages m WHERE (read_at IS NULL OR created_at>?)
+    AND NOT EXISTS(SELECT 1 FROM agent_message_places p WHERE p.message_id=m.message_id)`).all(new Date(now()-rules.handedMs).toISOString())) admit(message_id);
+    // Who writes another thread into limits.json and restarts Dalan means the waiting messages too. A choice while Dalan runs moves none.
+    if(setting('choice')===null&&thread) db.prepare(`UPDATE agent_message_places SET place=? WHERE place LIKE '["t3",%' AND called_ms IS NULL AND handed_ms IS NULL AND message_id IN
+      (SELECT message_id FROM agent_messages WHERE read_at IS NULL AND state IN ('stored','held'))`).run(placeKey({client:'t3',thread})); });
+  return {remember,seen,knows,rung,aboutJobs,isUnread,chosenThread,place:placeOf,line,door,tick,wake,isOn,choice,choose,destination,admit,messagesFor,openMessages,unanswered,forPerson,handed,close,called,notCalled,threadShut,elsewhere,receipt,status};
 }

@@ -220,6 +220,8 @@ for (const client of ['claude', 'codex', 'opencode']) test(client + ' closed: re
   assert.equal((await openClosed(args)).reason, 'client_running');
   host.child.stdin.end();
   await host.done;
+  assert.equal((await openClosed({ ...args, still: () => false })).reason, 'switched_off'); // the person said no during the look
+  assert.equal(f.calls().length, 0);
   assert.deepEqual(await openClosed(args), { accepted: true });
   const sent = await waitFor(() => f.calls()[0]);
   assert.deepEqual(sent.args, client === 'claude' ? ['--bg', '--resume', id, bell.line_cli]

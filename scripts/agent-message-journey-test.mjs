@@ -45,7 +45,7 @@ async function client(args = [], env = {}, name = 'dalan_status', input = {}) {
   try {
     const hello = await ask('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '0' } });
     return { hello: hello.instructions, reply: await ask('tools/call', { name, arguments: input }) };
-  } finally { mcp.kill(); await once(mcp, 'exit'); }
+  } finally { mcp.stdin.end(); await once(mcp, 'exit'); }
 }
 test('an agent of the user hears of it by itself, whatever its client, and never hears the words as its own instruction', async () => {
   const start = as(CLAUDE, 'inbox', '--notice'), turn = as(CLAUDE, 'inbox', '--turn');
@@ -102,7 +102,7 @@ test('an agent without a shell lists, opens and answers a message with the tools
   const run = async (name, args) => { const mcp = await client([], {}, name, args); return mcp.reply; };
   assert.ok(JSON.stringify(await run('dalan_inbox', {})).includes(sent.message_id));
   assert.match(JSON.stringify(await run('dalan_result', { request_id: sent.message_id })), /Which branch\?/);
-  assert.equal((await call(lark, 'get', { request_id: sent.message_id })).message.state, 'handed_over');
+  assert.equal((await call(lark, 'get', { request_id: sent.message_id })).message.state, 'handed_over'); // confirmed after its reply was out, before it ended
   const reply = await run('dalan_more', { tool: 'dalan_tell', arguments: { text: 'main', reply_to: sent.message_id } }); assert.notEqual(reply.isError, true, JSON.stringify(reply));
   assert.equal((await call(lark, 'get', { request_id: sent.message_id })).message.answers[0].text, 'main');
 });

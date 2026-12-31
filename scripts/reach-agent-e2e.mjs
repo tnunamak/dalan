@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { after, before, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -110,4 +110,22 @@ test('a message without a job goes to nobody when several agents are known, and 
   const before = calls().length; await dalan(null, 'messages', 'to', 'nobody'); assert.match((await tool('notify_owner', { text: 'WORDS: to nobody' })).note, /The owner reads messages there/);
   assert.equal(calls().length, before); await host.end();
   const ids = calls().flatMap(call => call.args.join(' ').match(/dalan (?:get|questions) \S+?(?=\))/g)); assert.equal(new Set(ids).size, ids.length, 'nothing was called twice');
+});
+
+test('a text that did not get out is not handed over: a closed pipe, a full disk, an MCP client that is gone', async () => {
+  await dalan(null, 'messages', 'to', 'nobody'); const say = async () => (await tool('notify_owner', { text: `WORDS ${++n}` })).message_id, state = async id => (await tool('get', { request_id: id })).message.state;
+  const command = [process.execPath, path.join(repo, 'bin/dot-worker.mjs'), 'get'], shell = (id, how) => spawnSync('/bin/bash', ['-c', `"$@" ${how}`, 'probe', ...command, id, '--json'], { cwd: folder, env: envFor({}), encoding: 'utf8' });
+  const [pipe, full, gone, read] = await Promise.all([say(), say(), say(), say()]);
+  shell(pipe, '| head -c0'); assert.equal(await state(pipe), 'waiting', 'a closed pipe');
+  assert.notEqual(shell(full, '> /dev/full').status, 0); assert.equal(await state(full), 'waiting', 'a full disk');
+  const ask = async (id, closed) => { const host = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { cwd: folder, env: envFor({}), stdio: ['pipe', 'pipe', 'ignore'] }); let out = ''; if (closed) host.stdout.destroy(); else host.stdout.on('data', data => { out += data; });
+    host.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'dalan_result', arguments: { request_id: id } } }) + '\n'); if (!closed) await waitFor(() => out.includes('WORDS'), 'the reply'); host.stdin.end(); await once(host, 'close'); };
+  await Promise.all([ask(gone, true), ask(read, false)]); assert.equal(await state(gone), 'waiting', 'an MCP client that is gone'); assert.equal(await state(read), 'handed_over');
+});
+
+test('a job that was sent with "no delivery" calls nobody, and is on the list', async () => {
+  const host = await session('codex'), sent = JSON.parse(await dalan('codex', 'submit', '--brief', `Quiet ${++n}.`, '--worker', 'lark', '--action', 'Read it later.', '--deliver', 'none', '--json')), before = calls().length;
+  assert.match(sent.your_session, /Dalan starts no turn for it/); const { claim_id: claim } = await tool('claim', { request_id: sent.request_id, claimant: 'lark' }); await finish({ id: sent.request_id, claim });
+  const loud = await claimed('codex'); await finish(loud); await waitFor(() => calls().some(call => call.args.join(' ').includes(loud.id)), 'the ordinary job calls');
+  assert.ok(!calls().slice(before).some(call => call.args.join(' ').includes(sent.request_id))); assert.match(await dalan('codex', 'inbox', '--all'), new RegExp(sent.request_id)); await host.end();
 });

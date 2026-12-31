@@ -77,7 +77,7 @@ try {
   const stdio = async messages => {
     const out = [];
     await main({ input: Readable.from(messages.map(x => Buffer.from(JSON.stringify(x) + '\n'))), output: { write(text) { out.push(JSON.parse(text)); } }, requesterWork: route, env: { DALAN_TOOLS: 'full' } });
-    return out;
+    return out.sort((a, b) => a.id - b.id); // two calls run side by side
   };
   const offer = (id, version) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'dalan_work_offer', arguments: { assignment: job(version, 'fixture-version-offer') } } });
   const replies = await stdio([offer(1, 3), offer(2, 0)]);

@@ -134,10 +134,12 @@ test('upgrade: legacy bridge_state receipts backfill by stable key, once, with n
 });
 
 async function withNotes(t,h,thread) {
-  const {migrateAgentMessages}=await import('../src/agent-messages.mjs');
-  h.db.exec('CREATE TABLE messages(message_id TEXT)');migrateAgentMessages(h.db);
+  const {migrateAgentMessages}=await import('../src/agent-messages.mjs'),{migrateAgentCalls,placeKey}=await import('../src/agent-calls.mjs');
+  h.db.exec('CREATE TABLE messages(message_id TEXT)');migrateAgentMessages(h.db);migrateAgentCalls(h.db,Date.now());
   bindOwnerAttention(h.db,h.effects,thread);
   return ownerAttention({db:h.db,effects:h.effects,transact:h.transact,threadId:thread,log:()=>{},
+    admit:id=>h.db.prepare('INSERT INTO agent_message_places(message_id,place) VALUES(?,?)').run(id,placeKey({client:'t3',thread})),
+    where:id=>({state:h.db.prepare('SELECT state FROM agent_messages WHERE message_id=?').get(id).state,reason:null}), // what the ledger did with it
     sanitize:(title,message)=>({title,message}),stamp:()=>new Date(h.clock.now).toISOString(),send:async args=>{h.sent.push(args);return {state:'accepted'};}});
 }
 

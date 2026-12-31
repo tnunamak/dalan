@@ -298,3 +298,105 @@ npx -y everystate@0.4.2 -deadlock -config OwnerMessages.cfg OwnerMessages.tla
 | `OwnerMessagesLive` | no error: once the owner stops, every message is shown |
 | `OwnerMessagesOldestFirst`, `OwnerMessagesUntellNoRefusal` | violated: planted faults that the model must find |
 | `OwnerMessagesWitness`, `OwnerMessagesStarve` | violated on purpose: while new messages keep coming, the oldest unread one can stay off the page. The agent still sees the exact total, and the sender sees the number and the age of the oldest |
+
+## Reach my agent: one bell and an unread list
+
+`ReachAgent.tla` models the non-T3 session path in `src/agent-calls.mjs` at
+`f89f9af936f2be3fc32de6b976d7af3c66f70ee7`, with the door and hand-over
+boundaries in `agent-doors.mjs` and `server.mjs`. Two sessions (a1, a2) share a
+place, b is elsewhere, and one message and one ordinary job result can wait
+together. The call item and the compatibility state are durable; pending
+dispatch and incomplete command output are not. A lost bell is not a read.
+The old-version branch sends only unsent legacy message rows; a successful
+legacy send is abstracted as text handed to the old client, not proof of
+understanding. The main configuration assumes no ambiguous old send: the
+separate OldUncertain configuration deliberately challenges that assumption.
+
+Run from this directory with Node 24 and Everystate 0.4.2 (no Java):
+
+```sh
+npx -y everystate@0.4.2 -deadlock -config ReachAgent.cfg ReachAgent.tla
+for c in LateMark HandAtRead LegacyUnsent OldUncertain PhysicalGate Witness Both Probe; do
+  npx -y everystate@0.4.2 -deadlock -config "ReachAgent$c.cfg" ReachAgent.tla
+done
+```
+
+Results at the pin (single worker; expected counterexamples exit 12, not 0):
+
+| Configuration | Result | Generated / distinct states |
+| --- | --- | ---: |
+| ReachAgent | no error, queue exhausted, depth 22, 41 s | 7,781,059 / 551,988 |
+| ReachAgentLateMark | NoDuplicate violated: record only after dispatch, rollback before recording | 3,555 / 1,085 |
+| ReachAgentHandAtRead | HonestHandover violated: mark on request instead of after output | 121 / 64 |
+| ReachAgentLegacyUnsent | NoDuplicate violated: leave old state unsent on new take | 3,555 / 1,109 |
+| ReachAgentOldUncertain | NoDuplicate violated: ambiguous legacy send then forward | 18,846 / 4,318 |
+| ReachAgentPhysicalGate | Gated violated at physical dispatch after permission changes | 896 / 366 |
+| ReachAgentWitness | NotDelivered violated on purpose: bell heard, then message handed over | 82,044 / 24,991 |
+| ReachAgentBoth | NotBothRung violated on purpose: both things rang and both same-place sessions are open and list the message | 211,035 / 33,485 |
+
+The core checks type bounds, a duplicate-effect observer (not used to gate
+calls), output-before-hand-over, computed agent/person lists, authorization
+at the durable take transaction, and a saved-home observer independent of
+later choices. The ordinary gate property is about the linearization point,
+not a promise that an already-reserved closed-client launch cannot occur
+after off. PhysicalGate checks the stronger interpretation. The three first
+negative configurations are planted faults; the next two challenge actual
+compatibility/dispatch assumptions, not production fix candidates in this
+patch. Witness and Both are intentionally failing reachability assertions;
+they are not failed safety checks.
+
+To verify action reachability independently, reuse the included Probe
+configuration with every action label. A violation of NotAction proves
+that action occurred, rather than assuming an enabled branch is reachable.
+
+```sh
+for a in save clock choice open cut return end limit off on tick heard lost \
+         refused request give confirm dies restart rollback forward old-send; do
+  sed "s/Probe = \"return\"/Probe = \"$a\"/" ReachAgentProbe.cfg > /tmp/reach-probe.cfg
+  npx -y everystate@0.4.2 -deadlock -config /tmp/reach-probe.cfg ReachAgent.tla
+done
+sed 's/Fault = "none"/Fault = "late-mark"/;s/Probe = "return"/Probe = "late-mark"/' \
+  ReachAgentProbe.cfg > /tmp/reach-probe.cfg
+npx -y everystate@0.4.2 -deadlock -config /tmp/reach-probe.cfg ReachAgent.tla
+```
+
+22 ordinary labels and the mutation-only late-mark label each produced
+the expected NotAction violation. The Witness trace is Save, Clock,
+Tick, Heard, Request, Give, Confirm. The two-item witness additionally
+requires both to have rung, both same-place doors open and both lists to
+contain the unread message. Deadlock is disabled intentionally: the
+owner may stop, nobody need open a session, and the list—not guaranteed
+start or eventual comprehension—is the fallback.
+
+### Bounds and what the proof does not say
+
+One immutable winner per job, no questions, patch decisions, parent line,
+T3 reminders, wait/delegate arbitration, or competing notification path
+for the result. One item per serialized bell transaction abstracts a
+batch (bounded to 20 in the real implementation); no batch half-write
+under transaction atomicity. Session identities are known throughout;
+fixed tie order replaces typed/seen time and client/config/folder
+matching. A cut door models the live-but-unreachable process; expiry and
+closed-client probe details are abstracted. Clock advances a message
+directly to the 30-minute threshold; a result first becomes eligible
+after grace, then transfers to the person. Rolling-day counts,
+quiet hours, pauses, result spacing, retry delays, and the result's
+before-yes filter are abstracted by a gate/eligibility boundary (the
+model permissively includes results that code would leave on the list).
+The "off" and "full" states represent a blocked gate, not individual
+quota counters. Restart and rollback preserve all durable rows; old saves,
+old actual client outcomes, schema migration, old reads and expiry of
+known places are not proved. A command that dies before confirmation
+leaves a new unread message eligible to be opened again. For the result,
+Give abstracts its existing result read receipt, not the message's
+two-call protocol. There is no assumption of fairness or that a bell
+will be heard. No proof of actual client behavior, real time, storage
+failure, or all-version upgrade compatibility.
+
+### What the model changed in the code
+
+- `ReachAgentOldUncertain`: a message that the older version may have sent rang again after the way forward. Now only what is `stored` or `held` rings.
+- `ReachAgentPhysicalGate`: a closed session could start after `dalan wake off`, because the look for its client takes a moment. Now the yes is asked again directly before the client starts.
+- Outside the model: a message for an agent that is gone reached the list of the person only after 30 minutes. Now it is there at once.
+
+`ReachAgent.tla` gates a bell where it is stored; the second look is in `openClosed` (src/agent-doors.mjs) and has a test there.

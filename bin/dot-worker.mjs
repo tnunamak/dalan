@@ -1670,8 +1670,8 @@ async function main() {
       }
       if(isAgentMessageId(id)) { // a message from an agent: opening it marks it read, --peek does not
         result=withAgentWords(await request('/agent-messages?id='+encodeURIComponent(id)+(args.includes('--peek')?'&peek=1':'&confirm=1'),'GET',null,{'x-operator-key':operator()}));
-        // Only after the text is out: a command that dies before that leaves the message unread.
-        if(!args.includes('--peek')) afterOutput=()=>request('/agent-messages/'+encodeURIComponent(id)+'/handed','POST',{},{'x-operator-key':operator()});
+        // Only after the text is out: a command that dies before that leaves the message unread. An MCP server says it itself, once its reply is out.
+        if(!args.includes('--peek')&&process.env.DALAN_ENTRY_ROUTE!=='mcp_stdio') afterOutput=()=>request('/agent-messages/'+encodeURIComponent(id)+'/handed','POST',{},{'x-operator-key':operator()});
         break;
       }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+readerQuery({peek:Boolean(headers['x-operator-key'])||args.includes('--peek')}),'GET',null,headers); if(!id.startsWith('msg_')) { indexArtifacts(id,result); if(!headers['x-operator-key']) warnAnonymousRead(result); }
@@ -2716,7 +2716,11 @@ async function main() {
   if(['get','wait','status','jobs','recent-jobs','submit','questions','answer','decide','cancel'].includes(command)) { const waits=await waitingLine({reply:true}); if(waits) console.error(waits); }
   // JSON and piped output keep a worker's words as sent, so stderr says what they are, before them. A terminal's own views mark them.
   if(['get','wait','questions','inbox','submit'].includes(command)&&(!plainOutput||!process.stdout.isTTY)&&(workerWords||holdsWorkerWords(result))) console.error(REPORT_NOTICE_LINE);
-  console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
+  const shown=plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2));
+  // What follows from the output needs to know that it went out: a full disk or a closed pipe is no output.
+  if(afterOutput) await new Promise((done,failed)=>{ process.stdout.once('error',failed); process.stdout.write(shown+'\n',error=>error?failed(error):done()); })
+    .catch(error=>{ afterOutput=null; process.exitCode=1; console.error(`dalan: the output could not be written (${error.code??error.message}); nothing is marked as read`); });
+  else console.log(shown);
   if(endNote) console.error(endNote);
   if(afterOutput) await afterOutput().catch(error=>console.error(`dalan: the message stays unread (${error.message})`));
 }

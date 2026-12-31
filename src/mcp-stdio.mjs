@@ -47,6 +47,7 @@ import { serviceHomeFor } from './default-home.mjs';
 import { submitIntent, senderIsDone, alreadySentNote } from './submit-intent.mjs';
 import { callerWakeDecision, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_NO_SESSION } from './wake.mjs';
 import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-recovery.mjs';
+import { isAgentMessageId } from './agent-messages.mjs';
 import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { assertPortableRequesterMetadata, assertRequesterContextSelector, captureRequesterLocalContext, requesterAdvertisedContextLimit, requesterLocalContextSelection, withRequesterLocalContext } from './requester-local-context.mjs';
@@ -1848,6 +1849,13 @@ export async function main({ input = process.stdin, output = process.stdout, max
   });
   const wire=new StdioServerTransport(admitted,wireOutput,{maxBufferSize:maxFrameBytes+1});
   const send=frame=>wire.send(frame);
+  // The text of a message counts as handed over once the reply has left this process: the empty write ends after it, or fails with it.
+  const confirmMessage=async(message,frame)=>{
+    const asked=message?.method==='tools/call'?message.params:null, inner=asked?.name==='dalan_more'?{name:asked.arguments?.tool,arguments:asked.arguments?.arguments}:asked, id=inner?.arguments?.request_id;
+    if(inner?.name!=='dalan_result'||!isAgentMessageId(id)||!frame.result||frame.result.isError===true) return;
+    try { await new Promise((done,failed)=>wireOutput.write('',error=>error?failed(error):done())); } catch { return; }
+    await runCli(['messages','handed',id]);
+  };
   wire.onerror=()=>{void send(rpcError(null,-32700,'parse error')).catch(()=>{});};
   // Use the maintained framing transport but leave Dalan's raw application
   // extension routing on its exact revision. SDK core negotiation does not
@@ -1869,7 +1877,10 @@ export async function main({ input = process.stdin, output = process.stdout, max
       callbacks?.observe(message.params?._meta);
     }
     const say=withMessages(message?.method);
-    const work=answer(message,{requesterWork,signal:controller?.signal,clientProfile,pluginTools,callbacks}).then(say).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
+    const work=answer(message,{requesterWork,signal:controller?.signal,clientProfile,pluginTools,callbacks}).then(say).then(async frame=>{
+      if(!frame||controller?.signal.aborted) return;
+      await send(frame); await confirmMessage(message,frame);
+    },error=>{
       process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
       if(message?.method==='tools/call'&&message.params?.name==='claim'){
         try {
