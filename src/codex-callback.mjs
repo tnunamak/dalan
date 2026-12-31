@@ -48,12 +48,17 @@ function queueCommand(env) {
 
 // Only these fixed states can reach Codex. Question IDs and note times are local deduplication keys.
 function observe(row, id) {
+  const state = stopOf(row, id);
+  return state.retry || state.refused ? state : { ...state, broken: row.worker_break === true };
+}
+
+function stopOf(row, id) {
   if (row?.request_id !== id) return { refused: true };
   if (row.error === 'temporarily_unavailable') return { retry: true };
   if (row.error || typeof row.status !== 'string') return { refused: true };
   const { status, inbox } = row;
   if (ENDED.has(status))
-    return { status, keys: [status], read: inbox?.consumed || inbox?.read };
+    return { status, keys: [status] };
   if (status === 'checking' || status === 'held') return {};
   const questions = inbox?.waiting_on_answers ?? (inbox?.waiting_on_answer ? [inbox.waiting_on_answer] : []);
   if (questions.length) return { status: 'question', keys: questions.map(q => 'question/' + q.question_id) };
@@ -115,7 +120,7 @@ export function codexCallbacks(env, workLink, plugin = false) {
       return;
     }
     // A break has no identity of its own. Once it is over, the next one is news.
-    if (!state.keys?.includes('worker_break')) sent.get(job.key)?.delete('worker_break');
+    if (!state.broken) sent.get(job.key)?.delete('worker_break');
     if (state.status === 'question') job.due = Date.now();
     else if (state.status) job.due = Math.min(job.due, Date.now() + GROUP_MS);
     else job.due = Infinity;
@@ -157,7 +162,7 @@ export function codexCallbacks(env, workLink, plugin = false) {
       if (jobs.get(job.key) !== job) continue; // An arming call may have returned this stop already.
       const state = states[i];
       const old = alreadySent(job, state), ended = ENDED.has(state.status);
-      if (state.refused || state.read || job.expires <= Date.now() || (old && ended)) {
+      if (state.refused || job.expires <= Date.now() || (old && ended)) {
         jobs.delete(job.key);
         if (state.refused) log('Dalan could not check a job');
       } else if (old) {
@@ -198,7 +203,7 @@ export function codexCallbacks(env, workLink, plugin = false) {
       for (const key of retire) jobs.delete(key);
       const now = Date.now();
       for (const job of fresh) jobs.set(job.key, { ...job, expires: now + DAY, poll: now + POLL_MS, due: Infinity });
-      for (const [i, job] of batch.entries()) if (!states[i].retry && !states[i].status) sent.get(job.key)?.delete('worker_break');
+      for (const [i, job] of batch.entries()) if (!states[i].retry && !states[i].broken) sent.get(job.key)?.delete('worker_break');
       schedule();
       if (waiting.length) {
         const notice = lines.length ? 'This session gets a message for pending jobs ' + waiting.map(job => job.id).join(', ') + '.' :
@@ -207,7 +212,8 @@ export function codexCallbacks(env, workLink, plugin = false) {
       }
       return { message: lines.join('\n') };
     },
-    // The main session has just read this job through this process. Dalan's inbox does not record a recovery as a read.
+    // The main session has just read this job through this process, so it needs no message. Dalan's own read mark does not
+    // say who read: a person's look in a terminal must not cancel the message that Codex was promised.
     read(root, id, status) {
       if (ENDED.has(status)) jobs.delete(root + '/' + id);
     },

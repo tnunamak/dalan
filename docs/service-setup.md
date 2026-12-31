@@ -41,7 +41,7 @@ For a program on this computer (Codex CLI, for example) the line also has `--con
 
 Do not approve a code you did not request, and do not share the connector URL or codes.
 
-Next, [send your first job](getting-started.md#give-your-connected-agent-a-job), using `assistant` as the worker name. Dalan queues jobs; you must ask your agent to claim them. A new installation has no repository grants or permission to run host checks.
+Next, [send your first job](getting-started.md#give-your-connected-agent-a-job), using `assistant` as the worker name. Dalan queues jobs. Ask your agent to claim them, or let it [check by itself](pull-workers.md#ways-to-start-a-run). A new installation has no repository grants or permission to run host checks.
 
 ### How your bridge gets a public address
 

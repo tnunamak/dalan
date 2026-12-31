@@ -73,7 +73,11 @@ async function fixture(t, options = {}) {
       const subagent_id = new URL(req.url, 'http://fixture').searchParams.get('id');
       return res.end(JSON.stringify({ subagent_id, work: [] }));
     }
-    if (req.url.startsWith('/get?')) {
+    if (req.url.startsWith('/owner-offer-inspect?')) {
+      const query = new URL(req.url, 'http://fixture').searchParams, request_id = query.get('id');
+      return res.end(JSON.stringify({ request_id, subagent_id: query.get('subagent_id'), inspection: 'status_only', status: states.get(request_id).status }));
+    }
+    if (/^\/(get|wait)\?/.test(req.url)) {
       const query = new URL(req.url, 'http://fixture').searchParams, request_id = query.get('id');
       return res.end(JSON.stringify({ request_id, subagent_id: query.get('subagent_id'), status: 'claimed', ...states.get(request_id) }));
     }
@@ -239,31 +243,29 @@ test('one batch checks separate waits, a question flushes only its own session, 
   assert.deepEqual(f.messages()[1].slice(3), [child, '--message', 'Dalan job stopped (worker_break). Call dalan_result with request_id req_fourth.']);
 });
 
-test('the final look excludes results taken by any reader, including a shell, and read cancellations', async t => {
+test('somebody else reading a result does not cancel the promised message', async t => {
   const f = await fixture(t);
-  await f.call({ request_ids: ['req_first', 'req_second', 'req_third'], call_me_back: true });
-  f.states.set('req_first', finished);
-  f.states.set('req_second', { status: 'cancelled' });
-  f.states.set('req_third', { status: 'cancelled' });
-  await f.tick(20_000);
+  await f.call({ request_ids: ['req_first', 'req_second'], call_me_back: true });
   f.states.set('req_first', { status: 'finished', inbox: { consumed: true } });
-  f.states.set('req_third', { status: 'cancelled', inbox: { read: true } });
+  f.states.set('req_second', { status: 'cancelled', inbox: { read: true } });
+  await f.tick(20_000);
   await f.tick(30_000);
   await until(() => f.messages().length);
-  assert.deepEqual(f.messages().map(row => row[5]), ['Dalan job stopped (cancelled). Call dalan_result with request_id req_second.']);
-  assert.match((await f.call()).content[0].text, /stopped.*dalan_result/);
+  assert.equal(f.messages().length, 1);
+  assert.match(f.messages()[0][5], /req_first.*req_second/s);
 });
 
-test('a busy turn reads both results before the final look and gets no extra turn', async t => {
+test('a busy turn that reads both results itself gets no extra turn', async t => {
   const f = await fixture(t);
   const ids = ['req_first', 'req_other'];
   await f.call({ request_ids: ids, call_me_back: true });
   for (const id of ids) f.states.set(id, finished);
   await f.tick(20_000);
-  for (const id of ids) f.states.set(id, { status: 'finished', inbox: { consumed: true } });
-  await f.tick(30_000);
+  for (const [name, request_id] of [['dalan_result', ids[0]], ['dalan_wait', ids[1]]]) {
+    const reply = await f.call({ request_id }, mainOf(root), name);
+    assert.equal(reply.structuredContent?.status, 'finished', JSON.stringify(reply));
+  }
   t.mock.timers.tick(60_000);
-  assert.equal(f.requests.length, 3);
   assert.deepEqual(f.messages(), []);
 });
 
@@ -334,6 +336,9 @@ test('a result read through the plugin while its stop is waiting costs no extra 
   assert.equal((await recover('req_first')).structuredContent.status, 'claimed'); // Reading an open job keeps its watch.
   for (const id of ids) f.states.set(id, finished);
   await f.tick(20_000);
+  // A look at the state alone brings no report, so the message is still needed.
+  const glance = await f.call({ request_id: 'req_other', subagent_id: handle, inspect_only: true }, mainOf(root), 'dalan_work_recover');
+  assert.equal(glance.structuredContent.status, 'finished', JSON.stringify(glance));
   assert.equal((await recover('req_first')).structuredContent.status, 'finished');
   await recover('req_other', { sessionId: root, threadId: child }); // A sub-agent's reading is not the main session's.
   await f.tick(30_000);
@@ -382,6 +387,25 @@ test('a stop that Codex already knows does not end the watch: the finish still c
   await f.tick(30_000);
   await until(() => f.messages().length === 2);
   assert.match(f.messages()[1][5], /finished/);
+});
+
+test('one lasting worker break costs one turn, even when a note covers it for a while', async t => {
+  const f = await fixture(t);
+  await f.call();
+  f.states.set('req_first', { worker_break: true });
+  await f.tick(20_000);
+  await f.tick(30_000);
+  await until(() => f.messages().length === 1);
+  f.disconnect(true);
+  await f.call();
+  f.disconnect(false);
+  f.states.set('req_first', { worker_break: true, inbox: { unanswered_blocker: { at: 'time', text: 'BLOCKED: private' } } });
+  await f.tick(20_000);
+  f.states.set('req_first', { worker_break: true });
+  await f.tick(20_000);
+  await f.tick(20_000);
+  await f.tick(20_000);
+  assert.equal(f.messages().length, 1);
 });
 
 test('a question written as a note points to the job, which shows it, not to the empty question list', async t => {
@@ -523,8 +547,7 @@ test('the process refuses a batch that would put it over 64 jobs and can reuse a
   const arm = request_ids => f.call({ request_ids, call_me_back: true });
   for (let i = 0; i < 64; i += 16) assert.match((await arm(ids.slice(i, i + 16))).content[0].text, /end your turn/);
   assert.match((await arm(ids.slice(63))).content[0].text, /Too many/);
-  f.states.set(ids[0], { status: 'finished', inbox: { consumed: true } });
-  await f.tick(20_000);
-  assert.equal(f.requests.at(-1).length, 64);
+  f.states.set(ids[0], finished);
+  assert.equal((await f.call({ request_id: ids[0] }, mainOf(root), 'dalan_result')).structuredContent.status, 'finished');
   assert.match((await arm(ids.slice(63))).content[0].text, /end your turn/);
 });

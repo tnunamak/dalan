@@ -878,7 +878,7 @@ const handlers = {
       return asResult({value:{message}});
     }
     if(args.request_ids) return waitForSeveral([...new Set(args.request_ids)],seconds,signal,
-      clientProfile?.workToolsOnly?'dalan_work_recover, giving request_id and subagent_id':'dalan_result');
+      clientProfile?.workToolsOnly?'dalan_work_recover, giving request_id, and subagent_id if it has one':'dalan_result');
     const run = await runCli(['wait', args.request_id, '--timeout', String(seconds), ...namedMcpReader()], { timeoutMs:requesterWaitChildMs(seconds),signal });
     const invalidReply=()=>asResult({isError:true,value:{code:'wait_reply_invalid',request_id:args.request_id,error:unusableWait(args.request_id)}});
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
@@ -1653,11 +1653,11 @@ function toolsFor(profile) {
   // The Codex text is short, so that the short list stays under its 10,000 bytes. The answer to dalan_submit says the rest.
   return TOOLS.map(tool=>tool.name!=='dalan_wait'?tool:{...tool,
     ...(codex ? {annotations:{...tool.annotations,readOnlyHint:false,destructiveHint:false,openWorldHint:false}} : {}),
-    description:(codex ? 'call_me_back true: end your turn; a message (one turn of your plan) follows. ' : '') + description.replace(codex ? `default 120, maximum ${WAIT_MAX}` : `maximum ${WAIT_MAX}`,
+    description:(codex ? 'call_me_back: end your turn once Dalan confirms a message (one turn of your plan). ' : '') + description.replace(codex ? `default 120, maximum ${WAIT_MAX}` : `maximum ${WAIT_MAX}`,
       codex ? `maximum ${cap}` : `maximum ${cap} on this client, which stops a tool call after ${profile.toolTimeoutSec} s`),
     inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,
       ...(codex ? {call_me_back:{type:'boolean'}} : {}),
-      timeout_seconds:{...tool.inputSchema.properties.timeout_seconds,maximum:cap,description:codex?`Values above ${cap} are lowered to it.`:`Seconds; values above ${cap} are lowered to ${cap} because this client stops a tool call after ${profile.toolTimeoutSec} s.`}}}});
+      timeout_seconds:{...tool.inputSchema.properties.timeout_seconds,maximum:cap,description:codex?`Above ${cap} counts as ${cap}.`:`Seconds; values above ${cap} are lowered to ${cap} because this client stops a tool call after ${profile.toolTimeoutSec} s.`}}}});
 }
 export async function handleFrame(message, {requesterWork=localRequesterWork,signal,clientProfile,pluginTools,callbacks}={}) {
   const candidateId = message?.id;
@@ -1742,13 +1742,15 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
             const {contract_version,...operation}=args;
             return requesterWork(workTool.name,operation);
           });
-          if(session&&!session.child&&workTool.name==='dalan_work_recover'&&!reply.isError)
+          if(session&&!session.child&&workTool.name==='dalan_work_recover'&&params.arguments.inspect_only!==true&&!reply.isError) // inspect_only shows no report
             callbacks.read(session.root,params.arguments.request_id,reply.structuredContent?.status);
           return ok(reply);
         }
         const waitCap=params.name==='dalan_wait'&&isRecord(params.arguments)&&Number.isInteger(params.arguments.timeout_seconds)?requesterWaitMaxFor(clientProfile):WAIT_MAX;
         const callArgs=waitCap<params.arguments?.timeout_seconds?{...params.arguments,timeout_seconds:waitCap}:params.arguments;
         const result = await callTool(params.name, callArgs,{signal,clientProfile,callbacks,root:session?.child?null:session?.root,child:session?.child});
+        if (session && !session.child && !result?.isError && ['dalan_result','dalan_wait'].includes(params.name))
+          callbacks.read(session.root,params.arguments?.request_id,result?.structuredContent?.status);
         return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
       }
       default: return rpcError(id, -32601, `method not found: ${method}`);
