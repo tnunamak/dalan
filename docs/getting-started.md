@@ -122,7 +122,7 @@ dalan connect start --worker assistant
 
 `connect start` opens a sign-in window for 10 minutes. It prints the window's settings as JSON; without an error, the window is open. Run it again if the time is over.
 
-The install shows each route it can use and asks before it opens one. A computer behind a home router needs one of two things first: a provider that keeps your address the same (the install names one with a free plan, and [this list](https://github.com/tnunamak/gozar/blob/main/docs/providers.md) says what each needs), or an HTTPS address you already run. The free addresses that `dalan try --public` uses end with the trial. See [service setup](service-setup.md#how-your-bridge-gets-a-public-address).
+The install shows each route it can use and asks before it opens one. A computer behind a home router needs one of two things: a provider that keeps your address the same, or an HTTPS address you already run. The install offers to set up a provider that is free for personal use and needs an account ([what each provider needs](https://github.com/tnunamak/gozar/blob/main/docs/providers.md)). The free addresses that `dalan try --public` uses end with the trial. See [service setup](service-setup.md#how-your-bridge-gets-a-public-address).
 
 The install writes the private connector URL to a file and prints the file's path. Read it, add it to your agent's MCP settings and start the agent's sign-in:
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.150
+
+Connecting an agent in the cloud says in plain words what you need, and leads you there step by step.
+
+- **The installer explains the web address first.** An agent in the cloud reaches Dalan through a public web address. Before, `dalan service install` went straight into technical text, and `n` ended with an error. Now it says what the address gives you, what it costs, what it needs and who can read the traffic, and asks before the first step. If you answer `n`, or if there is no terminal, it changes nothing and prints the other ways.
+- **Each step says what to do.** You read one short instruction, with the provider's details below it. When you have finished a step and type `y`, the installer goes on; before, it stopped with an error. When a step does not finish, it shows the state and the provider's advice.
+- **The guide has all steps on one page.** [Use Dalan on whole repositories](docs/whole-repositories.md) says beforehand which account you need, how to add the link to Muse or ChatGPT, what to do when the sign-in time is over, and where to read the change and the tests. It also has a ready command for an address that you already have.
+
+The database keeps its number, 92. The list of tools that workers see stays the same.
+
 ## 0.9.149
 
 A worker on your own computer can run your project's tests, and a change that nobody tested says so.

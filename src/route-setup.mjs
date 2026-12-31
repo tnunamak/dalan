@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Writable } from 'node:stream';
 import { writeAtomic } from './as-files.mjs';
-import { describeFacts, OWNER } from './gozar-routes.mjs';
+import { describeFacts, describeSetupOffer, OWNER, setupNotTaken } from './gozar-routes.mjs';
 import { terminalSafe } from './terminal-safe.mjs';
 
 const cleanupPurposes = new Set(['reconcile', 'stop-connector', 'remove-resource', 'revoke-credential', 'disconnect']);
@@ -57,26 +57,58 @@ export function muteableTerminal(input, output) {
   };
 }
 
-function showAction(view, say) {
-  const action = view.nextAction;
-  if (!action) return;
-  for (const line of [action.label, action.disclosure.text, action.instructions, action.help, action.obtainUrl,
-    !action.step.browser && action.href, action.step.permission.label,
-    ...action.disclosure.links.map(link => link.href),
-    ...describeFacts(action.consent.facts),
-    ...(action.effects?.writes ?? []), ...(action.effects?.networkOrigins ?? []),
-  ]) if (line) say(line);
+// The words of one step. The person's words from Gozar come first and say what to do and where. The provider's own words follow as
+// details: they carry the exact command, record name or warning. What an approval covers (the disclosure, its links and the consent
+// facts) is left out only when the step just before showed exactly the same. Returns that block for the next step.
+function showAction(view, say, before) {
+  const action = view.nextAction, { person, step } = action;
+  if (person) { say(''); say(person.title); if (person.obtainHelp && !step.browser) say(person.obtainHelp); }
+  else say(action.label);
+  const details = new Set([action.instructions, action.help, action.obtainUrl, !step.browser && action.href]);
+  for (const line of details) if (line && line !== person?.obtainHelp) say(line);
+  const terms = [action.disclosure.text, ...action.disclosure.links.map(link => link.href), ...describeFacts(action.consent.facts)].filter(Boolean);
+  const block = JSON.stringify(terms);
+  if (block !== before) for (const line of terms) say(line);
+  for (const line of [...(action.effects?.writes ?? []), ...(action.effects?.networkOrigins ?? [])]) say(line);
   if (action.artifact) say(`Software artifact SHA-256 ${action.artifact.sha256}`);
   if (action.effects?.requiresPrivilege) say('This effect requires elevated privileges.');
   if (action.effects?.restartRequired) say('This effect requires a restart.');
-  if (action.step.resourceHandle) say(`Resource reference ${action.step.resourceHandle}`);
+  if (step.resourceHandle) say(`Resource reference ${step.resourceHandle}`);
+  for (const [index, option] of (step.options ?? []).entries()) say(`${index + 1}. ${option.label}`);
+  return block;
+}
+
+// Instructions and links are for the person to follow: Dalan only looks again afterwards. Every other step does something, so the
+// question names exactly what the person allows.
+const followed = action => action.kind === 'instructions' || (action.kind === 'open-url' && !action.step.browser);
+function stepQuestion(action) {
+  if (followed(action)) return 'Done? Type y, and Dalan looks again. [y/N] ';
+  if (action.kind === 'open-url') return `Approve "${action.step.permission.label}" and show the link for your browser? [y/N] `;
+  return `Approve "${action.step.permission.label}"? [y/N] `;
 }
 
 async function drive({ gozar, ref, view, say, ask, askSecret, handoff, cancelling }) {
   // Cancellation offers are separate decisions, including disconnect versus remote revocation.
+  // The state can change while the person reads. Gozar then refuses the answer to the old step; the new step gets its own question.
+  let refused = false;
+  const answer = async command => {
+    try { return await gozar.runSetupAction(command); }
+    catch (error) {
+      if (error?.code !== 'consent_mismatch') throw error;
+      const now = await gozar.readSetupOperation(ref);
+      if (now.revision === command.expectedSetupRevision) throw Object.assign(new Error('This setup step changed while you answered. Nothing was done. Run the same command again.', { cause: error }), { code: error.code });
+      say('This step changed while you answered, so nothing was done.');
+      refused = true;
+      return now;
+    }
+  };
+  let terms, attempted = false;
   for (;;) {
-    say(`Gozar setup is ${view.state}.`);
-    say(view.evidence.known ? view.evidence.value.summary : `Evidence unknown (${view.evidence.reason}).`);
+    // A step with a person's words says itself where the setup stands, except when something went wrong or an attempt did not finish it.
+    if (cancelling || !view.nextAction?.person || attempted || ['cancelled', 'denied', 'expired'].includes(view.state)) {
+      say(`Gozar setup is ${view.state}.`);
+      say(view.evidence.known ? view.evidence.value.summary : `Evidence unknown (${view.evidence.reason}).`);
+    }
     for (const resource of view.resources) {
       say(`${resource.label} (${resource.ownership}): ${resource.presence.known ? resource.presence.value ? 'present' : 'absent' : 'presence unknown'}, removal ${resource.removal}.`);
     }
@@ -91,8 +123,8 @@ async function drive({ gozar, ref, view, say, ask, askSecret, handoff, cancellin
         scopeReview.providerId !== view.scope.providerId || scopeReview.registryId !== view.scope.registryId || scopeReview.draftId !== view.scope.draftId) {
       throw new Error('The Gozar approval does not match the current setup offer.');
     }
-    showAction(view, say);
-    if (!ask || !yes(await ask(`Approve ${action.kind === 'open-url' && action.step.browser ? 'the browser handoff' : action.step.permission.label} for this setup step? [y/N] `))) return view;
+    terms = showAction(view, say, terms);
+    if (!ask || !yes(await ask(stepQuestion(action)))) return view;
     const approval = { kind: 'setup', digest: action.digest, disclosureRevision: action.disclosure.revision, consentFactsDigest: action.consent.consentFactsDigest };
     const scope = { ...ref, ...(view.scope.draftId && { draftId: view.scope.draftId }), expectedConfigurationRevision: view.scope.configurationRevision };
     const command = { ...scope, expectedSetupRevision: view.revision, actionId: action.id, approval };
@@ -105,7 +137,7 @@ async function drive({ gozar, ref, view, say, ask, askSecret, handoff, cancellin
         continue;
       }
       if (interactive.nextAction.href) await handoff(interactive.nextAction.href);
-      if (!yes(await ask('Check Gozar for current authorization evidence? [y/N] '))) return view;
+      if (!yes(await ask('Finished in the browser? Type y, and Dalan looks again. [y/N] '))) return view;
       next = await gozar.readSetupOperation(ref);
     } else if (action.kind === 'provide-secret') {
       if (!askSecret) { say('Open Dalan in a private interactive terminal to enter the credential.'); return view; }
@@ -115,7 +147,7 @@ async function drive({ gozar, ref, view, say, ask, askSecret, handoff, cancellin
       try {
         stored = await gozar.storeSecret({ ...scope, inputId: action.inputId, scopeId: view.scope.scopeId, bytes });
       } finally { bytes.fill(0); }
-      try { next = await gozar.runSetupAction({ ...command, secretHandle: stored.handle }); }
+      try { next = await answer({ ...command, secretHandle: stored.handle }); }
       finally {
         // Delete unused intake, including refusals. Gozar protects the handles already referenced by the operation or configuration.
         try { await gozar.discardSecret({ home: ref.home, handle: stored.handle }); }
@@ -128,20 +160,30 @@ async function drive({ gozar, ref, view, say, ask, askSecret, handoff, cancellin
       }
     } else if (action.kind === 'provide-value') {
       const options = action.step.options;
-      for (const [index, option] of (options ?? []).entries()) say(`${index + 1}. ${option.label}`);
-      const answer = await ask(`${action.valueLabel ?? action.label}: `);
-      if (!answer) return view;
-      const value = options ? options[Number(answer) - 1]?.value : answer;
-      if (!value) return view;
-      next = await gozar.runSetupAction({ ...command, value });
-    } else {
-      // For instructions and documentation links the SDK observes; the owner's acknowledgement cannot complete setup.
-      next = await gozar.runSetupAction(command);
-    }
+      const typed = await ask(options ? `Type the number of your choice (1-${options.length}): ` : `${action.valueLabel ?? action.label}: `);
+      if (!typed) return view;
+      const value = options ? options[Number(typed) - 1]?.value : typed;
+      if (!value) { say('That is not one of the numbers.'); attempted = false; continue; }
+      next = await answer({ ...command, value });
+    } else if (followed(action)) {
+      // Only an observation: the person's word cannot complete a step, and the step they finished is already another one for Gozar.
+      next = await gozar.readSetupOperation(ref);
+    } else next = await answer(command);
+    attempted = !followed(action) && !refused && (next.state === 'blocked' || next.nextAction?.id === action.id);
     // An attempted effect can advance the revision even when it fails. Offer it again only on a new owner invocation.
-    if (next.nextAction?.id === action.id && next.nextAction.digest === action.digest && next.state === view.state) return next;
+    if (!refused && next.nextAction?.id === action.id && next.nextAction.digest === action.digest && next.state === view.state) {
+      say(followed(action) ? 'Dalan does not see yet that this step is done.' : next.evidence.known ? next.evidence.value.summary : 'This step did not finish.');
+      return next;
+    }
+    refused = false;
     view = next;
   }
+}
+
+// Asked before the first step. Only a typed yes goes on; everything else leaves the computer as it was.
+export async function offerRouteSetup({ candidate, say, ask }) {
+  for (const line of describeSetupOffer(candidate)) say(line);
+  if (!yes(await ask(`Set up ${candidate.display.person?.sentenceName ?? candidate.display.label} now? [y/N] `))) throw setupNotTaken(candidate);
 }
 
 export async function runRouteSetup({ gozar, candidate, home, env, ...interaction }) {
@@ -158,7 +200,7 @@ export async function runRouteSetup({ gozar, candidate, home, env, ...interactio
     view = await gozar.runSetupAction({ ...ref, expectedSetupRevision: 0,
       expectedConfigurationRevision: candidate.configuration.revision, actionId: initial.id });
   }
-  interaction.say(`Setup operation ${ref.operationId}`);
+  interaction.say(`Setup operation ${ref.operationId} (you need this number only to cancel the setup).`);
   view = await drive({ gozar, ref, view, ...interaction });
   return setupComplete(view);
 }

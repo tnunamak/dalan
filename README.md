@@ -33,7 +33,7 @@ An agent that does a part of the work for another one is called a subagent. Your
 
 ## Set it up
 
-You need Claude Code 2.1.292 or newer, [Node.js](https://nodejs.org) 24 or newer, Git and Python 3.8 or newer, on macOS, Linux or [WSL](docs/compatibility.md). Another coding agent? [See its guide](docs/clients/README.md).
+You need Claude Code 2.1.292 or newer, [Node.js](https://nodejs.org) 24 or newer, Git and Python 3.8 or newer, on macOS, Linux with systemd, or [WSL](docs/compatibility.md). Another coding agent? [See its guide](docs/clients/README.md).
 
 **1. Install Dalan.**
 
@@ -45,7 +45,7 @@ npm install -g @tnunamak/dalan
 
 **2. Connect a subagent.** Choose where it runs:
 
-- **In the cloud:** a hosted subagent reaches Dalan through a public web address. [Connect Muse, ChatGPT or another cloud agent](docs/whole-repositories.md). Those steps include step 3, so go on with step 4 here. After you paste one text, Muse can look for jobs every 15 minutes; a check can run late. ChatGPT takes a job when you ask it: "Take the next Dalan job."
+- **In the cloud:** a hosted subagent reaches Dalan through a public web address. The installer helps you set one up; that is free for personal use and needs an account with the address provider. [Connect Muse, ChatGPT or another cloud agent](docs/whole-repositories.md). Those steps include step 3, so go on with step 4 here. After you paste one text, Muse can look for jobs every 15 minutes; a check can run late. ChatGPT takes a job when you ask it: "Take the next Dalan job."
 - **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files and run commands without asking. With [opencode](https://opencode.ai) 2, once you have installed it and checked the version that runs in your shell:
 
   ```sh
@@ -66,7 +66,7 @@ claude plugin install dalan --marketplace tnunamak/dalan
 
 > Make this library work in German, French, Spanish and Italian too. Each language gets its own grammar rules, a test file with at least 250 words, and a page in the docs.
 
-You don't have to mention Dalan. Claude Code does small edits itself, hands out whole parts, and tells you when the work is back. Meanwhile, the list under the prompt shows what is out.
+You don't have to mention Dalan. Claude Code does small edits itself, hands out whole parts, and tells you when the work is back and [which tests ran](docs/whole-repositories.md#results). Meanwhile, the list under the prompt shows what is out.
 
 <a id="other-agents"></a>
 
