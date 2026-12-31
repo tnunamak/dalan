@@ -62,7 +62,7 @@ export const OPEN_MESSAGES_SQL=`${MESSAGES} WHERE p.closed_ms IS NULL AND m.mess
 /** `openClosed` carries on a session whose client is not running. `starts` gives the starts of T3 threads in the last day, and the limits.
  *  `thread` is the T3 thread that limits.json names for messages, null when it says nobody, and undefined when it says nothing.
  *  `threadClosed` says why a T3 thread gets no message ('off', 'gone', 'thread': not known), or null. `perWorker`: how often one remote agent may call somebody in a day. */
-export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoice=()=>{},openClosed=async()=>({accepted:false,reason:'not_supported'}),threadClosed=()=>null,folderThere=fs.existsSync,perWorker=6,rules=CALL_RULES,log=()=>{},stopping=()=>false}) {
+export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoice=()=>{},openClosed=async()=>({accepted:false,reason:'not_supported'}),threadClosed=()=>null,folderThere=folder=>fs.statSync(folder,{throwIfNoEntry:false})?.isDirectory()===true,perWorker=6,rules=CALL_RULES,log=()=>{},stopping=()=>false}) {
   const db=store.db, now=()=>store.nowMs();
   store.inTransaction(()=>migrateAgentCalls(db,now()));
   const setting=key=>db.prepare('SELECT value FROM agent_call_settings WHERE key=?').get(key)?.value??null;

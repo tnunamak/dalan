@@ -507,10 +507,15 @@ export function ownerAttention({db,threadId,notesThreadId:firstNotesThread=threa
   }
   async function deliverNotes(worker,fresh=false) {
     // Nothing is tried without a way out, so nothing is counted and the messages go out as soon as there is one.
+    if(!notesThreadId) return;
+    // Only messages that were there before T3 was asked go out on its answer. When others came meanwhile, T3 is asked once more for all of them.
+    const waiting=()=>messages.waiting(worker,placeKey({client:'t3',thread:notesThreadId})), ids=()=>new Set(waiting().map(row=>row.message_id));
+    let known=ids(), event, rows;
     if(!await notesOpen(fresh)) return;
-    let event,rows;
+    const now=ids();
+    if([...now].some(id=>!known.has(id))) { known=now; if(!await notesOpen(true)) return; }
     transact(()=>{
-      rows=messages.waiting(worker,placeKey({client:'t3',thread:notesThreadId}));
+      rows=waiting().filter(row=>known.has(row.message_id)); // one that is newer still has a delivery of its own
       event=noteEvent(worker,notesThreadId,rows);
       messages.begin(rows,event);
     });

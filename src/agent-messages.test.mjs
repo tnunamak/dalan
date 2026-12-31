@@ -27,7 +27,7 @@ function bench(t,{alerts='thread_alerts',notes=alerts}={}) {
     migrateWorkOwner(at.store.db,at.store.nowMs());
     at.calls=createAgentCalls({store:at.store,workOwner:{unreadFor:()=>[],isFor:()=>false},starts:()=>({total:0,limits:{thread:20,threadKept:5,total:100,totalKept:20}}),thread:notes??undefined});
     at.owner=ownerAttention({db:at.store.db,threadId:alerts,notesThreadId:notes,admit:(...args)=>at.calls.admit(...args),where:id=>at.calls.receipt(id),log(){},sanitize:sanitizeAlertFields,stamp:()=>at.store.stamp(),
-      effects:at.store.w2Effects,transact:fn=>at.store.inTransaction(fn),available:()=>at.up,paused:()=>at.paused,
+      effects:at.store.w2Effects,transact:fn=>at.store.inTransaction(fn),available:()=>at.up,paused:()=>at.paused,lookAt:async()=>{ await at.look?.(); },notesShut:()=>at.shut??null,
       send:async({threadId,message})=>{at.sent.push({threadId,message});return at.answer();}});
   };
   at.restart=(thread=notes)=>{notes=thread;try{at.store.db.close();}catch{} open();};
@@ -409,4 +409,14 @@ test('an agent of the owner hears of a message that reached no thread: at each t
 test('a message that reached the chat thread is not said a second time',async t=>{
   const at=bench(t); assert.equal((await at.owner.notify('fern','hello','k1')).state,'handed_over');
   assert.equal(at.calls.line({address:'session:a'}),null);
+});
+
+test('a message that comes while T3 is asked goes out only on a newer answer, and a burst stays one delivery',async t=>{
+  const b=bench(t); let looks=0, others=[];
+  const during=act=>{ looks=0; b.look=async()=>{ if(++looks===1) { act(); others=['two','three'].map(text=>b.owner.notify('fern',text)); } }; };
+  // The owner opens the first message and excludes the thread meanwhile: what came later must start nobody.
+  during(()=>{ b.calls.handed(b.unread().messages[0].message_id); b.look=async()=>{ b.shut='off'; }; });
+  await b.owner.notify('fern','one'); assert.deepEqual((await Promise.all(others)).map(one=>one.state),['waiting','waiting']); assert.equal(b.sent.length,0);
+  b.shut=null; b.look=null; b.pass(HOUR); await b.owner.flushNotes(); assert.equal(b.sent.length,1);
+  during(()=>{}); b.pass(HOUR); await b.owner.notify('fern','one more'); await Promise.all(others); assert.equal(b.sent.length,2); assert.match(b.sent[1].message,/one more[^]*two[^]*three/);
 });
