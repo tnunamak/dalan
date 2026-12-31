@@ -46,8 +46,8 @@ Setup asks, after the first remote agent is connected:
 ```text
 You can tell ChatGPT or another remote agent: "Tell my coding agent ..."
 Which agent should hear it?
-  1  The one I used last (recommended)
-  2  Always the same one
+  1  Always the same one (recommended): Claude Code in ~/code/shop
+  2  The one I used last
   3  None. I read messages myself.
 
 May Dalan start that agent when it rests, also for finished jobs and questions?
@@ -67,7 +67,7 @@ dalan wake on              # Dalan may start a resting agent; dalan wake off
 - **A place** is a client, its config folder and a working folder ("Claude Code in ~/code/shop"), and for T3 Code a thread. A choice and a saved message name a place, not a session. When you open a new session there, it hears what waits. So nothing goes stale with a session.
 - **"The one I used last"** is the last place where a person typed to an agent that uses Dalan. Helpers and agents that another agent started do not count. The prompt hook of Claude Code and T3 Code say who typed. The other clients do not say it. If only one place has used Dalan in the last seven days, it is that one. If there are several and nobody can say where you typed, Dalan does not guess: it rings none, puts the message on your list at once, and each of these places says it with its next Dalan answer. An agent that opens it takes it from nobody: it is said in the other places, and stands on your list, until somebody has answered it or you have closed it.
 - **No such agent, or the place is gone** (thread deleted, folder gone): the message is on your list at once, the remote agent hears that, and the next agent that *you* type to says it. An agent that works by itself does not take it.
-- When setup runs inside an agent, choice 2 is that agent's place, and it is recommended.
+- When setup runs inside an agent, choice 1 names that agent's place. In a terminal it names the place that was used last, and lists the others.
 - Setup shows the places it knows in these words, says for which Dalan home it asks, and ends with a try: "Say to ChatGPT: *Tell my coding agent hello.*" It waits a minute and shows where the message is.
 - An existing `worker_notes_thread_id` or `owner_thread_id` is taken over as "always the same one", and `null` as "none". After that, a change counts at once, without a restart, for messages that come later. Those that wait keep their place and are on your list.
 
@@ -155,7 +155,7 @@ The rest is a third kind in a list that is in use, and one engine for limits tha
 | Doubt | Check |
 | --- | --- |
 | A person opens a session while Dalan already carries it on (the other order was tried, see above) | try it with Claude Code and OpenCode; if two go on in one session, Dalan leaves closed sessions of that client alone |
-| "The one I used last" picks an agent that no person uses | count it from the records of a busy installation, before the code is written |
+| "The one I used last" picks an agent that no person uses | Counted on one busy installation, 145 hours in a row: the agent that called Dalan last was one of the person's own in 45 of them, a helper or an agent started by another agent in 74, unknown in 26. With "where a person typed" there was a place in 91 hours, and it was one of seven. So setup recommends "always the same one", and the other choice never goes by the last call when a client can say who typed. |
 | Many open sessions cost memory or connections | 60 doors against one Dalan in a test box |
 | The hook dies after the pipe took the line | kill it at each point; the message must be said at the next turn, and the state must be `called`, never `handed_over` |
 
