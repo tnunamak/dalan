@@ -112,7 +112,7 @@ test('the placeholder test names placeholders and not real ids',()=>{
 test('M-147 admission refuses a placeholder consumer sent from the CLI or HTTP as invalid_consumer, and keeps real names',()=>{
   // Each of these matches the name pattern, so before M-147 it was admitted.
   for(const p of ['session:claude:current','t3:THREAD','t3:thread','subagent:HANDLE','session:codex:id']) {
-    assert.throws(()=>admissionConsumer(p,2),e=>e.code==='invalid_consumer'&&/placeholder/.test(e.message)&&e.fix.join(' ').includes('session, then claude or codex, then its ID'),p);
+    assert.throws(()=>admissionConsumer(p,2),e=>e.code==='invalid_consumer'&&/placeholder/.test(e.message)&&e.fix.join(' ').includes('session, then claude, codex or opencode, then its ID'),p);
     // The filter for secrets takes a word after "session:" for one, so the help names no such form and arrives whole.
     assert.throws(()=>admissionConsumer(p,2),e=>maskText(e.fix.join(' '))===e.fix.join(' '),p);
   }

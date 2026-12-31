@@ -584,3 +584,24 @@ test('the thread above a helper, as T3 names it',()=>{
   assert.equal(of(undefined),undefined); assert.equal(of({parentThreadId:null,relationshipToParent:'subagent'}),undefined); assert.equal(of(helper,{delegatedFrom:{environmentId:'other'}}),undefined,'a thread on another machine'); assert.equal(parentOf({lineage:helper,delegatedFrom:null}),A);
   const ended=field=>threadView({thread:{id:C,providerInstanceId:'one',[field]:'2026-01-01T00:00:00Z'}}).ended; assert.deepEqual(['deletedAt','archivedAt','settledAt'].map(ended),[true,true,false]);
 });
+
+test('a message without a job: every thread that T3 would start must be known, allowed and open; T3 is asked once while it waits',async t=>{
+  const w=family(t), shut=()=>w.part.noteShut(C); only(w,C); await w.part.look(C); assert.equal(shut(),'off','the thread above it is not on the list');
+  w.part.setRule({list:'only',kind:'thread',id:C,add:false}); await w.part.look(C); assert.equal(shut(),null);
+  w.t3.down=true; await assert.rejects(w.part.look(C)); assert.equal(shut(),'thread','what T3 does not say is a no'); w.t3.down=false;
+  w.part.setRule({kind:'thread',id:C}); await w.part.look(C); assert.equal(shut(),'off'); const visits=w.t3.visits.length; await w.part.look(C,{shut:'off'}); assert.equal(w.t3.visits.length,visits);
+  w.child.state='archived'; await w.part.look(C,{shut:'off',fresh:true}); assert.equal(shut(),'gone','a new message learns at once that the thread is gone');
+  const before=w.t3.visits.length; await Promise.all([1,2,3].map(()=>w.part.look(C,{shut:'gone',fresh:true}))); assert.equal(w.t3.visits.length,before+2,'one look at the thread and the one above it for all three');
+  // A message that comes while a look runs does not use that one: the thread may have changed its account after it was read.
+  const v=family(t); v.part.setRule({kind:'account',id:'reserved'}); let second=null; const read=v.t3.visits.push;
+  v.t3.visits.push=function(id) { if(id===A&&second===null) { v.child.account='reserved'; second=v.part.look(C,{fresh:true}); } return read.call(this,id); };
+  await v.part.look(C,{fresh:true}); await second; assert.equal(v.part.noteShut(C),'off');
+});
+
+test('a message without a job looks above a helper also while helpers are off, and waits while T3 holds the thread',async t=>{
+  const w=family(t), shut=()=>w.part.noteShut(C); w.part.on({questions:true}); assert.equal(w.part.status().helpers,false);
+  only(w,C); await w.part.look(C); assert.equal(shut(),'off','T3 would start the thread above it, which is not on the list'); only(w,A); assert.equal(shut(),null);
+  w.t3.down=true; await assert.rejects(w.part.look(C)); assert.equal(shut(),'thread'); w.t3.down=false;
+  for(const id of [A,C]) w.part.setRule({list:'only',kind:'thread',id,add:false}); w.above.state='held'; await w.part.look(C); assert.equal(shut(),null,'the owner excluded nothing');
+  w.child.state='held'; await w.part.look(C); assert.equal(shut(),'thread'); w.child.state='idle'; await w.part.look(C); assert.equal(shut(),null);
+});

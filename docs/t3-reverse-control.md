@@ -16,7 +16,7 @@ There is no separate bridge owner execution path for these T3 operations: the le
 | `t3_thread_send` | `dalan.work` | Send to a granted thread; `wakeSettled` wakes a settled one. |
 | `t3_thread_wait` | `dalan.read` | Wait at most 120 seconds for a turn; returns partial state on timeout. |
 | `t3_thread_set` | `dalan.work` | Change a thread's provider, model, effort, permission or mode. |
-| `notify_owner` | `dalan.work` | Write to the owner. Needs no T3 right; see [An agent writes to you without a job](features/messaging.md#an-agent-writes-to-you-without-a-job). |
+| `notify_owner` | `dalan.work` | Write to the owner. Needs no T3 right; see [A remote agent writes to you](features/messaging.md#a-remote-agent-writes-to-you). |
 
 `dalan tell "text"` adds a durable lightweight message to a worker's `list_pending` inbox and emits the existing `assignment.available` event with `{message_id,title}`. The event uses the signed webhook retry path, so an existing subscription can notify a client that supports wake-up. The worker reads it with `get {request_id: message_id}` and removes it from the pending list with `ack_message {message_id}`. Messages do not need assignment claim or finish. `tell` accepts `--json` and `--worker NAME` (default: `dot` if that worker exists, else the only configured worker; with several workers and no `dot`, pass `--worker`); `dalan untell MESSAGE_ID [--worker NAME]` withdraws a pending message.
 

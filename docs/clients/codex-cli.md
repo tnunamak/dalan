@@ -12,7 +12,7 @@ For an installed service, you can instead [register a local plugin that follows 
 
 Run `dalan setup --client codex-cli`. It prints a TOML snippet and writes no files. Codex stores its servers in TOML, which Dalan prints but does not edit, so `--write` is refused for this client. Copy the Dalan tables into `$CODEX_HOME/config.toml` (normally `~/.codex/config.toml`). Leave other servers alone. If the `dalan` table already exists, merge the settings into it or pick an unused server name; do not paste a duplicate table. The [Codex configuration guide](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#configure-with-config-toml) also describes trusted project-level `.codex/config.toml`; do not commit private bridge paths.
 
-- Keep `env_vars = ["CODEX_HOME", "DALAN_WORKER_RUN"]` in the server table. The second name keeps workers from asking for a turn. If you use a separate Codex home, set `CODEX_HOME` to its absolute path before starting Codex. Dalan uses the same home to send messages.
+- Keep `env_vars = ["CODEX_HOME", "DALAN_WORKER_RUN", "T3CODE_THREAD_ID"]` in the server table. The other names keep worker runs and T3 Code threads from starting a second listener. If you use a separate Codex home, set `CODEX_HOME` to its absolute path before starting Codex. Dalan uses the same home to send messages.
 - If Codex does not find `dalan` on its PATH, run setup with `--command "$(command -v dalan)"`.
 - For a trial or manually started bridge, run setup with `--home` set to the exact absolute path printed by the running bridge (or with `DALAN_HOME` set); the snippet's `env` table then includes `DALAN_HOME` for that path. For an installed service using its remembered home, set nothing.
 - `tool_timeout_sec = 340` gives a `dalan_wait` enough time to finish: Codex stops a tool call at that timeout, so on this client `dalan_wait` lists a maximum of 330 seconds (120 by default) and lowers a longer request to it. Keep normal Codex approvals in effect.
@@ -46,15 +46,12 @@ If Dalan reports a question, call `dalan_questions` with `id` set to the request
 
 Codex can end its turn after it sent a job, and go on by itself when the job stops. This needs a Codex that has the command `codex queue`; run `codex queue --help` to see. Without it, Codex uses an ordinary `dalan_wait`.
 
-1. **Set it up.** With the manual setup above, keep both names in `env_vars`. With the [plugin](#let-codex-hand-out-work-by-itself), a new installation needs nothing more. If you had the plugin before, run `dalan status`. If it shows changed start settings, review them and accept them with `dalan service plugins accept CODE`, using the code shown. Then refresh the copy that Codex saved with `codex plugin add 'dalan@dalan-local'`, and open a new Codex session.
-2. **Send the job.** With the plugin, Codex uses `dalan_work_offer` and saves both `request_id` and `subagent_id`. With manual setup, it uses `dalan_submit` and saves the `request_id`.
-3. **Ask to be called back.** The main Codex session calls `dalan_wait` with `request_id`, or `request_ids` for several jobs, and `call_me_back: true`. A sub-agent gives its IDs to the main session. The answer names jobs that have already stopped, and Codex reads them now. Once Dalan confirms a message for the others, Codex can end its turn. If Dalan cannot call back, the answer says so: use `dalan_wait` without `call_me_back`.
-4. **Keep the session open.** When a job finishes, is cancelled, or needs something from you, Codex goes on by itself. Each message uses one more turn of your own plan; jobs that stop together share one. The message names the tool that reads the job. With the plugin, Codex answers a question with `dalan_work_answer`, giving both IDs; with manual setup, with `dalan_answer`.
-5. **Ask again after an answer.** One message ends the watch for its job. If the job goes on, for example after an answer, Codex repeats step 3.
+1. **Set it up.** With the manual setup above, keep all three names in `env_vars`. With the [plugin](#let-codex-hand-out-work-by-itself), a new installation needs nothing more. If you had the plugin before, run `dalan status`. If it shows changed start settings, review them and accept them with `dalan service plugins accept CODE`, using the code shown. Then refresh the copy that Codex saved with `codex plugin add 'dalan@dalan-local'`, and open a new Codex session.
+2. **Allow it.** Run `dalan wake on` once. Each start uses your own plan: at most 20 a day for one session and 100 in all. `dalan wake off` ends it.
+3. **Send the job and end the turn.** When the job stops or its worker asks, Dalan starts a turn in the session that sent it. If Codex works at that moment, it picks the line up after the running turn. If Codex is closed, it keeps the line and goes on when you open the session again.
+4. **Read what waits.** The line names each thing and the command or tool that reads it. Unread work stays on the list even if the line is lost: `dalan inbox`, or `dalan_inbox`.
 
-Dalan looks about every 20 seconds, for up to 24 hours. It groups jobs for 30 seconds after it sees the first stop; a question skips that delay. It leaves out a finished job that the main session has already read by its `request_id` with Dalan's tools, and questions already answered. If you read a result yourself in a terminal, Codex still gets its message. A busy Codex takes the message after its current turn, and a message once sent cannot be recalled. It names the jobs and how to read them, and contains no worker text.
-
-Dalan does not call back for a job that no worker can take because the worker lost access to its repository or commit. An ordinary `dalan_wait` with that one `request_id` names the reason, so use it if a job stays queued. Closing the session also ends the wait. Unread results stay in Dalan: find them with `dalan_jobs` in the plugin or `dalan_inbox` with manual setup.
+`dalan_wait` with `call_me_back: true` says whether Dalan can start this session. Without `dalan wake on`, Codex hears of what waits with its next answer from Dalan. Messages from remote agents come [the same way](../features/messaging.md#a-remote-agent-writes-to-you).
 
 ## Let Codex hand out work by itself
 
@@ -75,7 +72,7 @@ Start a new session. Codex then hands on parts of a big task that don't depend o
 | --- | --- |
 | Plain MCP tools | The supported default: submit, status, wait, result, clarification, cancellation and ordinary owner-scoped follow-up. |
 | Native MCP Tasks | Dalan's `codex-cli` profile advertises its native delegation tool only when the request explicitly negotiates the matching `2026-07-28` Tasks extension. Neither the name Codex nor an advertised elicitation capability qualifies. Use plain tools by default. |
-| Result notifications | With `codex queue` available, `dalan_wait` can [send a message to the open session](#continue-when-a-job-stops). |
+| Results, questions and messages | After `dalan wake on`, Dalan [starts a turn through `codex queue`](#continue-when-a-job-stops). |
 | Elicitation | Codex's client source includes elicitation; available forms and URLs depend on its feature configuration. This quickstart uses the explicit question and answer tools, not a form or native handoff promise. |
 | Resources and sampling | Codex's source includes resource reads. This Dalan requester profile does not advertise resources or rely on server-initiated model sampling. |
 | Chaining and owner tools | A normal follow-up can link to a finished owned request. Nothing automatically copies its report or grants B access to A's artifacts. The profile does not add worker-side host tools, spending or publication authority. |

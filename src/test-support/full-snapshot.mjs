@@ -24,7 +24,8 @@ import {isDeepStrictEqual} from 'node:util';
 // (opportunity_seq, cutoff_ms, at); the per-job deadline rows are in settlement_envelopes, which has request_id.
 // w1_holds is a global allocator table whose rows the background maintenance timer marks expired at their own
 // deadline (expireAllocatorHolds), so a deadline passing mid-test is not a refused call's change.
-const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
+// owner_agents says when a session of the owner was last seen, which every look by such a session writes.
+const unscopedIgnored=new Set(['owner_agents','alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
   'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations','admission_record_migrations','executor_readiness','worker_response_meters','workspace_mirror_generations',
   'subscription_storage_meta','thread_parents','work_owner_since','work_owner_scan','unread_counts','unread_person_messages','unread_turns','worker_activity','worker_calls','worker_pauses','worker_watch','worker_starvation_intervals','w1_holds','settlement_service','transport_sessions','settlement_retries','settlement_clock','settlement_profile','settlement_incidents','worker_modes','w2_installation_auth_nonces','w2_owner_presence','w2_clarify_optin','pickup_digest','pickup_digest_attempts']);
 // Not scoped to one assignment, but a refused bound call must not change them.
@@ -40,7 +41,9 @@ const unscopedCompared=new Set(['status_assignment_counts','w1_config_generation
   // W1 pool configuration changes only through the owner's witnessed writes, never through a claim or its refusal.
   'w1_pools','w1_tenants','w1_pool_audit','w1_route_widths','w1_route_width_audit',
   // Messages to waiting threads, and the owner's switch and limits for them: no worker call writes them.
-  'thread_messages','thread_message_settings']);
+  'thread_messages','thread_message_settings',
+  // The bell for the owner's agents: a refused call rings nobody and moves no message.
+  'agent_calls','agent_call_items','agent_call_settings']);
 
 // Only these attachment tables use work as the assignment foreign identity.
 const workScoped=new Set(['local_attachment_bindings','local_attachment_manifests','local_attachment_receipts','local_attachment_verifications','local_attachment_refusals']);

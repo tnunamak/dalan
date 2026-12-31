@@ -92,7 +92,7 @@ export async function ownerStatuses(request, items, { onUnreadable = () => {}, o
   const out = [], observations = [];
   const read = async batch => {
     try {
-      const reply = await request('/owner-states', 'POST', { items: batch.map(({ id, capability }) => ({ id, capability })) });
+      const reply = await request('/owner-states', 'POST', { items: batch.map(({ id, capability }) => ({ id, capability })), reader: 'steward' });
       if (!Array.isArray(reply?.states)) throw invalidOwnerStateResponse();
       const missing = new Set(batch.map(({ id }) => id));
       for (const state of reply.states) {

@@ -79,7 +79,7 @@ Details: [waking a worker](../pull-workers.md).
 | `ack_message` | Confirm a message you sent with `dalan tell` | Always |
 | `list_files`, `read_file`, `apply_patch`, `run_check`, `workspace_result`, `artifact_chunk` | Work on a repository at a pinned commit, run your checks, attach files | `--enable-workspace` and `dalan worker allow NAME OWNER/REPO` |
 | `list_tools`, `call_tool_read`, `call_tool_write` | Call tools you give it, such as a command on your computer | A tool attached to the job or granted to the worker ([host tools](../features/host-tools.md)) |
-| `notify_owner` | [Write to you without a job](../features/messaging.md#an-agent-writes-to-you-without-a-job) | Nothing; to get it in a chat thread, set the thread |
+| `notify_owner` | [Write to you](../features/messaging.md#a-remote-agent-writes-to-you) | Nothing; to get it in a chat thread, set the thread |
 
 Through Dalan, a worker sees only the repositories, tools and jobs you grant. An agent that runs on your computer can also read what your account can read, including credentials.
 

@@ -19,16 +19,16 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 
 | Client | Connect with | Delegate | Learn it finished | Answer questions | Host tools | Chain jobs | Notes and messages | Publish PR | Guide |
 |---|---|---|---|---|---|---|---|---|---|
-| Claude Code | Plugin (MCP, subagent, skill) | Yes | **Push**: background task (Claude Code 2.1.332+) | Yes | CLI | Yes | Yes | CLI | [Claude Code](claude-code.md) |
+| Claude Code | Plugin (MCP, subagent, skill) | Yes | **Push**: background task (Claude Code 2.1.332+), or a started turn | Yes | CLI | Yes | Yes | CLI | [Claude Code](claude-code.md) |
 | T3 Code | Plugin or CLI, plus thread delivery | Yes | **Push**: result posted to the thread | Yes, in the thread | CLI | Yes | Yes | CLI | [T3 Code](../t3-integration.md) |
-| Codex CLI | Plugin (MCP, agent, skill) | Yes | Wait or ask for a message | Yes | CLI | Yes | Yes | CLI | [Codex CLI](codex-cli.md) |
+| Codex CLI | Plugin (MCP, agent, skill) | Yes | Wait, or a started turn | Yes | CLI | Yes | Yes | CLI | [Codex CLI](codex-cli.md) |
 | Cursor | MCP, agent and skill files | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [Cursor](cursor.md) |
 | Gemini CLI | MCP | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [Gemini CLI](gemini-cli.md) |
 | VS Code Copilot | MCP and agent file | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [VS Code Copilot](vscode-copilot.md) |
 | Claude Desktop | MCP | Yes | Wait | Yes | Owner terminal | Yes | Yes | Owner terminal | [Claude Desktop](claude-desktop.md) |
 | Windsurf | MCP | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [Windsurf](windsurf.md) |
 | Zed | MCP | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [Zed](zed.md) |
-| OpenCode | MCP and agent file | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [OpenCode](opencode.md) |
+| OpenCode | MCP and agent file | Yes | Wait, or a started turn | Yes | CLI | Yes | Yes | CLI | [OpenCode](opencode.md) |
 | Any MCP client | MCP | Yes | Push if it supports MCP Tasks, otherwise wait | Yes | CLI if it has a shell | Yes | Yes | CLI if it has a shell | [Local MCP tools](../local-agent-mcp.md) |
 | A terminal or script | CLI | Yes | Wait, or `dalan inbox --all` | Yes | Yes | Yes | Yes | Yes | [README](../../README.md#quickstart) |
 
@@ -49,7 +49,7 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 
 - **Native MCP Tasks.** Without them there is no `dalan_delegate`: the agent calls `dalan_submit`, then `dalan_wait`. For Codex CLI, Dalan offers Tasks only on a request that itself declares the Tasks extension.
 - **Agent shell.** Claude Desktop is the one row whose agent has no terminal. It cannot install Dalan, check `dalan status` or run the CLI-only features, so it names those steps for you to run. Its entry holds absolute paths because the app starts the command without a shell.
-- **Push.** Local tools send no unsolicited messages. In Codex CLI, the agent can [ask for a message](codex-cli.md#continue-when-a-job-stops) with `dalan_wait`.
+- **Push.** After `dalan wake on`, Dalan starts a turn in Claude Code, Codex, OpenCode and T3 Code when something waits ([how](../features/messaging.md#a-remote-agent-writes-to-you)).
 - **Elicitation.** Several of these clients document elicitation, but Dalan does not rely on it. Worker questions go through `dalan_questions` and `dalan_answer` in every client.
 - **Tool limit.** Dalan shows 11 tools, or 27 with `DALAN_TOOLS=full` (`dalan_delegate` not counted). A test keeps that under each documented limit.
 - **`--write`.** For plain JSON, this adds the `dalan` entry, leaves an identical entry alone, and preserves other servers and settings. `--path FILE` selects a different file. A differing `dalan` entry is left untouched unless you explicitly use `--write --replace-existing`.

@@ -483,13 +483,17 @@
   },
   {
    "name": "notify_owner",
-   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "description": "Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval.",
    "inputSchema": {
     "type": "object",
     "properties": {
      "text": {
       "type": "string",
       "maxLength": 1000
+     },
+     "about": {
+      "type": "string",
+      "description": "Optional: the ID of the job or message that this is about. Then the agent that sent it gets your message."
      }
     },
     "required": [
@@ -1411,13 +1415,17 @@
   },
   {
    "name": "notify_owner",
-   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "description": "Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval.",
    "inputSchema": {
     "type": "object",
     "properties": {
      "text": {
       "type": "string",
       "maxLength": 1000
+     },
+     "about": {
+      "type": "string",
+      "description": "Optional: the ID of the job or message that this is about. Then the agent that sent it gets your message."
      }
     },
     "required": [
@@ -2103,13 +2111,17 @@
   },
   {
    "name": "notify_owner",
-   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "description": "Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval.",
    "inputSchema": {
     "type": "object",
     "properties": {
      "text": {
       "type": "string",
       "maxLength": 1000
+     },
+     "about": {
+      "type": "string",
+      "description": "Optional: the ID of the job or message that this is about. Then the agent that sent it gets your message."
      }
     },
     "required": [
@@ -3125,13 +3137,17 @@
   },
   {
    "name": "notify_owner",
-   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "description": "Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval.",
    "inputSchema": {
     "type": "object",
     "properties": {
      "text": {
       "type": "string",
       "maxLength": 1000
+     },
+     "about": {
+      "type": "string",
+      "description": "Optional: the ID of the job or message that this is about. Then the agent that sent it gets your message."
      }
     },
     "required": [
@@ -3866,13 +3882,17 @@
   },
   {
    "name": "notify_owner",
-   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "description": "Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval.",
    "inputSchema": {
     "type": "object",
     "properties": {
      "text": {
       "type": "string",
       "maxLength": 1000
+     },
+     "about": {
+      "type": "string",
+      "description": "Optional: the ID of the job or message that this is about. Then the agent that sent it gets your message."
      }
     },
     "required": [
@@ -4937,13 +4957,17 @@
   },
   {
    "name": "notify_owner",
-   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "description": "Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval.",
    "inputSchema": {
     "type": "object",
     "properties": {
      "text": {
       "type": "string",
       "maxLength": 1000
+     },
+     "about": {
+      "type": "string",
+      "description": "Optional: the ID of the job or message that this is about. Then the agent that sent it gets your message."
      }
     },
     "required": [
@@ -5630,13 +5654,17 @@
   },
   {
    "name": "notify_owner",
-   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "description": "Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval.",
    "inputSchema": {
     "type": "object",
     "properties": {
      "text": {
       "type": "string",
       "maxLength": 1000
+     },
+     "about": {
+      "type": "string",
+      "description": "Optional: the ID of the job or message that this is about. Then the agent that sent it gets your message."
      }
     },
     "required": [
@@ -6698,13 +6726,17 @@
   },
   {
    "name": "notify_owner",
-   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "description": "Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval.",
    "inputSchema": {
     "type": "object",
     "properties": {
      "text": {
       "type": "string",
       "maxLength": 1000
+     },
+     "about": {
+      "type": "string",
+      "description": "Optional: the ID of the job or message that this is about. Then the agent that sent it gets your message."
      }
     },
     "required": [

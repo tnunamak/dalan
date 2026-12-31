@@ -9,7 +9,7 @@ import {recentJobCliOptions, recentOwnedJobs, recentReceiptProofs, recentJobsPar
 import {EventEmitter} from 'node:events';
 import {syncBuiltinESMExports} from 'node:module';
 import {test} from 'node:test';
-import {TOOLS,cliError,handleFrame,RESULT_CAP_BYTES} from './mcp-stdio.mjs';
+import {TOOLS,cliError,handleFrame,RESULT_CAP_BYTES,unreadMessages} from './mcp-stdio.mjs';
 import {adminRequestContext,requesterTransportFields} from './requester-advice.mjs';
 
 // The tools name the session that reads. A run outside every agent has none, and then the command line gets one more option.
@@ -480,4 +480,19 @@ test('a correction by an agent stays with the repository of the job it corrects'
   // Another repository is new work: it gets the whole repository, as every change job does.
   await correct({execution_scope:'implementation',repo:'acme/other',base:sha}); assert.deepEqual(sent[4].scope_paths,['.']);
   await correct({assignment:{inputs:[{github_repo:'acme/project',base_sha:sha}],execution_scope:'implementation'}}); assert.equal(sent[5].scope_paths,undefined);
+});
+
+test('unread messages come with the welcome text and with a reply every five minutes, and a look that fails or hangs holds up nothing',async()=>{
+  let clock=0, looks=0, line='Dalan: 1 unread message'; const make=(look,env={})=>unreadMessages({env,now:()=>clock,waitMs:20,look:look??(async()=>{looks++;return line;})});
+  const reply=()=>({jsonrpc:'2.0',id:1,result:{content:[{type:'text',text:'{}'}],structuredContent:{status:'finished'}}});
+  const say=make(), go=(method,frame)=>say(method)(frame);
+  assert.equal((await go('initialize',{result:{instructions:'Welcome.'}})).result.instructions,`${line} Welcome.`);
+  assert.deepEqual(await go('tools/call',reply()),reply(),'not again at once'); assert.equal(looks,1);
+  clock+=5*60_000; const told=await go('tools/call',reply());
+  assert.equal(told.result.content.at(-1).text,line); assert.deepEqual(told.result.structuredContent,{status:'finished',unread_messages:line});
+  assert.deepEqual(await go('tools/list',{result:{tools:[]}}),{result:{tools:[]}});
+  clock+=5*60_000; line=null; assert.deepEqual(await go('tools/call',reply()),reply(),'read: nothing to say');
+  for(const look of [()=>new Promise(()=>{}),async()=>{throw new Error('down');}]) assert.deepEqual(await make(look)('tools/call')(reply()),reply());
+  assert.equal(await make()('tools/call')(null),null);
+  looks=0; for(const env of [{CLAUDE_PLUGIN_ROOT:'/x'},{DALAN_WORKER_RUN:'1'}]) await make(null,env)('initialize')(reply()); assert.equal(looks,0);
 });

@@ -28,9 +28,9 @@ const guard = 'data:text/javascript,' + encodeURIComponent(`
   Socket.prototype.connect = function () { process.exit(89); };
 `);
 const cli = (home, args, extraEnv = {}) => spawnSync(process.execPath, ['--import', guard, bin, ...args], {
-  env: { PATH: process.env.PATH, HOME: home, DALAN_HOME: '', DALAN_NO_FOLLOW: '1', ...extraEnv }, encoding: 'utf8', timeout: 20_000,
+  env: { PATH: process.env.PATH, HOME: home, DBUS_SESSION_BUS_ADDRESS: 'unix:path=' + home + '/bus', DALAN_HOME: '', DALAN_NO_FOLLOW: '1', ...extraEnv }, encoding: 'utf8', timeout: 20_000,
 });
-const fixtureEnv = home => ({ HOME: home, DALAN_HOME: '' });
+const fixtureEnv = home => ({ HOME: home, DBUS_SESSION_BUS_ADDRESS: 'unix:path=' + home + '/bus', DALAN_HOME: '' });
 
 const EXPECTED = {
   'gemini-cli': { tasks: 'off', file: ['.gemini', 'settings.json'], key: ['mcpServers'] },
@@ -86,7 +86,7 @@ test('server entries carry the client launch shape and only an explicit home', (
   assert.deepEqual(entry('cursor'), { command: 'dalan', args: ['mcp', '--client', 'cursor'], env: { DALAN_TOOLS: 'short' } });
   assert.deepEqual(entry('vscode-copilot'), { type: 'stdio', command: 'dalan', args: ['mcp', '--client', 'vscode-copilot'], env: { DALAN_TOOLS: 'short' }, tools: ['*'] });
   assert.deepEqual(entry('opencode'), { type: 'local', command: ['dalan', 'mcp', '--client', 'opencode'], enabled: true, timeout: 305000, environment: { DALAN_TOOLS: 'short' } });
-  assert.deepEqual(entry('codex-cli'), { command: 'dalan', args: ['mcp', '--client', 'codex-cli'], tool_timeout_sec: 340, env_vars: ['CODEX_HOME', 'DALAN_WORKER_RUN'], env: { DALAN_TOOLS: 'short' } });
+  assert.deepEqual(entry('codex-cli'), { command: 'dalan', args: ['mcp', '--client', 'codex-cli'], tool_timeout_sec: 340, env_vars: ['CODEX_HOME', 'DALAN_WORKER_RUN', 'T3CODE_THREAD_ID'], env: { DALAN_TOOLS: 'short' } });
   const homed = serverEntry(requesterClientProfile('opencode'), { env: {}, home: '/b/home', command: '/usr/bin/dalan' });
   assert.deepEqual(homed.command, ['/usr/bin/dalan', 'mcp', '--client', 'opencode']);
   assert.deepEqual(homed.environment, { DALAN_TOOLS: 'short', DALAN_HOME: '/b/home' });
@@ -118,7 +118,7 @@ test('print mode shows a mergeable fragment for each client and touches nothing'
       assert.match(printed.stdout, /^command = "dalan"$/m);
       assert.match(printed.stdout, /^args = \["mcp", "--client", "codex-cli"\]$/m);
       assert.match(printed.stdout, /^tool_timeout_sec = 340$/m);
-      assert.match(printed.stdout, /^env_vars = \["CODEX_HOME", "DALAN_WORKER_RUN"\]$/m);
+      assert.match(printed.stdout, /^env_vars = \["CODEX_HOME", "DALAN_WORKER_RUN", "T3CODE_THREAD_ID"\]$/m);
       assert.match(printed.stdout, /^# .*different.*name/im);
       assert.match(printed.stdout, /^# Replace "dalan" with its absolute executable path/m);
       assert.doesNotMatch(printed.stdout, /bearer_token_env_var|https?:\/\//u);
@@ -485,7 +485,7 @@ test('dalan mcp --client starts each profile and refuses an unknown one without 
   const home = scratch();
   const input = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'fictional', version: '0' } } }) + '\n';
   for (const row of REQUESTER_CLIENTS) {
-    const run = spawnSync(process.execPath, [bin, 'mcp', '--client', row.id], { env: { PATH: process.env.PATH, HOME: home, DALAN_HOME: '', DALAN_NO_FOLLOW: '1' }, input, encoding: 'utf8', timeout: 20_000 });
+    const run = spawnSync(process.execPath, [bin, 'mcp', '--client', row.id], { env: { PATH: process.env.PATH, HOME: home, DBUS_SESSION_BUS_ADDRESS: 'unix:path=' + home + '/bus', DALAN_HOME: '', DALAN_NO_FOLLOW: '1' }, input, encoding: 'utf8', timeout: 20_000 });
     assert.equal(run.status, 0, `${row.id}: ${run.stderr}`);
     assert.match(JSON.parse(run.stdout).result.instructions, /ordinary requester tools/);
   }

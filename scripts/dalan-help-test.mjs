@@ -163,7 +163,7 @@ test('submit, wait and get help show one first job, and short submit help keeps 
   assert.match(block, /With more than one worker, add --worker NAME/);
   let at = 0;
   for (const part of ['  dalan submit --wait --brief "What does a database index do?"\n', 'prints the Request ID, then the answer when it arrives',
-    'To come back later instead, send it once without --wait', '  dalan submit --consumer owner-digest --brief "What does a database index do?"\n',
+    'To come back later instead, send it once without --wait', '  dalan submit --brief "What does a database index do?"\n',
     'Copy REQUEST_ID from the Request ID line it prints', '  dalan wait REQUEST_ID\n  dalan get REQUEST_ID\n', 'do not send it again']) {
     const i = block.indexOf(part, at); assert.ok(i >= at, part); at = i + part.length;
   }

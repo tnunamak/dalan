@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { waitIsOverSql } from './destinations/preparation-wait.mjs';
 import { unseenView, statusUnseenCounts } from './owner-unseen.mjs';
 import { agentMessages, agentReceipt, deliveryText, noteEvent } from './agent-messages.mjs';
+import { placeKey } from './agent-calls.mjs';
 
 const prefix='attention:receipt:';
 const digest=text=>createHash('sha256').update(text).digest('hex');
@@ -211,8 +212,11 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
  * must run in one. A send is reserved, marked `sending` before the T3 call, then settled from the T3 outcome. An unconfirmed
  * send stays `uncertain` and is never retried. With no enabled attention binding nothing is sent (default zero).
  */
-export function ownerAttention({db,threadId,notesThreadId=threadId,send,available=()=>true,paused=()=>false,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER,statusRead=exactRead}) {
+export function ownerAttention({db,threadId,notesThreadId:firstNotesThread=threadId,admit=()=>{},where=()=>({state:'waiting',reason:null}),notesShut=()=>null,lookAt=async()=>{},send,available=()=>true,paused=()=>false,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER,statusRead=exactRead}) {
   if(!effects) throw new Error('owner attention requires the W2 action ledger');
+  // The T3 thread for the messages of agents. The owner may choose another one, or another client, while Dalan runs.
+  let notesThreadId=firstNotesThread;
+  const chooseNotesThread=id=>{ if(id===notesThreadId) return; bindOwnerAttention(db,effects,threadId,owner,id); notesThreadId=id; };
   const status=()=>attentionStatus(db,threadId,available(),effects,statusRead);
   async function sendToOwner(message,id) {
     if(!id) throw noReceipt('no owner thread configured','no_owner_thread');
@@ -480,7 +484,7 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
   }
   async function alert(title,text,idempotencyKey,options) { return (await alertResult(title,text,idempotencyKey,options)).ok; }
   // The messages of agents: saved in one step, delivered in the next. src/agent-messages.mjs has the rows and the words.
-  const messages=agentMessages(db), inFlight=new Map(), nowMs=()=>Date.parse(stamp());
+  const messages=agentMessages(db), inFlight=new Map(), trying=new Map(), nowMs=()=>Date.parse(stamp());
   const ledgerState=event=>{
     const row=db.prepare(`SELECT state FROM w2_effects WHERE owner_ref=? AND request_id='' AND event_id=? AND action_kind='attention'
       ORDER BY revision DESC LIMIT 1`).get(owner,attentionEventId(event));
@@ -495,12 +499,23 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
       messages.settle(event,state,now,roomAt);
     });
   }
-  async function deliverNotes(worker) {
+  /** The thread for messages may get one now. T3 is asked first where the owner excluded an account or a model. */
+  async function notesOpen(fresh=false) {
+    const asked=notesThreadId; if(!asked||!available()||paused()) return false;
+    try { await lookAt(asked,fresh); } catch(error) { log?.({kind:'agent_message_look_error',reason:String(error?.message).slice(0,200)}); }
+    return asked===notesThreadId&&available()&&!paused()&&!notesShut(asked);
+  }
+  async function deliverNotes(worker,fresh=false) {
     // Nothing is tried without a way out, so nothing is counted and the messages go out as soon as there is one.
-    if(!notesThreadId||!available()||paused()) return;
-    let event,rows;
+    if(!notesThreadId) return;
+    // Only messages that were there before T3 was asked go out on its answer. When others came meanwhile, T3 is asked once more for all of them.
+    const waiting=()=>messages.waiting(worker,placeKey({client:'t3',thread:notesThreadId})), ids=()=>new Set(waiting().map(row=>row.message_id));
+    let known=ids(), event, rows;
+    if(!await notesOpen(fresh)) return;
+    const now=ids();
+    if([...now].some(id=>!known.has(id))) { known=now; if(!await notesOpen(true)) return; }
     transact(()=>{
-      rows=messages.waiting(worker);
+      rows=waiting().filter(row=>known.has(row.message_id)); // one that is newer still has a delivery of its own
       event=noteEvent(worker,notesThreadId,rows);
       messages.begin(rows,event);
     });
@@ -519,17 +534,19 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     try { await work; } finally { inFlight.delete(event); }
   }
   /** Saves the message and tries to deliver it. Every return means that it is saved. */
-  async function notify(worker,text,key) {
+  async function notify(worker,text,key,about={}) {
     const {message}=sanitize('Dalan message',text), at=stamp();
-    // Without a caller key, identical text is one message per window, not one message forever.
-    const dedupe=digest(key??`text:${digest(message)}:${Math.floor(Date.parse(at)/NOTE_DEDUPE_WINDOW_MS)}`);
-    const {row,added}=transact(()=>messages.store(worker,message,dedupe,at));
-    if(added) await deliverNotes(worker);
-    else if(row.state==='sending') await inFlight.get(row.delivery_event);
-    return agentReceipt(messages.get(row.message_id));
+    // Without a caller key, identical text about the same job is one message per window, not one message forever.
+    const dedupe=digest(key??`text:${digest(message)}:${about.requestId?`${about.requestId}:`:''}${Math.floor(Date.parse(at)/NOTE_DEDUPE_WINDOW_MS)}`);
+    const {row,added}=transact(()=>{ const kept=messages.store(worker,message,dedupe,at); if(kept.added) admit(kept.row.message_id,about); return kept; });
+    if(added) { const mine=deliverNotes(worker,true); trying.set(worker,mine); try { await mine; } finally { if(trying.get(worker)===mine) trying.delete(worker); } }
+    else await trying.get(worker);
+    // Another message of this agent, or the same words at the same moment, may have taken it along.
+    const now=messages.get(row.message_id); if(now.state==='sending') await inFlight.get(now.delivery_event);
+    return agentReceipt(messages.get(row.message_id),where(row.message_id));
   }
   /** The daily message about unread results (src/unread-return.mjs), on the route of the workers' notes. */
-  const unreadRoute={ready:()=>!!notesThreadId&&available()&&!paused(),
+  const unreadRoute={ready:()=>!!notesThreadId&&available()&&!paused(),open:()=>notesOpen(),
     state:event=>{ const state=ledgerState(event); return state==='held'?'stored':state; },
     tell:async(event,text)=>{ const {message}=sanitize('Dalan message',text); await effect(event,message,workerNotesRoute(notesThreadId),'',false,false,null,notesThreadId); return unreadRoute.state(event); }};
   let started=false;
@@ -539,7 +556,7 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     for(const event of messages.begun()) if(!inFlight.has(event)) settleNotes(event,ledgerState(event));
     if(!notesThreadId||!available()||paused()) return;
     if(!started) { transact(()=>messages.tryAllNow()); started=true; }
-    for(const worker of messages.dueWorkers(nowMs())) await deliverNotes(worker);
+    for(const worker of messages.dueWorkers(nowMs(),placeKey({client:'t3',thread:notesThreadId}))) await deliverNotes(worker);
   }
-  return {status,alert,alertResult,notify,flushNotes,unreadRoute,beginGroupPass,flushGroups};
+  return {status,alert,alertResult,notify,chooseNotesThread,flushNotes,unreadRoute,beginGroupPass,flushGroups};
 }

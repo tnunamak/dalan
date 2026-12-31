@@ -35,7 +35,8 @@ const OUTCOMES=new Set(['completed','blocked','failed']);
 /** The one place with the words an agent gets. After a change of account T3 puts a long history before the message, so the first line
  *  says that it is new. It names jobs and commands only, never a word that a worker wrote. */
 export function messageText(messageId,items,{helper=false,more=0,againMore=more}={}) {
-  const line=(item,n)=>item.question
+  const line=(item,n)=>item.note?`${n}. Request ${item.request_id}: ${item.worker} wrote you a message about it. Read it: dalan get ${item.question_id}`
+    :item.question
     ?`${n}. Request ${item.request_id}: the worker has a question. Read it: dalan questions ${item.request_id}. ${item.human
       ?'A person must decide this one: show it to them, do not answer it yourself.':'If you can answer it, use the answer command that this shows; the worker waits.'}`
     :`${n}. Request ${item.request_id}: ${OUTCOMES.has(item.outcome)?item.outcome:'ended'}. Read the result: dalan get ${item.request_id}`;
@@ -125,7 +126,11 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
       .filter(row=>!store.verificationSettling(row.request_id)&&!store.workOwner?.taken(row.request_id));
     // Told before, or too old for a first message, and still not read a day later (src/unread-return.mjs).
     const named=new Set(results.map(row=>row.request_id)), again=(store.unreadReturn?.forSender(threadId)??[]).filter(row=>row.since>=iso(from)&&!named.has(row.request_id));
-    return [...questions.map(q=>({...q,question:true,human:q.purpose!=='clarification'})),...results.map(r=>({...r,question_id:'',question:false})),...again];
+    // What a remote agent wrote about a job of this thread. Its ID stands where a question has its own, so it is named once, too.
+    const notes=(store.agentCalls?.aboutJobs()??[]).map(row=>({thread_id:threadOf(row.request_id),request_id:row.request_id,question_id:row.message_id,delivery:'none',note:true,question:false,worker:row.worker,since:row.created_at}))
+      .filter(row=>row.thread_id!==null&&(threadId===null||row.thread_id===threadId)&&!db.prepare('SELECT 1 FROM thread_message_items WHERE request_id=? AND question_id=?').get(row.request_id,row.question_id));
+    // Notes come last: those that find no room are told as a number, so they never keep a question or a result out.
+    return [...questions.map(q=>({...q,question:true,human:q.purpose!=='clarification'})),...results.map(r=>({...r,question_id:'',question:false})),...again,...notes];
   }
   /** Jobs that need no message any more leave the open list, so each look stays small. */
   function close(at) {
@@ -144,13 +149,13 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   const starts=(at,threadId=null,except='')=>db.prepare(`SELECT count(*) n FROM thread_messages WHERE start_ms>? AND message_id<>?${threadId===null?'':' AND thread_id=?'}`)
     .get(at-rules.windowMs-rules.startSlackMs,except,...(threadId===null?[]:[threadId])).n;
   const overLimit=(at,threadId,asks,except)=>{ const most=limits();
-    return starts(at,threadId,except)>=most.thread-(asks?0:most.threadKept)||starts(at,null,except)>=most.total-(asks?0:most.totalKept); };
+    return starts(at,threadId,except)>=most.thread-(asks?0:most.threadKept)||starts(at,null,except)+(store.agentCalls?.rung(at)??0)>=most.total-(asks?0:most.totalKept); };
   /** A thread and the threads above it, nearest first, with what T3 says of each now. `whole` is false when T3 did not show them all:
    *  then it is not known whom a message would start. With helpers off nothing above a thread is looked at, and `whole` is null: that is
-   *  enough only while they stay off. The caller visits `told` itself. */
-  async function lineOf(threadId,told=threadId) {
+   *  enough only while they stay off; `all` looks at them in any case. The caller visits `told` itself. */
+  async function lineOf(threadId,told=threadId,all=helpersOn()) {
     const rows=[{id:threadId,view:null}];
-    if(!helpersOn()) return {rows,whole:parents.get(threadId)===null||null};
+    if(!all) return {rows,whole:parents.get(threadId)===null||null};
     while(true) {
       const row=rows.at(-1);
       if(row.id!==told||!parents.has(row.id)) await visit(row.id,async({view})=>{ row.view=view; learnThread(row.id,view); });
@@ -160,28 +165,35 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
       rows.push({id:parent,view:null});
     }
   }
-  /** The one gate: why no message may go to `rows[to]` now, or null. It is asked for a first send, for a repeated one, and again as the
-   *  message leaves. `rows` is the line of the thread that sent the jobs (lineOf). What the owner excluded is asked first and for the
-   *  whole line, so no state of a thread, such as archived, hides an exclusion. Then: what is not known is a no. Then the states.
-   *  A view is null before T3 was asked; `asked` is false for the look that needs no T3. */
-  function mayStart(at,asks,{rows,whole:shown},to=0,asked=true) {
-    if(!isOn()) return 'off';
-    const whole=shown??!helpersOn();
-    if(asks&&!questionsOn()) return 'questions_off';
-    if(stopping()||store.paused()) return 'paused';
-    if(to>0&&!helpersOn()) return 'helpers_off';
-    const models=entries('never').filter(key=>key.startsWith('model:')).map(key=>key.slice('model:'.length));
+  const modelsNever=()=>entries('never').filter(key=>key.startsWith('model:')).map(key=>key.slice('model:'.length));
+  const startsIn=(rows,to)=>{ const end=rows.findIndex((row,i)=>i>to&&row.view?.ended===true); return rows.slice(to,end<0?undefined:end); };
+  /** What the owner excluded, for every kind of message: why none may go to `rows[to]`, or null. */
+  function barred({rows,whole:shown},to=0) {
+    const whole=shown??!helpersOn(), models=modelsNever();
     if(rows.some(row=>never('thread',row.id))) return 'never_thread';
     if(rows.some(row=>row.view?.account&&never('account',row.view.account))) return 'never_account';
     if(rows.some(row=>row.view?.model&&models.some(name=>row.view.model.startsWith(name)))) return 'never_model';
     // Whom the message starts: the thread itself, and each one above it up to the first that T3 does not start any more.
-    const end=rows.findIndex((row,i)=>i>to&&row.view?.ended===true), starts=rows.slice(to,end<0?undefined:end);
+    const starts=startsIn(rows,to);
     // A thread on the `only` list stands for its helpers too. So each one that starts must be on it or below one that is.
     const agents=setting(AGENT_THREADS)!==null, allowed=id=>listed('only','thread',id)||agents&&byAgent(id)===true;
     if(entries('only').length) {
       const out=starts.map((_,i)=>rows.slice(to+i)).filter(line=>!line.some(row=>allowed(row.id)));
       if(out.length) return !whole?'parent_unknown':agents&&out.some(line=>line.some(row=>byAgent(row.id)===undefined))?'creator_unknown':'not_in_only';
     }
+    return null;
+  }
+  /** The one gate: why no message may go to `rows[to]` now, or null. It is asked for a first send, for a repeated one, and again as the
+   *  message leaves. `rows` is the line of the thread that sent the jobs (lineOf). What the owner excluded is asked first and for the
+   *  whole line, so no state of a thread, such as archived, hides an exclusion. Then: what is not known is a no. Then the states.
+   *  A view is null before T3 was asked; `asked` is false for the look that needs no T3. */
+  function mayStart(at,asks,{rows,whole:shown},to=0,asked=true) {
+    if(!isOn()) return 'off';
+    if(asks&&!questionsOn()) return 'questions_off';
+    if(stopping()||store.paused()) return 'paused';
+    if(to>0&&!helpersOn()) return 'helpers_off';
+    const why=barred({rows,whole:shown},to); if(why!==null) return why;
+    const whole=shown??!helpersOn(), models=modelsNever(), starts=startsIn(rows,to);
     const gate=continuationPolicyGate(db,{owner:W2_OWNER,now:at});
     if(!gate.ok) return gate.reason.replace(/^inbox_only:/,'');
     if(!asked) return null;
@@ -221,17 +233,18 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   }
   const forget=messageId=>store.inTransaction(()=>{ // nothing was sent: the jobs are ready again
     db.prepare("UPDATE thread_returns SET closed=NULL WHERE closed='told' AND request_id IN (SELECT request_id FROM thread_message_items WHERE message_id=?)").run(messageId);
+    for(const {question_id} of db.prepare("SELECT question_id FROM thread_message_items WHERE message_id=? AND question_id LIKE 'amsg_%'").all(messageId)) store.agentCalls?.notCalled(question_id);
     db.prepare('DELETE FROM thread_message_items WHERE message_id=?').run(messageId);
     store.unreadReturn?.forget(messageId);
     db.prepare("DELETE FROM thread_messages WHERE message_id=? AND state='sending'").run(messageId);
   });
-  const asksIn=messageId=>!!db.prepare("SELECT 1 FROM thread_message_items WHERE message_id=? AND question_id<>''").get(messageId);
+  const asksIn=messageId=>!!db.prepare("SELECT 1 FROM thread_message_items WHERE message_id=? AND question_id<>'' AND question_id NOT LIKE 'amsg_%'").get(messageId);
   /** Stored before the owner turned this off and on again: it may have arrived, but it is not sent any more. */
   const stale=message=>message.created_ms<(setting('on')??0);
   const ids=messageId=>({commandId:`dalan:${messageId}`,messageId:`dalan-message:${messageId}`});
 
   // An unsent message may be discarded and rebuilt. A send with an uncertain outcome must retain its original ID and text.
-  const questionsClosed=messageId=>db.prepare("SELECT request_id,question_id FROM thread_message_items WHERE message_id=? AND question_id<>''")
+  const questionsClosed=messageId=>db.prepare("SELECT request_id,question_id FROM thread_message_items WHERE message_id=? AND question_id<>'' AND question_id NOT LIKE 'amsg_%'")
     .all(messageId).some(item=>!waits(item.request_id,item.question_id));
   async function dispatch(send,message,line,to,first=false) {
     // The owner may have said no since the look, while T3 answered. Asked again directly before the message leaves.
@@ -282,7 +295,12 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
         const message_id=createHash('sha256').update(newId()).digest('hex').slice(0,32);
         stored={message_id,thread_id:row.id,created_ms:at,text:messageText(message_id,items,{helper:to>0,more:rest.length,againMore:rest.filter(item=>item.again).length})};
         db.prepare("INSERT INTO thread_messages VALUES(?,?,?,?,'sending',1,?,?)").run(message_id,row.id,stored.text,at,at,at+rules.lookAgainMs);
-        for(const item of items) if(!item.again) db.prepare('INSERT INTO thread_message_items VALUES(?,?,?)').run(item.request_id,item.question_id,message_id);
+        const callAt=store.agentCalls?.callTime();
+        // More notes than one message names are told as a number, and call nobody again.
+        for(const item of [...items,...rest.filter(item=>item.note)]) if(!item.again) {
+          db.prepare('INSERT INTO thread_message_items VALUES(?,?,?)').run(item.request_id,item.question_id,message_id);
+          if(item.note) store.agentCalls.called(item.question_id,callAt);
+        }
         for(const item of [...items,...rest]) if(item.again) store.unreadReturn.said(item.request_id,message_id);
       });
       if(stored) later.delete(threadId); // a refusal by T3 sets it again
@@ -311,7 +329,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   // Results that come back (src/unread-return.mjs) are named by the message without a line in thread_message_items.
   const unread=messageId=>db.prepare(`SELECT i.request_id,i.question_id,NOT ${SETTLED_RESULT} open FROM
       (SELECT request_id,question_id FROM thread_message_items WHERE message_id=? UNION ALL SELECT value,'' FROM json_each(?)) i JOIN assignments a USING(request_id)`)
-    .all(messageId,JSON.stringify(store.unreadReturn?.namedIn(messageId)??[])).some(row=>row.question_id===''?row.open===1&&!store.workOwner?.taken(row.request_id):waits(row.request_id,row.question_id));
+    .all(messageId,JSON.stringify(store.unreadReturn?.namedIn(messageId)??[])).some(row=>row.question_id===''?row.open===1&&!store.workOwner?.taken(row.request_id):row.question_id.startsWith('amsg_')?store.agentCalls?.isUnread(row.question_id)===true:waits(row.request_id,row.question_id));
   /** A thread that is told in a helper's place is not the reader that the job names, so its read leaves no receipt. The status then goes by
    *  the first read of the result by anybody. */
   const readInPlace=messageId=>!db.prepare(`SELECT 1 FROM thread_message_items i JOIN thread_messages m USING(message_id) JOIN thread_returns t USING(request_id)
@@ -428,7 +446,39 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   const may=threadId=>isOn()&&!LASTING.has(mayStart(now(),false,{rows:[{id:threadId,view:null}],whole:parents.get(threadId)===null||null},0,false));
   /** And is the thread still there, as far as T3 said at the last look? */
   const reaches=threadId=>may(threadId)&&!LASTING.has(later.get(threadId)?.reason);
-  return {record,threadOf,tick,on,off,setRule,setLimit,inT3,status,overview,isOn,may,reaches,
+  // A message without a job goes to its thread from src/owner-attention.mjs, through the same exclusions (`barred`). T3 is asked first (`look`).
+  const seen=new Map(), due=new Map(), running=new Map();
+  /** T3 starts the threads above a helper as well, so this looks at all of them, whatever `--helpers` says. `shut` is the reason of now: a
+   *  message that waits for the owner, or for a thread that is gone, brings no new question to T3 each minute. A new message (`fresh`) does.
+   *  Messages share a look that has not begun (`due`), never one that runs: its answer may be older than the message. */
+  async function look(threadId,{shut=null,fresh=false}={}) {
+    if(!fresh&&(shut==='off'||shut==='gone')&&seen.get(threadId)?.at>now()-10*60_000) return;
+    if(!due.has(threadId)) {
+      const mine=(running.get(threadId)??Promise.resolve()).catch(()=>{}).then(()=>{ due.delete(threadId); return askT3(threadId); });
+      due.set(threadId,mine); running.set(threadId,mine);
+      const end=()=>{ if(running.get(threadId)===mine) running.delete(threadId); }; mine.then(end,end);
+    }
+    await due.get(threadId);
+  }
+  async function askT3(threadId) {
+    let view=null, line=null;
+    try {
+      await visit(threadId,async visited=>{ view=visited.view; learnThread(threadId,view); });
+      line=await lineOf(threadId,threadId,true); line.rows[0].view=view;
+    } finally { seen.set(threadId,{...(line??{rows:[{id:threadId,view}],whole:false}),at:now()}); }
+  }
+  /** Why no such message may go to this thread: 'gone', 'off' (the owner excluded it), 'thread' (T3 did not say enough), or null. */
+  function noteShut(threadId) {
+    const line=seen.get(threadId)??{rows:[{id:threadId,view:null}],whole:null}, [told,...above]=startsIn(line.rows,0);
+    if(told.view?.state==='gone') return 'gone';
+    const why=barred(line); if(why!==null) return why==='parent_unknown'||why==='creator_unknown'?'thread':'off';
+    if(told.view&&told.view.state!=='open') return 'thread'; // held in T3
+    // T3 starts the threads above it as well. Where the owner excluded something, or asked for this with `--helpers`, all of them must be known and open.
+    if((helpersOn()||entries('only').length||entries('never').length)&&(!(line.whole??!helpersOn())||above.some(row=>row.view?.state!=='open'))) return 'thread';
+    const unknown=kind=>entries('never').some(key=>key.startsWith(`${kind}:`))&&line.rows.some(row=>!row.view?.[kind]);
+    return unknown('account')||unknown('model')?'thread':null;
+  }
+  return {record,threadOf,noteShut,look,startsNow:()=>({total:starts(now()),limits:limits()}),tick,on,off,setRule,setLimit,inT3,status,overview,isOn,may,reaches,
     /** True when this part tells the thread about this job, so the older route must not. */
     owns:(requestId,kind='t3')=>(kind==='blocker'?questionsOn():isOn())&&threadOf(requestId)!==null};
 }

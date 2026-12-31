@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.152
+
+A remote agent now reaches the coding agent that gave it the work, as a local helper does: with its result, its question and a note about its job, also while your agent rests.
+
+- **Your agent goes on by itself.** When a job is finished, or the remote agent asks something, Dalan starts a turn in the session that sent the job: in Claude Code, Codex, OpenCode and T3 Code. While your agent works, it hears of it in between. Claude Code and OpenCode also go on when you closed the session. Other clients hear of it with their next answer from Dalan. [What each client can do](docs/features/messaging.md#when-your-agent-hears-of-it)
+- **Only after your yes.** Setup asks once whether Dalan may start a resting agent. If you have Dalan already, nothing changes until you run `dalan wake on`. Each start uses your own plan. Results, questions and notes about a job start one agent at most 20 times a day, and all agents 100 times. `dalan wake off` ends it.
+- **Tell your coding agent something from a chat.** Say to ChatGPT, Muse or another connected agent: "Tell my coding agent that the release can wait until Monday." The message goes to the agent that you used last, if Dalan knows which one that is. If not, it waits on your own list and is named in each of them. `dalan messages` shows who gets it and what waits, and `dalan messages to here` chooses one. In T3 Code, choose the thread once. Your agent can answer.
+- **The remote agent hears the truth.** It learns whether your agent was called, or why the message waits. Dalan never says that a message was read, because it cannot know that.
+- **Copies of repositories take a limited space.** Above 8 GiB, Dalan removes the ones that were not used for the longest time. It keeps those that are in use or were used just now.
+
+**If you have connected an agent already:** refresh the Dalan connector there once, so that it sees the new description of `notify_owner` and can name the job that a note is about. Without that, everything else works. Because this description changed, an update by the timer waits until you run `dalan service update --yes` yourself. If you use the Dalan plugin in Claude Code or Codex, run `dalan status`: it shows the changed start settings and the command to accept them.
+
+The database keeps its number, 92.
+
 ## 0.9.151
 
 Sending a job for a private repository no longer opens a password window on your desktop, and Codex goes on by itself when a remote agent has finished.

@@ -72,6 +72,12 @@ test('the sender hears of it when it is ready, once more after a day, and after 
   w.read(id); assert.equal(w.owner.forPerson().unread_results.count,0);
 });
 
+test('a job whose sender wants no call is not said again to its thread; the person hears of it after a day',async t=>{
+  const w=world(t), id=w.finish({thread:A}), other=w.finish({thread:A}); w.store.agentCalls={isQuiet:asked=>asked===id,aboutJobs:()=>[],rung:()=>0,callTime:()=>0};
+  await w.pass(25*HOUR); const said=w.threads.get(A).texts.join('\n'); assert.ok(said.includes(other));
+  assert.equal(w.threads.get(A).texts.filter(text=>text.includes('not read')&&text.includes(id)).length,0); assert.equal(w.person.filter(text=>text.includes(id)).length,1);
+});
+
 test('all that a thread did not read comes back in one message; what was read does not',async t=>{
   const w=world(t), ids=Array.from({length:25},()=>w.finish({thread:A})), {texts}=w.threads.get(A); await w.pass(3*HOUR); w.read(ids[0]); const before=texts.length;
   await w.pass(2*DAY-4*HOUR); assert.equal(texts.length,before+1); assert.match(texts.at(-1),/and 4 more that nobody read for a day/); assert.equal(count(texts.slice(before),ids[0]),0);

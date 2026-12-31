@@ -44,6 +44,7 @@ import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.m
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
 import { formatUnread, isRepository, repositoryOf, takeDailyTurn, turnTaken, unreadLine } from '../src/unread-in-repository.mjs';
 import { isAgentMessageId } from '../src/agent-messages.mjs';
+import { RUN_MARKER } from '../src/worker-command.mjs';
 import { buildInbox, formatInbox, withAgentWords, readAgentMessagePages, parseWhen, decideWords, decideWordList, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
@@ -107,7 +108,7 @@ const writeStderr=console.error.bind(console);
 const jsonLine=text=>{ if(!text.startsWith('{')) return false; try { JSON.parse(text); return true; } catch { return false; } };
 console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?(jsonLine(part)?jsonTerminalSafe(part):terminalSafe(part)):part));
 
-let endNote=null, workerWords=false;
+let endNote=null, workerWords=false, afterOutput=null;
 const args = process.argv.slice(2), command = args.shift();
 const parsedArgs=parsedCommandOptions(command,args), json=parsedArgs?parsedArgs.has('--json'):command==='cancel'?cancelJsonRequested(args):args.includes('--json');
 const submitOptions=command==='submit'?parsedArgs:null;
@@ -645,15 +646,15 @@ async function requestLogUsage(file,sinceMs) {
   return {windows,log};
 }
 // The agent session a submit belongs to, so `wait --drained` can find that session's own work. Explicit flag first, then the
-// harness session id (Claude Code sets CLAUDE_CODE_SESSION_ID, Codex sets CODEX_THREAD_ID in shell commands). Only the flag is
+// harness session id (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID or OPENCODE_SESSION_ID in shell commands). Only the flag is
 // validated strictly; an odd environment value is ignored, so it can never break a submit.
 const producerPattern=/^[A-Za-z0-9._:%-]{1,256}$/;
 function producerId() {
   const flag=option('--producer-thread');
   if(flag!==null) { if(typeof flag!=='string'||!producerPattern.test(flag)) throw new Error('invalid --producer-thread'); return flag; }
-  return [process.env.CLAUDE_CODE_SESSION_ID,process.env.CODEX_THREAD_ID].find(v=>v&&producerPattern.test(v))??null;
+  return [process.env.CLAUDE_CODE_SESSION_ID,process.env.CODEX_THREAD_ID,process.env.OPENCODE_SESSION_ID].find(v=>v&&producerPattern.test(v))??null;
 }
-// Who takes a job's result in. `--consumer NAME` wins, then a T3 thread, then the agent session (Claude Code or Codex), then
+// Who takes a job's result in. `--consumer NAME` wins, then a T3 thread, then the agent session (Claude Code, Codex or OpenCode), then
 // DALAN_CONSUMER. Nothing is guessed: with none of these a submit is refused, not stored without a consumer.
 let readerThread=null;
 function explicitConsumer() {
@@ -726,7 +727,7 @@ async function ownerStates(items,legacy,deadline=null,now=()=>performance.now())
   if(!legacy.on) try {
     let out=null;
     for(let i=0;i===0||i<items.length;i+=500) { // the route takes at most 500 items
-      const part=await read('/owner-states','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token}))});
+      const part=await read('/owner-states','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token})),reader:'wait'});
       out=out?{...part,states:[...out.states,...part.states]}:part;
     }
     return out;
@@ -801,9 +802,10 @@ async function readRecentWindow(cutoff, deadline = null, consumer = null, offset
   return {ids:new Set(got.ids),receipts:receiptsFor,more:got.more===true,next_cursor:got.next_cursor};
 }
 // What the agent that runs this command has not taken yet (src/work-owner.mjs), or null. Best effort, and never a reason to fail.
-async function waitingLine({reply=false,all=false}={}) {
-  const {session,thread}=sentBy(), who=new URLSearchParams({...(session?{consumer:session}:{}),...(thread?{thread}:{}),...(reply?{reply:'1'}:{}),...(all?{all:'1'}:{})});
-  if(!session&&!thread) return null;
+// `messages`: only what remote agents wrote to the user, which belongs to no session. A person at a terminal hears of that, too.
+async function waitingLine({reply=false,all=false,messages=false}={}) {
+  const {session,thread}=sentBy(), who=new URLSearchParams({...(session?{consumer:session}:{}),...(thread?{thread}:{}),...(reply?{reply:'1'}:{}),...(all?{all:'1'}:{}),...(messages?{messages:'1'}:{})});
+  if(process.env[RUN_MARKER]&&messages||!session&&!thread&&!messages&&!process.stderr.isTTY) return null;
   try { return (await request('/owner-inbox/turn?'+who,'GET',null,{'x-operator-key':operator()},3000,true)).line; } catch { return null; }
 }
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
@@ -813,9 +815,17 @@ async function inbox() {
     if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
     return inboxNotice();
   }
+  if(parsedArgs.has('--messages')) {
+    if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--messages','--json'].includes(a))) throw new Error('usage: dalan inbox --messages [--json]');
+    return {notice:await waitingLine({messages:true})};
+  }
   // What the agent whose turn begins has not read yet. Like --notice it never fails, so a turn always begins.
   if(parsedArgs.has('--turn')) {
     if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--turn','--all','--json'].includes(a))) throw new Error('usage: dalan inbox --turn [--all] [--json]');
+    if(process.env.DALAN_TYPED_PROMPT==='1') {
+      const {seenAgent}=await import('../src/agent-doors.mjs');
+      await seenAgent(process.env,true).catch(()=>{});
+    }
     return {notice:await waitingLine({all:parsedArgs.has('--all')})};
   }
   if(parsedArgs.has('--repository')) {
@@ -841,7 +851,7 @@ async function inbox() {
   const detectedProducer=explicit??producerId();
   const scopeAll=all||(!markRead&&!detectedProducer);
   const producer=scopeAll||(markRead&&ids.length)?null:detectedProducer;
-  if(!scopeAll&&!producer&&!(markRead&&ids.length)) throw new Error('inbox needs --producer ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID), or --all for every receipt on this host');
+  if(!scopeAll&&!producer&&!(markRead&&ids.length)) throw new Error('inbox needs --producer ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID / OPENCODE_SESSION_ID), or --all for every receipt on this host');
   const legacy={on:false};
   // Ask the bridge which requests changed inside the window, then read only those receipts.
   // Its cost does not grow with the receipts on the host. A bridge without the route is walked receipt by receipt.
@@ -899,8 +909,8 @@ async function inboxNotice() {
   const consumer=sessionNoticeConsumer();
   const own=await scanSessionInboxNotice({consumer,noticeDir,readRecentWindow,nativeInboxReceipts,originMs:readOriginMs,deadlineMs:noticeReadDeadline(readOriginMs),
     readPage:(items,timeout,signal)=>request('/owner-states','POST',{items,notice_consumer:consumer},{},timeout,true,signal)});
-  const others=consumer?await repositoryNotice(noticeReadDeadline(readOriginMs)):null;
-  return others?{...own,notice:[own.notice,others].filter(Boolean).join(' ')}:own;
+  const [others,messages]=await Promise.all([consumer?repositoryNotice(noticeReadDeadline(readOriginMs)):null,waitingLine({messages:true})]);
+  return others||messages?{...own,notice:[own.notice,others,messages].filter(Boolean).join(' ')}:own;
 }
 const unreadFor=(repository,timeout=30000,key=operator())=>request('/owner-inbox/unread?repository='+encodeURIComponent(repository),'GET',null,{'x-operator-key':key},timeout,true);
 // What other sessions left unread in this repository. Never in the way of a session's own results: any failure is silence. A T3 helper
@@ -927,7 +937,7 @@ async function markInboxRead(items) {
 }
 async function waitDrained() {
   const producer=producerId();
-  if(!producer) throw new Error('wait --drained needs --producer-thread ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID)');
+  if(!producer) throw new Error('wait --drained needs --producer-thread ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID / OPENCODE_SESSION_ID)');
   const seconds=option('--timeout')===null?1740:Number(option('--timeout'));
   if(!Number.isInteger(seconds)||seconds<1||seconds>86400) throw new Error('wait --drained timeout must be an integer from 1 to 86400 seconds');
   const limits={};
@@ -1018,6 +1028,12 @@ async function main() {
       const profile=loadOwnerWorkers(workersFilePath()), closed=asked.filter(repo=>!profile.allowsRepo(worker,repo));
       return profile.workers.has(worker)&&closed.length===1&&/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(closed[0])?{worker,repo:closed[0]}:null;
     } catch { return null; }
+  }
+  // A shell can know the session ID even when the client's stdio server does not.
+  if (['submit','get','wait','questions','answer','tell','status'].includes(command) && !process.env.DALAN_ENTRY_ROUTE &&
+      (process.env.OPENCODE_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID)) {
+    const {seenAgent}=await import('../src/agent-doors.mjs');
+    await seenAgent(process.env,false).catch(()=>{});
   }
   switch (command) {
     case 'attachment': {
@@ -1600,11 +1616,11 @@ async function main() {
       const binding=producer===null?'missing':producer!==producerId()?'different':'saved';
       const recovery={producer,get:`${cli} get ${id}${activeW2?' --w2-inbox':''}`,...(producer?{inbox:`${cli} inbox --producer ${producer}`}:{}),
         binding,wake:parsedArgs.has('--wait')?'wait_returned':delivery==='none'?'not_registered_by_this_submit':'delivery_destination',
-        ...(delivery==='none'&&w2ReturnStatement(result?.return_record)?{result_waits:ownCommands(w2ReturnStatement(result.return_record))}:{})};
+        ...(result?.your_session?{result_waits:result.your_session}:delivery==='none'&&w2ReturnStatement(result?.return_record)?{result_waits:ownCommands(w2ReturnStatement(result.return_record))}:{})};
       if(json) result={...result,recovery,route_qualification:routeQualification(parseDelivery(delivery).mode)};
       // Human mode: one plain next step on stderr, so stdout stays the JSON document. --json carries the full recovery record.
       else if(activeW2)endNote=`W2 return: check the saved original request with ${recovery.get}`;
-      else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\n${handOff}\n`:pickup&&!earlyId?`${handOff}\n`:''}Next: ${recovery.wake==='wait_returned'?`${result?.status==='finished'?'read the result':'see where the job stands'} with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result is bound to ${delivery}${delivery.startsWith('resume:')?' and also waits in your inbox, whether or not a turn starts there':''}; check it any time with: ${recovery.get}`:`${pickup?'wait for the result with:':'send your worker the job, then run:'} ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}${recovery.result_waits?`. ${recovery.result_waits}`:''}${delivery==='none'&&result?.return_binding?.reason&&!activeW2?`. No session is bound to this result (${result.return_binding.reason}); it waits in your inbox`:''}`;
+      else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\n${handOff}\n`:pickup&&!earlyId?`${handOff}\n`:''}Next: ${recovery.wake==='wait_returned'?`${result?.status==='finished'?'read the result':'see where the job stands'} with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result is bound to ${delivery}${delivery.startsWith('resume:')?' and also waits in your inbox, whether or not a turn starts there':''}; check it any time with: ${recovery.get}`:`${pickup?'wait for the result with:':'send your worker the job, then run:'} ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}${recovery.result_waits?`. ${recovery.result_waits}`:''}${delivery==='none'&&result?.return_binding?.reason&&!result.your_session&&!activeW2?`. No session is bound to this result (${result.return_binding.reason}); it waits in your inbox`:''}`;
       // A retry, or a worker seen polling or subscribed, gets no line.
       if(!json&&!activeW2&&result?.how_it_starts&&!waitOutput&&!pickup?.stopped) endNote=`${result.how_it_starts}\n${endNote}`;
       // On a terminal, a person reads the output: show the human lines instead of the JSON receipt. Piped output stays
@@ -1653,7 +1669,9 @@ async function main() {
         break;
       }
       if(isAgentMessageId(id)) { // a message from an agent: opening it marks it read, --peek does not
-        result=withAgentWords(await request('/agent-messages?id='+encodeURIComponent(id)+(args.includes('--peek')?'&peek=1':''),'GET',null,{'x-operator-key':operator()}));
+        result=withAgentWords(await request('/agent-messages?id='+encodeURIComponent(id)+(args.includes('--peek')?'&peek=1':'&confirm=1'),'GET',null,{'x-operator-key':operator()}));
+        // Only after the text is out: a command that dies before that leaves the message unread. An MCP server says it itself, once its reply is out.
+        if(!args.includes('--peek')&&process.env.DALAN_ENTRY_ROUTE!=='mcp_stdio') afterOutput=()=>request('/agent-messages/'+encodeURIComponent(id)+'/handed','POST',{},{'x-operator-key':operator()});
         break;
       }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+readerQuery({peek:Boolean(headers['x-operator-key'])||args.includes('--peek')}),'GET',null,headers); if(!id.startsWith('msg_')) { indexArtifacts(id,result); if(!headers['x-operator-key']) warnAnonymousRead(result); }
@@ -1825,6 +1843,16 @@ async function main() {
         result=(result.jobs.map(job=>[job.request_id,job.waiting_on_answer?`${job.status}, ${job.waiting_on_answer.message}`:job.status,job.worker??'-',job.created_at,`target: ${recentJobTargetText(job)}`,job.summary??''].join('  ')).join('\n')||'No matching jobs with a recent receipt in this home.')+(partial?`\nWarning: ${warning}`:'');
         plainOutput=true;
       }
+      break;
+    }
+    case 'listen': {
+      refuseParsedUnknown('listen');
+      if(parsedArgs.positionals.length || parsedArgs.values('--timeout').length>1) throw new Error('usage: dalan listen [--timeout SECONDS] [--json]');
+      const {listenOnce}=await import('../src/agent-doors.mjs');
+      const notice=await listenOnce(Number(option('--timeout')??3600));
+      if(!notice) process.exitCode=3;
+      if(!json) { if(notice) console.log(terminalSafe(notice)); return; }
+      result={notice};
       break;
     }
     case 'inbox': { result=await inbox();
@@ -2180,13 +2208,21 @@ async function main() {
       }
       break;
     }
+    case 'messages': {
+      const {messagesCommand,messagesText}=await import('../src/agent-start-cli.mjs');
+      result=await messagesCommand(parsedArgs,{request:(route,method,body)=>request(route,method,body??null,{'x-operator-key':operator()}),
+        place:async()=>(await import('../src/agent-doors.mjs')).currentPlace(process.env)});
+      if(!json) { result=messagesText(result); plainOutput=true; }
+      break;
+    }
     case 'wake': {
       const action=parsedArgs.tokens.find(token=>token!=='--json');
       const {wakeCommand}=await import('../src/wake-cli.mjs');
       result=await wakeCommand(args,{dataDir:root,
         request:(route,method,body)=>request(route,method,body,{'x-operator-key':operator()})});
       if(action==='status') { try { result={...result,effects:(await request('/status')).effects}; } catch { /* the bridge may be stopped */ } }
-      if(!json&&['on','off','status'].includes(action)) { result=result.enabled?'wake on result: on. A finished job resumes the Claude Code session that asked for it.':'wake on result: off.'; plainOutput=true; }
+      if(!json&&typeof result.note==='string'&&result.starts!==undefined) { result=result.note+(result.enabled?'\nThe older way for Claude Code is on, too: dalan wake off --harness claude':''); plainOutput=true; }
+      else if(!json&&['on','off','status'].includes(action)) { result=result.enabled?'wake on result: on. A finished job resumes the Claude Code session that asked for it.':'wake on result: off.'; plainOutput=true; }
       break;
     }
     case 'resume-run': {
@@ -2453,8 +2489,10 @@ async function main() {
       break;
     }
     case 'connect': {
+      const approves=['approve','complete'].includes(args[0])&&!args.includes('--preview'); // before connectCommand takes the words
       const out=await connectCommand(args,{request,operator,option,json});
       result=out.result; plainOutput=out.plain===true;
+      if(approves) afterOutput=async()=>(await import('../src/agent-start-cli.mjs')).askOnce({request:(route,method,body)=>request(route,method,body??null,{'x-operator-key':operator()})});
       break;
     }
     case 'reconcile': { const id=args[0]; if(!id) throw new Error('reconcile requires id'); const adopt=args.includes('--adopt'); let ownerToken; if(adopt) ownerToken=writeReceipt(id,randomBytes(32).toString('hex'),'', '').token; result=await request('/reconcile','POST',{id,adopt,owner_token:ownerToken},{'x-operator-key':operator()}); break; }
@@ -2679,8 +2717,13 @@ async function main() {
   if(['get','wait','status','jobs','recent-jobs','submit','questions','answer','decide','cancel'].includes(command)) { const waits=await waitingLine({reply:true}); if(waits) console.error(waits); }
   // JSON and piped output keep a worker's words as sent, so stderr says what they are, before them. A terminal's own views mark them.
   if(['get','wait','questions','inbox','submit'].includes(command)&&(!plainOutput||!process.stdout.isTTY)&&(workerWords||holdsWorkerWords(result))) console.error(REPORT_NOTICE_LINE);
-  console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
+  const shown=plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2));
+  // What follows from the output needs to know that it went out: a full disk or a closed pipe is no output.
+  if(afterOutput) await new Promise((done,failed)=>{ process.stdout.once('error',failed); process.stdout.write(shown+'\n',error=>error?failed(error):done()); })
+    .catch(error=>{ afterOutput=null; process.exitCode=1; console.error(`dalan: the output could not be written (${error.code??error.message}); nothing is marked as read`); });
+  else console.log(shown);
   if(endNote) console.error(endNote);
+  if(afterOutput) await afterOutput().catch(error=>console.error(`dalan: the message stays unread (${error.message})`));
 }
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one
 // fix with the example, and "nothing was queued". Byte counts are shown only when the bridge measured the brief.

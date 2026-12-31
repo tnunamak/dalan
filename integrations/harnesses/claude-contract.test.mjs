@@ -59,8 +59,11 @@ test('Claude Code sees a new plugin version with each Dalan version, or an insta
 
 test('session start announces unread results through the shipped hook script',()=>{
   const hooks=JSON.parse(claudeFiles()['hooks/hooks.json']).hooks;
-  assert.deepEqual(Object.keys(hooks),['SessionStart','UserPromptSubmit']);
-  const [{hooks:[hook]}]=hooks.SessionStart;
+  assert.deepEqual(Object.keys(hooks),['SessionStart','Stop','UserPromptSubmit']);
+  const [{hooks:[hook,listener]}]=hooks.SessionStart;
+  assert.equal(listener.asyncRewake,true);
+  assert.equal(listener.command,'sh "${CLAUDE_PLUGIN_ROOT}/listen.sh"');
+  assert.deepEqual(hooks.Stop,[{hooks:[listener]}]);
   assert.equal(hook.command,'node "${CLAUDE_PLUGIN_ROOT}/session-start-inbox.mjs"');
   assert.ok(hook.timeout>10,'the hook outlives the script\'s own 10 s limit');
   assert.match(readFileSync(join(root,'claude','session-start-inbox.mjs'),'utf8'),/'inbox','--notice','--json'/);
@@ -232,7 +235,7 @@ if(f[a]===undefined) setTimeout(()=>{},60_000); else if(f[a]===null) process.exi
     const start=(seen,{repos=['fixture/shop'],answers={},env={}}={})=>{
       const from=Date.now(), fixture={inbox:{notice:null,items:[]},worker:{workers:Object.keys(seen).map(worker=>({worker,repos}))},status:{by_worker:seen},...answers};
       const run=spawnSync(process.execPath,[script],{cwd:dir,encoding:'utf8',input:JSON.stringify({session_id:'11111111-1111-4111-8111-111111111111'}),
-        env:{PATH:bin+':'+process.env.PATH,HOME:dir,FIXTURE:JSON.stringify(fixture),...env}});
+        env:{PATH:bin+':'+process.env.PATH,HOME:dir,DBUS_SESSION_BUS_ADDRESS:'unix:path='+dir+'/bus',FIXTURE:JSON.stringify(fixture),...env}});
       assert.equal(run.status,0,run.stderr); assert.equal(run.stderr,'');
       return {ms:Date.now()-from,said:run.stdout?JSON.parse(run.stdout).hookSpecificOutput.additionalContext:''};
     };
@@ -278,7 +281,7 @@ if(a==='status') setTimeout(()=>console.log(JSON.stringify({by_worker:{near:{las
       const from=Date.now();
       const run=spawnSync(process.execPath,[script],{cwd:dir,encoding:'utf8',timeout:12000,
         input:JSON.stringify({session_id:'11111111-1111-4111-8111-111111111111'}),
-        env:{...process.env,PATH:bin+':'+process.env.PATH,HOME:dir,LATE:late?'1':'0'}});
+        env:{...process.env,PATH:bin+':'+process.env.PATH,HOME:dir,DBUS_SESSION_BUS_ADDRESS:'unix:path='+dir+'/bus',LATE:late?'1':'0'}});
       assert.equal(run.status,0,run.stderr);
       return {ms:Date.now()-from,said:JSON.parse(run.stdout).hookSpecificOutput.additionalContext};
     };

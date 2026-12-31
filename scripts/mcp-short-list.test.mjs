@@ -202,7 +202,7 @@ test('dalan_more lists the names, says how to use one, and runs it as a direct c
   for (const [tool, args] of [['', {}], ['', undefined], [undefined, {}]]) assert.equal(textOf(await more(tool, args)), listed, JSON.stringify([tool, args]));
 
   const how = (await more('dalan_tell')).result.structuredContent;
-  assert.deepEqual(how.inputSchema.required, ['text', 'request_id']);
+  assert.deepEqual(how.inputSchema.required, ['text']); assert.match(how.description, /Give request_id or reply_to/);
 
   const ran = await recording(async options => {
     await more('dalan_tell', { text: 'Keep Node 20.', request_id: ID }, options);

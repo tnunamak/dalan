@@ -389,7 +389,7 @@ function installedPlugin(settings,h,{name,source,market},read) {
   return {...plugin,saved};
 }
 // A plugin built by hand can carry a number of its own (1.0.1), which says nothing about its age. Then its files decide.
-const claudeScripts=['session-start-inbox.mjs','user-prompt-present.mjs'];
+const claudeScripts=['session-start-inbox.mjs','user-prompt-present.mjs','listen.sh'];
 const expectedFiles={codex:codexFiles,claude_code:()=>({...claudeFiles(),
   ...Object.fromEntries(claudeScripts.map(name=>[name,fs.readFileSync(new URL('../integrations/harnesses/claude/'+name,import.meta.url),'utf8')]))})}, expected={};
 function sameFiles(h,folder,read,home) {

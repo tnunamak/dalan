@@ -55,7 +55,7 @@ test('inbox help states the plain-shell default that the command implements', ()
   const help = dalan(['inbox', '--help'], fresh('inbox-help')).stdout;
   assert.match(help, /dalan inbox \[--all \| --producer ID\]/);
   assert.doesNotMatch(help, /\(--all \| --producer ID\)/, 'the synopsis must not make a flag look required');
-  assert.match(help, /Outside a Claude Code or Codex session, plain dalan inbox lists every producer/);
+  assert.match(help, /Outside a Claude Code, Codex or OpenCode session, plain dalan inbox lists every producer/);
 });
 
 test('try help shows an example and where to go next', () => {
@@ -429,7 +429,7 @@ test('the first job in submit help runs as printed: the stand-in gives its ID an
     assert.match(now.stdout, new RegExp(`^ {2}\\| ${escape(answer)}$`, 'm'));
     assert.equal(sent.length, 1, 'the question is sent once');
 
-    const later = await run(command('dalan submit --consumer '), fresh('first-job-real'), terminal);
+    const later = await run(command('dalan submit --brief '), fresh('first-job-real'), { ...terminal, DALAN_CONSUMER: undefined }); // at a terminal without an agent, nobody has to be named
     assert.equal(later.code, 0, later.stderr);
     const laterId = /^Request ID: (req_\S+)$/m.exec(later.stdout)?.[1];
     assert.ok(laterId && laterId !== id && laterId === sentId(sent[1]), later.stdout);
@@ -458,7 +458,7 @@ test('the first-job help names commands as the person can type them, under npx t
     };
     for (const args of [['submit', '--help'], ['submit', '-h'], ['help', 'submit'], ['submit', '--help', '--all'], ['help', 'submit', '--all']]) {
       const text = shown(args);
-      for (const line of [`  ${cli} submit --wait --brief "What does a database index do?"\n`, `  ${cli} submit --consumer owner-digest --brief "What does a database index do?"\n`,
+      for (const line of [`  ${cli} submit --wait --brief "What does a database index do?"\n`, `  ${cli} submit --brief "What does a database index do?"\n`,
         `  ${cli} wait REQUEST_ID\n  ${cli} get REQUEST_ID\n`]) assert.ok(text.includes(line), `${cli} ${args.join(' ')}: ${line}${text}`);
     }
     for (const args of [['wait', '--help'], ['help', 'wait'], ['get', '--help'], ['help', 'get']])

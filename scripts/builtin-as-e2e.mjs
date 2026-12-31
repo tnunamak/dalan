@@ -540,7 +540,7 @@ try {
     assert.notEqual(main.approve('ZZZZ-ZZZZ', 'lark').code, 0);
     assert.notEqual(main.approve('nonsense', 'lark').code, 0);
     // v3 rule (g) at the CLI: a consumed code approved again after a lost reply returns the original connection, not an error.
-    const used = await vendor.begin(), first = main.approve(used.code, 'lark'); assert.equal(first.code, 0);
+    const used = await vendor.begin(), first = main.approve(used.code, 'lark'); assert.equal(first.code, 0); assert.match(first.stderr, /Ask your user once: may Dalan start their agent/, 'an approved sign-in asks for the yes to start agents');
     const second = main.approve(used.code, 'lark'); assert.equal(second.code, 0, second.stderr + second.stdout); assert.equal(second.json().connection_id, first.json().connection_id); assert.equal(second.json().already_approved, true);
     const old = await vendor.begin();
     main.sql('UPDATE pairings SET expires_at=? WHERE code=?', Date.now() - 1000, old.code.replaceAll('-', ''));

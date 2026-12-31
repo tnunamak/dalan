@@ -565,7 +565,7 @@ try {
   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
   for (const [name, required, optional, destructiveHint, idempotentHint] of [
     ['dalan_note', ['request_id', 'text'], [], false, false],
-    ['dalan_tell', ['text'], ['worker', 'request_id'], false, false],
+    ['dalan_tell', ['text'], ['worker', 'request_id', 'reply_to'], false, false],
     ['dalan_untell', ['message_id'], ['worker'], true, true],
   ]) {
     const tool = byName[name];

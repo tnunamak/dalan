@@ -16,13 +16,15 @@ const ledgerFor=(db,clock)=>{
   const transact=fn=>{db.exec('BEGIN IMMEDIATE');try{const r=fn();db.exec('COMMIT');return r;}catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e;}};
   return {effects,transact};
 };
-const ownerAttention=o=>{if(o.threadId)o.effects.bind({owner:'owner',kind:'attention',route:'t3:'+o.threadId,enabled:true,maxUnitCost:0});return realOwnerAttention(o);};
+const ownerAttention=o=>{if(o.threadId)o.effects.bind({owner:'owner',kind:'attention',route:'t3:'+o.threadId,enabled:true,maxUnitCost:0});return realOwnerAttention({admit:id=>o.db.prepare('INSERT INTO agent_message_places(message_id,place) VALUES(?,?)').run(id,placeKey({client:'t3',thread:o.threadId})),where:id=>({state:o.db.prepare('SELECT state FROM agent_messages WHERE message_id=?').get(id).state==='delivered'?'handed_over':'waiting',reason:null}),...o});};
+import {migrateAgentCalls,placeKey} from '../src/agent-calls.mjs';
 import {DispatchDeadlines,migrateDispatchDeadlines} from '../src/dispatch-deadlines.mjs';
 
 const memory=t=>{
   const db=new DatabaseSync(':memory:');
   t.after(()=>db.close());
   db.exec('CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
+  migrateAgentCalls(db,0);
   return db;
 };
 const log=()=>{};
@@ -166,7 +168,7 @@ test('local attention emits only a closed class; the explicitly addressed owner 
   assert.equal(await configured.alert('synthetic title','uncertain_delivery: '+sentinel,'fixture-notice'),true);
   assert.deepEqual(entries,[{kind:'alert',alert_class:'uncertain_delivery'}]);
   assert.equal(messages[0],'synthetic title\nuncertain_delivery: '+sentinel);
-  assert.equal((await configured.notify('dot',sentinel,'fixture-owner-note')).state,'delivered');
+  assert.equal((await configured.notify('dot',sentinel,'fixture-owner-note')).state,'handed_over');
   assert.equal(messages.length,2);assert.match(messages[1],new RegExp(`^Message from your agent "dot" .*\\n\\n> ${sentinel}\\n`));
   assert.deepEqual(entries,[{kind:'alert',alert_class:'uncertain_delivery'}]);
 });

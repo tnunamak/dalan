@@ -85,7 +85,7 @@ const NON_WORKER_HTTP=new Set(['/owner-offer-inspect','/owner-inbox/unread','/ow
   '/learned','/lifecycle','/metrics','/note','/notify-pending','/notify-reconcile','/owner-mark-read','/owner-recent-jobs',
   '/owner-states','/pause','/pool','/progress-history','/publication/check','/publication/complete','/publication/forge-evidence','/publication/forge-status','/publication/observe','/publication/peek','/publication/proof','/publication/reserve','/publication/resolve','/publication/settle','/publication/show','/protocol/inbox','/protocol/wait','/questions','/quiesce','/relationships','/relationships/end',
   '/relationships/publish','/requester-capabilities','/result-ack','/resume','/runs','/runs/','/service-check','/status',
-  '/subagent','/submit','/submit-preview','/tell','/agent-messages','/tools','/tools/','/tools/save','/tools/saved','/tools/unsave','/untell','/use','/w2/wake/','/confirmation',
+  '/subagent','/submit','/submit-preview','/tell','/agent-messages','/agent-messages/','/owner-agents','/owner-agents/','/tools','/tools/','/tools/save','/tools/saved','/tools/unsave','/untell','/use','/w2/wake/','/confirmation',
   '/verify-stops','/wait','/.well-known/oauth-protected-resource']);
 
 // ---- part 1: every advertised tool, switch case and route literal is classified -------------------------------------

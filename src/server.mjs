@@ -68,10 +68,11 @@ import { archiveReaderQualified, boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHI
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHeldWakeRelease } from './held-wake-release.mjs';
-import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, wakeRouteDecision, RETURN_BINDING_NOT_RESUMABLE, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
+import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, wakeRouteDecision, RETURN_BINDING_NOT_RESUMABLE, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
 import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
 import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
+import { continuationPolicyGate } from './w2-owner-policy.mjs';
 import { createW2Wake } from './w2-wake-service.mjs';
 import { createThreadMessages, THREAD_MESSAGE_RULES } from './thread-messages.mjs';
 import { createUnreadReturn } from './unread-return.mjs';
@@ -111,7 +112,8 @@ import { noPullRequestLine, stewardWord } from './no-pull-request.mjs';
 import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf, repoPolicy, trustsWorkerAnywhere } from './steward-policy.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
-import { agentMessages, isAgentMessageId } from './agent-messages.mjs';
+import { agentMessages, agentReceipt, isAgentMessageId } from './agent-messages.mjs';
+import { CALL_RULES, createAgentCalls } from './agent-calls.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
@@ -235,7 +237,8 @@ const t3RouteQualified=()=>{
   return t3.length>0&&t3.every(route=>route.qualified===true);
 };
 const assertReachable=(consumer,body,delivery,disposition)=>assertReachableWithDisposition(consumer,disposition,{delivery,enforced:reachabilityEnforced(),
-  callerWaiting:body?.caller_waiting===true||body?.consumer_waits===true,
+  // A session that Dalan knows hears of its result: it is called, or it is told at its next turn or its next use of Dalan (src/agent-calls.mjs).
+  callerWaiting:body?.caller_waiting===true||body?.consumer_waits===true||agentCalls.knows(consumer),
   subagentId:body?.subagent_id,stewardEnabled:(()=>{try{return stewardHealth({home}).enabled===true;}catch{return false;}})(),
   t3RouteQualified:reachabilityEnforcedFor(consumer,reachabilityEnforced())&&consumer?.startsWith('t3:')?t3RouteQualified():false});
 assertManagedRestoreTreeClear(home); // the managed home is not inferred from a resolved data alias
@@ -539,11 +542,11 @@ successorGate.announce([...workers.workers].filter(([,w])=>w.finishHandoff).map(
 const successorSetting=(worker,requestId)=>successorGate.offered(worker,requesterRouteOf(requestId))?workers.workers.get(worker)?.finishHandoff:undefined;
 { const declared=backfillOrdinaryRetention(store); if(declared)log({kind:'ordinary_retention_backfill',declared}); }
 // Load the thread transport only when an owner thread is configured, so a bridge without one never loads it.
-const ownerT3=redeliveryLimits.ownerThreadId||redeliveryLimits.workerNotesThreadId?await import('./t3.mjs'):null;
+let ownerT3=redeliveryLimits.ownerThreadId||redeliveryLimits.workerNotesThreadId?await import('./t3.mjs'):null;
 const desktopResultNotice=createDesktopResultNotice({db:store.db,configDir,held:()=>sealing()||quiescing()||updateWindowOpen(),transact:fn=>store.inTransaction(fn),now:()=>store.nowMs(),log});
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
 store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId,undefined,redeliveryLimits.workerNotesThreadId));
-const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,notesThreadId:redeliveryLimits.workerNotesThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
+const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,notesThreadId:redeliveryLimits.workerNotesThreadId,admit:(...args)=>agentCalls.admit(...args),where:id=>agentCalls.receipt(id),notesShut:thread=>agentCalls.threadShut(thread),lookAt:(thread,fresh)=>threadMessages.look(thread,{shut:agentCalls.threadShut(thread),fresh}),log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
   statusRead:(key,compute,options)=>store.cachedStatusRead(key,compute,options),
   available:()=>ownerT3?.t3Available()===true,sanitize:sanitizeAlertFields,
   paused:()=>store.paused(),
@@ -1067,7 +1070,7 @@ function projectedOwnerRead(response,exactOwner=false) {
   return out;
 }
 function crashAt(point, requestId) { return readFixtureEnv('DALAN_CRASH_AT')===point && (!readFixtureEnv('DALAN_CRASH_REQUEST_ID') || readFixtureEnv('DALAN_CRASH_REQUEST_ID')===requestId); }
-const T3_READ_TOOLS_OFF={off:true,message:'T3 thread tools are off; your job holds the context. To tell your owner something, use notify_owner.'};
+const T3_READ_TOOLS_OFF={off:true,message:"To leave the owner's agent a message, use notify_owner. Listing and reading threads is off."};
 // The final boundary for every HTTP response: error text and error data pass the redactor whatever path built them.
 function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(res,status,value))return; if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of ['error', 'reason', 'check_metadata_error']) if (value[key] !== undefined) value = { ...value, [key]: redactOutput(value[key]) };
   const problem = !eventStream && isProblemCandidate(status,value); if(problem) value = problemDocument(status,value);
@@ -1186,7 +1189,7 @@ const tools = [
   { name:'t3_thread_send',description:'Send to any T3 thread, including settled threads when wakeSettled is true.',inputSchema:schema({threadId,message,mode:{type:'string',enum:['refuse','queue','steer','restart']},wakeSettled:bool,provider:short,model:short,thinkingEffort:short,permission:short,interactionMode:short,speedMode:short,options:optionsArray,idempotency_key:keyField},['threadId','message']) },
   { name:'t3_thread_wait',description:catalogProfile==='legacy-v46'?'Wait at most 120 seconds for a T3 turn; returns partial state on timeout.':'Wait at most 90 seconds for a T3 turn; returns partial state on timeout.',inputSchema:schema({threadId,timeoutMs:{type:'integer',minimum:1,maximum:maxT3WaitMs},detail:{type:'string',enum:['answers','messages','full']},maxChars:{type:'integer',minimum:1,maximum:20000}},['threadId']) },
   { name:'t3_thread_set',description:'Change a T3 thread provider, model, effort, permission, or mode.',inputSchema:schema({threadId,provider:short,model:short,thinkingEffort:short,permission:short,interactionMode:short,speedMode:short,options:optionsArray},['threadId']) },
-  { name:'notify_owner',description:'Send a short notification to the owner through the configured ntfy alert path.',inputSchema:schema({text:{type:'string',maxLength:1000}},['text']) },
+  { name:'notify_owner',description:"Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval.",inputSchema:schema({text:{type:'string',maxLength:1000},about:{...string,description:'Optional: the ID of the job or message that this is about. Then the agent that sent it gets your message.'}},['text']) },
   { name:'list_tools',description:'Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.',inputSchema:schema({}) },
   { name:'call_tool_read',description:'Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.',inputSchema:schema({tool:short,arguments:{type:'object',additionalProperties:true},schema_hash:hashField,idempotency_key:keyField},['tool','arguments']) },
   { name:'call_tool_write',description:'Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.',inputSchema:schema({tool:short,arguments:{type:'object',additionalProperties:true},schema_hash:hashField,idempotency_key:keyField},['tool','arguments','schema_hash','idempotency_key']) }
@@ -1696,6 +1699,14 @@ const threadMessages=createThreadMessages({store,log,stopping:()=>sealing()||t3D
 // Who hears of a result that its sender does not take.
 const workOwner=createWorkOwner({store,visit:visitThread});
 store.workOwner=workOwner;
+// Every other client of the owner: the places of their agents, the messages of remote agents, and the one bell for all that waits.
+const agentCalls=createAgentCalls({store,workOwner,log,rules:{...CALL_RULES,...JSON.parse(readFixtureEnv('DALAN_TEST_AGENT_CALL_RULES')||'{}')},starts:()=>threadMessages.startsNow(),stopping:()=>sealing()||updateWindowOpen(),
+  thread:redeliveryLimits.agentMessagesNobody?null:redeliveryLimits.workerNotesThreadId??undefined,
+  threadClosed:threadId=>threadMessages.noteShut(threadId),perWorker:redeliveryLimits.agentMessagesDaily?.value,
+  onChoice:thread=>{ ownerNotices.chooseNotesThread(thread); if(thread!==null&&!ownerT3) void import('./t3.mjs').then(module=>{ ownerT3=module; }); },
+  openClosed:asked=>import('./agent-doors.mjs').then(doors=>doors.openClosed(asked),()=>({accepted:false,reason:'not_supported'}))});
+store.agentCalls=agentCalls;
+ownerNotices.chooseNotesThread(agentCalls.chosenThread());
 // What nobody has read for a day goes back to its sender once, and then to the person's thread.
 const unreadReturn=createUnreadReturn({store,workOwner,may:threadMessages.may,reaches:threadMessages.reaches,log,
   route:{...ownerNotices.unreadRoute,ready:()=>!sealing()&&!updateWindowOpen()&&ownerNotices.unreadRoute.ready()}});
@@ -2082,7 +2093,7 @@ const pendingWaitsInFlight=new Map();
 const PENDING_WAIT_RESCAN_MS=5000, PENDING_WAITERS_PER_WORKER=4;
 const pendingGate=pendingWaitGate({scan:worker=>store.signalPendingCount(worker)>0,stamp:()=>store.changeStamp(),
   rescanMs:PENDING_WAIT_RESCAN_MS,maxWaiters:PENDING_WAITERS_PER_WORKER,now:()=>performance.now()});
-const tellOwnerGuidance='To tell your owner something, call notify_owner; you need no job for it.';
+const tellOwnerGuidance="To leave a message for your owner's agent, call notify_owner; you need no job for it.";
 const notifyAdvertised=availableWorkerTools.some(tool=>tool.name==='notify_owner');
 const emptyWaitGuidance='Nothing arrived during the wait: end your turn now. On a later turn, poll again after a short random pause, and keep the waiting in one turn within a small budget, such as two waits.';
 async function waitForPending(principal,a,signal) {
@@ -2653,6 +2664,23 @@ function lateRefusalCall(name,a,{worker,subject}) {
   return reply;
 }
 // Record the call on the claim it names (one UPDATE); a thrown error or a structured {error} result is kept as the last tool error.
+/** `about` picks only among the agents of the owner: the line of a job that this worker holds, or finished in the last week, or that a
+ *  message to this worker belongs to. Only a job that it holds may call somebody. Everything else is a message without a job. */
+function aboutOf(about,worker) {
+  if(about===undefined) return {};
+  const asked=str(about,'about',200), bound=/^msg_/.test(asked)?store.db.prepare('SELECT w.request_id FROM work_messages w JOIN messages m USING(message_id) WHERE m.message_id=? AND m.target_worker=?').get(asked,worker)?.request_id:asked;
+  if(!bound) return {};
+  const row=store.db.prepare(`SELECT a.status,r.created_at done FROM assignments a LEFT JOIN reports r USING(request_id)
+    WHERE a.request_id=? AND EXISTS(SELECT 1 FROM claims c WHERE c.request_id=a.request_id AND c.worker=?)`).get(bound,worker);
+  if(!row||row.status==='finished'&&!(Date.parse(row.done)>store.nowMs()-7*24*60*60_000)||!['claimed','finished'].includes(row.status)) return {};
+  return {requestId:bound,ring:row.status==='claimed'&&/^msg_/.test(asked)===false};
+}
+/** What a remote agent wrote itself, where it is now, and the answers. */
+function ownMessage(messageId,worker) {
+  const row=agentMessages(store.db).get(messageId); if(!row||row.worker!==worker) throw new Error('message not found');
+  const answers=store.db.prepare('SELECT message_id,text,created_at FROM messages WHERE in_reply_to=? AND target_worker=? ORDER BY created_at,rowid').all(messageId,worker);
+  return {...agentReceipt(row,agentCalls.receipt(messageId)),you_wrote:row.text,written_at:row.created_at,answers};
+}
 async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null,handoffReservation=null) {
   if(!registryDefinition&&!toolNames.has(name)) throw new Error('unknown tool');
   if(sealing()||(quiescing()&&toolAnnotations[name]?.readOnlyHint!==true&&
@@ -2806,7 +2834,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         }
       } else {
         store.assertWorkerEnrollment(principal.worker);
-        result=await ownerNotices.notify(principal.worker,str(a.text,'text',1000),notificationKey);
+        const about=aboutOf(a.about,principal.worker);
+        result=await ownerNotices.notify(principal.worker,str(a.text,'text',1000),notificationKey,about);
+        await Promise.race([agentCalls.tick(),new Promise(resolve=>setTimeout(resolve,2000).unref())]); // starting a closed session may take longer; the receipt says what is true now
+        result=agentReceipt(result,agentCalls.receipt(result.message_id));
+        if(a.about!==undefined&&about.requestId===undefined) result.about='The message went to the agent that gets messages without a job.';
       }
       t3Audit.appendT3Audit(store.db,audit,principal.subject,'success',result);
       if(result && typeof result==='object' && Object.hasOwn(result,'_audit_ids')) { const {_audit_ids,...publicResult}=result; return publicResult; }
@@ -2848,7 +2880,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   // A release that handed the job on is repeated by a worker the job no longer names; its own receipt still answers it.
   const releasedBefore=name==='release'&&typeof a?.request_id==='string'&&store.hasOwnRelease(a.request_id,a.claim_id,principal.subject,worker);
   if(a&&typeof a==='object') {
-    if(typeof a.request_id==='string'&&!releasedBefore&&!store.mayAct(worker,a.request_id)) a={...a,request_id:absentId};
+    if(typeof a.request_id==='string'&&!releasedBefore&&!(name==='get'&&isAgentMessageId(a.request_id))&&!store.mayAct(worker,a.request_id)) a={...a,request_id:absentId};
     if(typeof a.message_id==='string'&&!store.mayAct(worker,a.message_id)) a={...a,message_id:absentId};
   }
   const repaired=repairArguments(name,a);
@@ -3034,6 +3066,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     }
     case 'get': {
       const requestId=id(a.request_id);
+      if(isAgentMessageId(requestId)) return {kind:'message',message:ownMessage(requestId,worker)};
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
       const status=store.workerStatusRow(requestId);
       if(status.status==='queued') store.requireRepositoryReady(status.assignment,worker);
@@ -3434,6 +3467,9 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
           const registryRefusal=registryMcpErrorResult(e);
           if(registryRefusal) return registryRefusal;
         }
+        // Sending into a thread needs an approval for that one message. What an agent mostly wants there needs none.
+        if(p.name==='t3_thread_send'&&e instanceof RegistryError&&e.code==='tool_unavailable')
+          return {content:[{type:'text',text:"tool_unavailable: To leave the owner's agent a message, use notify_owner. Sending into a thread needs the owner's approval for that one message."}],isError:true};
         // v3 W1.2: a refused call from a fenced epoch is stored, so the fence can be shown from the bridge's own records.
         try { const refusal=JSON.parse(e.message); if(refusal?.request_id===p.arguments?.request_id) store.recordFencedCallRefusal({request_id:refusal.request_id,claim_id:p.arguments?.claim_id,worker:principal.worker,tool:p.name,error:refusal.error}); } catch {}
         // An actionable finish-input refusal is domain data, not a connector error.
@@ -4489,6 +4525,9 @@ const adminServer=http.createServer(async(req,res)=>{
       // A retry validates nothing, so the narrowing it reports comes from the stored assignment.
       const stored=result.duplicate?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(payload.request_id).payload):payload;
       if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded_count:stored.scope_excluded.length});
+      // The sender wants no call for this job. It is still said at the next turn, and stands on the list.
+      const quiet=body.return_binding_reason===RETURN_BINDING_OPTED_OUT;
+      if(quiet&&!result.duplicate) agentCalls.elsewhere(payload.request_id);
       const observedAdmission=result.admission??store.admissionForQueuedRequest(payload.request_id)??admission();
       const storedExecution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution;
       // Two sends of one new job at the same moment: the later one may have looked at the checks before the first was stored
@@ -4511,7 +4550,7 @@ const adminServer=http.createServer(async(req,res)=>{
             try { automaticDraft=store.automaticDraft(payload.request_id); }
             catch(error) { log({kind:'automatic_draft_note_failed',error:String(error?.message).slice(0,200)}); }
             const sentTo=!trialWorker?null:result.duplicate?takerOfJob(payload.request_id,agent):agent&&shownAgent(agent);
-            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(handOver?{hand_over:handOver}:{}),...(openResults?{open_results:openResults}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...(automaticDraft?{automatic_draft:automaticDraft}:{}),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
+            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(handOver?{hand_over:handOver}:{}),...(openResults?{open_results:openResults}:{}),...((stamped?.delivery??'none')==='none'&&[stamped?.consumer,sentBy?.session].some(agentCalls.knows)?{your_session:agentCalls.isOn()&&!agentCalls.isQuiet(payload.request_id)&&[stamped?.consumer,sentBy?.session].some(agentCalls.callable)?'Dalan calls this session when the job stops or its worker asks.':'This session hears of the result or a question at its next turn, or with its next answer from Dalan. Dalan starts no turn for it.'}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...(automaticDraft?{automatic_draft:automaticDraft}:{}),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row||hasHeldFollowup(store.db,requestId),...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
@@ -4748,7 +4787,9 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/owner-inbox/turn'&&req.method==='GET') { // what the agent whose turn begins has not read
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       const who={consumer:url.searchParams.get('consumer'),thread:url.searchParams.get('thread')};
-      return json(res,200,{line:url.searchParams.get('reply')==='1'?workOwner.replyLine(who):workOwner.turnLine(who,{all:url.searchParams.get('all')==='1'})});
+      const jobs=url.searchParams.get('messages')==='1'||url.searchParams.get('reply')==='1'?workOwner.replyLine(who):workOwner.turnLine(who,{all:url.searchParams.get('all')==='1'});
+      const messages=agentCalls.line({address:who.consumer,thread:who.thread});
+      return json(res,200,{line:[jobs,messages].filter(Boolean).join('\n')||null});
     }
     if(url.pathname==='/owner-inbox/not-read'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); return json(res,200,url.searchParams.get('all')==='1'?workOwner.forPerson({all:true}):workOwner.forPerson().unread_results); }
     if(url.pathname==='/owner-inbox/unread'&&req.method==='GET') {
@@ -4797,6 +4838,8 @@ const adminServer=http.createServer(async(req,res)=>{
         if(from) await new Promise(resolve=>setImmediate(resolve));
         if(res.destroyed) return; // the caller hung up
         states.push(...withReusedStatements(store.db,statements,()=>body.items.slice(from,from+20).map(stateOf)));
+        // Only the call-back of an older `dalan mcp` in Codex asks without saying why. It tells its session itself, so no bell rings for that job.
+        if(Object.keys(body).every(key=>key==='items')) for(const state of states.slice(-20)) if(!state.error) agentCalls.elsewhere(state.request_id);
       }
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.
       const paused=store.paused(), dotBreak=!!store.holdingBreak();
@@ -4848,7 +4891,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...(publicAddress()?{public_address:publicAddress()}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),worker_unclaimed_ready_looks:(store.paused()||quiescing()?[]:readyLookWatch.status([...workers.workers.keys()]).filter(row=>(storeStatus.by_worker?.[row.worker]?.queued_live??0)>0)),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),desktop_result_notice:desktopResultNotice.status(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,...ownerLimitStatus(storeStatus),recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),...(workspace?.damagedJobFolders?.length?{damaged_job_folders:workspace.damagedJobFolders}:{}),...(workspace?.stuckCopies?.length?{stuck_repository_copies:workspace.stuckCopies}:{}),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...(publicAddress()?{public_address:publicAddress()}:{}),waiting_for_person:workOwner.forPerson(),waiting_messages:agentCalls.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),worker_unclaimed_ready_looks:(store.paused()||quiescing()?[]:readyLookWatch.status([...workers.workers.keys()]).filter(row=>(storeStatus.by_worker?.[row.worker]?.queued_live??0)>0)),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),desktop_result_notice:desktopResultNotice.status(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,...ownerLimitStatus(storeStatus),recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),...(workspace?.damagedJobFolders?.length?{damaged_job_folders:workspace.damagedJobFolders}:{}),...(workspace?.stuckCopies?.length?{stuck_repository_copies:workspace.stuckCopies}:{}),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -5049,7 +5092,8 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       return json(res,200,store.ownerTellReceipt(store.tell(text,body.worker===undefined&&workers.workers.has('dot')?'dot':submitTarget(workers,body.worker)??assertTarget(workers,'dot'))));
     }
-    if(url.pathname==='/agent-messages'&&req.method==='GET') { // what agents wrote to the owner with notify_owner
+    // Reading marks nothing here: the text is on its way, and only /handed says that it left the command. So an older command leaves it unread.
+    if(url.pathname==='/agent-messages'&&req.method==='GET') {
       adminOperator(req);
       const message=url.searchParams.get('id');
       if(message===null&&url.searchParams.get('page')==='1') {
@@ -5059,8 +5103,30 @@ const adminServer=http.createServer(async(req,res)=>{
         return json(res,200,agentMessages(store.db).unreadPage(at===null?null:{created_at:at,message_id:mid}));
       }
       return json(res,200,message===null?agentMessages(store.db).unread():
-        store.transaction(()=>agentMessages(store.db).open(id(message,'message_id'),store.stamp(),{peek:url.searchParams.get('peek')==='1'})));
+        store.transaction(()=>{ const opened=agentMessages(store.db).open(id(message,'message_id'),store.stamp(),{peek:true}); return {...opened,state:agentCalls.receipt(opened.message_id).state}; }));
     }
+    if(url.pathname==='/owner-agents'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); const state=agentCalls.status(); return json(res,200,{...state,asked:state.asked||threadMessages.isOn(),unanswered:agentCalls.unanswered().map(row=>({message_id:row.message_id,worker:row.worker,since:row.created_at}))}); }
+    if(url.pathname.startsWith('/owner-agents/')&&req.method==='POST') {
+      adminOperator(req); res.setHeader('Cache-Control','no-store');
+      const action=url.pathname.slice('/owner-agents/'.length);
+      if(action==='door') { const gone=new AbortController(); res.once('close',()=>gone.abort()); return json(res,200,await agentCalls.door(body,gone.signal)); }
+      if(action==='seen') { agentCalls.seen(body); return json(res,200,{ok:true}); }
+      if(action==='choice') return json(res,200,agentCalls.choose({to:body.to,place:body.place??null,address:body.address??null}));
+      if(action==='wake'&&typeof body.on==='boolean') {
+        // One yes for every client: T3 threads too, and the older resuming of Claude Code ends, so that nothing is told in two ways.
+        if(body.on) {
+          if(['inbox_only:policy_missing','inbox_only:policy_invalid'].includes(store.inTransaction(()=>continuationPolicyGate(store.db,{owner:W2_OWNER,now:store.nowMs()})).reason)) {
+            const sealed=w2Wake.policy({timeZone:body.time_zone}); if(sealed.ok!==true) return json(res,400,{error:'time_zone must name the time zone of this computer'});
+          }
+          if(!threadMessages.isOn()) threadMessages.on({questions:true});
+        } else threadMessages.off();
+        w2Wake.off();
+        const state=agentCalls.wake(body.on); void agentCalls.tick(); return json(res,200,state);
+      }
+      return json(res,404,{error:'unknown request'});
+    }
+    { const handed=/^\/agent-messages\/(amsg_[0-9a-f-]{36})\/(handed|close)$/.exec(url.pathname);
+      if(handed&&req.method==='POST') { adminOperator(req); store.transaction(()=>handed[2]==='close'?agentCalls.close(handed[1]):agentCalls.handed(handed[1])); return json(res,200,{ok:true}); } }
     if(url.pathname==='/untell'&&req.method==='POST') return json(res,200,store.untell(id(body.message_id,'message_id'),body.worker===undefined?null:assertTarget(workers,body.worker)));
     if(url.pathname==='/workers/modes'&&req.method==='GET') { adminOperator(req); return json(res,200,{modes:Object.fromEntries([...workers.workers.keys()].sort().map(name=>[name,store.workerMode(name)]))}); }
     if(url.pathname==='/relationships'&&req.method==='GET') { adminOperator(req); return json(res,200,{relationships:store.db.prepare('SELECT * FROM relationships ORDER BY created_at, rowid').all()}); }
@@ -5201,6 +5267,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(action==='policy') return json(res,200,w2Wake.policy({timeZone:body.time_zone,quiet:body.quiet,presenceRequired:body.presence_required,
         ...(body.caps===undefined?{}:{caps:body.caps})}));
       if(action==='present') return json(res,200,w2Wake.present({surface:body.surface}));
+      if(action==='on'&&agentCalls.isOn()) return json(res,200,{ok:false,reason:'already_on_for_all',fix:'dalan wake on covers every client; dalan wake off ends it'});
       if(action==='on') return json(res,200,w2Wake.on({clarify:body.clarify===true}));
       if(action==='off') return json(res,200,w2Wake.off());
       if(action==='threads'&&(body.rule||body.never)) { // `never` alone is what the 0.9.104 command sends
@@ -5851,7 +5918,7 @@ const releaseHeldWakes=createHeldWakeRelease({store,destinations,
   canCheck:()=>!t3DeliveryDryRun()&&!quiescing()&&!updateWindowOpen()&&!store.paused(),
   trackRestartEffect,runDrain,log});
 setInterval(releaseHeldWakes,Number(readEnv('DALAN_T3_HELD_RECHECK_MS'))||15000).unref();
-setInterval(()=>{ if(!sealing()) void trackRestartEffect(async()=>{ await threadMessages.tick(); await unreadReturn.tick(); try { await workOwner.learnParents(); } catch(error) { log({kind:'thread_parents_error',reason:String(error?.message??error).slice(0,200)}); } }); },Number(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_LOOK_MS'))||15000).unref();
+setInterval(()=>{ if(!sealing()) void trackRestartEffect(async()=>{ await threadMessages.tick(); await agentCalls.tick(); await unreadReturn.tick(); try { await workOwner.learnParents(); } catch(error) { log({kind:'thread_parents_error',reason:String(error?.message??error).slice(0,200)}); } }); },Number(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_LOOK_MS'))||15000).unref();
 const reconcile=()=>{if(!sealing())void trackRestartEffect(reconcileTick).catch(e=>log({kind:'reconciliation_error',reason:e.message}));};
 reconcile();
 setInterval(reconcile,60000).unref();

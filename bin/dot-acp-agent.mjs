@@ -881,7 +881,7 @@ async function runTurn(s, ctl, text, say, client) {
 async function heartbeat(s, ctl, say, note = '', signal = ctl.abort.signal) {
   let state = '', reply = null;
   try {
-    reply = await call('/owner-states', null, { method: 'POST', payload: { items: [{ id: ctl.pending.rid, capability: tokenFor(ctl.pending.rid) }] }, signal });
+    reply = await call('/owner-states', null, { method: 'POST', payload: { items: [{ id: ctl.pending.rid, capability: tokenFor(ctl.pending.rid) }], reader: 'acp' }, signal });
     state = reply.states?.[0]?.status ?? 'unknown';
   } catch (e) {
     state = Number.isInteger(e.http_status) ? `status unavailable (HTTP ${e.http_status})` : 'bridge unreachable';

@@ -5,9 +5,11 @@ const SUBMIT_VALUES=['--repo','--minutes','--attempt-pin','--also-worker','--pub
 export const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const commands={
   submit:[SUBMIT_FLAGS,SUBMIT_VALUES],
-  wake:[['--clarify','--questions','--helpers','--presence-required','--no-presence-required'],
+  wake:[['--user-said-yes','--clarify','--questions','--helpers','--presence-required','--no-presence-required'],
     ['--per-thread','--total','--harness','--isolation','--zone','--quiet','--max-per-chain','--max-per-binding-24h','--max-per-owner-24h','--max-attention-per-binding-24h','--max-attention-per-owner-24h','--evidence','--session','--transcript','--cwd']],
-  inbox:[['--notice','--turn','--all','--mark-read'],['--producer','--since','--before','--consumer','--installation','--repository']],
+  listen:[[],['--timeout']],
+  inbox:[['--notice','--turn','--messages','--all','--mark-read'],['--producer','--since','--before','--consumer','--installation','--repository']],
+  messages:[[],[]],
   approve:[['--decline'],['--revision']],
   wait:[['--drained','--for-checks'],['--consumer','--timeout','--timeout-ms','--producer-thread','--max-claimed','--max-queued']],
   tell:[['--stdin'],['--worker','--work','--reply']],
@@ -93,8 +95,8 @@ export function parsedCommandOptions(command, argv) {
       if(missingValue!==null)
         throw Object.assign(new Error(`${command}: ${missingValue} requires a value. Use ${missingValue}=VALUE for a literal switch. See: dalan ${command} --help`),
           {local_code:'missing_option_value',option:missingValue});
-      if(command==='submit'||command==='wait') {
-        const max=command==='wait'&&seen.has('--drained')?86400:3600;
+      if(command==='submit'||command==='wait'||command==='listen') {
+        const max=command==='listen'||command==='wait'&&seen.has('--drained')?86400:3600;
         const bad=seen.get('--timeout')?.find(value=>!/^\d+$/.test(value)||Number(value)<1||Number(value)>max);
         if(bad!==undefined)
           throw Object.assign(new Error(`${command}: --timeout must be a whole number from 1 to ${max} seconds, for example --timeout ${timeoutExample(bad,max)}`),

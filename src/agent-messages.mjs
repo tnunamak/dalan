@@ -25,6 +25,7 @@ export function migrateAgentMessages(db) {
   CREATE INDEX IF NOT EXISTS agent_messages_sending ON agent_messages(delivery_event) WHERE state='sending';`);
   if(!db.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name='in_reply_to'").get())
     db.exec('ALTER TABLE messages ADD COLUMN in_reply_to TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS messages_in_reply_to ON messages(in_reply_to) WHERE in_reply_to IS NOT NULL');
 }
 
 export const isAgentMessageId=id=>typeof id==='string'&&/^amsg_[0-9a-f-]{36}$/.test(id);
@@ -46,18 +47,30 @@ export function deliveryText(worker,rows) {
     rows.map(row=>`${row.message_id}, written ${row.created_at}:\n${quote(row.text)}`).join('\n\n')+`\n\n${answer('MESSAGE_ID')}`;
 }
 
-const STATE_NOTE=Object.freeze({
-  stored:'Saved in your owner\'s inbox. It was not delivered yet.',
-  delivered:'Saved in your owner\'s inbox, and delivered.',
-  held:'Saved in your owner\'s inbox. You have written often today, so it goes out within the hour, together with your other waiting messages.',
-  uncertain:'Saved in your owner\'s inbox. Nobody knows whether the delivery arrived, so Dalan does not send it again.',
+const WAITING=Object.freeze({
+  off:'It is saved. The owner has not allowed Dalan to start their agent. The agent hears of it at its next turn or its next use of Dalan.',
+  paused:'It is saved. Dalan is paused; the agent hears of it afterwards.',
+  limit:'It is saved. Today\'s calls to that agent are used up. It hears of it at its next turn, or when there is room again.',
+  nobody:'It is saved on the owner\'s own list. The owner reads messages there.',
+  several:'It is saved on the owner\'s own list. The owner has several agents, and Dalan does not know which one is meant.',
+  none_known:'It is saved on the owner\'s own list. Dalan does not know an agent that the owner uses.',
+  gone:'It is saved on the owner\'s own list. The agent it was meant for is not there any more.',
+  with_the_job:'It is saved for the agent that sent this job.',
+  cannot_be_called:'It is saved. The program of the owner\'s agent cannot be called from outside. The agent hears of it when it next uses Dalan.',
+  closed:'It is saved. The owner\'s agent is closed and hears of it when it is open again.',
+  unsure:'It is saved. Dalan tried to hand it over and got no answer, so it does not send it a second time. The owner\'s agent hears of it at its next turn or its next use of Dalan.',
+  thread:'It is saved, and goes to the owner\'s agent as soon as its program can take it.',
+  closed_by_owner:'The owner took it off the list. Dalan did not hand over the text.',
+  soon:'It is saved, and the owner\'s agent is called in a moment.',
 });
-/** What the agent gets back for its message. */
-export function agentReceipt(row) {
-  const state=shownState(row.state);
-  return {message_id:row.message_id,state,...(state==='held'?{retry_after:new Date(row.next_try_ms).toISOString()}:{}),
-    note:`${STATE_NOTE[state]} An answer comes to you in list_pending with this ID as in_reply_to.`};
+/** What the agent gets back for its message, now and when it asks later. `where` comes from src/agent-calls.mjs. */
+export function agentReceipt(row,where) {
+  const note=where.state==='handed_over'?'Dalan gave it to the owner\'s agent, or to the owner. Dalan cannot see whether it was read.'
+    :where.state==='called'?'Dalan called the owner\'s agent. Nobody has asked for the text yet.':WAITING[where.reason]??'It is saved. The owner\'s agent hears of it at its next turn or its next use of Dalan. No call is possible now.';
+  return {message_id:row.message_id,state:where.state,note:`${note} An answer comes to your account in list_pending with this ID as in_reply_to. Keep the ID: get with it shows the answer.`};
 }
+/** Only for the T3 thread that the owner chose when the message was saved. Another one, another client or a job has the rest. */
+const FOR_THREAD='EXISTS(SELECT 1 FROM agent_message_places p WHERE p.message_id=m.message_id AND p.place=?)';
 
 export function agentMessages(db) {
   const get=id=>db.prepare('SELECT * FROM agent_messages WHERE message_id=?').get(id);
@@ -76,12 +89,12 @@ export function agentMessages(db) {
       return {row:get(id),added:true};
     },
     /** What is still to go out for one agent, oldest first. A message the owner has read needs no delivery. */
-    waiting:worker=>db.prepare(`SELECT * FROM agent_messages WHERE worker=? AND read_at IS NULL AND state<>'delivered' AND state IN ('stored','held')
-      ORDER BY created_at,rowid LIMIT ${BATCH_MAX}`).all(worker),
+    waiting:(worker,place)=>db.prepare(`SELECT * FROM agent_messages m WHERE worker=? AND read_at IS NULL AND state<>'delivered' AND state IN ('stored','held') AND ${FOR_THREAD}
+      ORDER BY created_at,rowid LIMIT ${BATCH_MAX}`).all(worker,place),
     /** An agent's oldest waiting message is in every group that goes out, so its time decides. A later one that is not in the group
      *  yet, and so was never tried, must not make the group go out each minute. */
-    dueWorkers:now=>db.prepare(`SELECT worker FROM (SELECT worker,next_try_ms,row_number() OVER (PARTITION BY worker ORDER BY created_at,rowid) place
-      FROM agent_messages WHERE read_at IS NULL AND state<>'delivered' AND state IN ('stored','held')) WHERE place=1 AND next_try_ms<=? ORDER BY worker`).all(now).map(row=>row.worker),
+    dueWorkers:(now,place)=>db.prepare(`SELECT worker FROM (SELECT worker,next_try_ms,row_number() OVER (PARTITION BY worker ORDER BY created_at,rowid) place
+      FROM agent_messages m WHERE read_at IS NULL AND state<>'delivered' AND state IN ('stored','held') AND ${FOR_THREAD}) WHERE place=1 AND next_try_ms<=? ORDER BY worker`).all(place,now).map(row=>row.worker),
     /** Dalan started, perhaps with another thread or other limits: whatever waits may go at once. */
     tryAllNow() { db.prepare("UPDATE agent_messages SET next_try_ms=0 WHERE read_at IS NULL AND state IN ('stored','held') AND next_try_ms>0").run(); },
     begun:()=>db.prepare("SELECT DISTINCT delivery_event event FROM agent_messages WHERE state='sending'").all().map(row=>row.event),
@@ -95,6 +108,7 @@ export function agentMessages(db) {
       const set=db.prepare('UPDATE agent_messages SET state=?,tries=?,next_try_ms=? WHERE message_id=?');
       for(const {message_id,tries} of rows) {
         const wait=RETRY_WAITS_MS[Math.min(tries,RETRY_WAITS_MS.length-1)];
+        if(state==='delivered') db.prepare('UPDATE agent_message_places SET handed_ms=coalesce(handed_ms,?) WHERE message_id=?').run(now,message_id);
         set.run(state,state==='stored'?tries+1:tries,state==='held'?roomAt:state==='stored'?now+wait:0,message_id);
       }
     },

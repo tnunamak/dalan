@@ -20,19 +20,21 @@ export function notReadWords(unread,now=Date.now()) {
   return `${unread.count} finished result${unread.count===1?'':'s'} not read${Number.isFinite(age)?`, the oldest ${days(Math.max(0,age))}`:''}${Number.isSafeInteger(more)&&more!==0?`, ${Math.abs(more)} ${more>0?'more':'fewer'} than yesterday`:''}`;
 }
 
-/** `may(thread)`: did the owner allow messages to this thread? `reaches(thread)`: and is it still there? `route`: {ready(), tell(event,text), state(event)} of the person's thread; both answer
+/** `may(thread)`: did the owner allow messages to this thread? `reaches(thread)`: and is it still there? `route`: {ready(), open() (may that thread get one now?), tell(event,text), state(event)} of the person's thread; both answer
  *  'delivered', 'uncertain' (it may have arrived), or 'stored' (it certainly did not). */
 export function createUnreadReturn({store,workOwner,may,reaches,route=null,rules=RETURN_RULES,log=()=>{}}) {
   const db=store.db, now=()=>store.nowMs(), key=id=>db.prepare('SELECT sender_message,person_event FROM unread_returns WHERE request_id=?').get(id);
   /** Unread results of a day and older; those that the person has heard of are left out. */
   const waiting=()=>workOwner.unread().filter(row=>row.age>=rules.senderMs&&!key(row.request_id)?.person_event);
   const namedAt=id=>db.prepare(`SELECT max(m.created_ms) at FROM thread_message_items i JOIN thread_messages m USING(message_id) WHERE i.request_id=? AND i.question_id=''`).get(id).at;
+  /** Its sender wants no call for it. */
+  const quiet=row=>store.agentCalls?.isQuiet(row.request_id)===true;
   /** What goes back to the thread that sent it. src/thread-messages.mjs sends it, behind the same limits and exclusions as every message. */
   function forSender(threadId=null) {
     const at=now();
     // First what costs nothing: a pile can be large, and this is asked for each thread.
     const allowed=new Map(), ask=thread=>{ if(!allowed.has(thread)) allowed.set(thread,may(thread)); return allowed.get(thread); };
-    return workOwner.unread().filter(row=>row.age>=rules.senderMs&&row.sender?.thread&&(threadId===null||row.sender.thread===threadId)&&ask(row.sender.thread))
+    return workOwner.unread().filter(row=>row.age>=rules.senderMs&&row.sender?.thread&&(threadId===null||row.sender.thread===threadId)&&!quiet(row)&&ask(row.sender.thread))
       .filter(row=>{ const said=key(row.request_id); return !(said?.person_event&&row.age>=rules.lateMs)&&!said?.sender_message&&!(at-namedAt(row.request_id)<rules.restMs); })
       .map(row=>({thread_id:row.sender.thread,request_id:row.request_id,outcome:row.outcome,since:row.at,delivery:db.prepare('SELECT delivery FROM assignments WHERE request_id=?').get(row.request_id).delivery,question_id:'',question:false,human:false,again:true}));
   }
@@ -42,7 +44,7 @@ export function createUnreadReturn({store,workOwner,may,reaches,route=null,rules
   const namedIn=messageId=>db.prepare('SELECT request_id FROM unread_returns WHERE sender_message=?').all(messageId).map(row=>row.request_id);
   const forget=messageId=>{ db.prepare('UPDATE unread_returns SET sender_message=NULL WHERE sender_message=?').run(messageId); };
 
-  const forPerson=()=>waiting().filter(row=>row.age>=rules.personMs||!row.sender?.thread||!reaches(row.sender.thread));
+  const forPerson=()=>waiting().filter(row=>row.age>=rules.personMs||!row.sender?.thread||quiet(row)||!reaches(row.sender.thread));
   function text(rows,at) {
     const line=(row,n)=>`${n}. ${row.request_id}: ${['completed','blocked','failed'].includes(row.outcome)?row.outcome:'ended'}, ${row.at.slice(0,10)}${row.sender??row.above?`, sent by ${(row.sender??row.above).thread??(row.sender??row.above).session.replace(/^session:/,'')}`:''}`;
     return [`[dalan] ${notReadWords(workOwner.forPerson().unread_results,at)}. ${rows.length} of them ${rows.length===1?'is':'are'} new here; each is named once, in at most one message a day:`,
@@ -53,6 +55,9 @@ export function createUnreadReturn({store,workOwner,may,reaches,route=null,rules
   /** At most one message a day. One that certainly did not arrive leaves nothing behind: its results are named in the next try. */
   async function tellPerson() {
     const at=now(); if(!route?.ready()||at<nextTry) return null;
+    // T3 is asked about the thread only when there is something to say. One that did not arrive has names to take back first.
+    const {last,back}=db.prepare("SELECT max(CASE WHEN state='told' THEN at_ms END) last,max(state='stored') back FROM unread_person_messages").get();
+    if(route.open&&(last>at-rules.everyMs||!back&&!forPerson().length||!await route.open())) return null;
     const message=store.inTransaction(()=>{
       const open=db.prepare("SELECT event FROM unread_person_messages WHERE state='stored'").all();
       for(const {event} of open) if(route.state(event)==='stored') { // stopped before the send, or it was refused

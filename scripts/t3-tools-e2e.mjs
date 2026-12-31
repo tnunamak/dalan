@@ -106,6 +106,8 @@ try {
   assert(read.command==='read','read command');
   assert(read.args.includes('--origin')&&read.args.includes('http://127.0.0.1:3773'),'origin not pinned');
   assert((await rpc(secret,'t3_thread_create',{prompt:'no unscoped creation'})).result.isError,'worker cannot create arbitrary threads');
+  const unapproved=(await rpc(secret,'t3_thread_send',{threadId:'thread_fake',message:'x'})).result;
+  assert(unapproved.isError&&unapproved.content[0].text.startsWith("tool_unavailable: To leave the owner's agent a message, use notify_owner."),'an unapproved send names the way that works: '+JSON.stringify(unapproved));
   const send=toolResult(await approvedSend({threadId:'thread_fake',mode:'queue',wakeSettled:true,provider:'claudeAgent',model:'claude-haiku-4-5',permission:'full-access',message:'hello send',idempotency_key:'approved'}));
   assert(send.command==='send'&&send.stdin==='hello send'&&send.args.includes('--wake-settled'),'send stdin wake');
   const partial=toolResult(await rpc(secret,'t3_thread_wait',{threadId:'thread_fake',timeoutMs:2500}));
@@ -115,7 +117,7 @@ try {
   // One notify scenario: concurrent/sequential retries replay the first success.
   const notices=(await Promise.all([rpc(secret,'notify_owner',{text:'short alert'}),rpc(secret,'notify_owner',{text:'short alert'})])).map(toolResult);
   notices.push(toolResult(await rpc(secret,'notify_owner',{text:'short alert'})));
-  assert(notices.every(result=>result.state==='delivered'&&JSON.stringify(result)===JSON.stringify(notices[0])),'notify identical first result');
+  assert(notices.every(result=>result.state==='handed_over'&&JSON.stringify(result)===JSON.stringify(notices[0])),'notify identical first result');
   const [first,...duplicates]=await ownerNotices();
   assert(duplicates.length===0&&first.stdin.startsWith(`Message from your agent "dot" (${notices[0].message_id}). `)&&first.stdin.includes('\n> short alert\n')&&first.args[first.args.indexOf('--if-busy')+1]==='queue','notify does not queue exactly once');
   const meta={'dot-bridge/idempotencyKey':'fixture-notice'};
@@ -123,8 +125,8 @@ try {
   const replay=toolResult(await rpc(secret,'notify_owner',{text:'keyed alert'},meta));
   const reused=await rpc(secret,'notify_owner',{text:'changed payload for same key'},meta);
   assert(reused.result.isError&&reused.result.content[0].text.includes('idempotency_key_reused'),'a key with another text is refused with the reason');
-  assert(toolResult(await rpc(secret,'notify_owner',{text:'answer lost'})).state==='uncertain','a send without an answer is never repeated');
-  assert(toolResult(await rpc(secret,'notify_owner',{text:'for a settled thread'})).state==='stored','a send that ended before the hand-over waits for the next try');
+  assert(toolResult(await rpc(secret,'notify_owner',{text:'answer lost'})).state==='waiting','a send without an answer is never repeated');
+  assert(toolResult(await rpc(secret,'notify_owner',{text:'for a settled thread'})).state==='waiting','a send that ended before the hand-over waits for the next try');
   assert(JSON.stringify(keyed)===JSON.stringify(replay)&&(await ownerNotices()).length===2,'notify key did not replay first result');
   for(const key of ['',null,123,'x'.repeat(257)]) {
     const invalid=await rpc(secret,'notify_owner',{text:'must not send'},{'dot-bridge/idempotencyKey':key});
@@ -164,7 +166,7 @@ try {
   const db=new DatabaseSync(join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
   const rows=Object.fromEntries(db.prepare('SELECT tool,sum(count) count,sum(bytes) bytes FROM worker_calls GROUP BY tool').all().map(r=>[r.tool,r]));db.close();
   for(const [tool,bytes] of Object.entries(sent)) assert(rows[tool]?.bytes===bytes,`${tool} bytes ${rows[tool]?.bytes} != received ${bytes}`);
-  assert(rows.t3_thread_list.count===2&&rows.t3_thread_read.count===4&&rows.t3_thread_send.count===3,'per-tool counts: '+JSON.stringify(rows));
+  assert(rows.t3_thread_list.count===2&&rows.t3_thread_read.count===4&&rows.t3_thread_send.count===4,'per-tool counts: '+JSON.stringify(rows));
   // t3_read_tools=off: list and read answer with a short stub, never run t3code, and are audited and logged as blocked.
   const limits=join(home,'.config','dot-bridge','limits.json');
   await writeFile(limits,JSON.stringify({t3_read_tools:'off'}),{mode:0o600});
@@ -173,7 +175,7 @@ try {
   for(const [tool,args] of [['t3_thread_list',{status:'all'}],['t3_thread_read',{threadId:'thread_fake'}]]) {
     const response=await rpc(secret,tool,args);
     assert(response.result.content[0].text.length<=130,`${tool} stub is ${response.result.content[0].text.length} bytes`);
-    assert(toolResult(response).message==='T3 thread tools are off; your job holds the context. To tell your owner something, use notify_owner.',`${tool} stub text`);
+    assert(toolResult(response).message==="To leave the owner's agent a message, use notify_owner. Listing and reading threads is off.",`${tool} stub text`);
   }
   assert(await invocations()===ranBefore,'t3code ran while t3_read_tools=off');
   const blocked=JSON.parse((await run([process.execPath,'bin/dot-worker.mjs','audit','--json'])).stdout).entries.filter(row=>row.result_status==='blocked: t3_read_tools=off');
