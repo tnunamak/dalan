@@ -11,7 +11,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {isUtf8} from 'node:buffer';
-import { spawnSync, spawn } from 'node:child_process';
+import { spawnSync, spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome, withCheckBusy, withCheckOutcome, checkRunOutcome } from './lifecycle.mjs';
 import { CHECK_RESPONSE_MS, checkResponse } from './check-response.mjs';
@@ -206,6 +207,19 @@ const UNANSWERED_CHECK_MS=7*86400000;
 const CUT_OFF_FETCH_MS=86400000, mirrorLockFile=path.join(import.meta.dirname,'mirror-fetch-lock.py');
 const MIRROR_PACKS=20, MIRROR_LOOSE=2000, PACK_SWEEP_MS=60000, PACK_ONE_MS=3*60000, PACK_AGAIN_MS=86400000;
 const IDLE_CACHE_MS=7*86400000, MIRROR_IDLE_MS=7*86400000, mirrors=path.join(root,'mirrors');
+export const MIRROR_MAX_BYTES=8*1024**3;
+const MIRROR_SIZE_REFRESH_MS=6*3600000, MIRROR_SIZE_MIN_IDLE_MS=10*60000;
+const mirrorSizes=new Map(), execFileAsync=promisify(execFile);
+async function mirrorSize(dir) {
+  const cached=mirrorSizes.get(dir);
+  if(cached&&Date.now()-cached.at<MIRROR_SIZE_REFRESH_MS) return cached.bytes;
+  const {stdout}=await execFileAsync('nice',['-n','19','du','-sk',dir],{timeout:60000,maxBuffer:4096});
+  const match=/^(\d+)\s/.exec(stdout);
+  if(!match||!Number.isSafeInteger(Number(match[1])*1024)) throw new Error('could not measure repository copy');
+  const bytes=Number(match[1])*1024;
+  mirrorSizes.set(dir,{bytes,at:Date.now()});
+  return bytes;
+}
 // The commit a job's checkout starts at: a review and a read-only job look at the head, any other job starts from the base.
 const checkoutShaOf=(a,input)=>(a.assignment.execution_scope==='read-only'||a.review)&&input.head_sha?input.head_sha:input.base_sha;
 export function savedWorkspaceMirror(workspaceDir,requestId) {
@@ -2076,7 +2090,7 @@ export class Workspace {
   // A bare mirror goes when no active assignment or live workspace uses it and it was unused for 7 days, or the disk is low
   // (oldest first, until space is back). A mirror without a marker was last used when it last changed. A mirror that cannot be removed
   // or read stays, is named in the log and in `dalan status`, and stops no other.
-  async sweepMirrors(pressure,minFree,failed=()=>{}) {
+  async sweepMirrors(pressure,minFree,failed=()=>{},maxBytes=MIRROR_MAX_BYTES) {
     const db=this.store.db;
     // Git keeps in the mirror itself which checkouts depend on it, so a job folder whose own .git is damaged still protects its mirror.
     const hasCheckout=dir=>{
@@ -2135,17 +2149,24 @@ export class Workspace {
       for(const entry of entries) if(entry.isDirectory()) await visit(path.join(dir,entry.name));
     };
     await visit(mirrors);
+    // Size measurements are cached for six hours. Copies in use or used in the last ten minutes can keep the total over the limit.
+    let total=0, measured=true;
+    for(const item of found) {
+      try { item.bytes=await mirrorSize(item.dir);total+=item.bytes; }
+      catch(error) { measured=false;failed({scope:'mirrors',path:item.dir},new Error(`a repository copy could not be measured: ${error.message}`)); }
+    }
     let removed=0;
-    for(const {dir,used} of found.sort((x,y)=>x.used-y.used)) {
+    for(const {dir,used,bytes} of found.sort((x,y)=>x.used-y.used)) {
       await yieldLoop();
       const stale=Date.now()-used>=MIRROR_IDLE_MS;
-      if(!stale) { if(!pressure) continue; if(!(pressure=await this.freeBytes()<minFree)) break; }
+      const sizeCandidate=measured&&total>maxBytes&&Date.now()-used>=MIRROR_SIZE_MIN_IDLE_MS;
+      if(!stale&&!sizeCandidate) { if(!pressure) continue; if(!(pressure=await this.freeBytes()<minFree)) continue; }
       // Admission can publish a new queue row during traversal or the free-space probe.
       // The fresh check and rename have no await between them.
       if(mirrorsInUse().has(dir)||hasCheckout(dir)||fs.existsSync(dir+'.fetch-lock')) continue;
       // A run may have borrowed it since the round began.
-      try{if(fs.statSync(path.join(dir,'dot-last-used')).mtimeMs>used) continue;}catch{}
-      try{await evictDir(dir);removed++;}catch(error){failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be removed: ${error.message}`));}
+      try{const current=fs.statSync(path.join(dir,'dot-last-used')).mtimeMs;if(current>used||sizeCandidate&&!stale&&!pressure&&Date.now()-current<MIRROR_SIZE_MIN_IDLE_MS) continue;}catch{continue;}
+      try{await evictDir(dir);removed++;total-=bytes??0;mirrorSizes.delete(dir);}catch(error){failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be removed: ${error.message}`));}
     }
     return removed;
   }
