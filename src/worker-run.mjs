@@ -29,7 +29,7 @@ import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { cliCommand, serviceInstallCommand } from './cli-name.mjs';
 import { endCommand, startCommand, whatIsLeft } from './worker-command.mjs';
-import { AGENTS, FREE_LIMIT_SHARED, NO_WORK_YET, filesChanged, isFreeLimit, logReader, saidSomething, signsEnv, transcriptWorked } from './worker-signs.mjs';
+import { AGENTS, agentMay, FREE_LIMIT_SHARED, NO_WORK_YET, filesChanged, isFreeLimit, logReader, saidSomething, signsEnv, testsNeedPermission, transcriptWorked } from './worker-signs.mjs';
 import { signInEnding } from './client-approval.mjs';
 import { tryCommand } from './try-command.mjs';
 import { passingStop } from './w4-clock.mjs';
@@ -99,7 +99,7 @@ export function jobText(assignment, notes = []) {
     code && assignment.output_paths?.length && `\nNew files you may also create: ${assignment.output_paths.join(', ')}`,
     input?.head_sha && !code && '\nThe change to look at is: git diff dalan-base HEAD',
     notes.length && `\nNotes from the sender:\n${notes.map(note => `- ${note.text}`).join('\n')}`,
-    '', code ? 'Work in the current folder. Edit the files; do not commit. End with a short summary of what you changed and what you ran.'
+    '', code ? 'Work in the current folder. Edit the files; do not commit. Run the project\'s tests. End with a short summary of what you changed, which tests you ran and what came out; if you ran none, say so and why.'
       : input ? 'Work in the current folder. Change no file. Your last message is the answer.' : 'Your last message is the answer.',
   ].filter(line => typeof line === 'string').join('\n');
   return text.includes('\0') ? `${text.replaceAll('\0', '')}\n\n${NUL_REMOVED}` : text;
@@ -317,7 +317,7 @@ export async function runWorker(options, deps = {}) {
     if (!trial) return;
     if (free) say(FREE_LIMIT_SHARED);
     const other = AGENTS.find(agent => agent.program !== path.basename(program) && findProgram(agent.program, env.PATH));
-    if (other) say(`${other.name} is on this computer too. ${other.instead} To start it:\n  ${dalan} worker run ${name} -- ${other.run}${other.older ? `\n  With ${other.older.name}: ${dalan} worker run ${name} -- ${other.older.run}` : ''}`);
+    if (other) say(`${other.name} is on this computer too. ${other.instead} ${agentMay(true)} To start it:\n  ${dalan} worker run ${name} -- ${other.run}${other.older ? `\n  With ${other.older.name}: ${dalan} worker run ${name} -- ${other.older.run}` : ''}`);
   };
   // Stops what is left of a command, or ends the runner: a job is not given back while its command may still run.
   const stopped = async (record, how) => {
@@ -911,6 +911,8 @@ export async function runWorker(options, deps = {}) {
       say(`Looking at a folder that an earlier job left: ${record.folder}`);
       await lookAt(record, fate);
     }
+    const cannotTest = testsNeedPermission(command, { shutIn });
+    if (cannotTest) say(cannotTest);
     say(`Waiting for jobs for "${name}". Ctrl-C stops it.`);
     if (toolsOff()) say(`Repository tools are off for "${name}": it can answer, but not change code. ${turnOn}`);
     let told = '';

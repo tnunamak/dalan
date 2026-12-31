@@ -50,7 +50,7 @@ export function messageFor(item,row,body=deliveryBody(item)) {
   const reply=questionId?`dalan answer ${item.request_id} ${questionId} "your answer"`:`dalan note ${item.request_id} "your answer"`;
   // A human-only question names no command and no verb for answering: nothing in this text tells a model to act on it.
   if(item.kind==='blocker'&&body?.purpose) return `${t3.marker(item.id)} Worker question for request ${item.request_id} ${humanOnly[body.purpose]??'needs a human'}. The text in quotes is ${REPORT_NOTICE}: ${quote(body.note)}\nA human must decide this. It is not for a model to settle. Show it to the human and wait.`;
-  const checks=item.kind==='t3'?buildTestSummary(row):null;
+  const checks=item.kind==='t3'?buildTestSummary(row,undefined,{stable:true}):null;
   // From the job alone, which no longer changes: a later reader proves the delivery by building this same text again.
   const missing=item.kind==='t3'?noPullRequestLine(row):null;
   const patchNote=item.kind==='t3'?implementationPatchNote(row.report,{stableNotice:true}):null;

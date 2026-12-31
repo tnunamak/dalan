@@ -7,7 +7,7 @@ import { shellId } from './answer-owner-receipt.mjs';
 import { decideLine } from './inbox.mjs';
 import { implementationPatchNote } from './implementation-completion-words.mjs';
 import { afterJobCost, showDecisionPrompt } from './after-job-cost.mjs';
-import { reportSaysPartial } from './build-test-summary.mjs';
+import { reportSaysPartial, untestedByDalan } from './build-test-summary.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -263,5 +263,5 @@ function formatWaitBase(result, { id, cli, seconds }) {
   const evidence=verificationSummary(result?.verification_evidence);
   const outcome=result?.outcome??result?.delegated_result?.legacy_projection?.outcome;
   const cameBackInPart=state==='finished'&&reportSaysPartial({outcome,summary:result?.report_summary,result:result?.report_result});
-  return `Job ${id}: ${state}${cameBackInPart?` \u2014 came back in part: the worker's report says so`:''}${label}${evidence?` (${evidence})`:''}${tail}${result?.no_pull_request ? `\n${result.no_pull_request}` : ''}${result?.implementation_patch_note ? `\n${result.implementation_patch_note}` : ''}${result?.worker_unclaimed_ready_look?.message ? `\n${result.worker_unclaimed_ready_look.message}` : ''}${state!=='cancelled'&&result?.dalan_notice ? `\n${result.dalan_notice}` : ''}${moved}`;
+  return `Job ${id}: ${state}${cameBackInPart?` \u2014 came back in part: the worker's report says so`:''}${label}${evidence?` (${evidence})`:''}${tail}${untestedByDalan(result?.test_summary)?`\n${result.test_summary}`:''}${result?.no_pull_request ? `\n${result.no_pull_request}` : ''}${result?.implementation_patch_note ? `\n${result.implementation_patch_note}` : ''}${result?.worker_unclaimed_ready_look?.message ? `\n${result.worker_unclaimed_ready_look.message}` : ''}${state!=='cancelled'&&result?.dalan_notice ? `\n${result.dalan_notice}` : ''}${moved}`;
 }

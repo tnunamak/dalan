@@ -271,7 +271,7 @@ try {
     assert.doesNotMatch(text, /Public address|route service/);
     // `worker run` opens its own sign-in: a window from `connect start` would send its approval to another terminal.
     assert.match(text, /^Dalan is installed and running\.$/m, 'who is connected cannot be read here, so nothing is said about it');
-    assert.match(text, /^Next: start the agent .*\n {2}dalan worker run assistant -- claude -p --permission-mode acceptEdits$/m);
+    assert.match(text, /^Next: start the agent .*\nThe agent can then run any command on this computer as you, without asking, .*\n {2}dalan worker run assistant -- claude -p --allowedTools Bash --permission-mode acceptEdits$/m);
     assert.doesNotMatch(text, /connect start|connect approve|unqualified/);
     assert.match(text, /^ {2}claude mcp add --scope user dalan -- "\$\(command -v dalan\)" mcp$/m);
     // The entry of a trial, which Claude Code keeps for one project, comes before this one there.

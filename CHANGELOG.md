@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.149
+
+A worker on your own computer can run your project's tests, and a change that nobody tested says so.
+
+- **Claude Code as a worker can now run the tests.** The command that Dalan printed for it let it change files, but every test was refused, because nobody was there to say yes. The new command lets it run commands without asking: `claude -p --allowedTools Bash --permission-mode acceptEdits`. It can then run any command on your computer as you, and Dalan tells you so before you start it.
+- **An installed worker keeps its command until you change it.** To let it run tests, stop it with Ctrl-C and start it again with `dalan worker run NAME -- claude -p --allowedTools Bash --permission-mode acceptEdits`. When you start the old command, Dalan shows you the new one. For opencode nothing changes.
+- **Every agent that Dalan starts to change code is asked to run the tests,** and to say which it ran and what came out, or why it ran none.
+- **A change without a test says so in plain words.** Your agent now reads that Dalan has no test result for the change, which commands the worker says it ran, and that it should run the tests when it joins the change. Before, it read only `Tests: not run (host_execution_not_used)`. Messages that Dalan sends into a T3 Code thread, or to wake an ended session, keep those short words.
+
+The database keeps its number, 92. The list of tools that workers see stays the same.
+
 ## 0.9.148
 
 Agents plan better who does what, more repositories can have their changes tested, and an update no longer interrupts anybody.

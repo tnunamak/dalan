@@ -1,3 +1,4 @@
+import { AGENTS, agentMay } from './worker-signs.mjs';
 import {assertBridgeDatabaseOpen, provisionEmptyBridgeDatabase, restoreRecoveryRequired} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -624,8 +625,9 @@ export const localNextLines = ({ worker, home, env = process.env }) => {
   const other = readDefaultHome(env) === home ? '' : `DALAN_HOME=${SAFE_PATH.test(home) ? home : shellQuote(home)}`;
   const dalan = other ? `${other} dalan` : 'dalan', npx = onlyThroughNpx(process.argv[1], env);
   return [
-    'Next: start the agent that will do the jobs, and leave it running in a terminal:',
-    `  ${dalan} worker run ${worker} -- claude -p --permission-mode acceptEdits`,
+    'Next: start the agent that will do the jobs, and leave it running in a terminal.',
+    `${agentMay(false)}`,
+    `  ${dalan} worker run ${worker} -- ${AGENTS.find(agent => agent.program === 'claude').run}`,
     '  With opencode 2, put this after the two dashes: opencode run --standalone --auto (opencode 1: without --standalone)',
     '  The first time, it asks you to type six characters that it shows.',
     'Then let the agent you work in send it jobs. For Claude Code:',

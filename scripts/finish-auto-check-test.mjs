@@ -253,7 +253,7 @@ try {
     const report=reportStore.get(refused).report;
     assert.equal(report.workspace_evidence.checks_skipped.length,1);
     const { buildResultText } = await import('../src/acp-bridge.mjs');
-    assert.match(buildResultText(reportStore.get(refused),'DONE',null),/^Tests: not run \(host_execution_not_used\)\.$/m);
+    assert.match(buildResultText(reportStore.get(refused),'DONE',null),/^Tests: Dalan has no test result for this change \(host_execution_not_used\)\. The worker listed no test run; .* Run the project's tests when you join this change\.$/m);
   } finally { reportStore.db.close(); }
   console.log('PASS a refused check is counted once and remains in the build result');
 
@@ -512,7 +512,7 @@ try {
   const unrun=await waitForResult(f);
   assert.equal(unrun.report_result,'done');
   assert.equal(ownerReport(f).outcome,'completed');
-  assert.equal(unrun.test_summary,'Tests: not run (host_execution_not_used).');
+  assert.match(unrun.test_summary,/^Tests: Dalan has no test result for this change \(host_execution_not_used\)\. /);
 
   // 15. A blocked report with a change also gets its tests run, and the check chosen is the test-file check that matches the change.
   fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{

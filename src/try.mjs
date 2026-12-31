@@ -26,7 +26,7 @@ import { writeWorkerInstructions } from './worker-instructions.mjs';
 import { adminSocketPath, adminSocketPathError } from './admin-socket.mjs';
 import { waitForChildExit } from './child-exit.mjs';
 import { exampleLine, placeExample } from './trial-example.mjs';
-import { AGENTS } from './worker-signs.mjs';
+import { AGENTS, agentMay } from './worker-signs.mjs';
 import { githubCloneOverrideKey } from './projects.mjs';
 import { clockStopRemedy, W4_CLOCK_REQUALIFY_MS } from './w4-clock.mjs';
 import { pauseEnds } from './status-summary.mjs';
@@ -833,7 +833,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       const sayPrompt = lead => { promptShown = true; say(`${lead}\n  "${workerPrompt(jobId)}"`); };
       say('');
       const agent = installedAgent(env);
-      say(`Job ${jobId} is queued for your worker. Now let a real agent do it. Open a second terminal and run:`);
+      say(`Job ${jobId} is queued for your worker. Now let a real agent do it. ${agentMay(true)} Open a second terminal and run:`);
       const runLine = command => commandLine(`${ownCommand('worker', 'run', WORKER)} -- ${command}`);
       say(runLine((agent ?? AGENTS[0]).run));
       if (agent?.older) say(`With ${agent.older.name}, run this instead:\n${runLine(agent.older.run)}`);

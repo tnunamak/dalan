@@ -14,11 +14,36 @@ import os from 'node:os';
 import path from 'node:path';
 
 // The agents that Dalan prints a command for, in the order of the README: opencode does the jobs, and Claude Code is the way on
-// when opencode has met its limit.
+// when opencode has met its limit. Nobody is there to approve a command, so each line must let the agent run the project's tests
+// by itself. Claude Code: `--allowedTools` takes every word up to the next option, and the job comes last, so another option
+// stands behind it. Its own sandbox would be narrower, but it does not start on Ubuntu 24.04 and newer without an administrator
+// (tried with 2.1.358 on 2026-12-30), and there it runs no test at all.
 export const AGENTS = [
   { program: 'opencode', name: 'opencode', run: 'opencode run --standalone --auto', instead: 'It can do the job instead; its free model has a usage limit of its own.', older: { name: 'opencode 1', run: 'opencode run --auto' } },
-  { program: 'claude', name: 'Claude Code', run: 'claude -p --permission-mode acceptEdits', instead: 'If you are signed in to it, it can do the job instead; it then uses your own plan.' },
+  { program: 'claude', name: 'Claude Code', run: 'claude -p --allowedTools Bash --permission-mode acceptEdits', instead: 'If you are signed in to it, it can do the job instead; it then uses your own plan.' },
 ];
+
+/** What the printed commands let an agent do. It stands before the command, for the person to read first. `shutIn`: a trial keeps
+ * the agent in its job's folder. */
+export const agentMay = shutIn => shutIn
+  ? 'The agent can then run any command and change files in the folder of its job, and use the network and servers on this computer, without asking you, so that it can run the project\'s tests.'
+  : 'The agent can then run any command on this computer as you, without asking, so that it can run the project\'s tests.';
+
+/** Claude Code, started by a line that lets it run nothing: older versions of Dalan printed that one. Its settings can allow
+ * commands too, and nobody here can see that, so this only says what to look for. Null for any other command. */
+export function testsNeedPermission(command, { shutIn = false } = {}) {
+  if (programOf(command) !== 'claude') return null;
+  let option = '';
+  for (const word of command.slice(1)) {
+    const [name, value] = /^--[^=]+=/.test(word) ? [word.slice(0, word.indexOf('=')), word.slice(word.indexOf('=') + 1)] : word.startsWith('-') ? [word, ''] : [option, word];
+    option = name;
+    if (['--dangerously-skip-permissions', '--settings', '--permission-prompt-tool'].includes(name)) return null;
+    if (name === '--permission-mode' && ['bypassPermissions', 'auto'].includes(value)) return null;
+    if (['--allowedTools', '--allowed-tools'].includes(name) && value.split(/[\s,]+/).some(tool => /^Bash\b/.test(tool))) return null;
+  }
+  return 'Claude Code cannot run the project\'s tests with this command, unless its own settings allow commands: it asks first, and nobody is there to answer.\n'
+    + `You can let it. ${agentMay(shutIn)} Stop this with Ctrl-C, add "--allowedTools Bash" in front of another option of your command, and start it again, for example:\n  ${AGENTS.find(agent => agent.program === 'claude').run}`;
+}
 
 // The sender's wait ends with this text. It is fixed, so that the bridge knows it from anything that a worker wrote itself.
 export const NO_WORK_YET = 'BLOCKED: No work is visible yet, a minute after the agent was started. It may be thinking, or it may be stuck; Dalan cannot tell which. The job goes on.';

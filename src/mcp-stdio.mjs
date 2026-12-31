@@ -57,7 +57,7 @@ import { programFile } from './follow-current.mjs';
 import { RUN_MARKER } from './worker-command.mjs';
 import { INSIDE_JOB } from './inside-job.mjs';
 import { shortListHandler, shortListOn, toolsSettingWarning, WHEN_A_WORKER_PAYS } from './mcp-short-list.mjs';
-import { reportSaysPartial } from './build-test-summary.mjs';
+import { reportSaysPartial, untestedByDalan } from './build-test-summary.mjs';
 
 const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
@@ -826,7 +826,8 @@ export function applyNext(job) {
   const checkFailed=delegated?.verification?.state==='failed'||(Array.isArray(job.checks)&&job.checks.some(failedCheck));
   const problem=typeof outcome==='string'&&!['completed','done'].includes(outcome)?'This job did not complete'
     :partial?`This job came back in part, as the worker's report says${checkFailed?', and a check of this change failed':''}`:checkFailed?'A check of this change failed':null;
-  return `${problem?`${problem}: tell your user that first. `:''}apply_command writes this change into a checkout and records it as applied for your user. Show your user what changed and ask first; if they have already asked you to apply it, that counts. With --dry-run it lists the files and writes nothing. If you have no shell, give the command to your user.`;
+  const untested=untestedByDalan(job.test_summary)?'Dalan has not tested this change: read test_summary, and run the project\'s tests on the joined result before you call it done. ':'';
+  return `${problem?`${problem}: tell your user that first. `:''}${untested}apply_command writes this change into a checkout and records it as applied for your user. Show your user what changed and ask first; if they have already asked you to apply it, that counts. With --dry-run it lists the files and writes nothing. If you have no shell, give the command to your user.`;
 }
 const applyFields = (id, job) => ({apply_command:applyCommand(id), apply_next:applyNext(job)});
 const unusableWait = id => `Dalan's reply was not usable. Call dalan_result with request_id ${id}. Do not send the job again.`;

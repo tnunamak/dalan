@@ -341,7 +341,7 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   assert.equal(replies.length, 2);
   for (const { result } of replies) {
     const { apply_command: apply } = result.structuredContent;
-    assert.match(result.structuredContent.apply_next, /^apply_command writes .* Show your user what changed and ask first; /);
+    assert.match(result.structuredContent.apply_next, /^Dalan has not tested this change: .* apply_command writes .* Show your user what changed and ask first; /);
     assert.ok(apply?.startsWith(`DALAN_HOME='${w.home}' `) && apply.endsWith(` apply ${id}`), JSON.stringify(result.structuredContent));
   }
   for (const { result } of replies) assert.match(result.structuredContent.decide_next ?? '', new RegExp(`call dalan_accept with request_id ${id}, verdict accept or reject`), 'the reply that carries the result names the step after it');
