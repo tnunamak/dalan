@@ -72,8 +72,11 @@ test('dalan_wait stays under the tool timeout of a client that has one', async (
   const wait = tools => tools.find(tool => tool.name === 'dalan_wait');
   const codex = wait(await listed(modernMeta(true), { clientProfile: requesterClientProfile('codex-cli') }));
   assert.equal(codex.inputSchema.properties.timeout_seconds.maximum, 330);
-  assert.match(codex.description, /maximum 330 on this client, which stops a tool call after 340 s/);
-  assert.equal(wait(await listed(modernMeta(true), { clientProfile: requesterClientProfile('opencode') })).inputSchema.properties.timeout_seconds.maximum, 295);
+  // Codex gets the limit without the reason: its short tool list has a size limit of its own.
+  assert.match(codex.description, /\(maximum 330\)/);
+  const opencode = wait(await listed(modernMeta(true), { clientProfile: requesterClientProfile('opencode') }));
+  assert.equal(opencode.inputSchema.properties.timeout_seconds.maximum, 295);
+  assert.match(opencode.description, /maximum 295 on this client, which stops a tool call after \d+ s/);
   assert.equal(wait(await listed(modernMeta(true))).inputSchema.properties.timeout_seconds.maximum, requesterWaitMaxSec);
 });
 
