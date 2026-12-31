@@ -2,14 +2,14 @@
 
 [OpenCode](https://opencode.ai/) runs Dalan's local MCP server, so an OpenCode session can hand a whole job to your hosted worker and read the result back as tool calls. OpenCode configures MCP servers in the `"mcp"` block of its `opencode.json` (global: `$XDG_CONFIG_HOME/opencode/opencode.json`, usually `~/.config/opencode/opencode.json`; or a project `opencode.json`). Dalan registers there as an ordinary `type: "local"` stdio server. OpenCode v2.5 reads servers from `mcp.servers.<name>` and ignores the older `mcp.<name>` shape; `dalan setup --client opencode` writes and prints the v2.5 shape and removes a stale `mcp.dalan` that matches. On an older OpenCode that still reads `mcp.<name>`, move the `dalan` object up one level.
 
-OpenCode has no native MCP Tasks and no push channel, and it does not surface MCP elicitation. Dalan degrades cleanly: the delegation task tool stays off, the plain tools do the work, and you learn a job finished by calling `dalan_wait`, which holds for up to 295 seconds and can be called again. OpenCode has a shell, so every command-line feature works from inside it.
+OpenCode has no native MCP Tasks, and it does not surface MCP elicitation. Dalan degrades cleanly: the delegation task tool stays off and the plain tools do the work. After `dalan wake on`, Dalan starts a turn in the session when a job stops, a worker asks or a message waits, also when you have closed it ([how](../features/messaging.md#a-remote-agent-writes-to-you)). Without that yes, the agent hears of it with its next answer from Dalan, or calls `dalan_wait`, which holds for up to 295 seconds and can be called again. OpenCode has a shell, so every command-line feature works from inside it.
 
 ## What you get
 
 | Feature | How |
 |---|---|
 | Delegate | `dalan_submit` (queue), `dalan_forecast` (preview) |
-| Learn it finished | `dalan_wait` then `dalan_result`; `dalan_jobs` finds a job later |
+| Learn it finished | a started turn after `dalan wake on`, or `dalan_wait`; then `dalan_result`; `dalan_jobs` finds a job later |
 | Answer a question | `dalan_questions`, `dalan_answer` |
 | Cancel or withdraw | `dalan_cancel` |
 | Note to a job, message to a worker | `dalan_note`, `dalan_tell`, `dalan_untell` |
@@ -17,7 +17,7 @@ OpenCode has no native MCP Tasks and no push channel, and it does not surface MC
 
 With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, `dalan_forecast`, `dalan_note` and `dalan_tell` are reached through `dalan_more` (a message then needs a `request_id`), and to take a message back you run `dalan untell`.
 
-Limits: no background push, so a finished job waits until the agent calls `dalan_wait` or `dalan_result`; no `dalan_delegate` (that tool needs MCP Tasks, which OpenCode does not declare, so the `opencode` profile leaves it out); each `dalan_wait` call holds at most 295 seconds (the 305-second client timeout less a 10-second margin; longer requests are lowered to it); human-only questions still need the bridge operator.
+Limits: no `dalan_delegate` (that tool needs MCP Tasks, which OpenCode does not declare, so the `opencode` profile leaves it out); each `dalan_wait` call holds at most 295 seconds (the 305-second client timeout less a 10-second margin; longer requests are lowered to it); human-only questions still need the bridge operator.
 
 ## Setup
 

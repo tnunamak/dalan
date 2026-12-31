@@ -53,7 +53,8 @@ async function session(client) {
   return { async end() { open.delete(host); host.stdin.end(); await once(host, 'close'); } };
 }
 async function claimed(client) {
-  const id = JSON.parse(await dalan(client, 'submit', '--brief', `Read this and say yes, ${++n}.`, '--worker', 'lark', '--action', 'Use the answer.', '--json')).request_id;
+  const sent = JSON.parse(await dalan(client, 'submit', '--brief', `Read this and say yes, ${++n}.`, '--worker', 'lark', '--action', 'Use the answer.', '--json')), id = sent.request_id;
+  assert.match(sent.your_session, /^(Dalan calls this session when the job stops|This session hears of the result .* Dalan starts no turn for it)/, 'the sender learns how it will hear of the result');
   const { claim_id: claim, epoch } = await tool('claim', { request_id: id, claimant: 'lark' }); return { id, claim, epoch };
 }
 const finish = job => tool('finish', { request_id: job.id, claim_id: job.claim, outcome: 'completed', summary: 'WORDS OF THE AGENT', result: 'WORDS OF THE AGENT' });
@@ -64,7 +65,8 @@ function hook() {
 }
 
 test('before the yes of the person nothing is started; a finished job is said at the next turn', async () => {
-  const codex = await session('codex'), job = await claimed('codex'); await finish(job); await delay(1500);
+  const codex = await session('codex'), job = await claimed('codex'); await finish(job);
+  const late = await tool('notify_owner', { text: 'WORDS: one more thing', about: job.id }); assert.equal(late.state, 'waiting'); await dalan('codex', 'get', late.message_id, '--json');
   assert.deepEqual(calls(), []); assert.match(JSON.parse(await dalan('codex', 'inbox', '--turn', '--json')).notice, new RegExp(job.id));
   await dalan('codex', 'get', job.id, '--json'); await codex.end();
   await dalan(null, 'wake', 'on', '--user-said-yes');
@@ -83,7 +85,7 @@ for (const client of ['codex', 'opencode']) test(`${client}: a result, a questio
   await waitFor(() => told(`dalan questions ${job.id}`).length, 'the question');
   await dalan(client, 'cancel', job.id, '--json');
   const other = await claimed(client); await finish(other); await waitFor(() => told(`dalan get ${other.id}`).length, 'the result');
-  await delay(1000); assert.equal(told(`dalan get ${other.id}`).length, 1, 'once'); assert.ok(calls().every(call => !/WORDS/.test(call.args.join(' '))), 'a bell has no word of a remote agent');
+  assert.ok(calls().every(call => !/WORDS/.test(call.args.join(' '))), 'a bell has no word of a remote agent');
   await dalan(client, 'get', other.id, '--json'); await host.end();
 });
 
@@ -92,7 +94,8 @@ test('Claude Code: the waiting hook starts the open session; a closed one is car
   const job = await claimed('claude'); await finish(job); const rung = await waiting;
   assert.equal(rung.code, 2); assert.match(rung.line, new RegExp(`dalan get ${job.id}|dalan_result ${job.id}`)); assert.doesNotMatch(rung.line, /WORDS/);
   await dalan('claude', 'get', job.id, '--json');
-  const late = await claimed('claude'); await host.end(); await delay(2000); await finish(late);
+  const late = await claimed('claude'); await host.end();
+  await waitFor(async () => !JSON.parse(await dalan(null, 'messages', '--json')).places.some(place => place.open), 'the door is gone'); await finish(late);
   const call = await waitFor(() => calls().find(one => one.client === 'claude' && one.args.join(' ').includes(late.id)), 'the closed session goes on');
   assert.deepEqual(call.args.slice(0, 3), ['--bg', '--resume', SESSION.claude]); await dalan('claude', 'get', late.id, '--json');
 });
@@ -106,4 +109,5 @@ test('a message without a job goes to nobody when several agents are known, and 
   const mine = await tool('notify_owner', { text: 'WORDS: for the chosen one' }); assert.equal(mine.state, 'called', JSON.stringify(mine)); await waitFor(() => calls().at(-1).args.join(' ').includes(mine.message_id), 'the chosen agent');
   const before = calls().length; await dalan(null, 'messages', 'to', 'nobody'); assert.match((await tool('notify_owner', { text: 'WORDS: to nobody' })).note, /The owner reads messages there/);
   assert.equal(calls().length, before); await host.end();
+  const ids = calls().flatMap(call => call.args.join(' ').match(/dalan (?:get|questions) \S+?(?=\))/g)); assert.equal(new Set(ids).size, ids.length, 'nothing was called twice');
 });

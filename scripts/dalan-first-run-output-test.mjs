@@ -55,7 +55,7 @@ test('inbox help states the plain-shell default that the command implements', ()
   const help = dalan(['inbox', '--help'], fresh('inbox-help')).stdout;
   assert.match(help, /dalan inbox \[--all \| --producer ID\]/);
   assert.doesNotMatch(help, /\(--all \| --producer ID\)/, 'the synopsis must not make a flag look required');
-  assert.match(help, /Outside a Claude Code or Codex session, plain dalan inbox lists every producer/);
+  assert.match(help, /Outside a Claude Code, Codex or OpenCode session, plain dalan inbox lists every producer/);
 });
 
 test('try help shows an example and where to go next', () => {

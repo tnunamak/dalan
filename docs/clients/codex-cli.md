@@ -47,9 +47,11 @@ If Dalan reports a question, call `dalan_questions` with `id` set to the request
 Codex can end its turn after it sent a job, and go on by itself when the job stops. This needs a Codex that has the command `codex queue`; run `codex queue --help` to see. Without it, Codex uses an ordinary `dalan_wait`.
 
 1. **Set it up.** With the manual setup above, keep all three names in `env_vars`. With the [plugin](#let-codex-hand-out-work-by-itself), a new installation needs nothing more. If you had the plugin before, run `dalan status`. If it shows changed start settings, review them and accept them with `dalan service plugins accept CODE`, using the code shown. Then refresh the copy that Codex saved with `codex plugin add 'dalan@dalan-local'`, and open a new Codex session.
-2. **Send the job.** With the plugin, Codex uses `dalan_work_offer` and saves both `request_id` and `subagent_id`. With manual setup, it uses `dalan_submit` and saves the `request_id`.
-3. **Check this session.** Call `dalan_wait` with the request ID and `call_me_back: true` from the main session. A helper gives its IDs to the main session. The answer says whether this session can receive messages. It checks no individual job. If unavailable, use `dalan_wait` without `call_me_back`.
-4. **Read what waits.** With waking enabled, Codex can start a turn on your plan or pick up the message after the current turn. If Codex is closed, it keeps the message until you reopen the session. The message tells you how to read the result or question. Unread work stays in Dalan even if the message is lost. Find it with `dalan_jobs` in the plugin or `dalan_inbox` with manual setup.
+2. **Allow it.** Run `dalan wake on` once. Each start uses your own plan: at most 20 a day for one session and 100 in all. `dalan wake off` ends it.
+3. **Send the job and end the turn.** When the job stops or its worker asks, Dalan starts a turn in the session that sent it. If Codex works at that moment, it picks the line up after the running turn. If Codex is closed, it keeps the line and goes on when you open the session again.
+4. **Read what waits.** The line names each thing and the command or tool that reads it. Unread work stays on the list even if the line is lost: `dalan inbox`, or `dalan_inbox`.
+
+`dalan_wait` with `call_me_back: true` says whether Dalan can start this session. Without `dalan wake on`, Codex hears of what waits with its next answer from Dalan. Messages from remote agents come [the same way](../features/messaging.md#a-remote-agent-writes-to-you).
 
 ## Let Codex hand out work by itself
 
@@ -70,7 +72,7 @@ Start a new session. Codex then hands on parts of a big task that don't depend o
 | --- | --- |
 | Plain MCP tools | The supported default: submit, status, wait, result, clarification, cancellation and ordinary owner-scoped follow-up. |
 | Native MCP Tasks | Dalan's `codex-cli` profile advertises its native delegation tool only when the request explicitly negotiates the matching `2026-07-28` Tasks extension. Neither the name Codex nor an advertised elicitation capability qualifies. Use plain tools by default. |
-| Result notifications | With waking enabled, Dalan can [send a message through `codex queue`](#continue-when-a-job-stops). |
+| Results, questions and messages | After `dalan wake on`, Dalan [starts a turn through `codex queue`](#continue-when-a-job-stops). |
 | Elicitation | Codex's client source includes elicitation; available forms and URLs depend on its feature configuration. This quickstart uses the explicit question and answer tools, not a form or native handoff promise. |
 | Resources and sampling | Codex's source includes resource reads. This Dalan requester profile does not advertise resources or rely on server-initiated model sampling. |
 | Chaining and owner tools | A normal follow-up can link to a finished owned request. Nothing automatically copies its report or grants B access to A's artifacts. The profile does not add worker-side host tools, spending or publication authority. |
