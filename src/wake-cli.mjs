@@ -8,6 +8,7 @@ import { W2_LIMITS } from './w2-effects.mjs';
 import { AUTO_CONTINUATION_REFUSAL } from './w2-auto-continuation.mjs';
 import {guardStockHarnessLaunch} from './harness-account-launch.mjs';
 import {wakeShimPreflight} from './w2-wake-shim-preflight.mjs';
+import {startsText,switchStarts} from './agent-start-cli.mjs';
 
 /** `bridge` is the bridge's `/w2/wake/status`: whether automatic continuation is live there, and why not. The owner's switch is
  *  read only from it (v3:463: one Store owns current authorization), so status cannot disagree with the bridge. The caps are the
@@ -74,6 +75,12 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
     if(result.in_t3===null) return {...result,warning:`T3 did not answer, so Dalan could not check that ${rule[1]} ${rule[2]} exists. The entry is kept.`};
     return result;
   }
+  // One switch for every client (src/agent-calls.mjs). `--harness claude` is the older way that resumes only Claude Code.
+  if((action==='on'||action==='off')&&!parsed.has('--harness')&&!parsed.has('--clarify')) {
+    if(parsed.unknown.length||parsed.positionals.length!==1||parsed.controls.some(flag=>!['--json','--user-said-yes'].includes(flag))) throw new Error('usage: dalan wake on [--user-said-yes] | dalan wake off');
+    const state=await switchStarts(action==='on',{request,saidYes:parsed.has('--user-said-yes')});
+    return {changed:action,starts:state.wake,note:startsText(state)};
+  }
   if(action==='on'||action==='off') {
     const harness=value('--harness')??'claude';
     if(harness!=='claude') throw new Error('only --harness claude can be woken');
@@ -87,7 +94,10 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
     return {...status,harness,changed:action,
       note:action==='on'?'Each wake is a model turn on your own plan. Results stay in the inbox either way.':'Results stay in the inbox.'};
   }
-  if(action==='status'&&onlyJson&&parsed.positionals.length===1) return wakeStatus(await ask('status','GET'));
+  if(action==='status'&&onlyJson&&parsed.positionals.length===1) {
+    let starts={}; try { const state=await request('/owner-agents','GET',null); starts={starts:state.wake,note:startsText(state)}; } catch { /* an older bridge */ }
+    return {...wakeStatus(await ask('status','GET')),...starts};
+  }
   if(action==='pair') {
     const isolation=value('--isolation')??'isolated-account';
     if(isolation==='isolated-account') wakeShimPreflight({home:env.HOME});
@@ -134,7 +144,7 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
       configDir:env.CLAUDE_CONFIG_DIR||undefined});
     return {recorded:true,session_id:record.session_id};
   }
-  throw new Error('usage: dalan wake on [--clarify]|off|status|pair [--isolation isolated-account|same-uid]|depair|policy --zone Z [--quiet HH:MM-HH:MM]|present|threads on|off|status|limit|never|only|w24 record PART --evidence REF|w24 status');
+  throw new Error('usage: dalan wake on [--user-said-yes]|off|status|pair [--isolation isolated-account|same-uid]|depair|policy --zone Z [--quiet HH:MM-HH:MM]|present|threads on|off|status|limit|never|only|w24 record PART --evidence REF|w24 status');
 }
 
 const text=content=>typeof content==='string'?content:Array.isArray(content)?content.map(part=>part?.text??'').join('\n'):'';

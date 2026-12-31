@@ -595,13 +595,11 @@ test('dalan status wake matches dalan wake status, and a failed wake request nam
 });
 
 // The help states the ledger's continuation caps and names no caps file.
-test('dalan wake help matches the ledger caps and names no wake.json',async()=>{
-  const {COMMANDS}=await import('../src/cli-help.mjs');
-  const {W2_LIMITS:{continue:c}}=await import('../src/w2-effects.mjs');
+test('dalan wake help names the limits that hold and no wake.json',async()=>{
+  const {COMMANDS}=await import('../src/cli-help.mjs'), {THREAD_MESSAGE_RULES:rules}=await import('../src/thread-messages.mjs');
   const text=COMMANDS.find(h=>h.name==='wake').detail.join('\n');
-  assert.match(text,new RegExp(`${c.chain} wakes per chain of jobs, and ${c.binding24h} per session or T3 thread and ${c.owner24h} in all in 24 hours`));
-  assert.equal(/wake\.json/.test(text),false); assert.equal(/Not available yet/.test(text),false);
-  assert.doesNotMatch(text,/not enabled in this release/i); assert.match(text,/dalan wake policy --zone/); assert.match(text,/does not turn those sessions back on for jobs they handed over before it/);
+  assert.match(text,/at most 20 in 24 hours for one agent, 100 in all/); assert.deepEqual([rules.startsPerThread,rules.startsTotal],[20,100]);
+  assert.doesNotMatch(text,/wake\.json/); assert.match(text,/dalan wake policy --quiet/); assert.match(text,/--user-said-yes/);
 });
 
 // v3 Amendment 5: no automatic start until the bridge's W2 parts (policy, paired installation, wake on) are live in its Store.
@@ -610,9 +608,9 @@ test('until the bridge reports continuation live, wake on is refused and a saved
   const notLive={live:false,reason:'installation_missing',on:false};
   const request=async(route,method)=>route==='/w2/wake/on'?{ok:false,reason:'installation_missing',fix:'dalan wake pair --isolation isolated-account'}:
     route==='/w2/wake/status'?notLive:{ok:true};
-  await assert.rejects(wakeCommand(['on'],{configDir,dataDir,request}),e=>e.code==='continuation_unavailable'&&
+  await assert.rejects(wakeCommand(['on','--harness','claude'],{configDir,dataDir,request}),e=>e.code==='continuation_unavailable'&&
     e.message.startsWith('continuation_unavailable:w2_not_live_on_this_bridge')&&/installation_missing/.test(e.message)&&/inbox/.test(e.message)&&e.fix.length>1);
-  assert.equal((await wakeCommand(['off'],{configDir,dataDir,request})).enabled,false,'off still works');
+  assert.equal((await wakeCommand(['off','--harness','claude'],{configDir,dataDir,request})).enabled,false,'off still works');
   assert.equal(wakeStatus(notLive).enabled,false);
   assert.equal(wakeStatus(notLive).qualified,false);
   resetCalls();
@@ -628,7 +626,7 @@ test('with the release switch off, dalan wake on fails with auto_continuation_no
   const {wakeCommand}=await import('../src/wake-cli.mjs');
   const request=async route=>route==='/w2/wake/on'?{ok:false,reason:'auto_continuation_not_enabled',fix:'Results and questions wait in the inbox: run dalan inbox.'}:
     route==='/w2/wake/status'?{live:false,reason:'auto_continuation_not_enabled',on:false}:{ok:true};
-  await assert.rejects(wakeCommand(['on'],{configDir,dataDir,request}),e=>e.code==='auto_continuation_not_enabled'&&
+  await assert.rejects(wakeCommand(['on','--harness','claude'],{configDir,dataDir,request}),e=>e.code==='auto_continuation_not_enabled'&&
     e.message.startsWith('auto_continuation_not_enabled')&&e.fix.some(f=>/inbox/.test(f)));
   assert.equal(fs.existsSync(path.join(configDir,'wake.json')),false,'no switch was saved');
 });
@@ -741,9 +739,9 @@ test('(M-134) the wake switch is read only from the bridge Store: wake on writes
   const request=async route=>route==='/w2/wake/on'?(bridgeOn=true,{ok:true}):route==='/w2/wake/off'?(bridgeOn=false,{ok:true}):
     route==='/w2/wake/status'?{live:bridgeOn,on:bridgeOn,installation:{qualified:true}}:{ok:true};
   try {
-    const on=await wakeCommand(['on'],{configDir:staleDir,dataDir,request});
+    const on=await wakeCommand(['on','--harness','claude'],{configDir:staleDir,dataDir,request});
     assert.deepEqual([on.enabled,on.harnesses],[true,{claude:{enabled:true}}],'the bridge turned it on, and nothing local can fail after that');
-    assert.equal((await wakeCommand(['off'],{configDir:staleDir,dataDir,request})).enabled,false,'the stale file saying on is ignored');
+    assert.equal((await wakeCommand(['off','--harness','claude'],{configDir:staleDir,dataDir,request})).enabled,false,'the stale file saying on is ignored');
   } finally { fs.chmodSync(staleDir,0o700); }
   assert.equal(wakeStatus({live:true,on:true,installation:{qualified:true}}).enabled,true,'on in the Store is on, with no local file');
   assert.equal(wakeStatus({live:true,on:false,installation:{qualified:true}}).enabled,false);

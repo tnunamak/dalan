@@ -108,7 +108,7 @@ const writeStderr=console.error.bind(console);
 const jsonLine=text=>{ if(!text.startsWith('{')) return false; try { JSON.parse(text); return true; } catch { return false; } };
 console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?(jsonLine(part)?jsonTerminalSafe(part):terminalSafe(part)):part));
 
-let endNote=null, workerWords=false;
+let endNote=null, workerWords=false, afterOutput=null;
 const args = process.argv.slice(2), command = args.shift();
 const parsedArgs=parsedCommandOptions(command,args), json=parsedArgs?parsedArgs.has('--json'):command==='cancel'?cancelJsonRequested(args):args.includes('--json');
 const submitOptions=command==='submit'?parsedArgs:null;
@@ -727,7 +727,7 @@ async function ownerStates(items,legacy,deadline=null,now=()=>performance.now())
   if(!legacy.on) try {
     let out=null;
     for(let i=0;i===0||i<items.length;i+=500) { // the route takes at most 500 items
-      const part=await read('/owner-states','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token}))});
+      const part=await read('/owner-states','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token})),reader:'wait'});
       out=out?{...part,states:[...out.states,...part.states]}:part;
     }
     return out;
@@ -1659,7 +1659,9 @@ async function main() {
         break;
       }
       if(isAgentMessageId(id)) { // a message from an agent: opening it marks it read, --peek does not
-        result=withAgentWords(await request('/agent-messages?id='+encodeURIComponent(id)+(args.includes('--peek')?'&peek=1':''),'GET',null,{'x-operator-key':operator()}));
+        result=withAgentWords(await request('/agent-messages?id='+encodeURIComponent(id)+(args.includes('--peek')?'&peek=1':'&confirm=1'),'GET',null,{'x-operator-key':operator()}));
+        // Only after the text is out: a command that dies before that leaves the message unread.
+        if(!args.includes('--peek')) afterOutput=()=>request('/agent-messages/'+encodeURIComponent(id)+'/handed','POST',{},{'x-operator-key':operator()});
         break;
       }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+readerQuery({peek:Boolean(headers['x-operator-key'])||args.includes('--peek')}),'GET',null,headers); if(!id.startsWith('msg_')) { indexArtifacts(id,result); if(!headers['x-operator-key']) warnAnonymousRead(result); }
@@ -2186,13 +2188,21 @@ async function main() {
       }
       break;
     }
+    case 'messages': {
+      const {messagesCommand,messagesText}=await import('../src/agent-start-cli.mjs');
+      result=await messagesCommand(parsedArgs,{request:(route,method,body)=>request(route,method,body??null,{'x-operator-key':operator()}),
+        place:async()=>(await import('../src/agent-doors.mjs')).currentPlace(process.env)});
+      if(!json) { result=messagesText(result); plainOutput=true; }
+      break;
+    }
     case 'wake': {
       const action=parsedArgs.tokens.find(token=>token!=='--json');
       const {wakeCommand}=await import('../src/wake-cli.mjs');
       result=await wakeCommand(args,{dataDir:root,
         request:(route,method,body)=>request(route,method,body,{'x-operator-key':operator()})});
       if(action==='status') { try { result={...result,effects:(await request('/status')).effects}; } catch { /* the bridge may be stopped */ } }
-      if(!json&&['on','off','status'].includes(action)) { result=result.enabled?'wake on result: on. A finished job resumes the Claude Code session that asked for it.':'wake on result: off.'; plainOutput=true; }
+      if(!json&&typeof result.note==='string'&&result.starts!==undefined) { result=result.note+(result.enabled?'\nThe older way for Claude Code is on, too: dalan wake off --harness claude':''); plainOutput=true; }
+      else if(!json&&['on','off','status'].includes(action)) { result=result.enabled?'wake on result: on. A finished job resumes the Claude Code session that asked for it.':'wake on result: off.'; plainOutput=true; }
       break;
     }
     case 'resume-run': {
@@ -2461,6 +2471,7 @@ async function main() {
     case 'connect': {
       const out=await connectCommand(args,{request,operator,option,json});
       result=out.result; plainOutput=out.plain===true;
+      if(['approve','complete'].includes(args.find(arg=>!arg.startsWith('-')))&&!args.includes('--preview')) afterOutput=async()=>(await import('../src/agent-start-cli.mjs')).askOnce({request:(route,method,body)=>request(route,method,body??null,{'x-operator-key':operator()})});
       break;
     }
     case 'reconcile': { const id=args[0]; if(!id) throw new Error('reconcile requires id'); const adopt=args.includes('--adopt'); let ownerToken; if(adopt) ownerToken=writeReceipt(id,randomBytes(32).toString('hex'),'', '').token; result=await request('/reconcile','POST',{id,adopt,owner_token:ownerToken},{'x-operator-key':operator()}); break; }
@@ -2687,6 +2698,7 @@ async function main() {
   if(['get','wait','questions','inbox','submit'].includes(command)&&(!plainOutput||!process.stdout.isTTY)&&(workerWords||holdsWorkerWords(result))) console.error(REPORT_NOTICE_LINE);
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
   if(endNote) console.error(endNote);
+  if(afterOutput) await afterOutput().catch(error=>console.error(`dalan: the message stays unread (${error.message})`));
 }
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one
 // fix with the example, and "nothing was queued". Byte counts are shown only when the bridge measured the brief.

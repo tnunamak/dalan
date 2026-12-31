@@ -72,6 +72,7 @@ import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, 
 import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
 import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
+import { continuationPolicyGate } from './w2-owner-policy.mjs';
 import { createW2Wake } from './w2-wake-service.mjs';
 import { createThreadMessages, THREAD_MESSAGE_RULES } from './thread-messages.mjs';
 import { createUnreadReturn } from './unread-return.mjs';
@@ -2877,7 +2878,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   // A release that handed the job on is repeated by a worker the job no longer names; its own receipt still answers it.
   const releasedBefore=name==='release'&&typeof a?.request_id==='string'&&store.hasOwnRelease(a.request_id,a.claim_id,principal.subject,worker);
   if(a&&typeof a==='object') {
-    if(typeof a.request_id==='string'&&!releasedBefore&&!store.mayAct(worker,a.request_id)) a={...a,request_id:absentId};
+    if(typeof a.request_id==='string'&&!releasedBefore&&!(name==='get'&&isAgentMessageId(a.request_id))&&!store.mayAct(worker,a.request_id)) a={...a,request_id:absentId};
     if(typeof a.message_id==='string'&&!store.mayAct(worker,a.message_id)) a={...a,message_id:absentId};
   }
   const repaired=repairArguments(name,a);
@@ -4832,6 +4833,8 @@ const adminServer=http.createServer(async(req,res)=>{
         if(from) await new Promise(resolve=>setImmediate(resolve));
         if(res.destroyed) return; // the caller hung up
         states.push(...withReusedStatements(store.db,statements,()=>body.items.slice(from,from+20).map(stateOf)));
+        // Only the call-back of an older `dalan mcp` in Codex asks without saying why. It tells its session itself, so no bell rings for that job.
+        if(Object.keys(body).every(key=>key==='items')) for(const state of states.slice(-20)) if(!state.error) agentCalls.elsewhere(state.request_id);
       }
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.
       const paused=store.paused(), dotBreak=!!store.holdingBreak();
@@ -4883,7 +4886,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...(publicAddress()?{public_address:publicAddress()}:{}),waiting_for_person:workOwner.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),worker_unclaimed_ready_looks:(store.paused()||quiescing()?[]:readyLookWatch.status([...workers.workers.keys()]).filter(row=>(storeStatus.by_worker?.[row.worker]?.queued_live??0)>0)),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),desktop_result_notice:desktopResultNotice.status(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,...ownerLimitStatus(storeStatus),recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),...(workspace?.damagedJobFolders?.length?{damaged_job_folders:workspace.damagedJobFolders}:{}),...(workspace?.stuckCopies?.length?{stuck_repository_copies:workspace.stuckCopies}:{}),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...(publicAddress()?{public_address:publicAddress()}:{}),waiting_for_person:workOwner.forPerson(),waiting_messages:agentCalls.forPerson(),...store.statusUnreadStatus(),unread_worker_messages:store.ownerUnreadMessageWarnings(),worker_unclaimed_ready_looks:(store.paused()||quiescing()?[]:readyLookWatch.status([...workers.workers.keys()]).filter(row=>(storeStatus.by_worker?.[row.worker]?.queued_live??0)>0)),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),desktop_result_notice:desktopResultNotice.status(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,...ownerLimitStatus(storeStatus),recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),...(workspace?.damagedJobFolders?.length?{damaged_job_folders:workspace.damagedJobFolders}:{}),...(workspace?.stuckCopies?.length?{stuck_repository_copies:workspace.stuckCopies}:{}),disk:diskRoom(workspaceRoot(home)),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -5096,14 +5099,24 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,message===null?agentMessages(store.db).unread():
         store.transaction(()=>agentMessages(store.db).open(id(message,'message_id'),store.stamp(),{peek:url.searchParams.get('peek')==='1'||url.searchParams.get('confirm')==='1'})));
     }
-    if(url.pathname==='/owner-agents'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); return json(res,200,{...agentCalls.status(),unanswered:agentCalls.unanswered().map(row=>({message_id:row.message_id,worker:row.worker,since:row.created_at}))}); }
+    if(url.pathname==='/owner-agents'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); const state=agentCalls.status(); return json(res,200,{...state,asked:state.asked||threadMessages.isOn(),unanswered:agentCalls.unanswered().map(row=>({message_id:row.message_id,worker:row.worker,since:row.created_at}))}); }
     if(url.pathname.startsWith('/owner-agents/')&&req.method==='POST') {
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       const action=url.pathname.slice('/owner-agents/'.length);
       if(action==='door') { const gone=new AbortController(); res.once('close',()=>gone.abort()); return json(res,200,await agentCalls.door(body,gone.signal)); }
       if(action==='seen') { agentCalls.remember(body); return json(res,200,{ok:true}); }
       if(action==='choice') return json(res,200,agentCalls.choose({to:body.to,place:body.place??null}));
-      if(action==='wake'&&typeof body.on==='boolean') { const state=agentCalls.wake(body.on); void agentCalls.tick(); return json(res,200,state); }
+      if(action==='wake'&&typeof body.on==='boolean') {
+        // One yes for every client: T3 threads too, and the older resuming of Claude Code ends, so that nothing is told in two ways.
+        if(body.on) {
+          if(['inbox_only:policy_missing','inbox_only:policy_invalid'].includes(store.inTransaction(()=>continuationPolicyGate(store.db,{owner:W2_OWNER,now:store.nowMs()})).reason)) {
+            const sealed=w2Wake.policy({timeZone:body.time_zone}); if(sealed.ok!==true) return json(res,400,{error:'time_zone must name the time zone of this computer'});
+          }
+          if(!threadMessages.isOn()) threadMessages.on({questions:true});
+        } else threadMessages.off();
+        w2Wake.off();
+        const state=agentCalls.wake(body.on); void agentCalls.tick(); return json(res,200,state);
+      }
       return json(res,404,{error:'unknown request'});
     }
     { const handed=/^\/agent-messages\/(amsg_[0-9a-f-]{36})\/(handed|close)$/.exec(url.pathname);
@@ -5248,6 +5261,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(action==='policy') return json(res,200,w2Wake.policy({timeZone:body.time_zone,quiet:body.quiet,presenceRequired:body.presence_required,
         ...(body.caps===undefined?{}:{caps:body.caps})}));
       if(action==='present') return json(res,200,w2Wake.present({surface:body.surface}));
+      if(action==='on'&&agentCalls.isOn()) return json(res,200,{ok:false,reason:'already_on_for_all',fix:'dalan wake on covers every client; dalan wake off ends it'});
       if(action==='on') return json(res,200,w2Wake.on({clarify:body.clarify===true}));
       if(action==='off') return json(res,200,w2Wake.off());
       if(action==='threads'&&(body.rule||body.never)) { // `never` alone is what the 0.9.104 command sends

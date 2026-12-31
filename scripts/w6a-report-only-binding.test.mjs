@@ -52,7 +52,7 @@ test('the binding is the existing manual mode with execution none, and it can re
 test('wake: the report starts nothing, no subscription or push exists, and automatic continuation is refused with its typed reason', async () => {
   assert.equal(bridge.sql('SELECT COUNT(*) AS n FROM subscriptions')[0].n, 0, 'no wake subscription exists for the binding');
   assert.equal(bridge.sql('SELECT COUNT(*) AS n FROM notifications WHERE subscription_id IS NOT NULL')[0].n, 0, 'no push to any endpoint was queued by the return');
-  const on = bridge.cli(['wake', 'on', '--json']);
+  const on = bridge.cli(['wake', 'on', '--harness', 'claude', '--json']);
   assert.notEqual(on.code, 0, on.stdout);
   assert.match(on.stdout + on.stderr, /"error":"continuation_unavailable:/);
   const status = bridge.cli(['wake', 'status', '--json']).json();
@@ -60,7 +60,7 @@ test('wake: the report starts nothing, no subscription or push exists, and autom
   assert.deepEqual(status.ledger.recent, [], 'no continuation or attention effect was recorded');
   assert.match(bridge.status().by_worker.lark.wake_mode.unattended_note, /not unattended/);
   // The worker cannot raise its own wake either: what it writes to its owner waits in the owner's inbox and starts nothing.
-  assert.equal(JSON.parse((await bridge.tool(access, 'notify_owner', { text: 'wake up' })).text).state, 'stored');
+  assert.equal(JSON.parse((await bridge.tool(access, 'notify_owner', { text: 'wake up' })).text).state, 'waiting');
   assert.deepEqual(bridge.cli(['wake', 'status', '--json']).json().ledger.recent, []);
 });
 

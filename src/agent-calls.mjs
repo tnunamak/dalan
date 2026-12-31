@@ -13,7 +13,7 @@ const MINUTE=60_000, DAY=24*60*MINUTE;
 export const CALL_RULES=Object.freeze({
   graceMs:2*MINUTE,        // the agent may be on its way to a result or a question; a message rings at once
   spacingMs:10*MINUTE,     // between two bells for results; a question or a message does not wait for this
-  windowMs:DAY, knownMs:7*DAY, handedMs:30*DAY,
+  personMs:30*MINUTE, windowMs:DAY, knownMs:7*DAY, handedMs:30*DAY,
   holdMs:55_000, awayMs:90_000, // a door asks again within this time, also while Dalan restarts
   itemsPerBell:20,
 });
@@ -111,6 +111,9 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
     return openMessages().filter(row=>row.state!=='delivered').filter(row=>row.request_id!==null?workOwner.isFor?.(row.request_id,{consumer:address,thread})
       :row.place===null?choice().to!=='nobody':row.place===place);
   }
+  /** On the person's own list: what nobody read in half an hour, and at once what went to no agent. */
+  const forPerson=()=>openMessages().filter(row=>Date.parse(row.created_at)<=now()-rules.personMs||row.request_id===null&&row.place===null)
+    .map(row=>({message_id:row.message_id,worker:row.worker,since:row.created_at}));
   /** Messages about a job, for the T3 thread that sent it (src/thread-messages.mjs). One that must call nobody is left out. */
   const aboutJobs=()=>openMessages().filter(row=>row.request_id!==null&&row.state!=='delivered'&&!told('message',row.message_id));
   const isUnread=messageId=>openMessages().some(row=>row.message_id===messageId);
@@ -139,7 +142,7 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
 
   // ---- the bell
   const isOn=()=>setting('on')!==null;
-  function wake(on) { put('on',on?now():null); return status(); }
+  function wake(on) { store.inTransaction(()=>{ put('asked',1); if(!on||!isOn()) put('on',on?now():null); }); return status(); }
   /** Why no bell may ring now, or null. */
   function closedFor(address,asks) {
     if(!isOn()) return 'off';
@@ -155,7 +158,7 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
   const elsewhere=requestId=>db.prepare("INSERT OR IGNORE INTO agent_call_items VALUES('result',?,NULL)").run(requestId);
   const sentBefore=requestId=>{ const at=db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at; return !at||Date.parse(at)<since; };
   function waitingFor(address) {
-    const old=now()-rules.graceMs, work=workOwner.unreadFor({consumer:address}).filter(row=>Date.parse(row.at)<=old&&!sentBefore(row.request_id)&&!told('result',row.request_id))
+    const old=now()-rules.graceMs, work=workOwner.unreadFor({consumer:address}).filter(row=>Date.parse(row.at)<=old&&!sentBefore(row.request_id)&&!told('result',row.request_id)&&(row.question_id||Date.parse(row.at)>=Number(setting('on')))) // what ended before the yes only stays on the list
       .map(row=>row.question_id?{kind:'question',id:`${row.request_id}/${row.question_id}`,request_id:row.request_id,human:row.human===true}:{kind:'result',id:row.request_id,request_id:row.request_id,outcome:row.outcome});
     const mail=messagesFor({address}).filter(row=>row.place!==null||row.request_id!==null).filter(row=>row.place===null||sessionAt(row.place)?.address===address)
       .map(row=>({kind:'message',id:row.message_id,worker:row.worker,job:row.request_id}));
@@ -244,7 +247,7 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
     const places=db.prepare('SELECT place,max(typed_ms) typed_ms,max(seen_ms) seen_ms FROM owner_agents WHERE seen_ms>? GROUP BY place ORDER BY coalesce(max(typed_ms),0) DESC,max(seen_ms) DESC').all(now()-rules.knownMs)
       .map(row=>({key:row.place,label:placeLabel(row.place),open:sessionsAt(row.place).some(one=>isOpen(one.address)),can_ring:sessionsAt(row.place).some(one=>isOpen(one.address)&&doors.get(one.address).canRing),typed_at:row.typed_ms===null?null:new Date(row.typed_ms).toISOString()}));
     const chosen=choice();
-    return {choice:{...chosen,...(chosen.place?{label:placeLabel(chosen.place)}:{})},wake:isOn(),places,waiting:openMessages().map(row=>({message_id:row.message_id,worker:row.worker,since:row.created_at,place:row.place===null?null:placeLabel(row.place)}))};
+    return {choice:{...chosen,...(chosen.place?{label:placeLabel(chosen.place)}:{})},wake:isOn(),asked:setting('asked')!==null,places,waiting:openMessages().map(row=>({message_id:row.message_id,worker:row.worker,since:row.created_at,...(row.request_id?{request_id:row.request_id}:{}),place:row.place===null?null:placeLabel(row.place)}))};
   }
-  return {remember,rung,aboutJobs,isUnread,chosenThread,place:placeOf,line,door,tick,wake,isOn,choice,choose,destination,admit,messagesFor,openMessages,unanswered,handed,close,elsewhere,receipt,status};
+  return {remember,rung,aboutJobs,isUnread,chosenThread,place:placeOf,line,door,tick,wake,isOn,choice,choose,destination,admit,messagesFor,openMessages,unanswered,forPerson,handed,close,elsewhere,receipt,status};
 }

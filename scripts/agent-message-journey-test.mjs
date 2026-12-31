@@ -27,8 +27,8 @@ after(async () => { await bridge?.stop(); if (root) fs.rmSync(root, { recursive:
 test('an agent with no job and no special right writes, and learns that the message is saved', async () => {
   assert.deepEqual((await call(lark, 'list_pending', {})).assignments, []);
   first = await call(lark, 'notify_owner', { text: words });
-  assert.match(first.message_id, /^amsg_/); assert.equal(first.state, 'stored');
-  assert.match(first.note, /^Saved\. Your owner's agent sees it the next time it works with Dalan; nobody is called now\./);
+  assert.match(first.message_id, /^amsg_/); assert.equal(first.state, 'waiting');
+  assert.match(first.note, /^It is saved on the owner's own list\. Dalan does not know an agent that the owner uses\./);
 });
 
 // What each kind of user hears without a chat thread, and with nobody asking for the inbox.
@@ -36,7 +36,7 @@ const repo = path.dirname(import.meta.dirname);
 const clean = () => { const env = { ...bridge.env }; for (const key of ['CLAUDE_CODE_SESSION_ID', 'CLAUDE_PLUGIN_ROOT', 'CODEX_THREAD_ID', 'T3CODE_THREAD_ID', 'DALAN_WORKER_RUN', 'DALAN_TOOLS']) delete env[key]; return env; };
 const as = (env, ...args) => JSON.parse(spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args, '--json'], { cwd: repo, env: { ...clean(), ...env }, encoding: 'utf8' }).stdout).notice;
 const CLAUDE = { CLAUDE_CODE_SESSION_ID: '00000000-0000-4000-8000-000000000001' };
-const heard = text => new RegExp(`1 unread message for the user from their own remote agents: ${first.message_id} from lark`).test(text ?? '');
+const heard = text => new RegExp(`1 message from the user's own remote agents: ${first.message_id} from lark`).test(text ?? '');
 /** The tool server that every client starts: its welcome text, and its first reply. */
 async function client(args = [], env = {}) {
   const mcp = spawn(process.execPath, ['bin/dalan.mjs', 'mcp', ...args], { cwd: repo, env: { ...clean(), ...env }, stdio: ['pipe', 'pipe', 'ignore'] }), open = new Map(); let n = 0;
@@ -66,6 +66,9 @@ test('the inbox lists it until it is opened; a look with --peek does not open it
   assert.equal(cli('get', first.message_id, '--json').json().text, words);
   assert.equal(cli('inbox', '--json').json().agent_messages, undefined);
   assert.equal(as(CLAUDE, 'inbox', '--turn'), null, 'read once is enough');
+  const now = await call(lark, 'get', { request_id: first.message_id });
+  assert.equal(now.message.state, 'handed_over'); assert.equal(now.message.you_wrote, words); assert.match(now.message.note, /cannot see whether it was read/);
+  assert.match(cli('messages').stdout, new RegExp(`Handed over, no answer yet[^]*${first.message_id}`));
   assert.ok(!heard((await client()).hello));
 });
 
@@ -76,9 +79,20 @@ test('the answer reaches the agent that wrote, with the ID of its message, and n
   assert.equal((await call(lark, 'get', { request_id: got.message_id })).message.text, 'Yes, take it.');
   assert.doesNotMatch(JSON.stringify(await call(duet, 'list_pending', {})), new RegExp(first.message_id));
   assert.equal(cli('get', first.message_id, '--json').json().replies[0].text, 'Yes, take it.');
+  assert.equal((await call(lark, 'get', { request_id: first.message_id })).message.answers[0].text, 'Yes, take it.', 'also in another chat of the same account');
+  assert.doesNotMatch(cli('messages').stdout, new RegExp(first.message_id));
 });
 
 test('an answer to a message that does not exist, or with a second addressee, is refused', () => {
   assert.notEqual(bridge.cli(['tell', '--reply', 'amsg_00000000-0000-4000-8000-000000000000', 'Hello']).code, 0);
   assert.notEqual(bridge.cli(['tell', '--reply', first.message_id, '--worker', 'duet', 'Hello']).code, 0);
+});
+
+test('the person chooses who hears of messages, and only the person allows that an agent is started', () => {
+  assert.match(cli('messages').stdout, /Nothing waits\.[^]*Dalan starts none of your agents/);
+  assert.match(cli('messages', 'to', 'nobody').stdout, /You read them here/); assert.match(cli('messages', 'to', 'last').stdout, /Dalan knows no agent of yours yet/);
+  const refused = bridge.cli(['wake', 'on']); assert.notEqual(refused.code, 0); assert.match(refused.stderr, /Ask them[^]*--user-said-yes/);
+  assert.equal(cli('messages', '--json').json().wake, false);
+  assert.match(cli('wake', 'on', '--user-said-yes').stdout, /Dalan may start your agent/); assert.equal(cli('messages', '--json').json().wake, true);
+  assert.match(cli('wake', 'off').stdout, /Dalan starts none/);
 });
