@@ -417,7 +417,7 @@ export function describeSetupOffer(candidate) {
 
 // The person did not take the offer, or no terminal was there to ask: the caller prints the other ways, with this one among them.
 export const setupNotTaken = candidate => Object.assign(new RouteError('setup_required', 'The public address was not set up, and nothing was changed.'), {
-  noRoute: true, lacksOnlySetup: [{ label: candidate.display.person?.sentenceName ?? candidate.display.label,
+  noRoute: true, declined: true, lacksOnlySetup: [{ label: candidate.display.person?.sentenceName ?? candidate.display.label,
     cost: candidate.display.person?.cost ?? candidate.properties.cost.summary, nextStep: 'run this command again in a terminal and answer y' }] });
 
 export async function chooseRoute({ gozar, query, pick = pickCandidate, setup, match }) {
@@ -433,7 +433,7 @@ export async function chooseRoute({ gozar, query, pick = pickCandidate, setup, m
   if (setup) {
     const selected = candidate ?? catalog.candidates.filter(c => c.eligible && c.setup.state === 'action-required').sort((a, b) => a.rank - b.rank)[0];
     if (selected) {
-      if (!await setup(selected)) throw new RouteError('setup_required', 'The public address is not ready yet. Finish the last step above, then run the same command again: it goes on from there.');
+      if (!await setup(selected)) throw new RouteError('setup_required', 'The public address is not ready yet. Finish the last step above, if one is open, or wait a moment. Then run the same command again: it goes on from there.');
       if (!candidate) {
         catalog = await currentCatalog();
         candidate = pick(catalog);

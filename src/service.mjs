@@ -18,12 +18,12 @@ import { parseWorkers, addWorker, validWorkerName, lenderNames, forgetLenderName
 import { forgetWakeAddress, keepWakeAddress } from './signal.mjs';
 import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
-import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, describeSetupOffer, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, setupNotTaken, sharedFolderRefusal } from './gozar-routes.mjs';
+import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, setupNotTaken, sharedFolderRefusal } from './gozar-routes.mjs';
 import { cliCommand, NPM_INSTALL_DALAN, onlyThroughNpx, packageInNpxCache, shellQuote, typedCommand } from './cli-name.mjs';
 import { ownCommands } from './connect-cli.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { routeCustodyPath } from './route-custody.mjs';
-import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
+import { muteableTerminal, offerRouteSetup, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { MANIFEST_SCHEMA, managedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
@@ -608,13 +608,13 @@ export function serviceUsesRouteProvider({external,gozar,previous,pending}) {
 }
 
 const PROVIDER_LIST = 'https://github.com/tnunamak/gozar/blob/main/docs/providers.md';
-export const noLastingRouteMessage = (worker = 'assistant', lacksOnlySetup = []) => [
+export const noLastingRouteMessage = (worker = 'assistant', lacksOnlySetup = [], workspace = false) => [
   'This computer has no lasting public address yet, so nothing was installed. Choose by where your agent runs:',
-  `  1. On this computer (Claude Code, Codex CLI, opencode): no public address is needed. Run: dalan service install --worker ${worker} --local`,
+  `  1. On this computer (Claude Code, Codex CLI, opencode): no public address is needed. Run: dalan service install --worker ${worker} --local${workspace ? ' --enable-workspace' : ''}`,
   '  2. Hosted (ChatGPT, Claude, Muse): you need an address that stays the same. Set up a provider on this computer, then run this command again and connect your agent again.',
   ...lacksOnlySetup.map(p => `     ${p.label}: ${p.cost.replace(/\.$/, '')}. Next: ${p.nextStep || PROVIDER_LIST}`),
   ...(!lacksOnlySetup.length ? [`     What each provider needs: ${PROVIDER_LIST}`] : []),
-  `  3. Already run an HTTPS address? See ${docsUrl('docs/service-setup.md', 'how-your-bridge-gets-a-public-address')} before running dalan service install --worker ${worker} --public-url https://HOST --port 8789 --target 127.0.0.1:8789`,
+  `  3. Already run an HTTPS address? See ${docsUrl('docs/service-setup.md', 'how-your-bridge-gets-a-public-address')} before running dalan service install --worker ${worker}${workspace ? ' --enable-workspace' : ''} --public-url https://HOST --port 8789 --target 127.0.0.1:8789`,
   'While this computer sleeps, a hosted agent cannot reach Dalan. Waiting jobs may expire.',
   'To try a hosted agent first, without an account for the address: dalan try --public',
 ].join('\n');
@@ -823,7 +823,7 @@ async function installServiceLocked(o, seams) {
     const { query, pick } = await resolveRouteWord({ gozar, query: wanted });
     try { return await ensureDurableRoute({ gozar, query, pick, consent, setup, remember, recovery: pending, external }); }
     // A computer behind a home router usually has no lasting public route yet. Say what the choices are, not which route failed.
-    catch (error) { if (error?.noRoute && !external && !wanted.route) fail(noLastingRouteMessage(o.workers?.[0] ?? profile.workers.find(name => !lenderNames(configDir)?.has(name)), error.lacksOnlySetup)); throw error; }
+    catch (error) { if (error?.noRoute && !external && (error.declined || !wanted.route)) fail(noLastingRouteMessage(o.workers?.[0] ?? profile.workers.find(name => !lenderNames(configDir)?.has(name)), error.lacksOnlySetup, o.enableWorkspace)); throw error; }
   };
   if (allocate) {
     const view = await allocateRoute(saved?.origin ?? undefined);
@@ -1303,11 +1303,7 @@ export async function serviceMain(argv, seams = {}) {
     const terminal = muteableTerminal(process.stdin, process.stdout);
     const rl = createInterface({ input: process.stdin, output: terminal.output, terminal: terminal.terminal });
     try {
-      if (missing) {
-        out0(describeSetupOffer(request.candidate).join('\n'));
-        const name = request.candidate.display.person?.sentenceName ?? request.candidate.display.label;
-        if (!/^y(es)?$/i.test((await rl.question(`Set up ${name} now? [y/N] `)).trim())) throw setupNotTaken(request.candidate);
-      }
+      if (missing) await offerRouteSetup({ candidate: request.candidate, say: out0, ask: message => rl.question(message) });
       return await runRouteSetup({ ...request, say: out0, ask: message => rl.question(message), async askSecret(label) {
         process.stdout.write(`${label} (hidden): `);
         terminal.mute(true);

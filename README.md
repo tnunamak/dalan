@@ -66,7 +66,7 @@ claude plugin install dalan --marketplace tnunamak/dalan
 
 > Make this library work in German, French, Spanish and Italian too. Each language gets its own grammar rules, a test file with at least 250 words, and a page in the docs.
 
-You don't have to mention Dalan. Claude Code does small edits itself, hands out whole parts, and tells you when the work is back, with the tests that the remote agent ran and what came out. Meanwhile, the list under the prompt shows what is out.
+You don't have to mention Dalan. Claude Code does small edits itself, hands out whole parts, and tells you when the work is back and [which tests ran](docs/whole-repositories.md#results). Meanwhile, the list under the prompt shows what is out.
 
 <a id="other-agents"></a>
 

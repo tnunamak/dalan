@@ -8,13 +8,20 @@ These steps are for Muse. For ChatGPT, type `chatgpt` wherever a command says `m
 
 Before you begin, check the [CLI prerequisites](getting-started.md#1-install), including Git and Python 3.8 or newer on Dalan’s service PATH.
 
-**1. Know what the web address needs.** An agent in the cloud reaches Dalan through a public web address that stays the same. The installer offers to set one up. It names the provider and says what that costs and who can read the traffic, before you agree. The usual offer is free for personal use; you need an account with that provider and its app on this computer. If you already run an HTTPS address, [use that one](service-setup.md#an-existing-reverse-proxy).
+**1. Know what the web address needs.** An agent in the cloud reaches Dalan through a public web address that stays the same. The installer offers to set one up. It names the provider and says what that costs and who can read the traffic, before you agree. The usual offer is free for personal use; you need an account with that provider and its app on this computer. If you already have an HTTPS address that leads to this computer, use the second command in step 2.
 
-**2. Install Dalan.** The installer first asks you to accept that any program you run on this computer can use Dalan. Then it leads you through what is missing for the address: usually the provider's app, the sign-in, and one page where you allow the address. If it stops at a step, finish that step and run the same command again. `--enable-workspace` lets the other agent work on repositories you allow. On Linux, Dalan needs systemd.
+**2. Install Dalan.** The installer first asks you to accept that any program you run on this computer can use Dalan. Then it leads you through what is missing for the address: usually the provider's app, the sign-in, and one page where you allow the address. At the end it shows the terms and asks `Use this route?`. If it stops at a step, finish that step and run the same command again. `--enable-workspace` lets the other agent work on repositories you allow. On Linux, Dalan needs systemd.
 
 ```sh
 npm install -g @tnunamak/dalan
 dalan service install --worker muse --enable-workspace
+```
+
+With an address that you already have, let it send everything to `127.0.0.1:8789` on this computer and keep the public `Host` header. Then put your address in place of `YOUR_HOST` ([what your server must pass on](service-setup.md#an-existing-reverse-proxy)):
+
+```sh
+npm install -g @tnunamak/dalan
+dalan service install --worker muse --enable-workspace --public-url https://YOUR_HOST --port 8789 --target 127.0.0.1:8789
 ```
 
 **3. Connect Muse.** The first command allows a sign-in for the next ten minutes. The second prints your private link from the default folder; if you chose another one, use the path that the installer printed.
@@ -52,7 +59,9 @@ claude plugin install dalan --marketplace tnunamak/dalan
 
 The command needs Claude Code 2.1.292 or newer. Now start a new Claude Code session in the repository and ask for a feature, as you always do. You don't have to mention Dalan or Muse. For another coding agent, see [its guide](clients/README.md).
 
-**6. Read what came back.** Claude Code tells you when a job is finished and puts the change into your project. `dalan inbox` lists the finished jobs, and `dalan get ID` shows one: the report of the agent, with the tests it ran on its own computer and what came out, and a line that starts with `Tests:`. If that line says that Dalan has no test result, Dalan itself ran none; run your project's tests before you keep the change.
+<a id="results"></a>
+
+**6. Read what came back.** Claude Code tells you when a job is finished and puts the change into your project. `dalan inbox` lists the finished jobs, and `dalan get ID` shows one: the report of the agent, which should name the tests it ran on its own computer and what came out, and a line that starts with `Tests:`. If that line says that Dalan has no test result, Dalan itself ran none; run your project's tests before you keep the change.
 
 <a id="remove-dalan"></a>
 
