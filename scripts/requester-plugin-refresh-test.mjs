@@ -47,6 +47,7 @@ test('register once, switch both plugins together, undo and retry, keep old regi
   assert.ok(isServiceHomeEntry(path.basename(path.dirname(dir))),'reinstall recognizes the plugin folder');
   const plugin=(client)=>JSON.parse(fs.readFileSync(path.join(current,client,'.'+client+'-plugin/plugin.json'))).version;
   assert.equal(plugin('claude'),version);
+  assert.equal(fs.readFileSync(path.join(current,'claude/listen.sh'),'utf8'),fs.readFileSync(path.join(candidate,'integrations/harnesses/claude/listen.sh'),'utf8'));
   // The user registered the folder. An older copy is saved by both clients.
   put('.claude/plugins/known_marketplaces.json',{'dalan-local':{source:{source:'directory',path:dir},installLocation:dir}});
   put('.claude/plugins/installed_plugins.json',{version:2,plugins:{'dalan@dalan-local':[{version}]}});
@@ -247,7 +248,7 @@ test('an update leaves a versioned folder and client settings alone until regist
 }));
 
 test('a plugin numbered higher than Dalan is judged by its files, the hook scripts too',byHand(async f=>{
-  f.install('1.0.1');const dir=path.join(f.folder.claude,'plugins/dalan'), scripts=['session-start-inbox.mjs','user-prompt-present.mjs'];
+  f.install('1.0.1');const dir=path.join(f.folder.claude,'plugins/dalan'), scripts=['session-start-inbox.mjs','user-prompt-present.mjs','listen.sh'];
   const files={...claudeFiles(),...Object.fromEntries(scripts.map(name=>[name,fs.readFileSync(path.join(candidate,'integrations/harnesses/claude',name),'utf8')]))};
   for(const [name,body] of Object.entries(files)) if(name!=='.claude-plugin/plugin.json') f.put(path.join(dir,name),body);
   assert.equal(f.status().claude_code.matches_bridge,true);

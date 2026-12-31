@@ -8,6 +8,24 @@
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/session-start-inbox.mjs\"",
             "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/listen.sh\"",
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/listen.sh\"",
+            "asyncRewake": true,
+            "timeout": 86400
           }
         ]
       }

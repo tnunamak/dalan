@@ -646,15 +646,15 @@ async function requestLogUsage(file,sinceMs) {
   return {windows,log};
 }
 // The agent session a submit belongs to, so `wait --drained` can find that session's own work. Explicit flag first, then the
-// harness session id (Claude Code sets CLAUDE_CODE_SESSION_ID, Codex sets CODEX_THREAD_ID in shell commands). Only the flag is
+// harness session id (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID or OPENCODE_SESSION_ID in shell commands). Only the flag is
 // validated strictly; an odd environment value is ignored, so it can never break a submit.
 const producerPattern=/^[A-Za-z0-9._:%-]{1,256}$/;
 function producerId() {
   const flag=option('--producer-thread');
   if(flag!==null) { if(typeof flag!=='string'||!producerPattern.test(flag)) throw new Error('invalid --producer-thread'); return flag; }
-  return [process.env.CLAUDE_CODE_SESSION_ID,process.env.CODEX_THREAD_ID].find(v=>v&&producerPattern.test(v))??null;
+  return [process.env.CLAUDE_CODE_SESSION_ID,process.env.CODEX_THREAD_ID,process.env.OPENCODE_SESSION_ID].find(v=>v&&producerPattern.test(v))??null;
 }
-// Who takes a job's result in. `--consumer NAME` wins, then a T3 thread, then the agent session (Claude Code or Codex), then
+// Who takes a job's result in. `--consumer NAME` wins, then a T3 thread, then the agent session (Claude Code, Codex or OpenCode), then
 // DALAN_CONSUMER. Nothing is guessed: with none of these a submit is refused, not stored without a consumer.
 let readerThread=null;
 function explicitConsumer() {
@@ -822,6 +822,10 @@ async function inbox() {
   // What the agent whose turn begins has not read yet. Like --notice it never fails, so a turn always begins.
   if(parsedArgs.has('--turn')) {
     if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--turn','--all','--json'].includes(a))) throw new Error('usage: dalan inbox --turn [--all] [--json]');
+    if(process.env.DALAN_TYPED_PROMPT==='1') {
+      const {seenAgent}=await import('../src/agent-doors.mjs');
+      await seenAgent(process.env,true).catch(()=>{});
+    }
     return {notice:await waitingLine({all:parsedArgs.has('--all')})};
   }
   if(parsedArgs.has('--repository')) {
@@ -847,7 +851,7 @@ async function inbox() {
   const detectedProducer=explicit??producerId();
   const scopeAll=all||(!markRead&&!detectedProducer);
   const producer=scopeAll||(markRead&&ids.length)?null:detectedProducer;
-  if(!scopeAll&&!producer&&!(markRead&&ids.length)) throw new Error('inbox needs --producer ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID), or --all for every receipt on this host');
+  if(!scopeAll&&!producer&&!(markRead&&ids.length)) throw new Error('inbox needs --producer ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID / OPENCODE_SESSION_ID), or --all for every receipt on this host');
   const legacy={on:false};
   // Ask the bridge which requests changed inside the window, then read only those receipts.
   // Its cost does not grow with the receipts on the host. A bridge without the route is walked receipt by receipt.
@@ -933,7 +937,7 @@ async function markInboxRead(items) {
 }
 async function waitDrained() {
   const producer=producerId();
-  if(!producer) throw new Error('wait --drained needs --producer-thread ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID)');
+  if(!producer) throw new Error('wait --drained needs --producer-thread ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID / OPENCODE_SESSION_ID)');
   const seconds=option('--timeout')===null?1740:Number(option('--timeout'));
   if(!Number.isInteger(seconds)||seconds<1||seconds>86400) throw new Error('wait --drained timeout must be an integer from 1 to 86400 seconds');
   const limits={};
@@ -1024,6 +1028,12 @@ async function main() {
       const profile=loadOwnerWorkers(workersFilePath()), closed=asked.filter(repo=>!profile.allowsRepo(worker,repo));
       return profile.workers.has(worker)&&closed.length===1&&/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(closed[0])?{worker,repo:closed[0]}:null;
     } catch { return null; }
+  }
+  // A shell can know the session ID even when the client's stdio server does not.
+  if (['submit','get','wait','questions','answer','tell','status'].includes(command) && !process.env.DALAN_ENTRY_ROUTE &&
+      (process.env.OPENCODE_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID)) {
+    const {seenAgent}=await import('../src/agent-doors.mjs');
+    await seenAgent(process.env,false).catch(()=>{});
   }
   switch (command) {
     case 'attachment': {
@@ -1831,6 +1841,16 @@ async function main() {
         result=(result.jobs.map(job=>[job.request_id,job.waiting_on_answer?`${job.status}, ${job.waiting_on_answer.message}`:job.status,job.worker??'-',job.created_at,`target: ${recentJobTargetText(job)}`,job.summary??''].join('  ')).join('\n')||'No matching jobs with a recent receipt in this home.')+(partial?`\nWarning: ${warning}`:'');
         plainOutput=true;
       }
+      break;
+    }
+    case 'listen': {
+      refuseParsedUnknown('listen');
+      if(parsedArgs.positionals.length || parsedArgs.values('--timeout').length>1) throw new Error('usage: dalan listen [--timeout SECONDS] [--json]');
+      const {listenOnce}=await import('../src/agent-doors.mjs');
+      const notice=await listenOnce(Number(option('--timeout')??3600));
+      if(!notice) process.exitCode=3;
+      if(!json) { if(notice) console.log(terminalSafe(notice)); return; }
+      result={notice};
       break;
     }
     case 'inbox': { result=await inbox();

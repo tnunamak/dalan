@@ -42,7 +42,15 @@ export function processStart(pid) {
 }
 function commandArgs(pid) {
   try { return fs.readFileSync(`/proc/${pid}/cmdline`,'utf8').split('\0').filter(Boolean); }
-  catch { const comm=ps(pid,'comm'); return comm?[comm]:[]; }
+  catch {
+    const comm=ps(pid,'comm');
+    // macOS has no /proc. A JS client can appear as its runtime in comm.
+    if(process.platform==='darwin'&&RUNTIMES.has(normaliseName(comm))) {
+      const entry=ps(pid,'command').split(/\s+/,2)[1];
+      if(entry) return [comm,entry];
+    }
+    return comm?[comm]:[];
+  }
 }
 const knownStart=value=>value!==null&&value!==undefined&&String(value)!=='';
 /** A live PID is not proof that the recorded session owns it. */
@@ -187,7 +195,7 @@ function claudeSessionFileMatches(env,pid) {
  *  another host's terminal is the session that asked, so a Claude Code session above it must not take its results.
  *  A Claude Code process is marked by a bridge record, by Claude Code's own per-process session file, or by name;
  *  another CLI harness is marked by name. Shells and other processes between are walked through. */
-function nearestHost(dataDir,start=process.pid,env=process.env) {
+export function nearestHost(dataDir,start=process.pid,env=process.env) {
   for(let pid=parentOf(start),depth=0;pid&&pid>1&&depth<16;pid=parentOf(pid),depth++) {
     // The command name decides first: a recognised non-Claude host wins over any per-pid file, which may be stale
     // from an exited Claude Code process whose pid this process reused.

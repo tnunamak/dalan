@@ -93,6 +93,13 @@ if (help) {
     const report = withHomeStorage(readServiceReadiness(selected), selected);
     console.log(json ? JSON.stringify(report) : formatServiceReadiness(report));
   }
+} else if (process.argv[2] === 'listen' && process.argv[3] === '--claude-hook' && process.argv.length === 5) {
+  // Private handshake with the plugin. Only the small shell remains while Claude Code is idle.
+  try {
+    const { prepareClaudeHook } = await import('../src/agent-doors.mjs');
+    const pipe = await prepareClaudeHook(process.env, Number(process.argv[4]), JSON.parse(fs.readFileSync(0, 'utf8')));
+    if (pipe) console.log(pipe);
+  } catch { /* a missing bridge must never hold up a turn */ }
 } else if (process.argv[2] === 'mcp') {
   // stdout is the protocol channel: nothing else may print to it. The tools run the CLI, which applies the DALAN_HOME rules.
   try {
