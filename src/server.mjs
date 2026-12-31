@@ -113,7 +113,7 @@ import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf, repoPolicy, tr
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
 import { agentMessages, agentReceipt, isAgentMessageId } from './agent-messages.mjs';
-import { createAgentCalls } from './agent-calls.mjs';
+import { CALL_RULES, createAgentCalls } from './agent-calls.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
@@ -237,7 +237,8 @@ const t3RouteQualified=()=>{
   return t3.length>0&&t3.every(route=>route.qualified===true);
 };
 const assertReachable=(consumer,body,delivery,disposition)=>assertReachableWithDisposition(consumer,disposition,{delivery,enforced:reachabilityEnforced(),
-  callerWaiting:body?.caller_waiting===true||body?.consumer_waits===true,
+  // A session that Dalan knows hears of its result: it is called, or it is told at its next turn or its next use of Dalan (src/agent-calls.mjs).
+  callerWaiting:body?.caller_waiting===true||body?.consumer_waits===true||agentCalls.knows(consumer),
   subagentId:body?.subagent_id,stewardEnabled:(()=>{try{return stewardHealth({home}).enabled===true;}catch{return false;}})(),
   t3RouteQualified:reachabilityEnforcedFor(consumer,reachabilityEnforced())&&consumer?.startsWith('t3:')?t3RouteQualified():false});
 assertManagedRestoreTreeClear(home); // the managed home is not inferred from a resolved data alias
@@ -1699,7 +1700,7 @@ const threadMessages=createThreadMessages({store,log,stopping:()=>sealing()||t3D
 const workOwner=createWorkOwner({store,visit:visitThread});
 store.workOwner=workOwner;
 // Every other client of the owner: the places of their agents, the messages of remote agents, and the one bell for all that waits.
-const agentCalls=createAgentCalls({store,workOwner,log,starts:()=>threadMessages.startsNow(),stopping:()=>sealing()||updateWindowOpen(),
+const agentCalls=createAgentCalls({store,workOwner,log,rules:{...CALL_RULES,...JSON.parse(readFixtureEnv('DALAN_TEST_AGENT_CALL_RULES')||'{}')},starts:()=>threadMessages.startsNow(),stopping:()=>sealing()||updateWindowOpen(),
   thread:redeliveryLimits.agentMessagesNobody?null:redeliveryLimits.workerNotesThreadId??undefined,
   onChoice:thread=>{ ownerNotices.chooseNotesThread(thread); if(thread!==null&&!ownerT3) void import('./t3.mjs').then(module=>{ ownerT3=module; }); },
   openClosed:asked=>import('./agent-doors.mjs').then(doors=>doors.openClosed(asked),()=>({accepted:false,reason:'not_supported'}))});

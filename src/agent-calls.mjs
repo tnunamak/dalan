@@ -72,6 +72,7 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
     return place;
   }
   const seen=body=>remember({...body,process:null,environment:null},false);
+  const knows=address=>typeof address==='string'&&!!db.prepare('SELECT 1 FROM owner_agents WHERE address=? AND seen_ms>?').get(address,now()-rules.knownMs);
   const isOpen=address=>{ const door=doors.get(address); return !!door&&(!!door.answer||now()-door.at<rules.awayMs); };
   const sessionsAt=place=>db.prepare('SELECT * FROM owner_agents WHERE place=? AND seen_ms>? ORDER BY coalesce(typed_ms,0) DESC,seen_ms DESC').all(place,now()-rules.knownMs);
   /** The session of a place that hears now: an open one before a closed one, then the one where a person typed last. */
@@ -252,5 +253,5 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
     const chosen=choice();
     return {choice:{...chosen,...(chosen.place?{label:placeLabel(chosen.place)}:{})},wake:isOn(),asked:setting('asked')!==null,places,waiting:openMessages().map(row=>({message_id:row.message_id,worker:row.worker,since:row.created_at,...(row.request_id?{request_id:row.request_id}:{}),place:row.place===null?null:placeLabel(row.place)}))};
   }
-  return {remember,seen,rung,aboutJobs,isUnread,chosenThread,place:placeOf,line,door,tick,wake,isOn,choice,choose,destination,admit,messagesFor,openMessages,unanswered,forPerson,handed,close,elsewhere,receipt,status};
+  return {remember,seen,knows,rung,aboutJobs,isUnread,chosenThread,place:placeOf,line,door,tick,wake,isOn,choice,choose,destination,admit,messagesFor,openMessages,unanswered,forPerson,handed,close,elsewhere,receipt,status};
 }

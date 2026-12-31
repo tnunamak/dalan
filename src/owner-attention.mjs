@@ -524,8 +524,8 @@ export function ownerAttention({db,threadId,notesThreadId:firstNotesThread=threa
   /** Saves the message and tries to deliver it. Every return means that it is saved. */
   async function notify(worker,text,key,about={}) {
     const {message}=sanitize('Dalan message',text), at=stamp();
-    // Without a caller key, identical text is one message per window, not one message forever.
-    const dedupe=digest(key??`text:${digest(message)}:${Math.floor(Date.parse(at)/NOTE_DEDUPE_WINDOW_MS)}`);
+    // Without a caller key, identical text about the same job is one message per window, not one message forever.
+    const dedupe=digest(key??`text:${digest(message)}:${about.requestId?`${about.requestId}:`:''}${Math.floor(Date.parse(at)/NOTE_DEDUPE_WINDOW_MS)}`);
     const {row,added}=transact(()=>{ const kept=messages.store(worker,message,dedupe,at); if(kept.added) admit(kept.row.message_id,about); return kept; });
     if(added) await deliverNotes(worker);
     else if(row.state==='sending') await inFlight.get(row.delivery_event);
