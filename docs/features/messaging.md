@@ -75,7 +75,7 @@ dalan wake off      # it starts none; your agent hears of what waits at its next
 dalan wake status
 ```
 
-A message starts the agent at once, a question or a result after two minutes. Results that end within ten minutes share a start. Each start uses your own plan: at most 20 a day for one agent and 100 in all. A message without a job to a T3 Code thread has other limits: the number of the remote agent that sent it ([below](#what-the-remote-agent-is-told)) and, if you set it, `--max-attention-per-owner-24h` ([how](../attention-recovery.md)). A thing starts an agent once, never twice. After that it is only named again: on the first day with each turn or answer, then once a day, until somebody has read it. The line names the message and who wrote it, never its words. A message that nobody has read for 30 minutes is on your own list too (`dalan status`).
+A message starts the agent at once, a question or a result after two minutes. Results that end within ten minutes share a start. Each start uses your own plan: at most 20 a day for one agent and 100 in all. A message without a job to a T3 Code thread has other limits: the number of the remote agent that sent it ([below](#what-the-remote-agent-is-told)) and the one for all remote agents together ([how](../attention-recovery.md)). A thing starts an agent once, never twice. After that it is only named again: on the first day with each turn or answer, then once a day, until somebody has read it. The line names the message and who wrote it, never its words. A message that nobody has read for 30 minutes is on your own list too (`dalan status`).
 
 ### Choose who gets messages
 
