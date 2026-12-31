@@ -49,7 +49,9 @@ The worker sees the message in `list_pending`, reads it with `get`, and confirms
 
 ## An agent writes to you without a job
 
-An agent can write to you with `notify_owner {text}` whenever it has something to say: a question about work to come, a fault it saw, or that it is ready for more. It needs no job and no special right, because the message reaches only you.
+In a chat, ask in your own words: "Tell my coding agent that the release can wait until Monday." ChatGPT, Muse or another connected agent then leaves that message for you. It can hold 1000 characters.
+
+An agent can also write to you with `notify_owner {text}` whenever it has something to say: a question about work to come, a fault it saw, or that it is ready for more. It needs no job and no special right, because the message reaches only you.
 
 Dalan saves the message first and delivers it after that. The agent learns at once what became of it:
 
@@ -59,6 +61,16 @@ Dalan saves the message first and delivers it after that. The agent learns at on
 | `held` | The day's number of messages is used up. It goes out by itself at `retry_after`, and it is in your inbox now. |
 | `stored` | It could not be sent now, or you chose no thread. It is in your inbox. With a thread, Dalan tries again, at the latest each hour, until it arrives or you have read it. |
 | `uncertain` | It was sent, but nobody confirmed it. Dalan does not send it twice. It is in your inbox. |
+
+**Without a chat thread** nobody is called. Your own coding agent hears of the message the next time it works with Dalan, and tells you:
+
+| You use | You hear of it |
+| --- | --- |
+| Claude Code with the Dalan plugin | when a session starts, and at each turn |
+| Codex, OpenCode, Cursor or another agent with `dalan mcp` | when a session starts, and with an answer from Dalan, at most every five minutes |
+| only the `dalan` command | after commands such as `dalan status` and `dalan jobs`; `dalan inbox` shows the text |
+
+After the first day it is said once a day, until somebody has read it. The line names the message and the agent that wrote it, never its words.
 
 Read and answer it:
 

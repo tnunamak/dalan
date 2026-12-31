@@ -5,6 +5,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { after, before, test } from 'node:test';
 import { Bridge } from './w6a-bridge-fixture.mjs';
 
@@ -25,6 +28,33 @@ test('an agent with no job and no special right writes, and learns that the mess
   assert.deepEqual((await call(lark, 'list_pending', {})).assignments, []);
   first = await call(lark, 'notify_owner', { text: words });
   assert.match(first.message_id, /^amsg_/); assert.equal(first.state, 'stored');
+  assert.match(first.note, /^Saved\. Your owner's agent sees it the next time it works with Dalan; nobody is called now\./);
+});
+
+// What each kind of user hears without a chat thread, and with nobody asking for the inbox.
+const repo = path.dirname(import.meta.dirname);
+const clean = () => { const env = { ...bridge.env }; for (const key of ['CLAUDE_CODE_SESSION_ID', 'CLAUDE_PLUGIN_ROOT', 'CODEX_THREAD_ID', 'T3CODE_THREAD_ID', 'DALAN_WORKER_RUN', 'DALAN_TOOLS']) delete env[key]; return env; };
+const as = (env, ...args) => JSON.parse(spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args, '--json'], { cwd: repo, env: { ...clean(), ...env }, encoding: 'utf8' }).stdout).notice;
+const CLAUDE = { CLAUDE_CODE_SESSION_ID: '00000000-0000-4000-8000-000000000001' };
+const heard = text => new RegExp(`1 unread message for the user from their own remote agents: ${first.message_id} from lark`).test(text ?? '');
+/** The tool server that every client starts: its welcome text, and its first reply. */
+async function client(args = [], env = {}) {
+  const mcp = spawn(process.execPath, ['bin/dalan.mjs', 'mcp', ...args], { cwd: repo, env: { ...clean(), ...env }, stdio: ['pipe', 'pipe', 'ignore'] }), open = new Map(); let n = 0;
+  readline.createInterface({ input: mcp.stdout }).on('line', line => { const frame = JSON.parse(line); open.get(frame.id)?.(frame.result); });
+  const ask = (method, params) => new Promise((done, no) => { const id = ++n; setTimeout(() => no(new Error(`no answer to ${method}`)), 30_000).unref(); open.set(id, done); mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); });
+  try {
+    const hello = await ask('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '0' } });
+    return { hello: hello.instructions, reply: await ask('tools/call', { name: 'dalan_status', arguments: {} }) };
+  } finally { mcp.kill(); await once(mcp, 'exit'); }
+}
+test('an agent of the user hears of it by itself, whatever its client, and never hears the words as its own instruction', async () => {
+  const start = as(CLAUDE, 'inbox', '--notice'), turn = as(CLAUDE, 'inbox', '--turn');
+  for (const text of [start, turn]) { assert.ok(heard(text), text); assert.doesNotMatch(text, /second part/); }
+  for (const [name, args, env] of [['a client without a profile', []], ['Codex', ['--client', 'codex-cli']], ['the plugin of Codex', ['--client', 'codex-cli'], { DALAN_CODEX_TOOL_TIMEOUT_SEC: '600', DALAN_TOOLS: 'full' }], ['the short list', [], { DALAN_TOOLS: 'short' }]]) {
+    const { hello } = await client(args, env); assert.ok(heard(hello.slice(0, 250)), `${name}: ${hello.slice(0, 300)}`);
+  }
+  assert.ok(!heard((await client([], { CLAUDE_PLUGIN_ROOT: root })).hello), 'the plugin has hooks that say it');
+  assert.ok(!heard((await client([], { DALAN_WORKER_RUN: '1' })).hello), 'a worker in its job is not the agent of the user');
 });
 
 test('the inbox lists it until it is opened; a look with --peek does not open it', async () => {
@@ -35,6 +65,8 @@ test('the inbox lists it until it is opened; a look with --peek does not open it
   assert.equal(cli('inbox', '--json').json().agent_messages.total, 1);
   assert.equal(cli('get', first.message_id, '--json').json().text, words);
   assert.equal(cli('inbox', '--json').json().agent_messages, undefined);
+  assert.equal(as(CLAUDE, 'inbox', '--turn'), null, 'read once is enough');
+  assert.ok(!heard((await client()).hello));
 });
 
 test('the answer reaches the agent that wrote, with the ID of its message, and nobody else', async () => {

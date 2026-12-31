@@ -1797,6 +1797,29 @@ async function* inputFrames(input, limit) {
   if (used || discard) yield read();
 }
 
+// A remote agent can write to the user without a job. Where no chat thread gets that, the user's agent hears of it here, whatever its client:
+// with the welcome text, and then with a reply at most every five minutes, until somebody has read it. The Claude Code plugin has hooks that
+// say it. A look that fails or takes long says nothing and holds up nothing.
+const MESSAGE_LOOK_MS=5*60_000, MESSAGE_WAIT_MS=2_000;
+export function unreadMessages({env=process.env,look=async()=>parseJson((await runCli(['inbox','--messages'],{timeoutMs:10_000,env})).stdout??'')?.notice,now=Date.now,waitMs=MESSAGE_WAIT_MS}={}) {
+  const off=!!env[RUN_MARKER]||!!env.CLAUDE_PLUGIN_ROOT; let last=-Infinity;
+  /** Starts a look when one is due and gives what to do with the reply. */
+  return method=>{
+    const asked=!off&&(['initialize','server/discover'].includes(method)||method==='tools/call'&&now()-last>=MESSAGE_LOOK_MS);
+    if(!asked) return async frame=>frame;
+    last=now();
+    const found=Promise.resolve().then(look).catch(()=>null);
+    return async frame=>{
+      let timer; const line=await Promise.race([found,new Promise(done=>{timer=setTimeout(done,waitMs,null);})]); clearTimeout(timer);
+      const result=frame?.result; if(typeof line!=='string'||!line||!result) return frame;
+      if(typeof result.instructions==='string') return {...frame,result:{...result,instructions:`${line} ${result.instructions}`}};
+      if(!Array.isArray(result.content)) return frame;
+      return {...frame,result:{...result,content:[...result.content,{type:'text',text:line}],
+        ...(isRecord(result.structuredContent)?{structuredContent:{...result.structuredContent,unread_messages:line}}:{})}};
+    };
+  };
+}
+
 export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork, clientProfile, env = process.env } = {}) {
   // A managed plugin can stay on an older release while this executable follows the service.
   const pluginTools=env.DALAN_PLUGIN_TOOLS===undefined?null:new Set(env.DALAN_PLUGIN_TOOLS.split(','));
@@ -1813,6 +1836,7 @@ export async function main({ input = process.stdin, output = process.stdout, max
     clientProfile = { ...clientProfile, toolTimeoutSec: timeout, workToolsOnly: true };
   const callbacks = codex ? codexCallbacks(env, localWorkLink, clientProfile.workToolsOnly) : null;
   const inflight=new Set(), ownerWaits=new Map();
+  const withMessages=unreadMessages({env});
   const abortWaits=()=>{for(const controller of ownerWaits.values())controller.abort();};
   const admitted=new PassThrough();
   const wireOutput=typeof output?.listeners==='function'?output:new Writable({
@@ -1835,7 +1859,8 @@ export async function main({ input = process.stdin, output = process.stdout, max
       if(ownerWaits.has(message.id)){void send(rpcError(message.id,-32600,'Duplicate active request ID')).catch(()=>{});return;}
       controller=new AbortController();ownerWaits.set(message.id,controller);
     }
-    const work=answer(message,{requesterWork,signal:controller?.signal,clientProfile,pluginTools,callbacks}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
+    const say=withMessages(message?.method);
+    const work=answer(message,{requesterWork,signal:controller?.signal,clientProfile,pluginTools,callbacks}).then(say).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
       process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
       if(message?.method==='tools/call'&&message.params?.name==='claim'){
         try {

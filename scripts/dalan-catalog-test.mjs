@@ -19,7 +19,7 @@ const packageVersion=JSON.parse(fs.readFileSync(new URL('../package.json',import
 // Catalog v2 added annotations and the `list_tools`, `call_tool_read` and `call_tool_write` registry tools; list_files gained paging earlier.
 // The upgrade check allows only the explicitly announced descriptor changes below.
 const parentTools=JSON.parse(fs.readFileSync(new URL('./fixtures/catalog.pre-dalan.schemas.json',import.meta.url))).map(tool=>tool.name!=='list_files'?tool:{...tool,description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,cursor:{type:'string',maxLength:1024}}}});
-// Announced changes: optional/long finish summary, long progress note, a 90-second modern T3 wait bound, the optional run_check test_files selector, and the optional t3_thread_send idempotency_key (M-515).
+// Announced changes: optional/long finish summary, long progress note, a 90-second modern T3 wait bound, the optional run_check test_files selector, the optional t3_thread_send idempotency_key (M-515), and the description of notify_owner (0.9.152).
 const announcedWait=tool=>({...tool,description:'Wait at most 90 seconds for a T3 turn; returns partial state on timeout.',inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,timeoutMs:{...tool.inputSchema.properties.timeoutMs,maximum:90000}}}});
 const announced={
  run_check:tool=>({...tool,description:'Start a listed repository check. For checks that allow selection, optional test_files names 1 to 16 existing permitted test files. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.',inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,test_files:{type:'array',items:{type:'string'},minItems:1,maxItems:16}}}}),
@@ -27,6 +27,7 @@ const announced={
  t3_thread_send:tool=>({...tool,inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,idempotency_key:{type:'string',minLength:1,maxLength:128}}}}),
  finish:tool=>({...tool,description:tool.description+' summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:{...tool.inputSchema,required:tool.inputSchema.required.filter(name=>name!=='summary'),properties:{...tool.inputSchema.properties,summary:{...tool.inputSchema.properties.summary,maxLength:262144}}}}),
  progress:tool=>({...tool,description:tool.description+' A note over 4096 bytes is cut.',inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,note:{...tool.inputSchema.properties.note,maxLength:262144}}}}),
+ notify_owner:tool=>({...tool,description:"Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval."}),
 };
 const v1Surface=tool=>{const {annotations,...rest}=tool;return rest;};
 const legacy=JSON.parse(fs.readFileSync(new URL('./fixtures/catalog.legacy-v46.tools.json',import.meta.url)));

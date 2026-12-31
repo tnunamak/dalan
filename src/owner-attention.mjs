@@ -526,7 +526,7 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     const {row,added}=transact(()=>messages.store(worker,message,dedupe,at));
     if(added) await deliverNotes(worker);
     else if(row.state==='sending') await inFlight.get(row.delivery_event);
-    return agentReceipt(messages.get(row.message_id));
+    return agentReceipt(messages.get(row.message_id),{thread:!!notesThreadId});
   }
   /** The daily message about unread results (src/unread-return.mjs), on the route of the workers' notes. */
   const unreadRoute={ready:()=>!!notesThreadId&&available()&&!paused(),

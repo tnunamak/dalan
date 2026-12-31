@@ -64,6 +64,6 @@ The resumed turn runs non-interactively, so a tool that needs approval is denied
 
 - A wake for a session that is still open, other than through `dalan_delegate`. The wake below only resumes a session whose process has exited.
 - A wake for clients other than Claude Code. The resume adapter takes one command per harness; only `claude` ships.
-- Notices for open questions. `dalan_inbox` lists them; `--notice` announces finished and cancelled jobs only.
+- Notices for open questions. `dalan_inbox` lists them; `--notice` announces finished and cancelled jobs, and unread messages that agents wrote with `notify_owner` and that reached no chat thread.
 - The V3 attention caps per chain, binding and owner per 24 hours. One notice per job, batched per session start, is the cap here.
 - Hooks for clients other than Claude Code. The docs show the command to run at session start.

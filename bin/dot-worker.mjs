@@ -44,6 +44,7 @@ import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.m
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
 import { formatUnread, isRepository, repositoryOf, takeDailyTurn, turnTaken, unreadLine } from '../src/unread-in-repository.mjs';
 import { isAgentMessageId } from '../src/agent-messages.mjs';
+import { RUN_MARKER } from '../src/worker-command.mjs';
 import { buildInbox, formatInbox, withAgentWords, readAgentMessagePages, parseWhen, decideWords, decideWordList, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
@@ -801,9 +802,10 @@ async function readRecentWindow(cutoff, deadline = null, consumer = null, offset
   return {ids:new Set(got.ids),receipts:receiptsFor,more:got.more===true,next_cursor:got.next_cursor};
 }
 // What the agent that runs this command has not taken yet (src/work-owner.mjs), or null. Best effort, and never a reason to fail.
-async function waitingLine({reply=false,all=false}={}) {
-  const {session,thread}=sentBy(), who=new URLSearchParams({...(session?{consumer:session}:{}),...(thread?{thread}:{}),...(reply?{reply:'1'}:{}),...(all?{all:'1'}:{})});
-  if(!session&&!thread) return null;
+// `messages`: only what remote agents wrote to the user, which belongs to no session. A person at a terminal hears of that, too.
+async function waitingLine({reply=false,all=false,messages=false}={}) {
+  const {session,thread}=sentBy(), who=new URLSearchParams({...(session?{consumer:session}:{}),...(thread?{thread}:{}),...(reply?{reply:'1'}:{}),...(all?{all:'1'}:{}),...(messages?{messages:'1'}:{})});
+  if(process.env[RUN_MARKER]&&messages||!session&&!thread&&!messages&&!process.stderr.isTTY) return null;
   try { return (await request('/owner-inbox/turn?'+who,'GET',null,{'x-operator-key':operator()},3000,true)).line; } catch { return null; }
 }
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
@@ -812,6 +814,10 @@ async function inbox() {
   if(parsedArgs.has('--notice')) {
     if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
     return inboxNotice();
+  }
+  if(parsedArgs.has('--messages')) {
+    if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--messages','--json'].includes(a))) throw new Error('usage: dalan inbox --messages [--json]');
+    return {notice:await waitingLine({messages:true})};
   }
   // What the agent whose turn begins has not read yet. Like --notice it never fails, so a turn always begins.
   if(parsedArgs.has('--turn')) {
@@ -899,8 +905,8 @@ async function inboxNotice() {
   const consumer=sessionNoticeConsumer();
   const own=await scanSessionInboxNotice({consumer,noticeDir,readRecentWindow,nativeInboxReceipts,originMs:readOriginMs,deadlineMs:noticeReadDeadline(readOriginMs),
     readPage:(items,timeout,signal)=>request('/owner-states','POST',{items,notice_consumer:consumer},{},timeout,true,signal)});
-  const others=consumer?await repositoryNotice(noticeReadDeadline(readOriginMs)):null;
-  return others?{...own,notice:[own.notice,others].filter(Boolean).join(' ')}:own;
+  const [others,messages]=await Promise.all([consumer?repositoryNotice(noticeReadDeadline(readOriginMs)):null,waitingLine({messages:true})]);
+  return others||messages?{...own,notice:[own.notice,others,messages].filter(Boolean).join(' ')}:own;
 }
 const unreadFor=(repository,timeout=30000,key=operator())=>request('/owner-inbox/unread?repository='+encodeURIComponent(repository),'GET',null,{'x-operator-key':key},timeout,true);
 // What other sessions left unread in this repository. Never in the way of a session's own results: any failure is silence. A T3 helper

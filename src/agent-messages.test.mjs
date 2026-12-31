@@ -1,4 +1,5 @@
 // What an agent writes to its owner: saved first, then delivered; never lost, never sent twice, never shown as the owner's words.
+import {migrateWorkOwner} from './work-owner.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -385,4 +386,24 @@ test('the thread for messages: its own, else the one for alerts, and null for th
   const setting={value:9,set_by:'Sam',why:'a busy week'};
   load({agent_messages_per_day:setting});assert.deepEqual(loadRedeliveryLimits(file).agentMessagesDaily,setting);
   assert.throws(()=>load({agent_messages_per_day:9}),/invalid agent_messages_per_day/);
+});
+
+test('an agent of the owner hears of a message that reached no thread: at each turn on the first day, then once a day, until it is read',async t=>{
+  const at=bench(t,{alerts:null,notes:null}); migrateWorkOwner(at.store.db,at.store.nowMs());
+  const line=(agent='session:a')=>agentMessages(at.store.db).waitingLine(agent,at.store.nowMs());
+  assert.equal(line(),null);
+  const said=await at.owner.notify('fern','WORDS OF AN AGENT','k1');
+  assert.equal(said.state,'stored'); assert.match(said.note,/^Saved\. Your owner's agent sees it the next time it works with Dalan; nobody is called now\./);
+  for(let turn=0;turn<2;turn++) { assert.match(line(),new RegExp(`1 unread message for the user from their own remote agents: ${said.message_id} from fern\\.`)); assert.doesNotMatch(line(),/WORDS/); }
+  at.pass(25*HOUR); assert.ok(line()); assert.equal(line(),null,'an old one once a day'); assert.ok(line('session:b'),'for each agent'); assert.ok(line(null)); assert.equal(line(null),null);
+  at.pass(25*HOUR); assert.ok(line(),'and it is never forgotten');
+  for(let n=2;n<=5;n++) await at.owner.notify('moss',`number ${n}`,`k${n}`);
+  assert.match(line(),/5 unread messages .* and 2 more: dalan inbox --all/);
+  for(const {message_id} of at.unread().messages) agentMessages(at.store.db).open(message_id,at.store.stamp());
+  at.pass(25*HOUR); assert.equal(line(),null);
+});
+
+test('a message that reached the chat thread is not said a second time',async t=>{
+  const at=bench(t); assert.equal((await at.owner.notify('fern','hello','k1')).state,'delivered');
+  assert.equal(agentMessages(at.store.db).waitingLine('session:a',at.store.nowMs()),null);
 });

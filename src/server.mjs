@@ -1067,7 +1067,7 @@ function projectedOwnerRead(response,exactOwner=false) {
   return out;
 }
 function crashAt(point, requestId) { return readFixtureEnv('DALAN_CRASH_AT')===point && (!readFixtureEnv('DALAN_CRASH_REQUEST_ID') || readFixtureEnv('DALAN_CRASH_REQUEST_ID')===requestId); }
-const T3_READ_TOOLS_OFF={off:true,message:'T3 thread tools are off; your job holds the context. To tell your owner something, use notify_owner.'};
+const T3_READ_TOOLS_OFF={off:true,message:"To leave the owner's agent a message, use notify_owner. Listing and reading threads is off."};
 // The final boundary for every HTTP response: error text and error data pass the redactor whatever path built them.
 function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(res,status,value))return; if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of ['error', 'reason', 'check_metadata_error']) if (value[key] !== undefined) value = { ...value, [key]: redactOutput(value[key]) };
   const problem = !eventStream && isProblemCandidate(status,value); if(problem) value = problemDocument(status,value);
@@ -1186,7 +1186,7 @@ const tools = [
   { name:'t3_thread_send',description:'Send to any T3 thread, including settled threads when wakeSettled is true.',inputSchema:schema({threadId,message,mode:{type:'string',enum:['refuse','queue','steer','restart']},wakeSettled:bool,provider:short,model:short,thinkingEffort:short,permission:short,interactionMode:short,speedMode:short,options:optionsArray,idempotency_key:keyField},['threadId','message']) },
   { name:'t3_thread_wait',description:catalogProfile==='legacy-v46'?'Wait at most 120 seconds for a T3 turn; returns partial state on timeout.':'Wait at most 90 seconds for a T3 turn; returns partial state on timeout.',inputSchema:schema({threadId,timeoutMs:{type:'integer',minimum:1,maximum:maxT3WaitMs},detail:{type:'string',enum:['answers','messages','full']},maxChars:{type:'integer',minimum:1,maximum:20000}},['threadId']) },
   { name:'t3_thread_set',description:'Change a T3 thread provider, model, effort, permission, or mode.',inputSchema:schema({threadId,provider:short,model:short,thinkingEffort:short,permission:short,interactionMode:short,speedMode:short,options:optionsArray},['threadId']) },
-  { name:'notify_owner',description:'Send a short notification to the owner through the configured ntfy alert path.',inputSchema:schema({text:{type:'string',maxLength:1000}},['text']) },
+  { name:'notify_owner',description:"Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval.",inputSchema:schema({text:{type:'string',maxLength:1000}},['text']) },
   { name:'list_tools',description:'Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.',inputSchema:schema({}) },
   { name:'call_tool_read',description:'Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.',inputSchema:schema({tool:short,arguments:{type:'object',additionalProperties:true},schema_hash:hashField,idempotency_key:keyField},['tool','arguments']) },
   { name:'call_tool_write',description:'Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.',inputSchema:schema({tool:short,arguments:{type:'object',additionalProperties:true},schema_hash:hashField,idempotency_key:keyField},['tool','arguments','schema_hash','idempotency_key']) }
@@ -2082,7 +2082,7 @@ const pendingWaitsInFlight=new Map();
 const PENDING_WAIT_RESCAN_MS=5000, PENDING_WAITERS_PER_WORKER=4;
 const pendingGate=pendingWaitGate({scan:worker=>store.signalPendingCount(worker)>0,stamp:()=>store.changeStamp(),
   rescanMs:PENDING_WAIT_RESCAN_MS,maxWaiters:PENDING_WAITERS_PER_WORKER,now:()=>performance.now()});
-const tellOwnerGuidance='To tell your owner something, call notify_owner; you need no job for it.';
+const tellOwnerGuidance="To leave a message for your owner's agent, call notify_owner; you need no job for it.";
 const notifyAdvertised=availableWorkerTools.some(tool=>tool.name==='notify_owner');
 const emptyWaitGuidance='Nothing arrived during the wait: end your turn now. On a later turn, poll again after a short random pause, and keep the waiting in one turn within a small budget, such as two waits.';
 async function waitForPending(principal,a,signal) {
@@ -3434,6 +3434,9 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
           const registryRefusal=registryMcpErrorResult(e);
           if(registryRefusal) return registryRefusal;
         }
+        // Sending into a thread needs an approval for that one message. What an agent mostly wants there needs none.
+        if(p.name==='t3_thread_send'&&e instanceof RegistryError&&e.code==='tool_unavailable')
+          return {content:[{type:'text',text:"tool_unavailable: To leave the owner's agent a message, use notify_owner. Sending into a thread needs the owner's approval for that one message."}],isError:true};
         // v3 W1.2: a refused call from a fenced epoch is stored, so the fence can be shown from the bridge's own records.
         try { const refusal=JSON.parse(e.message); if(refusal?.request_id===p.arguments?.request_id) store.recordFencedCallRefusal({request_id:refusal.request_id,claim_id:p.arguments?.claim_id,worker:principal.worker,tool:p.name,error:refusal.error}); } catch {}
         // An actionable finish-input refusal is domain data, not a connector error.
@@ -4748,7 +4751,9 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/owner-inbox/turn'&&req.method==='GET') { // what the agent whose turn begins has not read
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       const who={consumer:url.searchParams.get('consumer'),thread:url.searchParams.get('thread')};
-      return json(res,200,{line:url.searchParams.get('reply')==='1'?workOwner.replyLine(who):workOwner.turnLine(who,{all:url.searchParams.get('all')==='1'})});
+      const jobs=url.searchParams.get('messages')==='1'?null:url.searchParams.get('reply')==='1'?workOwner.replyLine(who):workOwner.turnLine(who,{all:url.searchParams.get('all')==='1'});
+      const messages=agentMessages(store.db).waitingLine(who.thread??who.consumer,store.nowMs()); // no agent sent these, so each one hears of them
+      return json(res,200,{line:[jobs,messages].filter(Boolean).join('\n')||null});
     }
     if(url.pathname==='/owner-inbox/not-read'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); return json(res,200,url.searchParams.get('all')==='1'?workOwner.forPerson({all:true}):workOwner.forPerson().unread_results); }
     if(url.pathname==='/owner-inbox/unread'&&req.method==='GET') {
