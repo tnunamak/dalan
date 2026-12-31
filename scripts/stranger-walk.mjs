@@ -344,6 +344,8 @@ function walker({ spec, home, commands, markdown, account }) {
       const [, digest] = await approve.until(/type the first 6 characters of the digest shown above \(([0-9a-f]{6})\): /, 60_000);
       walk.secrets.add(digest);
       approve.type(`${digest}\r`);
+      await approve.until(/May Dalan start your agent when it rests[\s\S]*\[y\/N\] /, 60_000);
+      approve.type('n\r');
       expect(await finish(approve, 60_000) === 0, 'dalan connect approve failed');
       const token = await pairing.complete();
       walk.secrets.add(token);

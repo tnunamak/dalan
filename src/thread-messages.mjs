@@ -164,28 +164,35 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
       rows.push({id:parent,view:null});
     }
   }
-  /** The one gate: why no message may go to `rows[to]` now, or null. It is asked for a first send, for a repeated one, and again as the
-   *  message leaves. `rows` is the line of the thread that sent the jobs (lineOf). What the owner excluded is asked first and for the
-   *  whole line, so no state of a thread, such as archived, hides an exclusion. Then: what is not known is a no. Then the states.
-   *  A view is null before T3 was asked; `asked` is false for the look that needs no T3. */
-  function mayStart(at,asks,{rows,whole:shown},to=0,asked=true) {
-    if(!isOn()) return 'off';
-    const whole=shown??!helpersOn();
-    if(asks&&!questionsOn()) return 'questions_off';
-    if(stopping()||store.paused()) return 'paused';
-    if(to>0&&!helpersOn()) return 'helpers_off';
-    const models=entries('never').filter(key=>key.startsWith('model:')).map(key=>key.slice('model:'.length));
+  const modelsNever=()=>entries('never').filter(key=>key.startsWith('model:')).map(key=>key.slice('model:'.length));
+  const startsIn=(rows,to)=>{ const end=rows.findIndex((row,i)=>i>to&&row.view?.ended===true); return rows.slice(to,end<0?undefined:end); };
+  /** What the owner excluded, for every kind of message: why none may go to `rows[to]`, or null. */
+  function barred({rows,whole:shown},to=0) {
+    const whole=shown??!helpersOn(), models=modelsNever();
     if(rows.some(row=>never('thread',row.id))) return 'never_thread';
     if(rows.some(row=>row.view?.account&&never('account',row.view.account))) return 'never_account';
     if(rows.some(row=>row.view?.model&&models.some(name=>row.view.model.startsWith(name)))) return 'never_model';
     // Whom the message starts: the thread itself, and each one above it up to the first that T3 does not start any more.
-    const end=rows.findIndex((row,i)=>i>to&&row.view?.ended===true), starts=rows.slice(to,end<0?undefined:end);
+    const starts=startsIn(rows,to);
     // A thread on the `only` list stands for its helpers too. So each one that starts must be on it or below one that is.
     const agents=setting(AGENT_THREADS)!==null, allowed=id=>listed('only','thread',id)||agents&&byAgent(id)===true;
     if(entries('only').length) {
       const out=starts.map((_,i)=>rows.slice(to+i)).filter(line=>!line.some(row=>allowed(row.id)));
       if(out.length) return !whole?'parent_unknown':agents&&out.some(line=>line.some(row=>byAgent(row.id)===undefined))?'creator_unknown':'not_in_only';
     }
+    return null;
+  }
+  /** The one gate: why no message may go to `rows[to]` now, or null. It is asked for a first send, for a repeated one, and again as the
+   *  message leaves. `rows` is the line of the thread that sent the jobs (lineOf). What the owner excluded is asked first and for the
+   *  whole line, so no state of a thread, such as archived, hides an exclusion. Then: what is not known is a no. Then the states.
+   *  A view is null before T3 was asked; `asked` is false for the look that needs no T3. */
+  function mayStart(at,asks,{rows,whole:shown},to=0,asked=true) {
+    if(!isOn()) return 'off';
+    if(asks&&!questionsOn()) return 'questions_off';
+    if(stopping()||store.paused()) return 'paused';
+    if(to>0&&!helpersOn()) return 'helpers_off';
+    const why=barred({rows,whole:shown},to); if(why!==null) return why;
+    const whole=shown??!helpersOn(), models=modelsNever(), starts=startsIn(rows,to);
     const gate=continuationPolicyGate(db,{owner:W2_OWNER,now:at});
     if(!gate.ok) return gate.reason.replace(/^inbox_only:/,'');
     if(!asked) return null;
@@ -436,22 +443,23 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   const may=threadId=>isOn()&&!LASTING.has(mayStart(now(),false,{rows:[{id:threadId,view:null}],whole:parents.get(threadId)===null||null},0,false));
   /** And is the thread still there, as far as T3 said at the last look? */
   const reaches=threadId=>may(threadId)&&!LASTING.has(later.get(threadId)?.reason);
-  /** Whether a message that is no result (a note of a remote agent) may go to this thread: false when the owner excluded it, its account
-   *  or its model. With an account or a model excluded, T3 is asked first (`look`), and null means that it did not say. */
-  const seenViews=new Map();
-  const byView=()=>entries('never').some(key=>/^(account|model):/.test(key));
+  // A message without a job goes to its thread from src/owner-attention.mjs, through the same exclusions (`barred`). T3 is asked first (`look`).
+  const seen=new Map();
   async function look(threadId) {
-    if(!byView()) return;
-    let seen=null; try { await visit(threadId,async({view})=>{ seen=view; }); } finally { seenViews.set(threadId,seen); }
+    if(noteShut(threadId)!==null&&seen.get(threadId)?.at>now()-10*60_000) return; // it waits: no new question to T3 each minute
+    seen.delete(threadId); let view=null;
+    await visit(threadId,async visited=>{ view=visited.view; learnThread(threadId,view); });
+    const line=await lineOf(threadId); line.rows[0].view=view; seen.set(threadId,{...line,at:now()});
   }
-  function noteMay(threadId) {
-    if(never('thread',threadId)) return false;
-    if(!byView()) return true;
-    const view=seenViews.get(threadId), models=entries('never').filter(key=>key.startsWith('model:')).map(key=>key.slice('model:'.length));
-    if(view?.account&&never('account',view.account)||view?.model&&models.some(name=>view.model.startsWith(name))) return false;
-    return !view?.account||models.length>0&&!view.model?null:true;
+  /** Why no such message may go to this thread: 'off' (the owner excluded it), 'gone', 'thread' (T3 did not say enough), or null. */
+  function noteShut(threadId) {
+    const line=seen.get(threadId)??{rows:[{id:threadId,view:null}],whole:null}, {view}=line.rows[0], why=barred(line);
+    if(why!==null&&why!=='parent_unknown'&&why!=='creator_unknown') return 'off';
+    if(view?.state==='gone') return 'gone';
+    const unknown=kind=>entries('never').some(key=>key.startsWith(`${kind}:`))&&line.rows.some(row=>!row.view?.[kind]);
+    return why!==null||unknown('account')||unknown('model')?'thread':null;
   }
-  return {record,threadOf,noteMay,look,startsNow:()=>({total:starts(now()),limits:limits()}),tick,on,off,setRule,setLimit,inT3,status,overview,isOn,may,reaches,
+  return {record,threadOf,noteShut,look,startsNow:()=>({total:starts(now()),limits:limits()}),tick,on,off,setRule,setLimit,inT3,status,overview,isOn,may,reaches,
     /** True when this part tells the thread about this job, so the older route must not. */
     owns:(requestId,kind='t3')=>(kind==='blocker'?questionsOn():isOn())&&threadOf(requestId)!==null};
 }

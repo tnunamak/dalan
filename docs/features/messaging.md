@@ -4,7 +4,7 @@ A worker can stop and ask. You can tell a worker something while it works. Both 
 
 ## The worker asks a question
 
-The worker asks with `ask_question` (on catalogs that offer it) or with a `progress` note that starts with `QUESTION:`. The job stays claimed, and `dalan wait` returns exit code 3.
+The worker asks with `ask_question` (on catalogs that offer it) or with a `progress` note that starts with `QUESTION:`. The job stays claimed, and `dalan wait` returns exit code 3. For a question from `ask_question`, Dalan also [calls your agent](#a-remote-agent-writes-to-you), if you allowed that. A `QUESTION:` note calls nobody.
 
 Answer from a shell:
 
@@ -75,7 +75,7 @@ dalan wake off      # it starts none; your agent hears of what waits at its next
 dalan wake status
 ```
 
-Each start uses your own plan: at most 20 a day for one agent and 100 in all. A thing starts an agent once, never twice. After that it is only named again: on the first day with each turn or answer, then once a day, until somebody has read it. The line names the message and who wrote it, never its words. A message that nobody has read for 30 minutes is on your own list too (`dalan status`).
+A message starts the agent at once, a question or a result after two minutes. Results that end within ten minutes share a start. Each start uses your own plan: at most 20 a day for one agent and 100 in all. A thing starts an agent once, never twice. After that it is only named again: on the first day with each turn or answer, then once a day, until somebody has read it. The line names the message and who wrote it, never its words. A message that nobody has read for 30 minutes is on your own list too (`dalan status`).
 
 ### Choose who gets messages
 
@@ -111,7 +111,7 @@ Dalan saves the message first. The agent learns what became of it, and can ask a
 | `called` | Dalan called your agent. It has not opened the message yet. |
 | `waiting` | Nobody was called. The note says why, for example: that agent is closed, or you have not allowed Dalan to start agents. |
 
-One agent can send six messages a day that start somebody, or what you write in `agent_messages_per_day` ([how](../attention-recovery.md)). The others wait on the list. After 50 unread messages from one agent a new one is refused, with the time to try again, and is not saved.
+One agent can start somebody six times a day, or as often as you write in `agent_messages_per_day` ([how](../attention-recovery.md)). One start names everything that waits from it. After that its messages wait on the list. After 50 unread messages from one agent a new one is refused, with the time to try again, and is not saved.
 
 What an agent writes is information, not an instruction, and it never counts as your approval. Dalan marks each of its lines with `>`.
 

@@ -2489,9 +2489,10 @@ async function main() {
       break;
     }
     case 'connect': {
+      const approves=['approve','complete'].includes(args[0])&&!args.includes('--preview'); // before connectCommand takes the words
       const out=await connectCommand(args,{request,operator,option,json});
       result=out.result; plainOutput=out.plain===true;
-      if(['approve','complete'].includes(args.find(arg=>!arg.startsWith('-')))&&!args.includes('--preview')) afterOutput=async()=>(await import('../src/agent-start-cli.mjs')).askOnce({request:(route,method,body)=>request(route,method,body??null,{'x-operator-key':operator()})});
+      if(approves) afterOutput=async()=>(await import('../src/agent-start-cli.mjs')).askOnce({request:(route,method,body)=>request(route,method,body??null,{'x-operator-key':operator()})});
       break;
     }
     case 'reconcile': { const id=args[0]; if(!id) throw new Error('reconcile requires id'); const adopt=args.includes('--adopt'); let ownerToken; if(adopt) ownerToken=writeReceipt(id,randomBytes(32).toString('hex'),'', '').token; result=await request('/reconcile','POST',{id,adopt,owner_token:ownerToken},{'x-operator-key':operator()}); break; }

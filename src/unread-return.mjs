@@ -27,12 +27,14 @@ export function createUnreadReturn({store,workOwner,may,reaches,route=null,rules
   /** Unread results of a day and older; those that the person has heard of are left out. */
   const waiting=()=>workOwner.unread().filter(row=>row.age>=rules.senderMs&&!key(row.request_id)?.person_event);
   const namedAt=id=>db.prepare(`SELECT max(m.created_ms) at FROM thread_message_items i JOIN thread_messages m USING(message_id) WHERE i.request_id=? AND i.question_id=''`).get(id).at;
+  /** Its sender wants no call for it. */
+  const quiet=row=>store.agentCalls?.isQuiet(row.request_id)===true;
   /** What goes back to the thread that sent it. src/thread-messages.mjs sends it, behind the same limits and exclusions as every message. */
   function forSender(threadId=null) {
     const at=now();
     // First what costs nothing: a pile can be large, and this is asked for each thread.
     const allowed=new Map(), ask=thread=>{ if(!allowed.has(thread)) allowed.set(thread,may(thread)); return allowed.get(thread); };
-    return workOwner.unread().filter(row=>row.age>=rules.senderMs&&row.sender?.thread&&(threadId===null||row.sender.thread===threadId)&&ask(row.sender.thread))
+    return workOwner.unread().filter(row=>row.age>=rules.senderMs&&row.sender?.thread&&(threadId===null||row.sender.thread===threadId)&&!quiet(row)&&ask(row.sender.thread))
       .filter(row=>{ const said=key(row.request_id); return !(said?.person_event&&row.age>=rules.lateMs)&&!said?.sender_message&&!(at-namedAt(row.request_id)<rules.restMs); })
       .map(row=>({thread_id:row.sender.thread,request_id:row.request_id,outcome:row.outcome,since:row.at,delivery:db.prepare('SELECT delivery FROM assignments WHERE request_id=?').get(row.request_id).delivery,question_id:'',question:false,human:false,again:true}));
   }
@@ -42,7 +44,7 @@ export function createUnreadReturn({store,workOwner,may,reaches,route=null,rules
   const namedIn=messageId=>db.prepare('SELECT request_id FROM unread_returns WHERE sender_message=?').all(messageId).map(row=>row.request_id);
   const forget=messageId=>{ db.prepare('UPDATE unread_returns SET sender_message=NULL WHERE sender_message=?').run(messageId); };
 
-  const forPerson=()=>waiting().filter(row=>row.age>=rules.personMs||!row.sender?.thread||!reaches(row.sender.thread));
+  const forPerson=()=>waiting().filter(row=>row.age>=rules.personMs||!row.sender?.thread||quiet(row)||!reaches(row.sender.thread));
   function text(rows,at) {
     const line=(row,n)=>`${n}. ${row.request_id}: ${['completed','blocked','failed'].includes(row.outcome)?row.outcome:'ended'}, ${row.at.slice(0,10)}${row.sender??row.above?`, sent by ${(row.sender??row.above).thread??(row.sender??row.above).session.replace(/^session:/,'')}`:''}`;
     return [`[dalan] ${notReadWords(workOwner.forPerson().unread_results,at)}. ${rows.length} of them ${rows.length===1?'is':'are'} new here; each is named once, in at most one message a day:`,

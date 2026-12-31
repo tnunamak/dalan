@@ -14,14 +14,14 @@ import {W2_OWNER} from './w2-effects.mjs';
 const MIN=60_000, HOUR=60*MIN, A='session:claude:11111111-1111-4111-8111-111111111111', B='session:claude:22222222-2222-4222-8222-222222222222', C='session:codex:33333333-3333-4333-8333-333333333333';
 const at=(address,folder,more={})=>({address,client:address.split(':')[1],config:'/home/u/.config',folder,process:{pid:4242,start:'7'},environment:{HOME:'/home/u'},...more});
 
-function bench(t,{wake=true,thread,threadMay,limits={thread:20,total:100,threadKept:5,totalKept:20}}={}) {
+function bench(t,{wake=true,thread,threadClosed,limits={thread:20,total:100,threadKept:5,totalKept:20}}={}) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'agent-calls-')); t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
   let time=Date.parse('2026-01-05T12:00:00Z'), closed=[], folders=true, answer={accepted:true}, work=[];
   const store=new Store(path.join(home,'bridge.db'),{now:()=>time}); t.after(()=>store.db.close());
   const owner=createWorkOwner({store,visit:async()=>{}});
   store.inTransaction(()=>sealOwnerPolicy(store.db,{owner:W2_OWNER,timeZone:'UTC',now:time}));
   const workOwner={...owner,unreadFor:({consumer})=>work.filter(row=>row.for===consumer),isFor:(id,{consumer})=>work.some(row=>row.request_id===id&&row.for===consumer)};
-  const make=()=>createAgentCalls({store,workOwner,thread,threadMay,folderThere:()=>folders,starts:()=>({total:0,limits}),openClosed:async asked=>{ closed.push(asked); return typeof answer==='function'?answer():answer; }});
+  const make=()=>createAgentCalls({store,workOwner,thread,threadClosed,folderThere:()=>folders,starts:()=>({total:0,limits}),openClosed:async asked=>{ closed.push(asked); return typeof answer==='function'?answer():answer; }});
   const it={store,make,calls:make(),closed,answer:value=>{answer=value;}, folders:value=>{folders=value;},work,pass:ms=>{time+=ms;}, n:0,
     say(worker='fern',more={}) { const {row}=store.inTransaction(()=>{ const kept=agentMessages(store.db).store(worker,`WORDS ${++it.n}`,`k${it.n}`,store.stamp()); it.calls.admit(kept.row.message_id,more); return kept; }); return row.message_id; },
     state:id=>agentMessages(store.db).get(id).state};
@@ -80,11 +80,15 @@ test('a closed session is carried on once; a refusal tells nothing and is tried 
   b.pass(HOUR); await b.calls.tick(); assert.equal(b.closed.length,2); assert.equal(b.closed[1].place.folder,'/work/shop');
 });
 
+/** A finished job that agent A sent, straight into the store. */
+function jobs(b) {
+  b.store.db.exec('PRAGMA foreign_keys=OFF'); const iso=ms=>new Date(b.store.nowMs()+ms).toISOString(), cols=b.store.db.prepare('PRAGMA table_info(assignments)').all();
+  return (id,created)=>{ const need=cols.filter(c=>c.notnull&&c.dflt_value===null||['request_id','created_at','target_worker'].includes(c.name)); b.store.db.prepare('INSERT INTO '+`assignments(${need.map(c=>c.name)}) VALUES(${need.map(()=>'?')})`).run(...need.map(c=>c.name==='request_id'?id:c.name==='created_at'?created:c.type.includes('INT')?0:'x'));
+    b.work.push({for:A,request_id:id,question_id:'',outcome:'completed',at:iso(0)}); };
+}
 test('results and questions ring the same way: after two minutes, never those from before the update or that another way tells',async t=>{
   const b=bench(t), iso=ms=>new Date(b.store.nowMs()+ms).toISOString(), door=b.calls.door(at(A,'/work/shop',{can_ring:true}));
-  b.store.db.exec('PRAGMA foreign_keys=OFF'); const cols=b.store.db.prepare('PRAGMA table_info(assignments)').all();
-  const job=(id,created)=>{ const need=cols.filter(c=>c.notnull&&c.dflt_value===null||['request_id','created_at','target_worker'].includes(c.name)); b.store.db.prepare('INSERT INTO '+`assignments(${need.map(c=>c.name)}) VALUES(${need.map(()=>'?')})`).run(...need.map(c=>c.name==='request_id'?id:c.name==='created_at'?created:c.type.includes('INT')?0:'x'));
-    b.work.push({for:A,request_id:id,question_id:'',outcome:'completed',at:iso(0)}); };
+  const job=jobs(b);
   job('req_old',iso(-HOUR)); job('req_else',iso(0)); job('req_new',iso(0)); b.calls.elsewhere('req_else');
   await b.calls.tick(); assert.equal(await now(door),'still open'); b.pass(3*MIN); await b.calls.tick();
   const {bell}=await door; assert.match(bell.line_cli,/^Dalan: 1 waiting for you: req_new: completed \(dalan get req_new\)/);
@@ -124,22 +128,29 @@ test('a closed session does not start when the person said no while Dalan looked
 });
 
 test('a T3 thread: chosen needs the yes, excluded gets nothing, and a message that waits for one goes to no other',t=>{
-  const never=new Set(), one='00000000-0000-4000-8000-0000000000b1', two='00000000-0000-4000-8000-0000000000b2', b=bench(t,{wake:false,thread:one,threadMay:id=>!never.has(id)}), box=agentMessages(b.store.db);
+  const never=new Map(), one='00000000-0000-4000-8000-0000000000b1', two='00000000-0000-4000-8000-0000000000b2', b=bench(t,{wake:false,thread:one,threadClosed:id=>never.get(id)??null}), box=agentMessages(b.store.db);
   const waiting=id=>box.waiting('fern',placeKey({client:'t3',thread:id})).length; assert.equal(b.calls.threadShut(one),null,'limits.json named it: the yes from before');
   const id=b.say(); assert.equal(waiting(one),1); assert.equal(waiting(two),0);
   b.calls.choose({to:'place',place:{client:'t3',thread:two}}); assert.equal(waiting(two),0); assert.equal(b.calls.receipt(id).reason,'gone'); assert.equal(b.calls.forPerson()[0].message_id,id,'on the list of the person at once');
-  assert.equal(b.calls.threadShut(two),'off'); b.calls.wake(true); assert.equal(b.calls.threadShut(two),null); never.add(two); assert.equal(b.calls.threadShut(two),'off');
+  assert.equal(b.calls.threadShut(two),'off'); b.calls.wake(true); assert.equal(b.calls.threadShut(two),null); never.set(two,'off'); assert.equal(b.calls.threadShut(two),'off');
+  never.set(two,'gone'); const late=b.say(); assert.deepEqual(b.calls.receipt(late),{state:'waiting',reason:'gone'}); assert.ok(b.calls.forPerson().some(row=>row.message_id===late),'a deleted thread: on the list of the person at once');
 });
 
 test('a message for an agent that is gone is on the list of the person at once',t=>{
   const b=bench(t); b.calls.remember(at(A,'/work/shop')); b.calls.choose({to:'place',place:{client:'claude',config:'/home/u/.config',folder:'/work/shop'}}); b.pass(8*24*HOUR);
   const id=b.say(); assert.equal(b.calls.receipt(id).reason,'gone'); assert.equal(b.calls.forPerson()[0].message_id,id);
 });
-test('one bell takes no more messages of a remote agent than its day still has',async t=>{
-  const b=bench(t); b.calls.remember(at(A,'/work/shop',{typed:true})); const ids=Array.from({length:8},()=>{ b.pass(1); return b.say(); }), other=b.say('moss');
-  const door=b.calls.door(at(A,'/work/shop',{can_ring:true})); await b.calls.tick(); const {bell}=await now(door);
-  for(const id of [...ids.slice(0,6),other]) { assert.match(bell.line_cli,new RegExp(id)); assert.equal(b.calls.receipt(id).state,'called'); }
-  for(const id of ids.slice(6)) { assert.doesNotMatch(bell.line_cli,new RegExp(id)); assert.deepEqual(b.calls.receipt(id),{state:'waiting',reason:'limit'}); }
+test('a call names all that waits from a remote agent and counts once; what nobody can hear takes no call away',async t=>{
+  const b=bench(t); b.calls.remember(at(A,'/work/shop',{typed:true})); const ids=Array.from({length:8},()=>{ b.pass(1); return b.say(); });
+  for(let i=0;i<6;i++) b.say('fern',{requestId:`req_nobody_${i}`});
+  const ring=async()=>{ b.pass(1); const door=b.calls.door(at(A,'/work/shop',{can_ring:true})); await b.calls.tick(); return now(door); };
+  const {bell}=await ring(); for(const id of ids) { assert.match(bell.line_cli,new RegExp(id)); assert.equal(b.calls.receipt(id).state,'called'); }
+  for(let i=0;i<5;i++) { b.say(); assert.ok((await ring()).bell); }
+  const last=b.say(); assert.equal(await ring(),'still open'); assert.deepEqual(b.calls.receipt(last),{state:'waiting',reason:'limit'});
+});
+test('a no of the person closes also the thread that limits.json names',t=>{
+  const one='00000000-0000-4000-8000-0000000000b1', b=bench(t,{wake:false,thread:one}); assert.equal(b.calls.threadShut(one),null);
+  b.calls.wake(false); assert.equal(b.calls.threadShut(one),'off'); assert.equal(b.calls.receipt(b.say()).reason,'off'); b.calls.wake(true); assert.equal(b.calls.threadShut(one),null);
 });
 test('a note about a job whose sender wants no call calls nobody, on every client, and stays on the list',async t=>{
   const b=bench(t); b.calls.remember(at(A,'/work/shop',{typed:true})); b.work.push({request_id:'req_quiet',for:A,at:b.store.stamp()}); b.calls.elsewhere('req_quiet');
@@ -149,4 +160,10 @@ test('a note about a job whose sender wants no call calls nobody, on every clien
 test('a closed agent whose folder is gone cannot come, so its message is on the list of the person at once',t=>{
   const b=bench(t); b.calls.remember(at(A,'/work/shop',{typed:true})); const id=b.say(); assert.notEqual(b.calls.receipt(id).reason,'gone'); assert.deepEqual(b.calls.forPerson(),[]);
   b.folders(false); assert.equal(b.calls.receipt(id).reason,'gone'); assert.equal(b.calls.forPerson()[0].message_id,id);
+});
+test('a result waits for the last call about a result, not for one about a message',async t=>{
+  const b=bench(t); b.calls.remember(at(A,'/work/shop',{typed:true})); const ring=async()=>{ const door=b.calls.door(at(A,'/work/shop',{can_ring:true})); await b.calls.tick(); return now(door); };
+  const job=jobs(b), done=id=>{ job(id,b.store.stamp()); b.pass(3*MIN); };
+  b.say(); assert.ok((await ring()).bell); done('req_one'); assert.match((await ring()).bell.line_cli,/req_one: completed/);
+  done('req_two'); assert.equal(await ring(),'still open'); b.pass(8*MIN); assert.match((await ring()).bell.line_cli,/req_two: completed/);
 });

@@ -1,5 +1,7 @@
 # Result return: finished work reaches a new session
 
+> Since 0.9.152 an open or resting agent is also called, on every client: [How things reach your agent](reach-my-agent.md). This page still describes the inbox under it.
+
 ## Problem
 
 A person submits work from an MCP client, then closes the session or stops typing. The worker finishes. Today the result waits on the bridge, and only a requester who remembers the request ID, or knows `dalan inbox --all`, finds it. In the 7 days to 2026-12-14, 8,055 of 8,056 jobs on the operator's bridge had no delivery route, and 18% of results were never read. Two things hide the result from a new session:
