@@ -181,5 +181,6 @@ test('many messages keep no question and no result out: these come first by name
 test('a session can be called only through an open door that may ring, or with a command that opens it again',async t=>{
   const b=bench(t); assert.equal(b.calls.callable(A),false); assert.equal(b.calls.callable(undefined),false);
   b.calls.remember(at(A,'/work/shop')); assert.equal(b.calls.callable(A),true); b.calls.remember(at(C,'/work/shop',{process:null})); assert.equal(b.calls.callable(C),false);
+  b.folders(false); assert.equal(b.calls.callable(A),false,'its folder is gone'); b.folders(true);
   void b.calls.door(at(A,'/work/shop',{can_ring:false})); assert.equal(b.calls.callable(A),false,'it is open and cannot be started from outside');
 });

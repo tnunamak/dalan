@@ -234,7 +234,7 @@ export function createAgentCalls({store,workOwner,starts,thread=undefined,onChoi
   });
   /** Can Dalan start a turn in this session at all: through its open door, or with the command that opens it again? */
   const canStart=row=>isOpen(row.address)?doors.get(row.address).canRing:row.process!==null;
-  const callable=address=>{ const row=address&&db.prepare('SELECT * FROM owner_agents WHERE address=?').get(address); return !!row&&canStart(row); };
+  const callable=address=>{ const row=address&&db.prepare('SELECT * FROM owner_agents WHERE address=?').get(address); return !!row&&canStart(row)&&(isOpen(address)||folderThere(placeOf(row.place).folder)); };
   const later=new Map(); // address -> when a closed session is tried again
   async function call(row) {
     const door=doors.get(row.address), open=isOpen(row.address);

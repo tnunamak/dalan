@@ -447,20 +447,25 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   /** And is the thread still there, as far as T3 said at the last look? */
   const reaches=threadId=>may(threadId)&&!LASTING.has(later.get(threadId)?.reason);
   // A message without a job goes to its thread from src/owner-attention.mjs, through the same exclusions (`barred`). T3 is asked first (`look`).
-  const seen=new Map(), looking=new Map();
+  const seen=new Map(), due=new Map(), running=new Map();
   /** T3 starts the threads above a helper as well, so this looks at all of them, whatever `--helpers` says. `shut` is the reason of now: a
    *  message that waits for the owner, or for a thread that is gone, brings no new question to T3 each minute. A new message (`fresh`) does.
-   *  Messages at the same moment share one look. */
+   *  Messages share a look that has not begun (`due`), never one that runs: its answer may be older than the message. */
   async function look(threadId,{shut=null,fresh=false}={}) {
     if(!fresh&&(shut==='off'||shut==='gone')&&seen.get(threadId)?.at>now()-10*60_000) return;
-    if(!looking.has(threadId)) looking.set(threadId,(async()=>{
-      let view=null, line=null;
-      try {
-        await visit(threadId,async visited=>{ view=visited.view; learnThread(threadId,view); });
-        line=await lineOf(threadId,threadId,true); line.rows[0].view=view;
-      } finally { looking.delete(threadId); seen.set(threadId,{...(line??{rows:[{id:threadId,view}],whole:false}),at:now()}); }
-    })());
-    await looking.get(threadId);
+    if(!due.has(threadId)) {
+      const mine=(running.get(threadId)??Promise.resolve()).catch(()=>{}).then(()=>{ due.delete(threadId); return askT3(threadId); });
+      due.set(threadId,mine); running.set(threadId,mine);
+      const end=()=>{ if(running.get(threadId)===mine) running.delete(threadId); }; mine.then(end,end);
+    }
+    await due.get(threadId);
+  }
+  async function askT3(threadId) {
+    let view=null, line=null;
+    try {
+      await visit(threadId,async visited=>{ view=visited.view; learnThread(threadId,view); });
+      line=await lineOf(threadId,threadId,true); line.rows[0].view=view;
+    } finally { seen.set(threadId,{...(line??{rows:[{id:threadId,view}],whole:false}),at:now()}); }
   }
   /** Why no such message may go to this thread: 'gone', 'off' (the owner excluded it), 'thread' (T3 did not say enough), or null. */
   function noteShut(threadId) {

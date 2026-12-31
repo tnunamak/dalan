@@ -592,6 +592,10 @@ test('a message without a job: every thread that T3 would start must be known, a
   w.part.setRule({kind:'thread',id:C}); await w.part.look(C); assert.equal(shut(),'off'); const visits=w.t3.visits.length; await w.part.look(C,{shut:'off'}); assert.equal(w.t3.visits.length,visits);
   w.child.state='archived'; await w.part.look(C,{shut:'off',fresh:true}); assert.equal(shut(),'gone','a new message learns at once that the thread is gone');
   const before=w.t3.visits.length; await Promise.all([1,2,3].map(()=>w.part.look(C,{shut:'gone',fresh:true}))); assert.equal(w.t3.visits.length,before+2,'one look at the thread and the one above it for all three');
+  // A message that comes while a look runs does not use that one: the thread may have changed its account after it was read.
+  const v=family(t); v.part.setRule({kind:'account',id:'reserved'}); let second=null; const read=v.t3.visits.push;
+  v.t3.visits.push=function(id) { if(id===A&&second===null) { v.child.account='reserved'; second=v.part.look(C,{fresh:true}); } return read.call(this,id); };
+  await v.part.look(C,{fresh:true}); await second; assert.equal(v.part.noteShut(C),'off');
 });
 
 test('a message without a job looks above a helper also while helpers are off, and waits while T3 holds the thread',async t=>{
