@@ -864,7 +864,7 @@ const handlers = {
   },
   dalan_untell: args => cliMutation('untell', [args.message_id, ...messageWorkerFlags(args.worker)]),
   dalan_accept: args => { if (args.note?.startsWith('-') || args.note?.includes('\u0000')) throw fail('note text must not start with a dash or contain NUL'); return cliMutation(args.verdict, [args.request_id, ...(args.note === undefined ? [] : ['--note', args.note]), '--actor-kind', 'agent', ...(args.expected_result_digest === undefined ? [] : ['--expected-result-digest', args.expected_result_digest])], args.request_id); },
-  async dalan_wait(args,{signal,callbacks,root,child}={}) {
+  async dalan_wait(args,{signal,callbacks,root,child,clientProfile}={}) {
     const seconds=requesterWaitSeconds(args.timeout_seconds);
     if((args.request_id===undefined)===(args.request_ids===undefined)) throw fail('dalan_wait takes request_id for one job or request_ids for several');
     if(args.request_ids&&!(args.request_ids.length&&args.request_ids.every(id=>new RegExp(existingRequestId.pattern).test(id)))) throw fail('request_ids must hold the request_id of each job');
@@ -877,7 +877,8 @@ const handlers = {
       if (error) throw fail(error);
       return asResult({value:{message}});
     }
-    if(args.request_ids) return waitForSeveral([...new Set(args.request_ids)],seconds,signal);
+    if(args.request_ids) return waitForSeveral([...new Set(args.request_ids)],seconds,signal,
+      clientProfile?.workToolsOnly?'dalan_work_recover, giving request_id and subagent_id':'dalan_result');
     const run = await runCli(['wait', args.request_id, '--timeout', String(seconds), ...namedMcpReader()], { timeoutMs:requesterWaitChildMs(seconds),signal });
     const invalidReply=()=>asResult({isError:true,value:{code:'wait_reply_invalid',request_id:args.request_id,error:unusableWait(args.request_id)}});
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
@@ -1619,7 +1620,7 @@ async function invokeTool(tool, rawArgs, call) {
   }
 }
 // States only, no worker text: each result is read, and marked read, by dalan_result.
-async function waitForSeveral(ids,seconds,signal) {
+async function waitForSeveral(ids,seconds,signal,reader) {
   // One ID twice makes the command take its form for several, so the answer has one shape.
   const run=await runCli(['wait',...ids,...(ids.length===1?ids:[]),'--timeout',String(seconds),'--json'],{timeoutMs:requesterWaitChildMs(seconds),signal});
   const value=run.code===null?undefined:parseJson(run.stdout);
@@ -1627,10 +1628,10 @@ async function waitForSeveral(ids,seconds,signal) {
   const rows=isRecord(value)&&Array.isArray(value.jobs)?value.jobs:[];
   if(!Object.hasOwn(requesterWaitExitCodes,value?.status)||rows.length!==ids.length||
     rows.some((row,n)=>row?.request_id!==ids[n]||!Object.hasOwn(requesterWaitExitCodes,row.status)))
-    return asResult({isError:true,value:{code:'wait_reply_invalid',error:'The states of these jobs could not be read. Read each one with dalan_result.'}});
+    return asResult({isError:true,value:{code:'wait_reply_invalid',error:`The states of these jobs could not be read. Read each one with ${reader}.`}});
   const jobs=rows.map(({request_id,status})=>({request_id,status})), finished=jobs.filter(row=>row.status==='finished').length;
   return asResult({value:{status:value.status,jobs,still_open:ids.filter(id=>value.open?.includes(id)),
-    ...(finished?{next:'Read each finished job with dalan_result.'}:{})}});
+    ...(finished?{next:`Read each finished job with ${reader}.`}:{})}});
 }
 export async function callTool(name, rawArgs, options) {
   const tool = toolsFor(options?.clientProfile).find(t => t.name === name);
@@ -1649,12 +1650,14 @@ function toolsFor(profile) {
   if(cap>=WAIT_MAX && !codex) return TOOLS;
   const waitDescription = TOOLS.find(tool=>tool.name==='dalan_wait').description;
   const description = profile?.workToolsOnly ? waitDescription.replace('dalan_questions, then dalan_answer', 'dalan_work_questions, then dalan_work_answer with request_id and subagent_id') : waitDescription;
+  // The Codex text is short, so that the short list stays under its 10,000 bytes. The answer to dalan_submit says the rest.
   return TOOLS.map(tool=>tool.name!=='dalan_wait'?tool:{...tool,
     ...(codex ? {annotations:{...tool.annotations,readOnlyHint:false,destructiveHint:false,openWorldHint:false}} : {}),
-    description:(codex ? 'In the main Codex session, set call_me_back true to return now. Read any stops in the reply now. Only pending jobs get a message. Sub-agents give the IDs to the main session. Keep it open. Each message uses one turn of your own Codex plan. Otherwise wait here. ' : '') + description.replace(`maximum ${WAIT_MAX}`,`maximum ${cap} on this client, which stops a tool call after ${profile.toolTimeoutSec} s`),
+    description:(codex ? 'call_me_back true: end your turn; a message (one turn of your plan) follows. ' : '') + description.replace(codex ? `default 120, maximum ${WAIT_MAX}` : `maximum ${WAIT_MAX}`,
+      codex ? `maximum ${cap}` : `maximum ${cap} on this client, which stops a tool call after ${profile.toolTimeoutSec} s`),
     inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,
-      ...(codex ? {call_me_back:{type:'boolean',description:'Send one message for jobs that stop together. Dalan checks every 20 seconds. Questions skip the 30-second grouping delay. Wait up to 24 hours. Ignores timeout_seconds.'}} : {}),
-      timeout_seconds:{...tool.inputSchema.properties.timeout_seconds,maximum:cap,description:`Seconds; values above ${cap} are lowered to ${cap} because this client stops a tool call after ${profile.toolTimeoutSec} s.`}}}});
+      ...(codex ? {call_me_back:{type:'boolean'}} : {}),
+      timeout_seconds:{...tool.inputSchema.properties.timeout_seconds,maximum:cap,description:codex?`Values above ${cap} are lowered to it.`:`Seconds; values above ${cap} are lowered to ${cap} because this client stops a tool call after ${profile.toolTimeoutSec} s.`}}}});
 }
 export async function handleFrame(message, {requesterWork=localRequesterWork,signal,clientProfile,pluginTools,callbacks}={}) {
   const candidateId = message?.id;
@@ -1722,6 +1725,7 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         if (params.name === delegateTool.name) {
           return hasTasks ? ok(await invokeTool(delegateTool, params.arguments, tasks.delegate)) : missingTasks();
         }
+        const session = callbacks && codexSession(meta);
         const workTool = workTools.find(tool=>tool.name===params.name);
         if(workTool) {
           if(workTool.name==='dalan_work_artifact'&&[params.arguments,params._meta].some(value=>isRecord(value)&&requestsOnwardProjection(value))) {
@@ -1734,16 +1738,17 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
             if(!hasTasks)return missingTasks();
             return rpcError(id,-32602,'This ordinary application tool does not use native Tasks; call dalan_delegate explicitly.');
           }
-          return ok(await invokeTool(workTool,params.arguments,args=>{
+          const reply=await invokeTool(workTool,params.arguments,args=>{
             const {contract_version,...operation}=args;
             return requesterWork(workTool.name,operation);
-          }));
+          });
+          if(session&&!session.child&&workTool.name==='dalan_work_recover'&&!reply.isError)
+            callbacks.read(session.root,params.arguments.request_id,reply.structuredContent?.status);
+          return ok(reply);
         }
-        const session = callbacks && codexSession(meta);
-        const child = session && meta.threadId !== undefined && meta.threadId !== meta.sessionId;
         const waitCap=params.name==='dalan_wait'&&isRecord(params.arguments)&&Number.isInteger(params.arguments.timeout_seconds)?requesterWaitMaxFor(clientProfile):WAIT_MAX;
         const callArgs=waitCap<params.arguments?.timeout_seconds?{...params.arguments,timeout_seconds:waitCap}:params.arguments;
-        const result = await callTool(params.name, callArgs,{signal,clientProfile,callbacks,root:child?null:session,child});
+        const result = await callTool(params.name, callArgs,{signal,clientProfile,callbacks,root:session?.child?null:session?.root,child:session?.child});
         return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
       }
       default: return rpcError(id, -32601, `method not found: ${method}`);

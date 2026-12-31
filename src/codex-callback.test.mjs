@@ -15,6 +15,7 @@ import { requesterClientProfile, REQUESTER_CLIENTS } from './requester-client-pr
 
 const root = '00000000-0000-7000-8000-000000000001';
 const child = '00000000-0000-7000-8000-000000000002';
+const mainOf = id => ({ sessionId: id, threadId: id });
 const clientProfile = requesterClientProfile('codex-cli');
 const list = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
 const wait = async profile => (await handleFrame(list, { clientProfile: profile })).result.tools.find(t => t.name === 'dalan_wait');
@@ -72,6 +73,10 @@ async function fixture(t, options = {}) {
       const subagent_id = new URL(req.url, 'http://fixture').searchParams.get('id');
       return res.end(JSON.stringify({ subagent_id, work: [] }));
     }
+    if (req.url.startsWith('/get?')) {
+      const query = new URL(req.url, 'http://fixture').searchParams, request_id = query.get('id');
+      return res.end(JSON.stringify({ request_id, subagent_id: query.get('subagent_id'), status: 'claimed', ...states.get(request_id) }));
+    }
     assert.equal(req.method, 'POST');
     let body = '';
     for await (const chunk of req) body += chunk;
@@ -113,7 +118,7 @@ async function fixture(t, options = {}) {
   });
   let seq = 0;
   const send = frame => input.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
-  const call = async (args = one, meta = { sessionId: root }, name = 'dalan_wait') => {
+  const call = async (args = one, meta = mainOf(root), name = 'dalan_wait') => {
     for (const id of args.request_ids ?? [args.request_id]) {
       if (!id || offers.has(id)) continue;
       writeFileSync(ownerReceiptFile(receipts, id), JSON.stringify({ request_id: id, token: 'token-' + id }), { mode: 0o600 });
@@ -217,7 +222,7 @@ test('one batch checks separate waits, a question flushes only its own session, 
   const f = await fixture(t, { CODEX_HOME: '' });
   await f.call();
   await f.call({ request_ids: ['req_other', 'req_other', 'req_third'], call_me_back: true });
-  await f.call({ ...one, request_id: 'req_fourth' }, { sessionId: child });
+  await f.call({ ...one, request_id: 'req_fourth' }, mainOf(child));
   f.states.set('req_fourth', { worker_break: true });
   f.states.set('req_first', finished);
   await f.tick(20_000);
@@ -317,16 +322,91 @@ test('the generated plugin uses the two continuing-work tools and both IDs', asy
   assert.equal(f.messages()[0][5], `Dalan job stopped (question). Call dalan_work_questions with request_id req_first and subagent_id ${handle}.\nDalan job stopped (finished). Call dalan_work_recover with request_id req_other and subagent_id ${handle}.`);
 });
 
+test('a result read through the plugin while its stop is waiting costs no extra turn', async t => {
+  const { codexFiles } = await import('../integrations/harnesses/codex/generate.mjs');
+  const f = await fixture(t, JSON.parse(codexFiles()['.mcp.json']).mcpServers.dalan.env);
+  const ids = ['req_first', 'req_other'];
+  for (const request_id of ids) await f.call({ subagent_id: handle, execution: 'none', assignment: {
+    schema_version: 1, request_id, brief: 'Read the note.', inputs: [], expected_output: 'A note.', execution_scope: 'read-only',
+  } }, mainOf(root), 'dalan_work_offer');
+  await f.call({ request_ids: ids, call_me_back: true });
+  const recover = (request_id, meta) => f.call({ request_id, subagent_id: handle }, meta, 'dalan_work_recover');
+  assert.equal((await recover('req_first')).structuredContent.status, 'claimed'); // Reading an open job keeps its watch.
+  for (const id of ids) f.states.set(id, finished);
+  await f.tick(20_000);
+  assert.equal((await recover('req_first')).structuredContent.status, 'finished');
+  await recover('req_other', { sessionId: root, threadId: child }); // A sub-agent's reading is not the main session's.
+  await f.tick(30_000);
+  await until(() => f.messages().length);
+  assert.equal(f.messages().length, 1);
+  assert.match(f.messages()[0][5], /^Dalan job stopped \(finished\)\. Call dalan_work_recover with request_id req_other [^\n]*$/);
+});
+
+test('a second worker break after the first is over is told, and the end of the job after it too', async t => {
+  const f = await fixture(t);
+  const pause = { worker_break: true };
+  await f.call();
+  f.states.set('req_first', pause);
+  await f.tick(20_000);
+  await f.tick(30_000);
+  await until(() => f.messages().length === 1);
+  f.states.delete('req_first');
+  assert.match((await f.call()).content[0].text, /end your turn/);
+  f.states.set('req_first', pause);
+  await f.tick(20_000);
+  await f.tick(30_000);
+  await until(() => f.messages().length === 2);
+  f.states.delete('req_first');
+  await f.call();
+  f.states.set('req_first', finished);
+  await f.tick(20_000);
+  await f.tick(30_000);
+  await until(() => f.messages().length === 3);
+  assert.match(f.messages()[2][5], /finished/);
+});
+
+test('a stop that Codex already knows does not end the watch: the finish still calls back', async t => {
+  const f = await fixture(t);
+  await f.call();
+  f.states.set('req_first', question('first'));
+  await f.tick(20_000);
+  await f.tick(0);
+  await until(() => f.messages().length === 1);
+  f.disconnect(true); // Asked again while Dalan restarts, so the open question is not seen then.
+  await f.call();
+  f.disconnect(false);
+  await f.tick(20_000);
+  assert.equal(f.messages().length, 1);
+  f.states.set('req_first', finished);
+  await f.tick(20_000);
+  await f.tick(30_000);
+  await until(() => f.messages().length === 2);
+  assert.match(f.messages()[1][5], /finished/);
+});
+
+test('a question written as a note points to the job, which shows it, not to the empty question list', async t => {
+  const f = await fixture(t);
+  await f.call();
+  f.states.set('req_first', { inbox: { unanswered_blocker: { at: 'time', text: 'QUESTION: private' } } });
+  await f.tick(20_000);
+  await f.tick(0);
+  await until(() => f.messages().length);
+  assert.equal(f.messages()[0][5], 'Dalan job stopped (question). Call dalan_result with request_id req_first.');
+});
+
 test('missing, malformed, contradictory and model-supplied session IDs never launch a program', async t => {
   const f = await fixture(t);
-  for (const meta of [{}, { threadId: child }, { sessionId: '--help' }, { sessionId: [root] },
-    { sessionId: root, 'x-codex-turn-metadata': { session_id: child } }]) {
+  for (const meta of [{}, { threadId: child }, mainOf('--help'), mainOf([root]), { sessionId: root },
+    { sessionId: root, 'x-codex-turn-metadata': { session_id: root, thread_id: child } },
+    { ...mainOf(root), 'x-codex-turn-metadata': { session_id: child } }]) {
     const reply = await f.call(one, meta);
     assert.equal(reply.isError, true);
     assert.match(reply.content[0].text, /without call_me_back/);
   }
   assert.equal((await f.call({ ...one, sessionId: child })).isError, true);
   assert.equal((await f.call({ ...one, call_me_back: 'true' })).isError, true);
+  const nested = await f.call(one, { ...mainOf(root), 'x-codex-turn-metadata': { session_id: root, thread_id: child } });
+  assert.match(nested.content[0].text, /main Codex session/);
   assert.deepEqual(f.calls(), []);
 });
 

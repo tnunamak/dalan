@@ -53,7 +53,7 @@ Dalan checks about every 20 seconds for up to 24 hours. It groups jobs for 30 se
 - With the plugin, send work with `dalan_work_offer`. Save both `request_id` and `subagent_id`. Give both to `dalan_work_recover` for results or `dalan_work_questions` for questions. Use `dalan_work_answer` with both IDs, `question_id` and `text` to reply.
 - With manual setup, use `dalan_result` with `request_id` or `dalan_questions` with `id` set to the request ID.
 
-Closing the session ends the wait. If you close it or a message fails, unread results stay in Dalan. Find them with `dalan_jobs` in the plugin or `dalan_inbox` with manual setup. If Dalan cannot call you back, use `dalan_wait` without `call_me_back`.
+Dalan does not call back for a job that no worker can take because the worker lost access to its repository or commit. An ordinary `dalan_wait` names that reason, so use one if a job stays queued. Closing the session also ends the wait. If you close it or a message fails, unread results stay in Dalan. Find them with `dalan_jobs` in the plugin or `dalan_inbox` with manual setup. If Dalan cannot call you back, use `dalan_wait` without `call_me_back`.
 
 ## Let Codex hand out work by itself
 

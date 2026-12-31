@@ -12,16 +12,19 @@ const MAX_JOBS = 64;
 const DAY = 24 * 60 * 60_000;
 const POLL_MS = 20_000;
 const GROUP_MS = 30_000;
+const ENDED = new Set(['finished', 'cancelled']);
 const fallback = 'Call dalan_wait again without call_me_back.';
 const unavailable = 'This Codex session cannot be called back. ' + fallback;
 const refused = 'Dalan could not check a job you named. ' + fallback;
 
+// Sub-agents share the session ID and have a server process each. Only a call that names the session's
+// own thread is from the main session; without a thread ID nobody can tell, so there is no callback.
 export function codexSession(meta) {
-  const id = meta?.sessionId;
-  const other = meta?.['x-codex-turn-metadata']?.session_id;
-  if (typeof id !== 'string' || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id) ||
-      (other !== undefined && other !== id)) return null;
-  return id.toLowerCase();
+  const id = meta?.sessionId, thread = meta?.threadId;
+  const turn = meta?.['x-codex-turn-metadata'];
+  if (typeof id !== 'string' || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id) || typeof thread !== 'string' ||
+      (turn?.session_id !== undefined && turn.session_id !== id)) return null;
+  return { root: id.toLowerCase(), child: thread !== id || (turn?.thread_id !== undefined && turn.thread_id !== id) };
 }
 
 // Resolve once so a PATH change or a repointed symlink cannot switch the program after the probe.
@@ -49,18 +52,19 @@ function observe(row, id) {
   if (row.error === 'temporarily_unavailable') return { retry: true };
   if (row.error || typeof row.status !== 'string') return { refused: true };
   const { status, inbox } = row;
-  if (status === 'finished' || status === 'cancelled')
+  if (ENDED.has(status))
     return { status, keys: [status], read: inbox?.consumed || inbox?.read };
   if (status === 'checking' || status === 'held') return {};
   const questions = inbox?.waiting_on_answers ?? (inbox?.waiting_on_answer ? [inbox.waiting_on_answer] : []);
   if (questions.length) return { status: 'question', keys: questions.map(q => 'question/' + q.question_id) };
   const note = inbox?.command_failed ?? inbox?.unanswered_blocker;
-  if (note) return { status: /^\s*QUESTION:/im.test(note.text) ? 'question' : 'blocker', keys: ['note/' + note.at] };
+  // A question written as a note is not in the question list. The job itself shows it.
+  if (note) return { status: /^\s*QUESTION:/im.test(note.text) ? 'question' : 'blocker', keys: ['note/' + note.at], note: true };
   return row.worker_break === true ? { status: 'worker_break', keys: ['worker_break'] } : {};
 }
 
-function message(job, status, plugin) {
-  const question = status === 'question';
+function message(job, { status, note }, plugin) {
+  const question = status === 'question' && !note;
   const tool = plugin ? (question ? 'dalan_work_questions' : 'dalan_work_recover') :
     (question ? 'dalan_questions' : 'dalan_result');
   const args = plugin ? `request_id ${job.id} and subagent_id ${job.handle ?? 'from the offer'}` :
@@ -110,6 +114,8 @@ export function codexCallbacks(env, workLink, plugin = false) {
       if (job.due <= Date.now()) job.due = job.poll;
       return;
     }
+    // A break has no identity of its own. Once it is over, the next one is news.
+    if (!state.keys?.includes('worker_break')) sent.get(job.key)?.delete('worker_break');
     if (state.status === 'question') job.due = Date.now();
     else if (state.status) job.due = Math.min(job.due, Date.now() + GROUP_MS);
     else job.due = Infinity;
@@ -117,11 +123,11 @@ export function codexCallbacks(env, workLink, plugin = false) {
 
   function alreadySent(job, state) {
     const previous = sent.get(job.key);
-    return previous && state.keys?.every(key => previous.has(key));
+    return state.keys?.length && previous && state.keys.every(key => previous.has(key));
   }
 
   async function send(root, batch) {
-    const lines = batch.map(({ job, state }) => message(job, state.status, plugin));
+    const lines = batch.map(({ job, state }) => message(job, state, plugin));
     // Reserve before starting the command. Even a timeout may already have queued a turn.
     for (const { job, state } of batch) {
       jobs.delete(job.key);
@@ -150,9 +156,14 @@ export function codexCallbacks(env, workLink, plugin = false) {
     for (const [i, job] of batch.entries()) {
       if (jobs.get(job.key) !== job) continue; // An arming call may have returned this stop already.
       const state = states[i];
-      if (state.refused || state.read || job.expires <= Date.now() || alreadySent(job, state)) {
+      const old = alreadySent(job, state), ended = ENDED.has(state.status);
+      if (state.refused || state.read || job.expires <= Date.now() || (old && ended)) {
         jobs.delete(job.key);
         if (state.refused) log('Dalan could not check a job');
+      } else if (old) {
+        // Codex knows this stop. The job can still go on and end, so keep watching.
+        job.poll = Date.now() + POLL_MS;
+        job.due = Infinity;
       } else if (state.status && due.has(job.root)) {
         if (!groups.has(job.root)) groups.set(job.root, []);
         groups.get(job.root).push({ job, state });
@@ -178,7 +189,7 @@ export function codexCallbacks(env, workLink, plugin = false) {
       const lines = [], retire = [], waiting = [];
       for (const [i, job] of batch.entries()) {
         if (states[i].status) {
-          lines.push(message(job, states[i].status, plugin));
+          lines.push(message(job, states[i], plugin));
           if (jobs.has(job.key)) retire.push(job.key);
         } else waiting.push(job);
       }
@@ -187,6 +198,7 @@ export function codexCallbacks(env, workLink, plugin = false) {
       for (const key of retire) jobs.delete(key);
       const now = Date.now();
       for (const job of fresh) jobs.set(job.key, { ...job, expires: now + DAY, poll: now + POLL_MS, due: Infinity });
+      for (const [i, job] of batch.entries()) if (!states[i].retry && !states[i].status) sent.get(job.key)?.delete('worker_break');
       schedule();
       if (waiting.length) {
         const notice = lines.length ? 'This session gets a message for pending jobs ' + waiting.map(job => job.id).join(', ') + '.' :
@@ -194,6 +206,10 @@ export function codexCallbacks(env, workLink, plugin = false) {
         lines.push(notice + ' Keep this session open. Each message uses one turn of your own Codex plan.');
       }
       return { message: lines.join('\n') };
+    },
+    // The main session has just read this job through this process. Dalan's inbox does not record a recovery as a read.
+    read(root, id, status) {
+      if (ENDED.has(status)) jobs.delete(root + '/' + id);
     },
     close() {
       closed.abort();
