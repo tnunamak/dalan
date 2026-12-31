@@ -2165,7 +2165,7 @@ export class Workspace {
       // The fresh check and rename have no await between them.
       if(mirrorsInUse().has(dir)||hasCheckout(dir)||fs.existsSync(dir+'.fetch-lock')) continue;
       // A run may have borrowed it since the round began.
-      try{const current=fs.statSync(path.join(dir,'dot-last-used')).mtimeMs;if(current>used||sizeCandidate&&!stale&&!pressure&&Date.now()-current<MIRROR_SIZE_MIN_IDLE_MS) continue;}catch{continue;}
+      try{const current=fs.statSync(path.join(dir,'dot-last-used')).mtimeMs;if(current>used||sizeCandidate&&!stale&&!pressure&&Date.now()-current<MIRROR_SIZE_MIN_IDLE_MS) continue;}catch(error){if(error?.code!=='ENOENT') continue;}
       try{await evictDir(dir);removed++;total-=bytes??0;mirrorSizes.delete(dir);}catch(error){failed({scope:'mirrors',path:dir},new Error(`a repository copy could not be removed: ${error.message}`));}
     }
     return removed;

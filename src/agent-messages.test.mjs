@@ -1,5 +1,6 @@
 // What an agent writes to its owner: saved first, then delivered; never lost, never sent twice, never shown as the owner's words.
 import {migrateWorkOwner} from './work-owner.mjs';
+import {createAgentCalls} from './agent-calls.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -23,7 +24,9 @@ function bench(t,{alerts='thread_alerts',notes=alerts}={}) {
     at.store=new Store(file,{workers,now:()=>now});
     at.store.db.exec('PRAGMA synchronous=OFF'); // a test database: no wait for the disk
     at.store.transaction(()=>bindOwnerAttention(at.store.db,at.store.w2Effects,alerts,undefined,notes));
-    at.owner=ownerAttention({db:at.store.db,threadId:alerts,notesThreadId:notes,log(){},sanitize:sanitizeAlertFields,stamp:()=>at.store.stamp(),
+    migrateWorkOwner(at.store.db,at.store.nowMs());
+    at.calls=createAgentCalls({store:at.store,workOwner:{unreadFor:()=>[],isFor:()=>false},starts:()=>({total:0,limits:{thread:20,threadKept:5,total:100,totalKept:20}}),thread:notes??undefined});
+    at.owner=ownerAttention({db:at.store.db,threadId:alerts,notesThreadId:notes,admit:(...args)=>at.calls.admit(...args),where:id=>at.calls.receipt(id),log(){},sanitize:sanitizeAlertFields,stamp:()=>at.store.stamp(),
       effects:at.store.w2Effects,transact:fn=>at.store.inTransaction(fn),available:()=>at.up,paused:()=>at.paused,
       send:async({threadId,message})=>{at.sent.push({threadId,message});return at.answer();}});
   };
@@ -37,7 +40,7 @@ function bench(t,{alerts='thread_alerts',notes=alerts}={}) {
 test('a message goes to the chosen thread, and an alert still goes to the thread for alerts',async t=>{
   const b=bench(t,{alerts:'thread_alerts',notes:'thread_notes'});
   const sent=await b.owner.notify('fern','The build host is nearly full.');
-  assert.equal(sent.state,'delivered');assert.match(sent.message_id,/^amsg_/);
+  assert.equal(sent.state,'handed_over');assert.match(sent.message_id,/^amsg_/);
   await b.owner.alert('Dalan attention','a fault','alert-1');
   assert.deepEqual(b.sent.map(s=>s.threadId),['thread_notes','thread_alerts']);
   assert.equal(b.unread().total,1,'a delivered message also stands in the inbox');
@@ -45,19 +48,19 @@ test('a message goes to the chosen thread, and an alert still goes to the thread
 
 test('with no thread, a thread that is down, or a pause, the message is saved and nothing is sent',async t=>{
   const none=bench(t,{alerts:'thread_alerts',notes:null});
-  assert.equal((await none.owner.notify('fern','hello')).state,'stored');
+  assert.equal((await none.owner.notify('fern','hello')).state,'waiting');
   await none.owner.flushNotes();
   assert.equal(none.sent.length,0);assert.equal(none.unread().messages[0].text,'hello');
   for(const block of ['up','paused']) {
     const b=bench(t);b[block]=block==='paused';
     const first=await b.owner.notify('fern','hello','key-1');
-    assert.equal(first.state,'stored');
+    assert.equal(first.state,'waiting');
     assert.equal((await b.owner.notify('fern','hello','key-1')).message_id,first.message_id,'the same key and words are the same message');
     await b.owner.flushNotes();assert.equal(b.sent.length,0);
     b[block]=block!=='paused';
     await b.owner.flushNotes();await b.owner.flushNotes();
     assert.equal(b.sent.length,1,'delivered once when there is a way out');
-    assert.equal((await b.owner.notify('fern','hello','key-1')).state,'delivered');
+    assert.equal((await b.owner.notify('fern','hello','key-1')).state,'handed_over');
     assert.equal(b.sent.length,1);
   }
 });
@@ -65,7 +68,7 @@ test('with no thread, a thread that is down, or a pause, the message is saved an
 test('the same words twice within ten minutes, also at the same moment, are one message',async t=>{
   const b=bench(t);
   const both=await Promise.all([b.owner.notify('fern','same'),b.owner.notify('fern','same')]);
-  assert.deepEqual(both[0],both[1]);assert.equal(both[1].state,'delivered');assert.equal(b.sent.length,1);
+  assert.deepEqual(both[0],both[1]);assert.equal(both[1].state,'handed_over');assert.equal(b.sent.length,1);
   b.pass(11*MINUTE);
   assert.notEqual((await b.owner.notify('fern','same')).message_id,both[0].message_id);
 });
@@ -73,7 +76,7 @@ test('the same words twice within ten minutes, also at the same moment, are one 
 test('a send whose arrival nobody knows is never sent again and stays readable',async t=>{
   const b=bench(t);b.answer=()=>{throw new Error('connection lost');};
   const sent=await b.owner.notify('fern','maybe');
-  assert.equal(sent.state,'uncertain');
+  assert.equal(sent.state,'waiting');
   b.answer=()=>({accepted:true});
   for(let i=0;i<3;i++){b.pass(7*HOUR);await b.owner.flushNotes();}
   assert.equal(b.sent.length,1);assert.equal(b.unread().messages[0].text,'maybe');
@@ -84,7 +87,7 @@ test('the same key with other words is refused with the reason, and nothing of i
   const first=await b.owner.notify('fern','hello','key-1');
   await assert.rejects(b.owner.notify('fern','something else','key-1'),new RegExp(`^Error: idempotency_key_reused: .*${first.message_id}.*not saved`));
   assert.equal(b.unread().total,1);assert.equal(b.sent.length,1);
-  assert.equal((await b.owner.notify('moss','something else','key-1')).state,'delivered','the keys of another agent are its own');
+  assert.equal((await b.owner.notify('moss','something else','key-1')).state,'handed_over','the keys of another agent are its own');
 });
 
 const refuse=b=>{b.answer=()=>({state:'not_accepted'});}, accept=b=>{b.answer=()=>({accepted:true});};
@@ -92,7 +95,7 @@ const minutes=async(b,n)=>{for(let i=0;i<n;i++){b.pass(MINUTE);await b.owner.flu
 
 test('a message for a closed thread is tried ever more rarely, for days, and arrives once when the thread is open again',async t=>{
   const b=bench(t);refuse(b);
-  assert.equal((await b.owner.notify('fern','later')).state,'stored');
+  assert.equal((await b.owner.notify('fern','later')).state,'waiting');
   const at=[];
   for(let minute=1;minute<=3*24*60;minute++){const before=b.sent.length;await minutes(b,1);if(b.sent.length>before)at.push(minute);}
   assert.deepEqual(at.slice(0,5),[1,6,21,81,141],'after 1, 5 and 15 minutes, then each hour');
@@ -150,8 +153,8 @@ test('a try that did not arrive takes no place of the daily number',async t=>{
   await b.owner.notify('fern','note 0');await minutes(b,12*60);
   assert.ok(b.sent.length>6);
   accept(b);await minutes(b,60);
-  for(let i=1;i<6;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
-  assert.equal((await b.owner.notify('fern','note 6')).state,'held');
+  for(let i=1;i<6;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'handed_over');
+  assert.equal((await b.owner.notify('fern','note 6')).state,'waiting');
 });
 
 test('a waiting message goes to a newly chosen thread at the start, once',async t=>{
@@ -167,7 +170,7 @@ test('a waiting message goes to a newly chosen thread at the start, once',async 
 test('a held message goes to a newly chosen thread once there is room; the new thread brings no new places',async t=>{
   const b=bench(t);
   for(let i=0;i<6;i++) await b.owner.notify('fern',`note ${i}`);
-  assert.equal((await b.owner.notify('fern','seventh')).state,'held');
+  assert.equal((await b.owner.notify('fern','seventh')).state,'waiting');
   b.restart('thread_new');await minutes(b,50);
   assert.equal(b.sent.length,6);assert.equal(b.unread().messages[0].state,'held');
   await minutes(b,20);
@@ -177,11 +180,11 @@ test('a held message goes to a newly chosen thread once there is room; the new t
 
 test('the daily number of an agent goes on when its messages get another thread',async t=>{
   const b=bench(t,{alerts:'thread_alerts',notes:'thread_notes'});
-  for(let i=0;i<4;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
+  for(let i=0;i<4;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'handed_over');
   b.restart('thread_other');
-  for(let i=4;i<6;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
-  assert.equal((await b.owner.notify('fern','note 6')).state,'held','four in the first thread and two in the second are six');
-  assert.equal((await b.owner.notify('moss','mine')).state,'delivered','another agent has its own number');
+  for(let i=4;i<6;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'handed_over');
+  assert.equal((await b.owner.notify('fern','note 6')).state,'waiting','four in the first thread and two in the second are six');
+  assert.equal((await b.owner.notify('moss','mine')).state,'handed_over','another agent has its own number');
   assert.deepEqual(b.sent.map(s=>s.threadId),[...Array(4).fill('thread_notes'),...Array(3).fill('thread_other')]);
 });
 
@@ -189,8 +192,8 @@ test('with one thread for both, an alert takes no place of the daily number of a
   const b=bench(t);
   // The key of an alert may look like the event of a message; only the thread for messages counts.
   for(let i=0;i<7;i++) assert.equal(await b.owner.alert('Dalan attention',`fault ${i}`,`notify:fern:fault-${i}`),true);
-  for(let i=0;i<6;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
-  assert.equal((await b.owner.notify('fern','note 6')).state,'held');
+  for(let i=0;i<6;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'handed_over');
+  assert.equal((await b.owner.notify('fern','note 6')).state,'waiting');
   take(b,attentionRoute('thread_alerts'),ids(42,'alert:'));
   assert.equal(await b.owner.alert('Dalan attention','a fault','the-50th'),true,'the six messages took none of the 50 places');
   assert.equal(await b.owner.alert('Dalan attention','a fault','the-51st'),false);
@@ -208,12 +211,12 @@ test('Dalan stops after it prepared a send and before it began: the message is s
   assert.equal(reserved(),1);
   await b.owner.flushNotes();await minutes(b,120);
   assert.equal(b.sent.length,1);assert.equal(b.unread().messages[0].state,'delivered');assert.equal(reserved(),0);
-  for(let i=0;i<5;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');
+  for(let i=0;i<5;i++) assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'handed_over');
 });
 
 test('a send whose arrival nobody knows is not repeated in a new thread, after a start or with later messages',async t=>{
   const b=bench(t);b.answer=()=>{throw new Error('connection lost');};
-  assert.equal((await b.owner.notify('fern','maybe')).state,'uncertain');
+  assert.equal((await b.owner.notify('fern','maybe')).state,'waiting');
   accept(b);b.restart('thread_new');
   await b.owner.notify('fern','another');await minutes(b,120);
   assert.equal(b.sent.filter(s=>s.message.includes('maybe')).length,1);
@@ -222,18 +225,18 @@ test('a send whose arrival nobody knows is not repeated in a new thread, after a
 
 test('over the daily number a message is held and goes out with the others in one; other agents and alerts keep their places',async t=>{
   const b=bench(t);
-  for(let i=0;i<6;i++) {assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'delivered');b.pass(MINUTE);}
+  for(let i=0;i<6;i++) {assert.equal((await b.owner.notify('fern',`note ${i}`)).state,'handed_over');b.pass(MINUTE);}
   for(const text of ['seventh','eighth']) {
     const held=await b.owner.notify('fern',text);
-    assert.equal(held.state,'held');assert.equal(held.retry_after,'2026-01-02T04:05:00.001Z');
+    assert.equal(held.state,'waiting');assert.match(held.note,/calls to that agent are used up/);
   }
-  assert.equal((await b.owner.notify('moss','mine')).state,'delivered');
+  assert.equal((await b.owner.notify('moss','mine')).state,'handed_over');
   assert.equal(await b.owner.alert('Dalan attention','a fault','alert-1'),true);
   await b.owner.flushNotes();const before=b.sent.length;
   b.pass(HOUR);await b.owner.flushNotes();
   assert.equal(b.sent.length,before+1,'an hour after its last one, and not a day');
   assert.match(b.sent.at(-1).message,/^2 messages from your agent "fern"[\s\S]*> seventh[\s\S]*> eighth/);
-  const ninth=await b.owner.notify('fern','ninth');assert.equal(ninth.state,'held','one bundle an hour');
+  const ninth=await b.owner.notify('fern','ninth');assert.equal(ninth.state,'waiting','one bundle an hour');
   b.pass(HOUR+MINUTE);await b.owner.flushNotes();assert.equal(b.sent.length,before+2);
   assert.ok(b.unread().messages.every(m=>m.state==='delivered'));
 });
@@ -242,19 +245,19 @@ test('over the daily number the first message in an hour still goes out at once'
   const b=bench(t);
   for(let i=0;i<6;i++) await b.owner.notify('fern',`note ${i}`);
   b.pass(HOUR+MINUTE);
-  assert.equal((await b.owner.notify('fern','urgent')).state,'delivered');
-  assert.equal((await b.owner.notify('fern','one more')).state,'held');
+  assert.equal((await b.owner.notify('fern','urgent')).state,'handed_over');
+  assert.equal((await b.owner.notify('fern','one more')).state,'waiting');
 });
 
 test('an answer to a message of the owner takes no place of the daily number, for that agent only',async t=>{
   const b=bench(t);
   for(const name of ['fern','moss']) for(let i=0;i<6;i++) await b.owner.notify(name,`note ${i}`);
   const asked=b.store.tell('Which branch?','fern');
-  assert.equal((await b.owner.notify('fern','before it read the question')).state,'held');
+  assert.equal((await b.owner.notify('fern','before it read the question')).state,'waiting');
   b.store.ackMessage(asked.message_id,'fern');
-  assert.equal((await b.owner.notify('moss','not asked')).state,'held');
-  assert.equal((await b.owner.notify('fern','main')).state,'delivered');
-  assert.equal((await b.owner.notify('fern','and another thing')).state,'held','one question, one answer');
+  assert.equal((await b.owner.notify('moss','not asked')).state,'waiting');
+  assert.equal((await b.owner.notify('fern','main')).state,'handed_over');
+  assert.equal((await b.owner.notify('fern','and another thing')).state,'waiting','one question, one answer');
 });
 
 test('the owner sets the daily number with who and why, and the status shows them while a message waits',async t=>{
@@ -263,7 +266,7 @@ test('the owner sets the daily number with who and why, and the status shows the
   const view=()=>attentionStatus(b.store.db,'thread_alerts',true,b.store.w2Effects);
   await b.owner.notify('fern','first');
   assert.equal(heldAgentMessagesLine(view()),null);
-  assert.equal((await b.owner.notify('fern','second')).state,'held');
+  assert.equal((await b.owner.notify('fern','second')).state,'waiting');
   assert.deepEqual(view().agent_messages,{at_once_24h:1,set_by:'Sam',why:'a quiet week',held:1});
   assert.equal(heldAgentMessagesLine(view()),'1 message from an agent waits for the next hourly delivery. More than 1 a day from one agent arrive together (set by Sam: a quiet week). Read now: dalan inbox');
   agentMessages(b.store.db).open(b.unread().messages.find(m=>m.text==='second').message_id,b.store.stamp());
@@ -286,14 +289,14 @@ test('a day full of alerts holds no message back, and the message counts as no a
   const b=bench(t);
   take(b,attentionRoute('thread_alerts'),ids(50,'alert:'));
   assert.equal(await b.owner.alert('Dalan attention','a fault','one-more'),false);
-  assert.equal((await b.owner.notify('fern','hello')).state,'delivered');
+  assert.equal((await b.owner.notify('fern','hello')).state,'handed_over');
   assert.equal(total(b).used,50);
 });
 
 test('messages of many agents use up no place of an alert, and all together have a total',async t=>{
   const b=bench(t,{notes:'thread_notes'});
   for(let i=0;i<7;i++) take(b,workerNotesRoute('thread_notes'),ids(i<6?6:4,`notify:agent${i}:`));
-  assert.equal((await b.owner.notify('fern','one more')).state,'held');
+  assert.equal((await b.owner.notify('fern','one more')).state,'waiting');
   assert.equal(total(b).used,0);
   take(b,attentionRoute('thread_alerts'),ids(49,'alert:'));
   assert.equal(await b.owner.alert('Dalan attention','a fault','the-50th'),true);
@@ -303,7 +306,7 @@ test('a total that the owner has set counts alerts and messages together',async 
   const b=bench(t);
   b.store.transaction(()=>assert.equal(sealOwnerPolicy(b.store.db,{owner:'owner',timeZone:'UTC',caps:{attentionOwner24h:5},now:b.store.nowMs()}).ok,true));
   take(b,attentionRoute('thread_alerts'),ids(4,'alert:'));
-  assert.equal((await b.owner.notify('fern','hello')).state,'held');
+  assert.equal((await b.owner.notify('fern','hello')).state,'waiting');
   assert.equal(await b.owner.alert('Dalan attention','a fault','the-fifth'),true);
   assert.equal(await b.owner.alert('Dalan attention','a fault','the-sixth'),false);
 });
@@ -327,9 +330,9 @@ test('too many unread messages that did not arrive: the next one is refused with
   for(let i=0;i<UNDELIVERED_MAX;i++) await b.owner.notify('fern',`note ${i}`);
   await assert.rejects(b.owner.notify('fern','one more'),/^Error: rate_limited: .*Try again after 2026-01-02T04:00:00\.000Z/);
   assert.equal(b.unread().total,UNDELIVERED_MAX);
-  assert.equal((await b.owner.notify('moss','mine')).state,'stored');
+  assert.equal((await b.owner.notify('moss','mine')).state,'waiting');
   agentMessages(b.store.db).open(b.unread().messages[5].message_id,b.store.stamp());
-  assert.equal((await b.owner.notify('fern','one more')).state,'stored');
+  assert.equal((await b.owner.notify('fern','one more')).state,'waiting');
 });
 
 test('no words of an agent can pass for a head or for the owner, and a secret is masked',async t=>{
@@ -390,20 +393,20 @@ test('the thread for messages: its own, else the one for alerts, and null for th
 
 test('an agent of the owner hears of a message that reached no thread: at each turn on the first day, then once a day, until it is read',async t=>{
   const at=bench(t,{alerts:null,notes:null}); migrateWorkOwner(at.store.db,at.store.nowMs());
-  const line=(agent='session:a')=>agentMessages(at.store.db).waitingLine(agent,at.store.nowMs());
+  const line=(agent='session:a')=>at.calls.line({address:agent});
   assert.equal(line(),null);
   const said=await at.owner.notify('fern','WORDS OF AN AGENT','k1');
-  assert.equal(said.state,'stored'); assert.match(said.note,/^Saved\. Your owner's agent sees it the next time it works with Dalan; nobody is called now\./);
-  for(let turn=0;turn<2;turn++) { assert.match(line(),new RegExp(`1 unread message for the user from their own remote agents: ${said.message_id} from fern\\.`)); assert.doesNotMatch(line(),/WORDS/); }
+  assert.equal(said.state,'waiting'); assert.match(said.note,/^It is saved on the owner's own list\. Dalan does not know an agent that the owner uses\./);
+  for(let turn=0;turn<2;turn++) { assert.match(line(),new RegExp(`1 message from the user's own remote agents: ${said.message_id} from fern\\.`)); assert.doesNotMatch(line(),/WORDS/); }
   at.pass(25*HOUR); assert.ok(line()); assert.equal(line(),null,'an old one once a day'); assert.ok(line('session:b'),'for each agent'); assert.ok(line(null)); assert.equal(line(null),null);
   at.pass(25*HOUR); assert.ok(line(),'and it is never forgotten');
   for(let n=2;n<=5;n++) await at.owner.notify('moss',`number ${n}`,`k${n}`);
-  assert.match(line(),/5 unread messages .* and 2 more: dalan inbox --all/);
+  assert.match(line(),/5 messages .* and 2 more: dalan messages/);
   for(const {message_id} of at.unread().messages) agentMessages(at.store.db).open(message_id,at.store.stamp());
   at.pass(25*HOUR); assert.equal(line(),null);
 });
 
 test('a message that reached the chat thread is not said a second time',async t=>{
-  const at=bench(t); assert.equal((await at.owner.notify('fern','hello','k1')).state,'delivered');
-  assert.equal(agentMessages(at.store.db).waitingLine('session:a',at.store.nowMs()),null);
+  const at=bench(t); assert.equal((await at.owner.notify('fern','hello','k1')).state,'handed_over');
+  assert.equal(at.calls.line({address:'session:a'}),null);
 });

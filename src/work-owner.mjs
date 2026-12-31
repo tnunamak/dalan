@@ -160,6 +160,14 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
       items:shown.map(row=>({request_id:row.request_id,...(row.question_id?{question_id:row.question_id,...(row.human?{only_a_person:true}:{})}:{outcome:row.outcome}),
       since:row.at,...(row.sender??row.above?{sent_by:(row.sender??row.above).thread??(row.sender??row.above).session}:{})}))};
   }
+  /** What an agent has not read, for the call to it (src/agent-calls.mjs). */
+  const unreadFor=who=>forAgent(who).filter(row=>!row.read);
+  /** Is this agent the sender of the job, or the one above it once the sender's time has passed? A message about the job goes the same way. */
+  function isFor(requestId,asked) {
+    const who=asWho(asked), row=db.prepare(`SELECT ${FIELDS} FROM assignments a LEFT JOIN job_senders s USING(request_id) WHERE a.request_id=?`).get(requestId);
+    if(!row||who.consumer===null&&who.thread===null) return false;
+    const {sender,above}=line(row); return same(sender,who)||sender===null&&same(above,who);
+  }
   /** Every result that nobody of its line has read, whoever it is with now. */
   const unread=()=>ready(open().filter(row=>row.question_id===''&&!row.read));
   // A caller must prove this job's read capability first. Use the recorded sender, since a return address or a parent is another thread.
@@ -196,5 +204,5 @@ export function createWorkOwner({store,visit,handOnMs=HAND_ON_MS,replyAfterMs=Ma
   const mark=requestId=>db.prepare('INSERT INTO work_reads VALUES(?,?,1) ON CONFLICT(request_id) DO UPDATE SET closed=1').run(requestId,store.stamp());
   /** A deleted job leaves nothing here; job_deletions closes it. */
   const forget=requestId=>{ for(const table of ['job_senders','work_reads','unread_returns']) db.prepare(`DELETE FROM ${table} WHERE request_id=?`).run(requestId); };
-  return {turnLine,replyLine,forPerson,unread,unreadFromThread,learnParents,took,taken,mark,forget};
+  return {turnLine,replyLine,unreadFor,isFor,forPerson,unread,unreadFromThread,learnParents,took,taken,mark,forget};
 }

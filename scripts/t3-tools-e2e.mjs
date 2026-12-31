@@ -117,7 +117,7 @@ try {
   // One notify scenario: concurrent/sequential retries replay the first success.
   const notices=(await Promise.all([rpc(secret,'notify_owner',{text:'short alert'}),rpc(secret,'notify_owner',{text:'short alert'})])).map(toolResult);
   notices.push(toolResult(await rpc(secret,'notify_owner',{text:'short alert'})));
-  assert(notices.every(result=>result.state==='delivered'&&JSON.stringify(result)===JSON.stringify(notices[0])),'notify identical first result');
+  assert(notices.every(result=>result.state==='handed_over'&&JSON.stringify(result)===JSON.stringify(notices[0])),'notify identical first result');
   const [first,...duplicates]=await ownerNotices();
   assert(duplicates.length===0&&first.stdin.startsWith(`Message from your agent "dot" (${notices[0].message_id}). `)&&first.stdin.includes('\n> short alert\n')&&first.args[first.args.indexOf('--if-busy')+1]==='queue','notify does not queue exactly once');
   const meta={'dot-bridge/idempotencyKey':'fixture-notice'};
@@ -125,8 +125,8 @@ try {
   const replay=toolResult(await rpc(secret,'notify_owner',{text:'keyed alert'},meta));
   const reused=await rpc(secret,'notify_owner',{text:'changed payload for same key'},meta);
   assert(reused.result.isError&&reused.result.content[0].text.includes('idempotency_key_reused'),'a key with another text is refused with the reason');
-  assert(toolResult(await rpc(secret,'notify_owner',{text:'answer lost'})).state==='uncertain','a send without an answer is never repeated');
-  assert(toolResult(await rpc(secret,'notify_owner',{text:'for a settled thread'})).state==='stored','a send that ended before the hand-over waits for the next try');
+  assert(toolResult(await rpc(secret,'notify_owner',{text:'answer lost'})).state==='waiting','a send without an answer is never repeated');
+  assert(toolResult(await rpc(secret,'notify_owner',{text:'for a settled thread'})).state==='waiting','a send that ended before the hand-over waits for the next try');
   assert(JSON.stringify(keyed)===JSON.stringify(replay)&&(await ownerNotices()).length===2,'notify key did not replay first result');
   for(const key of ['',null,123,'x'.repeat(257)]) {
     const invalid=await rpc(secret,'notify_owner',{text:'must not send'},{'dot-bridge/idempotencyKey':key});

@@ -211,8 +211,11 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
  * must run in one. A send is reserved, marked `sending` before the T3 call, then settled from the T3 outcome. An unconfirmed
  * send stays `uncertain` and is never retried. With no enabled attention binding nothing is sent (default zero).
  */
-export function ownerAttention({db,threadId,notesThreadId=threadId,send,available=()=>true,paused=()=>false,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER,statusRead=exactRead}) {
+export function ownerAttention({db,threadId,notesThreadId:firstNotesThread=threadId,admit=()=>{},where=()=>({state:'waiting',reason:null}),send,available=()=>true,paused=()=>false,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER,statusRead=exactRead}) {
   if(!effects) throw new Error('owner attention requires the W2 action ledger');
+  // The T3 thread for the messages of agents. The owner may choose another one, or another client, while Dalan runs.
+  let notesThreadId=firstNotesThread;
+  const chooseNotesThread=id=>{ if(id===notesThreadId) return; bindOwnerAttention(db,effects,threadId,owner,id); notesThreadId=id; };
   const status=()=>attentionStatus(db,threadId,available(),effects,statusRead);
   async function sendToOwner(message,id) {
     if(!id) throw noReceipt('no owner thread configured','no_owner_thread');
@@ -519,14 +522,14 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     try { await work; } finally { inFlight.delete(event); }
   }
   /** Saves the message and tries to deliver it. Every return means that it is saved. */
-  async function notify(worker,text,key) {
+  async function notify(worker,text,key,about={}) {
     const {message}=sanitize('Dalan message',text), at=stamp();
     // Without a caller key, identical text is one message per window, not one message forever.
     const dedupe=digest(key??`text:${digest(message)}:${Math.floor(Date.parse(at)/NOTE_DEDUPE_WINDOW_MS)}`);
-    const {row,added}=transact(()=>messages.store(worker,message,dedupe,at));
+    const {row,added}=transact(()=>{ const kept=messages.store(worker,message,dedupe,at); if(kept.added) admit(kept.row.message_id,about); return kept; });
     if(added) await deliverNotes(worker);
     else if(row.state==='sending') await inFlight.get(row.delivery_event);
-    return agentReceipt(messages.get(row.message_id),{thread:!!notesThreadId});
+    return agentReceipt(messages.get(row.message_id),where(row.message_id));
   }
   /** The daily message about unread results (src/unread-return.mjs), on the route of the workers' notes. */
   const unreadRoute={ready:()=>!!notesThreadId&&available()&&!paused(),
@@ -541,5 +544,5 @@ export function ownerAttention({db,threadId,notesThreadId=threadId,send,availabl
     if(!started) { transact(()=>messages.tryAllNow()); started=true; }
     for(const worker of messages.dueWorkers(nowMs())) await deliverNotes(worker);
   }
-  return {status,alert,alertResult,notify,flushNotes,unreadRoute,beginGroupPass,flushGroups};
+  return {status,alert,alertResult,notify,chooseNotesThread,flushNotes,unreadRoute,beginGroupPass,flushGroups};
 }

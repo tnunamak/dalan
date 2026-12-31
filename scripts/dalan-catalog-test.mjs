@@ -92,7 +92,7 @@ test('explicit T3 opt-in allows only announced schema changes; default refuses r
    if(beforeTools)assert.deepEqual(actualTools.filter(tool=>!['release','checkpoint','notify_owner','list_tools','call_tool_read','call_tool_write'].includes(tool.name)).map(v1Surface),beforeTools,profile+' changed an existing tool field despite explicit T3 opt-in');
    if(profile==='stable') {
     const replay=await notice(enabled,'notify_owner','before restart');
-    assert.equal(replay.isError,false);assert.equal(JSON.parse(replay.content[0].text).state,'delivered');assert.equal(fs.readFileSync(path.join(home,'owner-notices'),'utf8').trim().split('\n').length,1,'duplicate owner notice after restart');assert.equal(notices.length,0,'owner notice fell back to ntfy');
+    assert.equal(replay.isError,false);assert.equal(JSON.parse(replay.content[0].text).state,'handed_over');assert.equal(fs.readFileSync(path.join(home,'owner-notices'),'utf8').trim().split('\n').length,1,'duplicate owner notice after restart');assert.equal(notices.length,0,'owner notice fell back to ntfy');
     const reused=await notice(enabled,'notify_owner','changed text after upgrade');
     assert.equal(reused.isError,true);assert.match(reused.content[0].text,/idempotency_key_reused/);assert.equal(fs.readFileSync(path.join(home,'owner-notices'),'utf8').trim().split('\n').length,1,'a reused key with other words sent a notice');
     const db=new DatabaseSync(path.join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});

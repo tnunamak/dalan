@@ -542,6 +542,10 @@
       "text": {
        "type": "string",
        "maxLength": 1000
+      },
+      "about": {
+       "type": "string",
+       "description": "Optional: the ID of the job or message that this is about. Then the agent that sent it gets your message."
       }
      },
      "required": [

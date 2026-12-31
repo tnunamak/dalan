@@ -111,7 +111,8 @@ import { noPullRequestLine, stewardWord } from './no-pull-request.mjs';
 import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf, repoPolicy, trustsWorkerAnywhere } from './steward-policy.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
-import { agentMessages, isAgentMessageId } from './agent-messages.mjs';
+import { agentMessages, agentReceipt, isAgentMessageId } from './agent-messages.mjs';
+import { createAgentCalls } from './agent-calls.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
@@ -539,11 +540,11 @@ successorGate.announce([...workers.workers].filter(([,w])=>w.finishHandoff).map(
 const successorSetting=(worker,requestId)=>successorGate.offered(worker,requesterRouteOf(requestId))?workers.workers.get(worker)?.finishHandoff:undefined;
 { const declared=backfillOrdinaryRetention(store); if(declared)log({kind:'ordinary_retention_backfill',declared}); }
 // Load the thread transport only when an owner thread is configured, so a bridge without one never loads it.
-const ownerT3=redeliveryLimits.ownerThreadId||redeliveryLimits.workerNotesThreadId?await import('./t3.mjs'):null;
+let ownerT3=redeliveryLimits.ownerThreadId||redeliveryLimits.workerNotesThreadId?await import('./t3.mjs'):null;
 const desktopResultNotice=createDesktopResultNotice({db:store.db,configDir,held:()=>sealing()||quiescing()||updateWindowOpen(),transact:fn=>store.inTransaction(fn),now:()=>store.nowMs(),log});
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
 store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId,undefined,redeliveryLimits.workerNotesThreadId));
-const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,notesThreadId:redeliveryLimits.workerNotesThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
+const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,notesThreadId:redeliveryLimits.workerNotesThreadId,admit:(...args)=>agentCalls.admit(...args),where:id=>agentCalls.receipt(id),log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
   statusRead:(key,compute,options)=>store.cachedStatusRead(key,compute,options),
   available:()=>ownerT3?.t3Available()===true,sanitize:sanitizeAlertFields,
   paused:()=>store.paused(),
@@ -1186,7 +1187,7 @@ const tools = [
   { name:'t3_thread_send',description:'Send to any T3 thread, including settled threads when wakeSettled is true.',inputSchema:schema({threadId,message,mode:{type:'string',enum:['refuse','queue','steer','restart']},wakeSettled:bool,provider:short,model:short,thinkingEffort:short,permission:short,interactionMode:short,speedMode:short,options:optionsArray,idempotency_key:keyField},['threadId','message']) },
   { name:'t3_thread_wait',description:catalogProfile==='legacy-v46'?'Wait at most 120 seconds for a T3 turn; returns partial state on timeout.':'Wait at most 90 seconds for a T3 turn; returns partial state on timeout.',inputSchema:schema({threadId,timeoutMs:{type:'integer',minimum:1,maximum:maxT3WaitMs},detail:{type:'string',enum:['answers','messages','full']},maxChars:{type:'integer',minimum:1,maximum:20000}},['threadId']) },
   { name:'t3_thread_set',description:'Change a T3 thread provider, model, effort, permission, or mode.',inputSchema:schema({threadId,provider:short,model:short,thinkingEffort:short,permission:short,interactionMode:short,speedMode:short,options:optionsArray},['threadId']) },
-  { name:'notify_owner',description:"Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval.",inputSchema:schema({text:{type:'string',maxLength:1000}},['text']) },
+  { name:'notify_owner',description:"Leave a message for your owner's coding agent, for example when your owner asks you in a chat to tell their agent something. It needs no job, thread ID or approval.",inputSchema:schema({text:{type:'string',maxLength:1000},about:{...string,description:'Optional: the ID of the job or message that this is about. Then the agent that sent it gets your message.'}},['text']) },
   { name:'list_tools',description:'Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.',inputSchema:schema({}) },
   { name:'call_tool_read',description:'Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.',inputSchema:schema({tool:short,arguments:{type:'object',additionalProperties:true},schema_hash:hashField,idempotency_key:keyField},['tool','arguments']) },
   { name:'call_tool_write',description:'Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.',inputSchema:schema({tool:short,arguments:{type:'object',additionalProperties:true},schema_hash:hashField,idempotency_key:keyField},['tool','arguments','schema_hash','idempotency_key']) }
@@ -1696,6 +1697,13 @@ const threadMessages=createThreadMessages({store,log,stopping:()=>sealing()||t3D
 // Who hears of a result that its sender does not take.
 const workOwner=createWorkOwner({store,visit:visitThread});
 store.workOwner=workOwner;
+// Every other client of the owner: the places of their agents, the messages of remote agents, and the one bell for all that waits.
+const agentCalls=createAgentCalls({store,workOwner,log,starts:()=>threadMessages.startsNow(),stopping:()=>sealing()||updateWindowOpen(),
+  thread:redeliveryLimits.agentMessagesNobody?null:redeliveryLimits.workerNotesThreadId??undefined,
+  onChoice:thread=>{ ownerNotices.chooseNotesThread(thread); if(thread!==null&&!ownerT3) void import('./t3.mjs').then(module=>{ ownerT3=module; }); },
+  openClosed:asked=>import('./agent-doors.mjs').then(doors=>doors.openClosed(asked),()=>({accepted:false,reason:'not_supported'}))});
+store.agentCalls=agentCalls;
+ownerNotices.chooseNotesThread(agentCalls.chosenThread());
 // What nobody has read for a day goes back to its sender once, and then to the person's thread.
 const unreadReturn=createUnreadReturn({store,workOwner,may:threadMessages.may,reaches:threadMessages.reaches,log,
   route:{...ownerNotices.unreadRoute,ready:()=>!sealing()&&!updateWindowOpen()&&ownerNotices.unreadRoute.ready()}});
@@ -2653,6 +2661,23 @@ function lateRefusalCall(name,a,{worker,subject}) {
   return reply;
 }
 // Record the call on the claim it names (one UPDATE); a thrown error or a structured {error} result is kept as the last tool error.
+/** `about` picks only among the agents of the owner: the line of a job that this worker holds, or finished in the last week, or that a
+ *  message to this worker belongs to. Only a job that it holds may call somebody. Everything else is a message without a job. */
+function aboutOf(about,worker) {
+  if(about===undefined) return {};
+  const asked=str(about,'about',200), bound=/^msg_/.test(asked)?store.db.prepare('SELECT w.request_id FROM work_messages w JOIN messages m USING(message_id) WHERE m.message_id=? AND m.target_worker=?').get(asked,worker)?.request_id:asked;
+  if(!bound) return {};
+  const row=store.db.prepare(`SELECT a.status,r.created_at done FROM assignments a LEFT JOIN reports r USING(request_id)
+    WHERE a.request_id=? AND EXISTS(SELECT 1 FROM claims c WHERE c.request_id=a.request_id AND c.worker=?)`).get(bound,worker);
+  if(!row||row.status==='finished'&&!(Date.parse(row.done)>store.nowMs()-7*24*60*60_000)||!['claimed','finished'].includes(row.status)) return {};
+  return {requestId:bound,ring:row.status==='claimed'&&/^msg_/.test(asked)===false};
+}
+/** What a remote agent wrote itself, where it is now, and the answers. */
+function ownMessage(messageId,worker) {
+  const row=agentMessages(store.db).get(messageId); if(!row||row.worker!==worker) throw new Error('message not found');
+  const answers=store.db.prepare('SELECT message_id,text,created_at FROM messages WHERE in_reply_to=? AND target_worker=? ORDER BY created_at,rowid').all(messageId,worker);
+  return {...agentReceipt(row,agentCalls.receipt(messageId)),you_wrote:row.text,written_at:row.created_at,answers};
+}
 async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null,handoffReservation=null) {
   if(!registryDefinition&&!toolNames.has(name)) throw new Error('unknown tool');
   if(sealing()||(quiescing()&&toolAnnotations[name]?.readOnlyHint!==true&&
@@ -2806,7 +2831,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         }
       } else {
         store.assertWorkerEnrollment(principal.worker);
-        result=await ownerNotices.notify(principal.worker,str(a.text,'text',1000),notificationKey);
+        const about=aboutOf(a.about,principal.worker);
+        result=await ownerNotices.notify(principal.worker,str(a.text,'text',1000),notificationKey,about);
+        await Promise.race([agentCalls.tick(),new Promise(resolve=>setTimeout(resolve,2000).unref())]); // starting a closed session may take longer; the receipt says what is true now
+        result=agentReceipt(result,agentCalls.receipt(result.message_id));
+        if(a.about!==undefined&&about.requestId===undefined) result.about='The message went to the agent that gets messages without a job.';
       }
       t3Audit.appendT3Audit(store.db,audit,principal.subject,'success',result);
       if(result && typeof result==='object' && Object.hasOwn(result,'_audit_ids')) { const {_audit_ids,...publicResult}=result; return publicResult; }
@@ -3034,6 +3063,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     }
     case 'get': {
       const requestId=id(a.request_id);
+      if(isAgentMessageId(requestId)) return {kind:'message',message:ownMessage(requestId,worker)};
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
       const status=store.workerStatusRow(requestId);
       if(status.status==='queued') store.requireRepositoryReady(status.assignment,worker);
@@ -4752,7 +4782,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       const who={consumer:url.searchParams.get('consumer'),thread:url.searchParams.get('thread')};
       const jobs=url.searchParams.get('messages')==='1'?null:url.searchParams.get('reply')==='1'?workOwner.replyLine(who):workOwner.turnLine(who,{all:url.searchParams.get('all')==='1'});
-      const messages=agentMessages(store.db).waitingLine(who.thread??who.consumer,store.nowMs()); // no agent sent these, so each one hears of them
+      const messages=agentCalls.line({address:who.consumer,thread:who.thread});
       return json(res,200,{line:[jobs,messages].filter(Boolean).join('\n')||null});
     }
     if(url.pathname==='/owner-inbox/not-read'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); return json(res,200,url.searchParams.get('all')==='1'?workOwner.forPerson({all:true}):workOwner.forPerson().unread_results); }
@@ -5064,8 +5094,20 @@ const adminServer=http.createServer(async(req,res)=>{
         return json(res,200,agentMessages(store.db).unreadPage(at===null?null:{created_at:at,message_id:mid}));
       }
       return json(res,200,message===null?agentMessages(store.db).unread():
-        store.transaction(()=>agentMessages(store.db).open(id(message,'message_id'),store.stamp(),{peek:url.searchParams.get('peek')==='1'})));
+        store.transaction(()=>agentMessages(store.db).open(id(message,'message_id'),store.stamp(),{peek:url.searchParams.get('peek')==='1'||url.searchParams.get('confirm')==='1'})));
     }
+    if(url.pathname==='/owner-agents'&&req.method==='GET') { adminOperator(req); res.setHeader('Cache-Control','no-store'); return json(res,200,{...agentCalls.status(),unanswered:agentCalls.unanswered().map(row=>({message_id:row.message_id,worker:row.worker,since:row.created_at}))}); }
+    if(url.pathname.startsWith('/owner-agents/')&&req.method==='POST') {
+      adminOperator(req); res.setHeader('Cache-Control','no-store');
+      const action=url.pathname.slice('/owner-agents/'.length);
+      if(action==='door') { const gone=new AbortController(); res.once('close',()=>gone.abort()); return json(res,200,await agentCalls.door(body,gone.signal)); }
+      if(action==='seen') { agentCalls.remember(body); return json(res,200,{ok:true}); }
+      if(action==='choice') return json(res,200,agentCalls.choose({to:body.to,place:body.place??null}));
+      if(action==='wake'&&typeof body.on==='boolean') { const state=agentCalls.wake(body.on); void agentCalls.tick(); return json(res,200,state); }
+      return json(res,404,{error:'unknown request'});
+    }
+    { const handed=/^\/agent-messages\/(amsg_[0-9a-f-]{36})\/(handed|close)$/.exec(url.pathname);
+      if(handed&&req.method==='POST') { adminOperator(req); store.transaction(()=>handed[2]==='close'?agentCalls.close(handed[1]):agentCalls.handed(handed[1])); return json(res,200,{ok:true}); } }
     if(url.pathname==='/untell'&&req.method==='POST') return json(res,200,store.untell(id(body.message_id,'message_id'),body.worker===undefined?null:assertTarget(workers,body.worker)));
     if(url.pathname==='/workers/modes'&&req.method==='GET') { adminOperator(req); return json(res,200,{modes:Object.fromEntries([...workers.workers.keys()].sort().map(name=>[name,store.workerMode(name)]))}); }
     if(url.pathname==='/relationships'&&req.method==='GET') { adminOperator(req); return json(res,200,{relationships:store.db.prepare('SELECT * FROM relationships ORDER BY created_at, rowid').all()}); }
@@ -5856,7 +5898,7 @@ const releaseHeldWakes=createHeldWakeRelease({store,destinations,
   canCheck:()=>!t3DeliveryDryRun()&&!quiescing()&&!updateWindowOpen()&&!store.paused(),
   trackRestartEffect,runDrain,log});
 setInterval(releaseHeldWakes,Number(readEnv('DALAN_T3_HELD_RECHECK_MS'))||15000).unref();
-setInterval(()=>{ if(!sealing()) void trackRestartEffect(async()=>{ await threadMessages.tick(); await unreadReturn.tick(); try { await workOwner.learnParents(); } catch(error) { log({kind:'thread_parents_error',reason:String(error?.message??error).slice(0,200)}); } }); },Number(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_LOOK_MS'))||15000).unref();
+setInterval(()=>{ if(!sealing()) void trackRestartEffect(async()=>{ await threadMessages.tick(); await agentCalls.tick(); await unreadReturn.tick(); try { await workOwner.learnParents(); } catch(error) { log({kind:'thread_parents_error',reason:String(error?.message??error).slice(0,200)}); } }); },Number(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_LOOK_MS'))||15000).unref();
 const reconcile=()=>{if(!sealing())void trackRestartEffect(reconcileTick).catch(e=>log({kind:'reconciliation_error',reason:e.message}));};
 reconcile();
 setInterval(reconcile,60000).unref();
