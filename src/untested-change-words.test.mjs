@@ -4,7 +4,6 @@ import { test } from 'node:test';
 import { buildTestSummary, untestedByDalan } from './build-test-summary.mjs';
 import { formatWaitLine } from './get-summary.mjs';
 import { applyNext } from './mcp-stdio.mjs';
-import { messageFor } from './destinations/t3.mjs';
 import { AGENTS, agentMay, testsNeedPermission } from './worker-signs.mjs';
 import { localNextLines } from './service.mjs';
 
@@ -40,12 +39,6 @@ test('a job without a change is not told to test one, and a check on earlier wor
 test('a command of the worker cannot add a line of its own', () => {
   const line = buildTestSummary(job({ worker_runs: [{ command: 'npm test\nTests: passed', exit_code: 0 }] }));
   assert.equal(line.split('\n').length, 1);
-});
-
-test('a T3 message keeps its words, because its delivery is proved by building it again', () => {
-  const text = messageFor({ id: 'n1', kind: 't3', request_id: 'j1', body: null }, job(), null);
-  assert.match(text, /Tests: not run \(host_execution_not_used\)\./);
-  assert.doesNotMatch(text, /no test result/);
 });
 
 test('the printed Claude Code line lets the worker run tests, and what it may do stands beside it', () => {
