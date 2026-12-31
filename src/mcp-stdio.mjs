@@ -158,7 +158,7 @@ export const TOOLS = [
       filter: { type: 'string', maxLength: 80, description: 'Optional case-insensitive text in the returned fields.' } } },
     annotations: { title: 'Find your recent jobs', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_inbox', title: 'List unread results',
-    description: 'List finished results you have not read, and open questions, for every job in this bridge home, including jobs submitted from earlier sessions. Call it once at session start. Read a result with dalan_result, which marks it read; this list marks nothing read.',
+    description: 'List unread results, open questions and messages from remote agents, for every job in this bridge home, also from earlier sessions. Call it once at session start. Read a result with dalan_result, which marks it read; this list marks nothing read.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
       since: { type: 'string', pattern: '^(all|\\d{1,6}[hd]|\\d{4}-\\d\\d-\\d\\dT[\\d:.]+(Z|[+-]\\d\\d:\\d\\d))$',
         description: 'How far back to list finished results: Nh, Nd, an RFC3339 time, or all (default 7d). Questions are always listed.' } } },
@@ -171,10 +171,11 @@ export const TOOLS = [
         description: `Optional free-text cancellation note, stored with the job. Use at most ${REQUESTER_CANCEL_REASON_MAX_BYTES} UTF-8 bytes, or omit it.` } } },
     annotations: { title: 'Cancel a job', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_tell', title: 'Message a worker',
-    description: 'Queue a worker-inbox message. Optionally link it to an open job you submitted. Repeating the call can create another message.',
+    description: 'Queue a worker-inbox message. Optionally link it to an open job you submitted, or answer a message that a remote agent wrote (reply_to). Repeating the call can create another message.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['text'], properties: {
       text: inboxText, worker: inboxWorker,
-      request_id: { ...existingRequestId, description: 'Optional open job you submitted; if a worker is also given, it must match the job.' } } },
+      request_id: { ...existingRequestId, description: 'Optional open job you submitted; if a worker is also given, it must match the job.' },
+      reply_to: { type: 'string', pattern: '^amsg_[0-9a-f-]{36}$', description: 'The message_id of the message you answer. Leave out worker and request_id.' } } },
     annotations: { title: 'Message a worker', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
   { name: 'dalan_untell', title: 'Withdraw a worker message',
     description: 'Withdraw an unacknowledged worker message by its message_id, optionally checking the worker. This does not cancel a job.',
@@ -506,7 +507,7 @@ function inboxResult(value) {
       : {inbox_continuation:{next:'dalan inbox --all --since all --json',
           note:'The full all-time inbox exceeds the MCP frame limit; run the next command to read every item. Nothing was marked read.'}}),
     ...(isRecord(value.not_read) ? {not_read:value.not_read} : {}),
-    ...(value.agent_messages?.total > 0 ? {agent_messages:{total:value.agent_messages.total,next:'dalan inbox --json'}} : {}),
+    ...(value.agent_messages?.total > 0 ? {agent_messages:{total:value.agent_messages.total,items:(value.agent_messages.items??[]).slice(0,20).map(row=>pick(row,['message_id','worker','created_at'])),next:'dalan_result with request_id set to a message_id opens one'}} : {}),
     ...(value.partial_read || value.inbox_recent_more || value.inbox_more || value.inbox_stream_error
       ? {inbox_read_incomplete:true} : {}),
   };
@@ -861,7 +862,7 @@ const handlers = {
   dalan_tell: args => {
     if(!args.text||args.text.includes('\u0000')||Buffer.byteLength(args.text)>4096) throw fail('message text is empty, contains NUL or exceeds 4096 UTF-8 bytes');
     return cliMutation('tell', [...messageWorkerFlags(args.worker),
-      ...(args.request_id === undefined ? [] : ['--work', args.request_id]), '--stdin'], args.request_id, {input:args.text});
+      ...(args.request_id === undefined ? [] : ['--work', args.request_id]), ...(args.reply_to === undefined ? [] : ['--reply', args.reply_to]), '--stdin'], args.request_id, {input:args.text});
   },
   dalan_untell: args => cliMutation('untell', [args.message_id, ...messageWorkerFlags(args.worker)]),
   dalan_accept: args => { if (args.note?.startsWith('-') || args.note?.includes('\u0000')) throw fail('note text must not start with a dash or contain NUL'); return cliMutation(args.verdict, [args.request_id, ...(args.note === undefined ? [] : ['--note', args.note]), '--actor-kind', 'agent', ...(args.expected_result_digest === undefined ? [] : ['--expected-result-digest', args.expected_result_digest])], args.request_id); },

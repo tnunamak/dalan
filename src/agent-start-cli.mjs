@@ -50,7 +50,7 @@ export async function messagesCommand(parsed,{request,place}) {
     if(!['here','last','nobody'].includes(value)) throw new Error(MESSAGES_USAGE);
     const here=value==='here'?await place():null;
     if(value==='here'&&!here) throw Object.assign(new Error('This command does not run inside an agent that Dalan knows (Claude Code, Codex, OpenCode or a T3 Code thread)'),{fix:['ask that agent to run: dalan messages to here']});
-    await request('/owner-agents/choice','POST',here?{to:'place',place:here}:{to:value});
+    await request('/owner-agents/choice','POST',here?{to:'place',...here}:{to:value});
   }
   return request('/owner-agents','GET');
 }

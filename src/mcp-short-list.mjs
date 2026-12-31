@@ -73,7 +73,7 @@ const REFUSED = new Map([
   ['dalan_work_use', { why: VERDICT, next: askUser('dalan decide REQUEST_ID WORD') }],
 ]);
 const UNDECIDED = { why: 'It is not one of the tools dalan_more may run', next: 'Run: dalan help --all' };
-const NO_JOB = { why: 'Without a request_id the message goes to a worker outside any job, as a new instruction', next: 'Add request_id: the job the message is about.' };
+const NO_JOB = { why: 'Without a request_id or reply_to the message goes to a worker outside any job, as a new instruction', next: 'Add request_id: the job the message is about, or reply_to: the message you answer.' };
 
 const toolResult = (value, isError = false) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
   ...(typeof value === 'string' ? {} : { structuredContent: value }), ...(isError ? { isError: true } : {}) });
@@ -84,7 +84,7 @@ const isRecord = value => value !== null && typeof value === 'object' && !Array.
 
 // Through dalan_more a message names its job, and the tool's own description says so.
 const behindDoor = tool => (tool.name !== 'dalan_tell' ? tool : { ...tool,
-  inputSchema: { ...tool.inputSchema, required: [...tool.inputSchema.required, 'request_id'] } });
+  description: `${tool.description} Give request_id or reply_to.` });
 
 // dalan_publish names the field where the full form of a job has it; the flat form has it at the top.
 const shortForm = tool => (tool.name === 'dalan_submit' ? { ...tool, ...submitForm }
@@ -120,7 +120,7 @@ export function shortListHandler(inner) {
       const { description, inputSchema } = behindDoor(tool);
       return { result: toolResult({ name, description, inputSchema }) };
     }
-    if (name === 'dalan_tell' && isRecord(args) && !args.request_id) return { result: refusal(name, NO_JOB) };
+    if (name === 'dalan_tell' && isRecord(args) && !args.request_id && !args.reply_to) return { result: refusal(name, NO_JOB) };
     return { frame: await inner({ ...message, params: { ...rest, name, arguments: args } }, options) };
   }
 

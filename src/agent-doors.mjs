@@ -182,6 +182,14 @@ function ringPipe(pipe, line) {
   finally { fs.closeSync(fd); }
 }
 
+/** Where a command runs that an agent started, for `dalan messages to here`. */
+export function currentPlace(env = process.env) {
+  if (env.T3CODE_THREAD_ID) return { place: { client: 't3', thread: env.T3CODE_THREAD_ID } };
+  if (excluded(env)) return null;
+  const { address, ...place } = identify(env, ownerLink(env).dataDir)?.place ?? {};
+  return address ? { address, place } : null;
+}
+
 export async function seenAgent(env, typed, link = ownerLink(env)) {
   if (excluded(env) || typed && env.DALAN_BACKGROUND_SESSION) return;
   const place = typed ? placeFor('claude', env.CLAUDE_CODE_SESSION_ID, env) : identify(env, link.dataDir)?.place;

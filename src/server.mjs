@@ -4782,7 +4782,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/owner-inbox/turn'&&req.method==='GET') { // what the agent whose turn begins has not read
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       const who={consumer:url.searchParams.get('consumer'),thread:url.searchParams.get('thread')};
-      const jobs=url.searchParams.get('messages')==='1'?null:url.searchParams.get('reply')==='1'?workOwner.replyLine(who):workOwner.turnLine(who,{all:url.searchParams.get('all')==='1'});
+      const jobs=url.searchParams.get('messages')==='1'||url.searchParams.get('reply')==='1'?workOwner.replyLine(who):workOwner.turnLine(who,{all:url.searchParams.get('all')==='1'});
       const messages=agentCalls.line({address:who.consumer,thread:who.thread});
       return json(res,200,{line:[jobs,messages].filter(Boolean).join('\n')||null});
     }
@@ -5104,8 +5104,8 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       const action=url.pathname.slice('/owner-agents/'.length);
       if(action==='door') { const gone=new AbortController(); res.once('close',()=>gone.abort()); return json(res,200,await agentCalls.door(body,gone.signal)); }
-      if(action==='seen') { agentCalls.remember(body); return json(res,200,{ok:true}); }
-      if(action==='choice') return json(res,200,agentCalls.choose({to:body.to,place:body.place??null}));
+      if(action==='seen') { agentCalls.seen(body); return json(res,200,{ok:true}); }
+      if(action==='choice') return json(res,200,agentCalls.choose({to:body.to,place:body.place??null,address:body.address??null}));
       if(action==='wake'&&typeof body.on==='boolean') {
         // One yes for every client: T3 threads too, and the older resuming of Claude Code ends, so that nothing is told in two ways.
         if(body.on) {
