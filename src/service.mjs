@@ -18,7 +18,7 @@ import { parseWorkers, addWorker, validWorkerName, lenderNames, forgetLenderName
 import { forgetWakeAddress, keepWakeAddress } from './signal.mjs';
 import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
-import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, sharedFolderRefusal } from './gozar-routes.mjs';
+import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, describeSetupOffer, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, setupNotTaken, sharedFolderRefusal } from './gozar-routes.mjs';
 import { cliCommand, NPM_INSTALL_DALAN, onlyThroughNpx, packageInNpxCache, shellQuote, typedCommand } from './cli-name.mjs';
 import { ownCommands } from './connect-cli.mjs';
 import { docsUrl } from './docs-url.mjs';
@@ -612,7 +612,7 @@ export const noLastingRouteMessage = (worker = 'assistant', lacksOnlySetup = [])
   'This computer has no lasting public address yet, so nothing was installed. Choose by where your agent runs:',
   `  1. On this computer (Claude Code, Codex CLI, opencode): no public address is needed. Run: dalan service install --worker ${worker} --local`,
   '  2. Hosted (ChatGPT, Claude, Muse): you need an address that stays the same. Set up a provider on this computer, then run this command again and connect your agent again.',
-  ...lacksOnlySetup.map(p => `     ${p.label}: ${p.cost}. Next: ${p.nextStep || PROVIDER_LIST}`),
+  ...lacksOnlySetup.map(p => `     ${p.label}: ${p.cost.replace(/\.$/, '')}. Next: ${p.nextStep || PROVIDER_LIST}`),
   ...(!lacksOnlySetup.length ? [`     What each provider needs: ${PROVIDER_LIST}`] : []),
   `  3. Already run an HTTPS address? See ${docsUrl('docs/service-setup.md', 'how-your-bridge-gets-a-public-address')} before running dalan service install --worker ${worker} --public-url https://HOST --port 8789 --target 127.0.0.1:8789`,
   'While this computer sleeps, a hosted agent cannot reach Dalan. Waiting jobs may expire.',
@@ -1297,11 +1297,17 @@ export async function serviceMain(argv, seams = {}) {
   });
   const setup = async request => {
     const tty = process.stdin.isTTY && process.stdout.isTTY;
-    if (!tty) return request.candidate.setup.state === 'ready';
+    const missing = request.candidate.setup.state !== 'ready';
+    if (!tty) { if (missing) throw setupNotTaken(request.candidate); return true; }
     const { createInterface } = await import('node:readline/promises');
     const terminal = muteableTerminal(process.stdin, process.stdout);
     const rl = createInterface({ input: process.stdin, output: terminal.output, terminal: terminal.terminal });
     try {
+      if (missing) {
+        out0(describeSetupOffer(request.candidate).join('\n'));
+        const name = request.candidate.display.person?.sentenceName ?? request.candidate.display.label;
+        if (!/^y(es)?$/i.test((await rl.question(`Set up ${name} now? [y/N] `)).trim())) throw setupNotTaken(request.candidate);
+      }
       return await runRouteSetup({ ...request, say: out0, ask: message => rl.question(message), async askSecret(label) {
         process.stdout.write(`${label} (hidden): `);
         terminal.mute(true);

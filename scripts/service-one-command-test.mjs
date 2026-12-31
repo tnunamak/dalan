@@ -314,6 +314,19 @@ try {
       return true;
     });
     assert.equal(fs.existsSync(path.join(router.userHome, '.local/share/dalan-service', '.config')), false, 'nothing was installed');
+
+    // The usual new computer: a provider could serve after its setup. Without a terminal nobody can say yes, so the other ways are printed.
+    const fresh = seamsFor(`${platform}-fresh`, platform), freshRoutes = fresh.gozar.catalogRoutes;
+    fresh.gozar.catalogRoutes = async query => { const list = await freshRoutes(query); return { ...list, candidates: list.candidates.map(c => ({ ...c, eligible: true, candidateToken: null, setup: { ...c.setup, state: 'action-required' } })) }; };
+    fresh.gozar.ensureRoute = router.gozar.ensureRoute;
+    fresh.gozar.runSetupAction = async () => assert.fail('no setup step runs before a yes');
+    await assert.rejects(serviceMain(['install', '--accept-same-uid', '--worker', 'assistant'], { ...fresh.seams, out() {} }), error => {
+      assert.match(error.message, /nothing was installed/);
+      assert.match(error.message, /--worker assistant --local/);
+      assert.match(error.message, /run this command again in a terminal and answer y/);
+      return true;
+    });
+    assert.equal(fs.existsSync(path.join(fresh.userHome, '.local/share/dalan-service', '.config')), false, 'nothing was installed');
   }
 
   // ---- macOS: one command, then nothing to change on the second run -----------------------------------------------------------------

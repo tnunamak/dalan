@@ -57,26 +57,42 @@ export function muteableTerminal(input, output) {
   };
 }
 
-function showAction(view, say) {
+// The words of one step. With a person's words from Gozar, a person reads those: what to do, and where. What an approval covers
+// (the disclosure, its links and the consent facts) is always shown, but only once in a session when it stays the same.
+function showAction(view, say, shown) {
   const action = view.nextAction;
   if (!action) return;
-  for (const line of [action.label, action.disclosure.text, action.instructions, action.help, action.obtainUrl,
-    !action.step.browser && action.href, action.step.permission.label,
-    ...action.disclosure.links.map(link => link.href),
-    ...describeFacts(action.consent.facts),
-    ...(action.effects?.writes ?? []), ...(action.effects?.networkOrigins ?? []),
-  ]) if (line) say(line);
+  const person = action.person, link = !action.step.browser && action.href;
+  const once = line => { if (line && !shown.has(line)) { shown.add(line); say(line); } };
+  if (person) { say(''); say(person.title); }
+  const words = person?.obtainHelp ? [person.obtainHelp] : person ? [action.instructions ?? action.help]
+    : [action.label, action.instructions, action.help];
+  for (const line of new Set([...words, action.obtainUrl, link])) if (line) say(line);
+  for (const line of [action.disclosure.text, ...action.disclosure.links.map(item => item.href), ...describeFacts(action.consent.facts)]) once(line);
+  for (const line of [...(action.effects?.writes ?? []), ...(action.effects?.networkOrigins ?? [])]) say(line);
   if (action.artifact) say(`Software artifact SHA-256 ${action.artifact.sha256}`);
   if (action.effects?.requiresPrivilege) say('This effect requires elevated privileges.');
   if (action.effects?.restartRequired) say('This effect requires a restart.');
   if (action.step.resourceHandle) say(`Resource reference ${action.step.resourceHandle}`);
 }
 
+// Instructions and links are for the person to follow: Dalan only looks again afterwards. Every other step does something, so the
+// question names exactly what the person allows.
+function stepQuestion(action) {
+  if (action.kind === 'open-url' && action.step.browser) return 'Show the link to open in your browser? [y/N] ';
+  if (action.kind === 'instructions' || action.kind === 'open-url') return 'Done? Type y, and Dalan looks again. [y/N] ';
+  return `Approve "${action.step.permission.label}"? [y/N] `;
+}
+
 async function drive({ gozar, ref, view, say, ask, askSecret, handoff, cancelling }) {
   // Cancellation offers are separate decisions, including disconnect versus remote revocation.
+  const shown = new Set();
   for (;;) {
-    say(`Gozar setup is ${view.state}.`);
-    say(view.evidence.known ? view.evidence.value.summary : `Evidence unknown (${view.evidence.reason}).`);
+    // A step with a person's words says itself where the setup stands.
+    if (cancelling || !view.nextAction?.person) {
+      say(`Gozar setup is ${view.state}.`);
+      say(view.evidence.known ? view.evidence.value.summary : `Evidence unknown (${view.evidence.reason}).`);
+    }
     for (const resource of view.resources) {
       say(`${resource.label} (${resource.ownership}): ${resource.presence.known ? resource.presence.value ? 'present' : 'absent' : 'presence unknown'}, removal ${resource.removal}.`);
     }
@@ -91,8 +107,8 @@ async function drive({ gozar, ref, view, say, ask, askSecret, handoff, cancellin
         scopeReview.providerId !== view.scope.providerId || scopeReview.registryId !== view.scope.registryId || scopeReview.draftId !== view.scope.draftId) {
       throw new Error('The Gozar approval does not match the current setup offer.');
     }
-    showAction(view, say);
-    if (!ask || !yes(await ask(`Approve ${action.kind === 'open-url' && action.step.browser ? 'the browser handoff' : action.step.permission.label} for this setup step? [y/N] `))) return view;
+    showAction(view, say, shown);
+    if (!ask || !yes(await ask(stepQuestion(action)))) return view;
     const approval = { kind: 'setup', digest: action.digest, disclosureRevision: action.disclosure.revision, consentFactsDigest: action.consent.consentFactsDigest };
     const scope = { ...ref, ...(view.scope.draftId && { draftId: view.scope.draftId }), expectedConfigurationRevision: view.scope.configurationRevision };
     const command = { ...scope, expectedSetupRevision: view.revision, actionId: action.id, approval };
@@ -105,7 +121,7 @@ async function drive({ gozar, ref, view, say, ask, askSecret, handoff, cancellin
         continue;
       }
       if (interactive.nextAction.href) await handoff(interactive.nextAction.href);
-      if (!yes(await ask('Check Gozar for current authorization evidence? [y/N] '))) return view;
+      if (!yes(await ask('Finished in the browser? Type y, and Dalan looks again. [y/N] '))) return view;
       next = await gozar.readSetupOperation(ref);
     } else if (action.kind === 'provide-secret') {
       if (!askSecret) { say('Open Dalan in a private interactive terminal to enter the credential.'); return view; }
@@ -158,7 +174,7 @@ export async function runRouteSetup({ gozar, candidate, home, env, ...interactio
     view = await gozar.runSetupAction({ ...ref, expectedSetupRevision: 0,
       expectedConfigurationRevision: candidate.configuration.revision, actionId: initial.id });
   }
-  interaction.say(`Setup operation ${ref.operationId}`);
+  interaction.say(`Setup operation ${ref.operationId} (you need this number only to cancel the setup).`);
   view = await drive({ gozar, ref, view, ...interaction });
   return setupComplete(view);
 }

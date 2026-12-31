@@ -8,30 +8,35 @@ These steps are for Muse. For ChatGPT, type `chatgpt` wherever a command says `m
 
 Before you begin, check the [CLI prerequisites](getting-started.md#1-install), including Git and Python 3.8 or newer on Dalan’s service PATH.
 
-**1. Get a web address that stays the same.** If you have none, start with step 2: the installer then changes nothing and prints your choices. [How this works](service-setup.md#how-your-bridge-gets-a-public-address)
+**1. Know what the web address needs.** An agent in the cloud reaches Dalan through a public web address that stays the same. The installer offers to set one up. It names the provider and says what that costs and who can read the traffic, before you agree. The usual offer is free for personal use; you need an account with that provider and its app on this computer. If you already run an HTTPS address, [use that one](service-setup.md#an-existing-reverse-proxy).
 
-**2. Install Dalan.** The installer asks you to accept that any program you run on this computer can use Dalan, and then to approve the address from step 1. `--enable-workspace` lets the other agent work on repositories you allow. On Linux, Dalan needs systemd.
+**2. Install Dalan.** The installer first asks you to accept that any program you run on this computer can use Dalan. Then it leads you through what is missing for the address: usually the provider's app, the sign-in, and one page where you allow the address. If it stops at a step, finish that step and run the same command again. `--enable-workspace` lets the other agent work on repositories you allow. On Linux, Dalan needs systemd.
 
 ```sh
 npm install -g @tnunamak/dalan
 dalan service install --worker muse --enable-workspace
 ```
 
-**3. Connect Muse.** The first command allows a sign-in for the next ten minutes. The second prints your private link from the default folder; if you chose another one, use the path that the installer printed. Within that time, add it to Muse as in [step 2 of the trial](connect-muse-or-chatgpt.md#2-add-the-link-to-muse-or-chatgpt), but name it `Dalan`. You approve it differently, as shown below.
+**3. Connect Muse.** The first command allows a sign-in for the next ten minutes. The second prints your private link from the default folder; if you chose another one, use the path that the installer printed.
 
 ```sh
 dalan connect start --worker muse
 cat ~/.local/share/dalan-service/resource-url
 ```
 
-Muse opens a page with a code. Run `dalan connect pending` and look for the same code. If the code is not there, start this step again. If it is, run the second command with that code in place of `CODE`, and type what it asks for.
+Within the ten minutes, add the link:
+
+- **In Muse,** ask in a chat: "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. Ask me for the URL in a form." Put the link in the form, not in the chat. Tell Muse that you are done, then press Connect on the card.
+- **In ChatGPT,** in a browser: open [Plugins](https://chatgpt.com/plugins), then **+ → Add custom MCP server**. Accept the warning and choose **Create as a plugin**. Name it `Dalan`, paste the link, and choose OAuth if you are asked how to sign in.
+
+Dalan's sign-in page opens in your browser and shows a code. Run `dalan connect pending` and look for the same code. If it is there, run the second command with that code in place of `CODE`. It shows a few characters and asks you to type them. If the code is not there, or the ten minutes are over, run `dalan connect start` again and connect once more; the link stays the same.
 
 ```sh
 dalan connect pending
 dalan connect approve CODE --worker muse
 ```
 
-**Let it take jobs by itself.** The approval prints a text. Paste it into Muse once to request a check every 15 minutes. A check can run late or skip a turn; a queued job does not prove a worker has claimed it. [More, and how to stop it](workers/muse.md#let-muse-check-by-itself). For manual ChatGPT pickup, tell it: "Take the next Dalan job."
+**Let it take jobs by itself.** The approval prints a text. Paste it into Muse once to request a check every 15 minutes. The checks go on until you stop them, and each one uses some of your Muse allowance. A check can run late or skip a turn; a queued job does not prove a worker has claimed it. If a job does not move, look in Muse for a question whether it may use Dalan: jobs wait until you allow it. [More, and how to stop it](workers/muse.md#let-muse-check-by-itself). For manual ChatGPT pickup, tell it: "Take the next Dalan job."
 
 **4. Allow a repository.** Write its name as on GitHub, for example `you/shop`. A fix starts from code that is on GitHub, so commit and push first. You need Git and Python 3.8 or newer. A private repository also needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
 
@@ -46,6 +51,8 @@ claude plugin install dalan --marketplace tnunamak/dalan
 ```
 
 The command needs Claude Code 2.1.292 or newer. Now start a new Claude Code session in the repository and ask for a feature, as you always do. You don't have to mention Dalan or Muse. For another coding agent, see [its guide](clients/README.md).
+
+**6. Read what came back.** Claude Code tells you when a job is finished and puts the change into your project. `dalan inbox` lists the finished jobs, and `dalan get ID` shows one: the report of the agent, with the tests it ran on its own computer and what came out, and a line that starts with `Tests:`. If that line says that Dalan has no test result, Dalan itself ran none; run your project's tests before you keep the change.
 
 <a id="remove-dalan"></a>
 
