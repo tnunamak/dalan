@@ -16,8 +16,8 @@ const ledgerFor=(db,clock)=>{
   const transact=fn=>{db.exec('BEGIN IMMEDIATE');try{const r=fn();db.exec('COMMIT');return r;}catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e;}};
   return {effects,transact};
 };
-const ownerAttention=o=>{if(o.threadId)o.effects.bind({owner:'owner',kind:'attention',route:'t3:'+o.threadId,enabled:true,maxUnitCost:0});return realOwnerAttention({where:id=>({state:o.db.prepare('SELECT state FROM agent_messages WHERE message_id=?').get(id).state==='delivered'?'handed_over':'waiting',reason:null}),...o});};
-import {migrateAgentCalls} from '../src/agent-calls.mjs';
+const ownerAttention=o=>{if(o.threadId)o.effects.bind({owner:'owner',kind:'attention',route:'t3:'+o.threadId,enabled:true,maxUnitCost:0});return realOwnerAttention({admit:id=>o.db.prepare('INSERT INTO agent_message_places(message_id,place) VALUES(?,?)').run(id,placeKey({client:'t3',thread:o.threadId})),where:id=>({state:o.db.prepare('SELECT state FROM agent_messages WHERE message_id=?').get(id).state==='delivered'?'handed_over':'waiting',reason:null}),...o});};
+import {migrateAgentCalls,placeKey} from '../src/agent-calls.mjs';
 import {DispatchDeadlines,migrateDispatchDeadlines} from '../src/dispatch-deadlines.mjs';
 
 const memory=t=>{

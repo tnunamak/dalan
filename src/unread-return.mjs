@@ -20,7 +20,7 @@ export function notReadWords(unread,now=Date.now()) {
   return `${unread.count} finished result${unread.count===1?'':'s'} not read${Number.isFinite(age)?`, the oldest ${days(Math.max(0,age))}`:''}${Number.isSafeInteger(more)&&more!==0?`, ${Math.abs(more)} ${more>0?'more':'fewer'} than yesterday`:''}`;
 }
 
-/** `may(thread)`: did the owner allow messages to this thread? `reaches(thread)`: and is it still there? `route`: {ready(), tell(event,text), state(event)} of the person's thread; both answer
+/** `may(thread)`: did the owner allow messages to this thread? `reaches(thread)`: and is it still there? `route`: {ready(), open() (may that thread get one now?), tell(event,text), state(event)} of the person's thread; both answer
  *  'delivered', 'uncertain' (it may have arrived), or 'stored' (it certainly did not). */
 export function createUnreadReturn({store,workOwner,may,reaches,route=null,rules=RETURN_RULES,log=()=>{}}) {
   const db=store.db, now=()=>store.nowMs(), key=id=>db.prepare('SELECT sender_message,person_event FROM unread_returns WHERE request_id=?').get(id);
@@ -53,6 +53,9 @@ export function createUnreadReturn({store,workOwner,may,reaches,route=null,rules
   /** At most one message a day. One that certainly did not arrive leaves nothing behind: its results are named in the next try. */
   async function tellPerson() {
     const at=now(); if(!route?.ready()||at<nextTry) return null;
+    // T3 is asked about the thread only when there is something to say. One that did not arrive has names to take back first.
+    const {last,back}=db.prepare("SELECT max(CASE WHEN state='told' THEN at_ms END) last,max(state='stored') back FROM unread_person_messages").get();
+    if(route.open&&(last>at-rules.everyMs||!back&&!forPerson().length||!await route.open())) return null;
     const message=store.inTransaction(()=>{
       const open=db.prepare("SELECT event FROM unread_person_messages WHERE state='stored'").all();
       for(const {event} of open) if(route.state(event)==='stored') { // stopped before the send, or it was refused

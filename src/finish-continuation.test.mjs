@@ -242,7 +242,7 @@ test('the same checkpoint under a new key does not continue a job',t=>{
 
 test('a schema 92 database from an earlier release gets the additions, keeps its number and is not copied first',t=>{
   const f=fixture(t);
-  f.store.db.exec("DROP TABLE finish_continuations; DROP TABLE agent_messages; ALTER TABLE messages DROP COLUMN in_reply_to; ALTER TABLE claims DROP COLUMN lease_renewed_at; PRAGMA user_version=92;");
+  f.store.db.exec("DROP TABLE finish_continuations; DROP TABLE agent_messages; DROP INDEX messages_in_reply_to; ALTER TABLE messages DROP COLUMN in_reply_to; ALTER TABLE claims DROP COLUMN lease_renewed_at; PRAGMA user_version=92;");
   f.reopen();
   const db=()=>f.store.db, version=()=>db().prepare('PRAGMA user_version').get().user_version,
     additions=()=>db().prepare("SELECT name,rootpage,sql FROM sqlite_master WHERE tbl_name IN ('finish_continuations','agent_messages') ORDER BY name").all();

@@ -546,7 +546,7 @@ let ownerT3=redeliveryLimits.ownerThreadId||redeliveryLimits.workerNotesThreadId
 const desktopResultNotice=createDesktopResultNotice({db:store.db,configDir,held:()=>sealing()||quiescing()||updateWindowOpen(),transact:fn=>store.inTransaction(fn),now:()=>store.nowMs(),log});
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
 store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId,undefined,redeliveryLimits.workerNotesThreadId));
-const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,notesThreadId:redeliveryLimits.workerNotesThreadId,admit:(...args)=>agentCalls.admit(...args),where:id=>agentCalls.receipt(id),notesShut:thread=>agentCalls.threadShut(thread),log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
+const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,notesThreadId:redeliveryLimits.workerNotesThreadId,admit:(...args)=>agentCalls.admit(...args),where:id=>agentCalls.receipt(id),notesShut:thread=>agentCalls.threadShut(thread),lookAt:thread=>threadMessages.look(thread),log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
   statusRead:(key,compute,options)=>store.cachedStatusRead(key,compute,options),
   available:()=>ownerT3?.t3Available()===true,sanitize:sanitizeAlertFields,
   paused:()=>store.paused(),
@@ -1702,7 +1702,7 @@ store.workOwner=workOwner;
 // Every other client of the owner: the places of their agents, the messages of remote agents, and the one bell for all that waits.
 const agentCalls=createAgentCalls({store,workOwner,log,rules:{...CALL_RULES,...JSON.parse(readFixtureEnv('DALAN_TEST_AGENT_CALL_RULES')||'{}')},starts:()=>threadMessages.startsNow(),stopping:()=>sealing()||updateWindowOpen(),
   thread:redeliveryLimits.agentMessagesNobody?null:redeliveryLimits.workerNotesThreadId??undefined,
-  threadMay:threadId=>!threadMessages.neverThread(threadId),perWorker:redeliveryLimits.agentMessagesDaily?.value,
+  threadMay:threadId=>threadMessages.noteMay(threadId),perWorker:redeliveryLimits.agentMessagesDaily?.value,
   onChoice:thread=>{ ownerNotices.chooseNotesThread(thread); if(thread!==null&&!ownerT3) void import('./t3.mjs').then(module=>{ ownerT3=module; }); },
   openClosed:asked=>import('./agent-doors.mjs').then(doors=>doors.openClosed(asked),()=>({accepted:false,reason:'not_supported'}))});
 store.agentCalls=agentCalls;

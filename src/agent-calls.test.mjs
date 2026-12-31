@@ -16,13 +16,13 @@ const at=(address,folder,more={})=>({address,client:address.split(':')[1],config
 
 function bench(t,{wake=true,thread,threadMay,limits={thread:20,total:100,threadKept:5,totalKept:20}}={}) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'agent-calls-')); t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
-  let time=Date.parse('2026-01-05T12:00:00Z'), closed=[], answer={accepted:true}, work=[];
+  let time=Date.parse('2026-01-05T12:00:00Z'), closed=[], folders=true, answer={accepted:true}, work=[];
   const store=new Store(path.join(home,'bridge.db'),{now:()=>time}); t.after(()=>store.db.close());
   const owner=createWorkOwner({store,visit:async()=>{}});
   store.inTransaction(()=>sealOwnerPolicy(store.db,{owner:W2_OWNER,timeZone:'UTC',now:time}));
   const workOwner={...owner,unreadFor:({consumer})=>work.filter(row=>row.for===consumer),isFor:(id,{consumer})=>work.some(row=>row.request_id===id&&row.for===consumer)};
-  const make=()=>createAgentCalls({store,workOwner,thread,threadMay,starts:()=>({total:0,limits}),openClosed:async asked=>{ closed.push(asked); return typeof answer==='function'?answer():answer; }});
-  const it={store,make,calls:make(),closed,answer:value=>{answer=value;},work,pass:ms=>{time+=ms;}, n:0,
+  const make=()=>createAgentCalls({store,workOwner,thread,threadMay,folderThere:()=>folders,starts:()=>({total:0,limits}),openClosed:async asked=>{ closed.push(asked); return typeof answer==='function'?answer():answer; }});
+  const it={store,make,calls:make(),closed,answer:value=>{answer=value;}, folders:value=>{folders=value;},work,pass:ms=>{time+=ms;}, n:0,
     say(worker='fern',more={}) { const {row}=store.inTransaction(()=>{ const kept=agentMessages(store.db).store(worker,`WORDS ${++it.n}`,`k${it.n}`,store.stamp()); it.calls.admit(kept.row.message_id,more); return kept; }); return row.message_id; },
     state:id=>agentMessages(store.db).get(id).state};
   if(wake) it.calls.wake(true);
@@ -134,4 +134,19 @@ test('a T3 thread: chosen needs the yes, excluded gets nothing, and a message th
 test('a message for an agent that is gone is on the list of the person at once',t=>{
   const b=bench(t); b.calls.remember(at(A,'/work/shop')); b.calls.choose({to:'place',place:{client:'claude',config:'/home/u/.config',folder:'/work/shop'}}); b.pass(8*24*HOUR);
   const id=b.say(); assert.equal(b.calls.receipt(id).reason,'gone'); assert.equal(b.calls.forPerson()[0].message_id,id);
+});
+test('one bell takes no more messages of a remote agent than its day still has',async t=>{
+  const b=bench(t); b.calls.remember(at(A,'/work/shop',{typed:true})); const ids=Array.from({length:8},()=>{ b.pass(1); return b.say(); }), other=b.say('moss');
+  const door=b.calls.door(at(A,'/work/shop',{can_ring:true})); await b.calls.tick(); const {bell}=await now(door);
+  for(const id of [...ids.slice(0,6),other]) { assert.match(bell.line_cli,new RegExp(id)); assert.equal(b.calls.receipt(id).state,'called'); }
+  for(const id of ids.slice(6)) { assert.doesNotMatch(bell.line_cli,new RegExp(id)); assert.deepEqual(b.calls.receipt(id),{state:'waiting',reason:'limit'}); }
+});
+test('a note about a job whose sender wants no call calls nobody, on every client, and stays on the list',async t=>{
+  const b=bench(t); b.calls.remember(at(A,'/work/shop',{typed:true})); b.work.push({request_id:'req_quiet',for:A,at:b.store.stamp()}); b.calls.elsewhere('req_quiet');
+  const id=b.say('fern',{requestId:'req_quiet'}), door=b.calls.door(at(A,'/work/shop',{can_ring:true})); await b.calls.tick();
+  assert.equal(await now(door),'still open'); assert.deepEqual(b.calls.aboutJobs(),[]); assert.deepEqual(b.calls.receipt(id),{state:'waiting',reason:'with_the_job'}); assert.equal(b.calls.messagesFor({address:A})[0].message_id,id);
+});
+test('a closed agent whose folder is gone cannot come, so its message is on the list of the person at once',t=>{
+  const b=bench(t); b.calls.remember(at(A,'/work/shop',{typed:true})); const id=b.say(); assert.notEqual(b.calls.receipt(id).reason,'gone'); assert.deepEqual(b.calls.forPerson(),[]);
+  b.folders(false); assert.equal(b.calls.receipt(id).reason,'gone'); assert.equal(b.calls.forPerson()[0].message_id,id);
 });

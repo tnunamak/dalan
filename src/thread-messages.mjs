@@ -436,7 +436,22 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   const may=threadId=>isOn()&&!LASTING.has(mayStart(now(),false,{rows:[{id:threadId,view:null}],whole:parents.get(threadId)===null||null},0,false));
   /** And is the thread still there, as far as T3 said at the last look? */
   const reaches=threadId=>may(threadId)&&!LASTING.has(later.get(threadId)?.reason);
-  return {record,threadOf,neverThread:threadId=>never('thread',threadId),startsNow:()=>({total:starts(now()),limits:limits()}),tick,on,off,setRule,setLimit,inT3,status,overview,isOn,may,reaches,
+  /** Whether a message that is no result (a note of a remote agent) may go to this thread: false when the owner excluded it, its account
+   *  or its model. With an account or a model excluded, T3 is asked first (`look`), and null means that it did not say. */
+  const seenViews=new Map();
+  const byView=()=>entries('never').some(key=>/^(account|model):/.test(key));
+  async function look(threadId) {
+    if(!byView()) return;
+    let seen=null; try { await visit(threadId,async({view})=>{ seen=view; }); } finally { seenViews.set(threadId,seen); }
+  }
+  function noteMay(threadId) {
+    if(never('thread',threadId)) return false;
+    if(!byView()) return true;
+    const view=seenViews.get(threadId), models=entries('never').filter(key=>key.startsWith('model:')).map(key=>key.slice('model:'.length));
+    if(view?.account&&never('account',view.account)||view?.model&&models.some(name=>view.model.startsWith(name))) return false;
+    return !view?.account||models.length>0&&!view.model?null:true;
+  }
+  return {record,threadOf,noteMay,look,startsNow:()=>({total:starts(now()),limits:limits()}),tick,on,off,setRule,setLimit,inT3,status,overview,isOn,may,reaches,
     /** True when this part tells the thread about this job, so the older route must not. */
     owns:(requestId,kind='t3')=>(kind==='blocker'?questionsOn():isOn())&&threadOf(requestId)!==null};
 }

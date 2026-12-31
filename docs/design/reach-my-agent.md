@@ -90,7 +90,7 @@ Each open session already has a `dalan mcp` process, in the environment of the p
 
 | State | When | What the agent can say to you |
 | --- | --- | --- |
-| `handed_over` | an agent of yours asked for the text and Dalan sent it, or you opened it | "Your agent asked for it and Dalan sent it. I cannot see whether it arrived or was read." |
+| `handed_over` | an agent of yours asked for the text and Dalan sent it, or you opened or answered it | "Your agent asked for it and Dalan sent it. I cannot see whether it arrived or was read." |
 | `called` | Dalan rang, and nobody has opened it yet. Whether the bell was heard is not known. | "Dalan called your agent. It has not opened it yet." |
 | `waiting` | nobody was called | "It is saved. ..." and the reason |
 
@@ -146,7 +146,7 @@ The rest is a third kind in a list that is in use, and one engine for limits tha
 | --- | --- |
 | "The one I used last" picks an agent that no person uses | Counted on one busy installation, 145 hours in a row: the agent that called Dalan last was one of the person's own in 45 of them, a helper or an agent started by another agent in 74, unknown in 26. With "where a person typed" there was a place in 91 hours, and it was one of seven. So the last call never decides between several agents: only where a person typed does, and else the message is on the list of the person. |
 | A person opens a session while Dalan already carries it on: tried on 31 December 2026 | Claude Code shows the running turn and takes the person's words after it; OpenCode has one service for both. One run in each case. |
-| Many open sessions cost memory or connections | 60 doors against one Dalan in a test box |
+| Many open sessions cost memory or connections | 60 doors against one Dalan in a test box: one bell reached the right session in 158 ms, idle cost was 0.7 % of one core; 20 doors cost no measurable memory, 120 doors about 270 MB |
 | The hook dies after the pipe took the line | kill it at each point; the message must be said at the next turn, and the state must be `called`, never `handed_over` |
 
 ## What proves it

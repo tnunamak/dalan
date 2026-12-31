@@ -107,7 +107,7 @@ Dalan saves the message first. The agent learns what became of it, and can ask a
 
 | State | Meaning |
 | --- | --- |
-| `handed_over` | Your agent asked for the text and Dalan sent it, or you opened it. Dalan cannot see whether it was read. |
+| `handed_over` | Your agent asked for the text and Dalan sent it, or you opened or answered it. Dalan cannot see whether it was read. |
 | `called` | Dalan called your agent. It has not opened the message yet. |
 | `waiting` | Nobody was called. The note says why, for example: that agent is closed, or you have not allowed Dalan to start agents. |
 
