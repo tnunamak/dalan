@@ -15,7 +15,7 @@ test('one Codex native agent and canonical skill, with usable local MCP manifest
   assert.equal(plugin.name,contract.type);
   assert.equal(plugin.mcpServers,'./.mcp.json');
   assert.equal(plugin.skills,'./skills/');
-  assert.deepEqual(JSON.parse(output['.mcp.json']).mcpServers.dalan,{command:'dalan',args:['mcp'],env:{DALAN_TOOLS:'full'},env_vars:['DALAN_WORKER_RUN','T3CODE_THREAD_ID'],tool_timeout_sec:67,enabled_tools:contract.tools});
+  assert.deepEqual(JSON.parse(output['.mcp.json']).mcpServers.dalan,{command:'dalan',args:['mcp','--client','codex-cli'],env:{DALAN_TOOLS:'full',DALAN_CODEX_TOOL_TIMEOUT_SEC:'67'},env_vars:['DALAN_WORKER_RUN','T3CODE_THREAD_ID','CODEX_HOME'],tool_timeout_sec:67,enabled_tools:contract.tools});
   const root=mkdtempSync(join(tmpdir(),'dalan-codex-contract-'));
   try {
     const agent=join(root,'agent.toml'),mcp=join(root,'mcp.toml');
@@ -26,6 +26,8 @@ test('one Codex native agent and canonical skill, with usable local MCP manifest
     assert.equal(a.name,'dalan');assert.equal(a.sandbox_mode,'read-only');
     assert.match(a.developer_instructions,/spawn_agent.*followup_task/);
     assert.match(a.developer_instructions,/at most 36 seconds/);
+    assert.match(a.developer_instructions,/give request_id and subagent_id to the parent.*parent to call dalan_wait with request_id and call_me_back true/);
+    assert.match(output['skills/dalan/SKILL.md'],/Codex plugin.*dalan_work_recover.*dalan_work_questions.*request_id.*subagent_id/);
     assert.match(a.developer_instructions,/never infer cancellation/);
     assert.deepEqual(m.mcp_servers.dalan,JSON.parse(output['.mcp.json']).mcpServers.dalan);
   } finally{rmSync(root,{recursive:true,force:true});}

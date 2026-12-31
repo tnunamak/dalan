@@ -6,6 +6,9 @@
 import { execFile } from 'node:child_process';
 import { requesterRepositoryAllowance } from './requester-repo-policy.mjs';
 import { isCommitSha } from './assignment-input.mjs';
+import { callerHome } from './default-home.mjs';
+import { ghLoginHome } from './gh-env.mjs';
+import { neverAsk } from './git-env.mjs';
 import { validPrBase } from './publication-binding.mjs';
 import { completeShortCommit, inspectLocalWork, shownFolder, workingTreeDiff, INPUT_PATCH_MAX_BYTES } from './local-work.mjs';
 
@@ -17,12 +20,22 @@ const REF = /^(?:#\d{1,9}|[A-Za-z0-9_][A-Za-z0-9._\/+@#-]{0,199})$/;
 
 // What gh and git print when the network, not the name, is the problem. A lookup that ran out of time is the same case.
 const NO_NETWORK = /could not resolve host|error connecting to|failed to connect|couldn't connect|connection (?:refused|reset|timed out)|network is unreachable|no route to host|temporary failure in name resolution|no such host/i;
-// `failures` collects, per command, whether the network failed.
+// What git prints when GitHub shows nothing without a sign-in: a private repository, or a name that does not exist.
+const NO_SIGN_IN = /could not read (?:username|password)|authentication failed|repository\b.*\bnot found/i;
+// These lookups are the caller's own. `dalan` runs with the service's home, where neither gh nor git knows the caller's sign-in,
+// so they get the caller's home, unless a login was chosen for the service.
+function lookupEnv(file) {
+  const env = process.env, home = callerHome(env);
+  const own = file === 'gh' ? ghLoginHome(env, () => home) : home;
+  // Repositories are always those of github.com: a GH_HOST of the caller must not get their names.
+  return neverAsk({ ...env, ...(own ? { HOME: own } : {}), GH_PROMPT_DISABLED: '1', GH_HOST: 'github.com' });
+}
+// `failures` collects, per command, whether the network failed; `failures.signIn` says that the last one lacked a sign-in.
 function run(file, args, failures = [], timeout = 20000) {
   return new Promise(resolve => {
-    execFile(file, args, { timeout, encoding: 'utf8', maxBuffer: 1024 * 1024, env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' } },
+    execFile(file, args, { timeout, encoding: 'utf8', maxBuffer: 1024 * 1024, env: lookupEnv(file) },
       (error, stdout, stderr) => {
-        if (error) failures.push(error.killed === true || NO_NETWORK.test(String(stderr ?? '')));
+        if (error) { failures.push(error.killed === true || NO_NETWORK.test(String(stderr ?? ''))); failures.signIn = NO_SIGN_IN.test(String(stderr ?? '')); }
         resolve(error ? null : String(stdout));
       });
   });
@@ -220,6 +233,7 @@ export async function resolveGithubCommit(repo, ref, { cwd } = {}) {
     throw unresolved(`could not resolve ${ref} of ${repo} to a pushed commit${local?.problem ? ` (${local.problem})` : ''}: send the full 40-character commit, or a branch name`);
   }
   if (unreachable) throw offlineError(ref, repo);
+  if (failures.signIn) throw Object.assign(unresolved(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit, because GitHub does not show this repository to this computer. If it is private, sign in here with \`gh auth login\`, using an account that can read it. Otherwise check the name`), { sign_in: true });
   throw unresolved(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit`);
 }
 

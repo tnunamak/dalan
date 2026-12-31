@@ -6,7 +6,7 @@ These steps are for Muse. For ChatGPT, type `chatgpt` wherever a command says `m
 
 ## Install it
 
-Before you begin, check the [CLI prerequisites](getting-started.md#1-install), including Git and Python 3.8 or newer on Dalan’s service PATH.
+Before you begin, check the [CLI prerequisites](getting-started.md#1-install), including Git and Python 3.8 or newer on Dalan’s service PATH. If you did the public trial, first [save the results you want to keep](service-setup.md#move-from-a-trial-to-a-service), then [stop and remove it](connect-muse-or-chatgpt.md#stop).
 
 **1. Know what the web address needs.** An agent in the cloud reaches Dalan through a public web address that stays the same. The installer offers to set one up. It names the provider and says what that costs and who can read the traffic, before you agree. The usual offer is free for personal use; you need an account with that provider and its app on this computer. If you already have an HTTPS address that leads to this computer, use the second command in step 2.
 
@@ -51,7 +51,7 @@ dalan connect approve CODE --worker muse
 dalan worker allow muse OWNER/REPO
 ```
 
-**5. Add Dalan to Claude Code,** for all your projects. If you did the trial and have not removed it yet, first [remove it](connect-muse-or-chatgpt.md#stop).
+**5. Add Dalan to Claude Code,** for all your projects.
 
 ```sh
 claude plugin install dalan --marketplace tnunamak/dalan

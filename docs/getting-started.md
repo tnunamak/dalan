@@ -188,7 +188,7 @@ Send a first job that needs no repository:
 dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief "Explain what a database index does. Do not read files, run commands or call external services."
 ```
 
-`--execution none` means that Dalan runs nothing on your computer for this job. It does not stop the worker from running commands on a computer of its own; the brief above does. `--consumer owner-digest` says you read the result yourself. In a terminal that is the default. Inside a Claude Code or Codex session, leave it out and that session takes the result. `--wait` keeps the command running and prints the result here when the worker finishes. It waits up to 300 seconds by default; add `--timeout 3600` to wait up to an hour. A timeout only stops the terminal from waiting; five minutes is less than the nominal 15-minute Muse interval. It does not cancel the job. Dalan first prints a request ID; check that same ID before waiting again.
+`--execution none` skips Dalan's checks on your computer. The worker can still run commands: on a computer of its own, or on yours if you started it with [`dalan worker run`](worker-run.md). The brief above asks it not to. `--consumer owner-digest` says you read the result yourself. In a terminal that is the default. Inside a Claude Code or Codex session, leave it out and that session takes the result. `--wait` keeps the command running and prints the result here when the worker finishes. It waits up to 300 seconds by default; add `--timeout 3600` to wait up to an hour. A timeout only stops the terminal from waiting; five minutes is less than the nominal 15-minute Muse interval. It does not cancel the job. Dalan first prints a request ID; check that same ID before waiting again.
 
 If `dalan worker run` is running, it takes the job by itself. Otherwise paste the line that starts with `Send your worker:` into the worker's chat. For manual ChatGPT pickup, tell it "Take the next Dalan job." A submitted job can stay queued until a worker checks and claims it. You can also [ask Muse to look for jobs by itself](workers/muse.md#let-muse-check-by-itself), but a scheduled check may run late. If your worker is already checking on a schedule, you need not send the manual prompt; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](pull-workers.md).
 
@@ -287,7 +287,7 @@ The same grant lets a job return a patch. Save this as `change-job.json`, with y
 dalan submit --worker assistant --consumer owner-digest --file change-job.json --wait
 ```
 
-The worker changes files, may run tests on its own machine, and hands in a patch. Leave `--execution` out. On Linux, an approved check for this repository then runs on your computer only when the job's scope lets the check read the whole repository (for example `scope_paths: ["."]`), or when you have widened that repository's check read scope. With `scope_paths: ["README.md"]` as above, Dalan instead warns that the patch is untested. `--execution none` only means that Dalan runs nothing there; it forbids the worker nothing on its own machine. If no command may run at all, say so in the brief. To get changes back tested by Dalan, [turn on tested results](features/tested-results.md).
+The worker changes files, may run tests on its own machine, and hands in a patch. Leave `--execution` out. On Linux, an approved check for this repository then runs on your computer only when the job's scope lets the check read the whole repository (for example `scope_paths: ["."]`), or when you have widened that repository's check read scope. With `scope_paths: ["README.md"]` as above, Dalan instead warns that the patch is untested. `--execution none` only skips Dalan's checks there; it does not stop the worker from running commands. If no command may run at all, say so in the brief. To get changes back tested by Dalan, [turn on tested results](features/tested-results.md).
 
 ### Apply or publish a patch
 
@@ -404,8 +404,8 @@ Press Ctrl-C in the `dalan worker run` terminal to stop the runner. In the trial
 
 | Feature | What it does | Guide |
 |---|---|---|
-| Questions | The worker asks; you or your agent answer; the job continues. | [Questions and messages](features/messaging.md) |
-| Messaging | Send a note to a running job, or a message to a worker. | [Questions and messages](features/messaging.md) |
+| Questions | The worker asks; you or your agent answer; the job continues. A worker that `dalan worker run` starts cannot ask. | [Questions and messages](features/messaging.md) |
+| Messaging | Send a note to a running job, or a message to a worker. A worker that `dalan worker run` starts gets no notes sent after it began. | [Questions and messages](features/messaging.md) |
 | Chaining | Follow one job with another, on the same worker or a new one. | [Chain jobs](features/chaining.md) |
 | Host tools | Give a worker a tool that runs a command on your computer, such as a test suite. | [Host tool calls](features/host-tools.md) |
 | Tested results | Let jobs on a repository run its tests on your computer, so results come back tested. | [Turn on tested results](features/tested-results.md) |

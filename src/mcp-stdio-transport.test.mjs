@@ -290,6 +290,19 @@ function recordSpawns(t,replies) {
   return calls;
 }
 
+test('only an identified Codex session gets callback instructions on submit, without starting a wait', async t => {
+  const request_id = 'req_callback_offer';
+  const calls = recordSpawns(t, () => ({request_id, status:'queued', verdict:'admissible'}));
+  const args = {assignment:{schema_version:1,request_id,brief:'x',inputs:[],expected_output:'x',execution_scope:'read-only'},worker:'dot',execution:'none'};
+  const send = async meta => (await handleFrame({jsonrpc:'2.0', id:1, method:'tools/call',
+    params:{name:'dalan_submit', arguments:args, _meta:meta}}, {clientProfile:{id:'codex-cli',toolTimeoutSec:340}, callbacks:{}})).result;
+  const id = '00000000-0000-7000-8000-000000000001';
+  const reply = await send({sessionId:id, threadId:id});
+  assert.match(reply.structuredContent.result_return, /req_callback_offer.*call_me_back true.*turn.*plan/);
+  assert.doesNotMatch(JSON.stringify(await send({})), /call_me_back/);
+  assert.ok(calls.every(({args}) => ['submit','status'].includes(args[0])));
+});
+
 test('dalan_submit forwards saved tool names as --use-tool flags and dalan_tools lists them', async t => {
   const calls=recordSpawns(t,args=>args[0]==='tool'?{tools:[{name:'print_receipt',class:'write',description:'Prints a receipt.'}]}:{request_id:'req_saved_tool_1',verdict:'admissible'});
   const frame=(name,arguments_)=>handleFrame({jsonrpc:'2.0',id:7,method:'tools/call',params:{name,arguments:arguments_}});

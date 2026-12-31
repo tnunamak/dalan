@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { gitEnv } from './git-env.mjs';
+import { gitEnv, neverAsk } from './git-env.mjs';
 import { ghEnv } from './gh-env.mjs';
 import { githubPushRepo, listPatchFiles, publicationBudget, scanPublicationText, verifyPreparedBlobs, verifyPreparedEntries } from './patch-apply.mjs';
 import { writableScope } from './workspace.mjs';
@@ -99,7 +99,7 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
   const ref = `refs/heads/${branch}`;
   const budget = publicationBudget(timeoutMs);
   const localEnv = gitEnv(); delete localEnv.GIT_ASKPASS; localEnv.GIT_NO_REPLACE_OBJECTS = '1';
-  const netEnv = { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' };
+  const netEnv = neverAsk(ghEnv());
   must(clone, ['rev-parse', '--show-toplevel'], { env: localEnv, label: 'verify the clone' });
   const has = sha => run(clone, ['cat-file', '-e', `${sha}^{commit}`], { env: localEnv, label: 'look for the commit' }).status === 0;
   if (!has(expectedSha)) {

@@ -21,7 +21,7 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 |---|---|---|---|---|---|---|---|---|---|
 | Claude Code | Plugin (MCP, subagent, skill) | Yes | **Push**: background task (Claude Code 2.1.332+) | Yes | CLI | Yes | Yes | CLI | [Claude Code](claude-code.md) |
 | T3 Code | Plugin or CLI, plus thread delivery | Yes | **Push**: result posted to the thread | Yes, in the thread | CLI | Yes | Yes | CLI | [T3 Code](../t3-integration.md) |
-| Codex CLI | Plugin (MCP, agent, skill) | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [Codex CLI](codex-cli.md) |
+| Codex CLI | Plugin (MCP, agent, skill) | Yes | Wait or ask for a message | Yes | CLI | Yes | Yes | CLI | [Codex CLI](codex-cli.md) |
 | Cursor | MCP, agent and skill files | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [Cursor](cursor.md) |
 | Gemini CLI | MCP | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [Gemini CLI](gemini-cli.md) |
 | VS Code Copilot | MCP and agent file | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [VS Code Copilot](vscode-copilot.md) |
@@ -49,7 +49,7 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 
 - **Native MCP Tasks.** Without them there is no `dalan_delegate`: the agent calls `dalan_submit`, then `dalan_wait`. For Codex CLI, Dalan offers Tasks only on a request that itself declares the Tasks extension.
 - **Agent shell.** Claude Desktop is the one row whose agent has no terminal. It cannot install Dalan, check `dalan status` or run the CLI-only features, so it names those steps for you to run. Its entry holds absolute paths because the app starts the command without a shell.
-- **Push.** No local client has a completion push from Dalan today. The agent keeps the request ID and calls `dalan_wait` or `dalan_result`.
+- **Push.** Local tools send no unsolicited messages. In Codex CLI, the agent can [ask for a message](codex-cli.md#continue-when-a-job-stops) with `dalan_wait`.
 - **Elicitation.** Several of these clients document elicitation, but Dalan does not rely on it. Worker questions go through `dalan_questions` and `dalan_answer` in every client.
 - **Tool limit.** Dalan shows 11 tools, or 27 with `DALAN_TOOLS=full` (`dalan_delegate` not counted). A test keeps that under each documented limit.
 - **`--write`.** For plain JSON, this adds the `dalan` entry, leaves an identical entry alone, and preserves other servers and settings. `--path FILE` selects a different file. A differing `dalan` entry is left untouched unless you explicitly use `--write --replace-existing`.
