@@ -69,6 +69,7 @@
   "node --test scripts/dalan-first-run-output-test.mjs",
   "timeout --kill-after=5s 180s nice -n 10 node scripts/dalan-mcp-test.mjs",
   "node --test src/mcp-stdio-transport.test.mjs",
+  "node --test src/codex-callback.test.mjs",
   "node --test src/mcp-sdk-binding.test.mjs",
   "node --test src/continuing-events.test.mjs",
   "node --test src/thread-messages.test.mjs src/artifact-expiry.test.mjs",

@@ -174,9 +174,9 @@ test('(d) one harness, one identity: only the dalan MCP server and no host crede
       const body=file in codexGenerated?codexGenerated[file]:file in generated?generated[file]:text(file);
       const json=JSON.parse(body);
       assert.deepEqual(Object.keys(servers(json)),['dalan'],file+' must name only the dalan server');
-      // The one setting: these agents call tools that the short list hides.
+      // These agents need the full list. Codex also passes its tool timeout to the server.
       const setting=file.startsWith('opencode/')?'environment':'env', {[setting]:env,...entry}=servers(json).dalan;
-      assert.deepEqual(env,{DALAN_TOOLS:'full'},file);
+      assert.deepEqual(env,{DALAN_TOOLS:'full',...(host==='codex'?{DALAN_CODEX_TOOL_TIMEOUT_SEC:String(entry.tool_timeout_sec)}:{})},file);
       servers(json).dalan=entry;
       keyed(json,(key,path)=>assert.doesNotMatch(key,credentialKey,file+path+' is a host credential or worker identity'));
     }

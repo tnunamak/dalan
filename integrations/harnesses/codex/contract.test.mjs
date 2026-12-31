@@ -15,7 +15,7 @@ test('one Codex native agent and canonical skill, with usable local MCP manifest
   assert.equal(plugin.name,contract.type);
   assert.equal(plugin.mcpServers,'./.mcp.json');
   assert.equal(plugin.skills,'./skills/');
-  assert.deepEqual(JSON.parse(output['.mcp.json']).mcpServers.dalan,{command:'dalan',args:['mcp'],env:{DALAN_TOOLS:'full'},env_vars:['DALAN_WORKER_RUN','T3CODE_THREAD_ID'],tool_timeout_sec:67,enabled_tools:contract.tools});
+  assert.deepEqual(JSON.parse(output['.mcp.json']).mcpServers.dalan,{command:'dalan',args:['mcp','--client','codex-cli'],env:{DALAN_TOOLS:'full',DALAN_CODEX_TOOL_TIMEOUT_SEC:'67'},env_vars:['DALAN_WORKER_RUN','T3CODE_THREAD_ID','CODEX_HOME'],tool_timeout_sec:67,enabled_tools:contract.tools});
   const root=mkdtempSync(join(tmpdir(),'dalan-codex-contract-'));
   try {
     const agent=join(root,'agent.toml'),mcp=join(root,'mcp.toml');

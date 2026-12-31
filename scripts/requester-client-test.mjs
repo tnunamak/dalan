@@ -86,7 +86,7 @@ test('server entries carry the client launch shape and only an explicit home', (
   assert.deepEqual(entry('cursor'), { command: 'dalan', args: ['mcp', '--client', 'cursor'], env: { DALAN_TOOLS: 'short' } });
   assert.deepEqual(entry('vscode-copilot'), { type: 'stdio', command: 'dalan', args: ['mcp', '--client', 'vscode-copilot'], env: { DALAN_TOOLS: 'short' }, tools: ['*'] });
   assert.deepEqual(entry('opencode'), { type: 'local', command: ['dalan', 'mcp', '--client', 'opencode'], enabled: true, timeout: 305000, environment: { DALAN_TOOLS: 'short' } });
-  assert.deepEqual(entry('codex-cli'), { command: 'dalan', args: ['mcp', '--client', 'codex-cli'], tool_timeout_sec: 340, env: { DALAN_TOOLS: 'short' } });
+  assert.deepEqual(entry('codex-cli'), { command: 'dalan', args: ['mcp', '--client', 'codex-cli'], tool_timeout_sec: 340, env_vars: ['CODEX_HOME'], env: { DALAN_TOOLS: 'short' } });
   const homed = serverEntry(requesterClientProfile('opencode'), { env: {}, home: '/b/home', command: '/usr/bin/dalan' });
   assert.deepEqual(homed.command, ['/usr/bin/dalan', 'mcp', '--client', 'opencode']);
   assert.deepEqual(homed.environment, { DALAN_TOOLS: 'short', DALAN_HOME: '/b/home' });

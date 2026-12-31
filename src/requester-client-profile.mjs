@@ -71,7 +71,7 @@ export const REQUESTER_CLIENTS = Object.freeze([
     config: {
       format: 'toml', key: ['mcp_servers'],
       file: ({ env }) => path.join((typeof env.CODEX_HOME === 'string' && env.CODEX_HOME.trim()) || path.join(homeDir(env), '.codex'), 'config.toml'),
-      entry: ({ command, args, home }) => ({ command, args: [...args], tool_timeout_sec: 340, env: entryEnv(home) }),
+      entry: ({ command, args, home }) => ({ command, args: [...args], tool_timeout_sec: 340, env_vars: ['CODEX_HOME'], env: entryEnv(home) }),
     },
     source: { url: 'https://learn.chatgpt.com/docs/extend/mcp?surface=cli', checkedAt: '2026-12-14' },
   }),
@@ -169,7 +169,8 @@ function instructionsFor(profile) {
   const tasks = profile.tasks === 'negotiated'
     ? ' Native Tasks are offered only on a request that negotiates them.' : '';
   const shell = profile.shell ? '' : ' The agent has no shell: name the steps that need a terminal instead of running them.';
-  return `${profile.name} uses ordinary requester tools. Save the returned request_id. Use dalan_wait or dalan_result to check for completion; reopen the same Dalan home and reuse that ID if the session ends. Use dalan_questions and dalan_answer for clarification. No completion push is configured.${tasks}${shell}`;
+  const notice = profile.id === 'codex-cli' ? ' For a message when the job stops, call dalan_wait with call_me_back true. If unavailable, wait without it.' : ' No completion push is configured.';
+  return `${profile.name} uses ordinary requester tools. Save the returned request_id. Use dalan_wait or dalan_result to check for completion; reopen the same Dalan home and reuse that ID if the session ends. Use dalan_questions and dalan_answer for clarification.${notice}${tasks}${shell}`;
 }
 
 // A literal absolute path with no interpolation or control characters. Clients such as VS Code expand `${...}`.

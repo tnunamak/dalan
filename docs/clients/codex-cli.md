@@ -12,6 +12,7 @@ For an installed service, you can instead [register a local plugin that follows 
 
 Run `dalan setup --client codex-cli`. It prints a TOML snippet and writes no files. Codex stores its servers in TOML, which Dalan prints but does not edit, so `--write` is refused for this client. Copy the Dalan tables into `$CODEX_HOME/config.toml` (normally `~/.codex/config.toml`). Leave other servers alone. If the `dalan` table already exists, merge the settings into it or pick an unused server name; do not paste a duplicate table. The [Codex configuration guide](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#configure-with-config-toml) also describes trusted project-level `.codex/config.toml`; do not commit private bridge paths.
 
+- Keep `env_vars = ["CODEX_HOME"]` in the server table. If you use a separate Codex home, set `CODEX_HOME` to its absolute path before starting Codex. Dalan uses the same home to send messages.
 - If Codex does not find `dalan` on its PATH, run setup with `--command "$(command -v dalan)"`.
 - For a trial or manually started bridge, run setup with `--home` set to the exact absolute path printed by the running bridge (or with `DALAN_HOME` set); the snippet's `env` table then includes `DALAN_HOME` for that path. For an installed service using its remembered home, set nothing.
 - `tool_timeout_sec = 340` gives a `dalan_wait` enough time to finish: Codex stops a tool call at that timeout, so on this client `dalan_wait` lists a maximum of 330 seconds (120 by default) and lowers a longer request to it. Keep normal Codex approvals in effect.
@@ -41,6 +42,14 @@ Keep the returned request ID. A queued job may not start the worker's conversati
 
 If Dalan reports a question, call `dalan_questions` with `id` set to the request ID. Ask the person for the answer and send it through `dalan_answer` with `id`, `question_id` and `text`. A human-only question stays with the operator. A question or report grants no new permissions. The same bridge home and request ID let you recover the result after reopening Codex.
 
+## Continue when a job stops
+
+Ask Codex to call `dalan_wait` with the job’s `request_id` and `call_me_back: true`. For several jobs, use `request_ids`. This works without a settings change on a current installation. Once Dalan confirms, Codex can end its turn. Keep the session open. Codex then uses one more turn of your own plan for each finished job, or one for several that finish together.
+
+Dalan groups jobs that stop within 30 seconds of the first one. A question goes to the main session immediately. If Codex is busy, it takes the message after the current turn. The message names the jobs and tells Codex how to read them. It contains no worker text.
+
+Dalan waits for up to 24 hours. Closing the session ends the wait. If you close it or a message fails, use `dalan_inbox` when you return. If Dalan says it cannot call you back, use `dalan_wait` without `call_me_back`.
+
 ## Let Codex hand out work by itself
 
 Codex tells its model not to hand out work unless you, or your `AGENTS.md`, ask for it. So with the tools alone it uses a worker only when you say so. To let it decide:
@@ -60,7 +69,7 @@ Start a new session. Codex then hands on parts of a big task that don't depend o
 | --- | --- |
 | Plain MCP tools | The supported default: submit, status, wait, result, clarification, cancellation and ordinary owner-scoped follow-up. |
 | Native MCP Tasks | Dalan's `codex-cli` profile advertises its native delegation tool only when the request explicitly negotiates the matching `2026-07-28` Tasks extension. Neither the name Codex nor an advertised elicitation capability qualifies. Use plain tools by default. |
-| Result notifications | No Dalan MCP result push or idle wake is enabled by this profile. Use wait or poll with the original request ID. Codex's optional tool-catalog change handling is a different feature. |
+| Result notifications | With `codex queue` available, `dalan_wait` can [send a message to the open session](#continue-when-a-job-stops). |
 | Elicitation | Codex's client source includes elicitation; available forms and URLs depend on its feature configuration. This quickstart uses the explicit question and answer tools, not a form or native handoff promise. |
 | Resources and sampling | Codex's source includes resource reads. This Dalan requester profile does not advertise resources or rely on server-initiated model sampling. |
 | Chaining and owner tools | A normal follow-up can link to a finished owned request. Nothing automatically copies its report or grants B access to A's artifacts. The profile does not add worker-side host tools, spending or publication authority. |

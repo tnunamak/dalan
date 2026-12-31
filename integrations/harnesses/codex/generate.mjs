@@ -13,15 +13,16 @@ export function codexFiles({toolTimeoutSec=335,sharedDir=join(here,'..','shared'
     ||!c.tools.includes('dalan_work_offer')||!c.tools.includes('dalan_work_recover')||!c.tools.includes('dalan_work_follow'))throw Error('invalid tools');
   const json=x=>JSON.stringify(x,null,2)+'\n';
   const budget=Math.min(toolTimeoutSec<=335?300:requesterWaitMaxSec,toolTimeoutSec-requesterWaitHostMarginSec);
-  // Pass only the existing worker marker and the optional requesting thread identifier.
-  // Not CODEX_THREAD_ID: it would name the Codex session as the reader, and Dalan refuses such a job, because it cannot wake that session.
-  const envVars=['DALAN_WORKER_RUN','T3CODE_THREAD_ID'];
-  const server={command:'dalan',args:['mcp'],env:{DALAN_TOOLS:'full'},env_vars:envVars,tool_timeout_sec:toolTimeoutSec,enabled_tools:c.tools};
+  // The queue uses the same home as Codex. The session comes from each tool call, never CODEX_THREAD_ID.
+  const envVars=['DALAN_WORKER_RUN','T3CODE_THREAD_ID','CODEX_HOME'];
+  // A custom host timeout can allow longer ordinary waits than the setup snippet does.
+  const env={DALAN_TOOLS:'full',DALAN_CODEX_TOOL_TIMEOUT_SEC:String(toolTimeoutSec)};
+  const server={command:'dalan',args:['mcp','--client','codex-cli'],env,env_vars:envVars,tool_timeout_sec:toolTimeoutSec,enabled_tools:c.tools};
   const settings=`# This agent calls tools that the short list hides, so keep DALAN_TOOLS at full.
 [mcp_servers.dalan]
 command = "dalan"
-args = ["mcp"]
-env = { DALAN_TOOLS = "full" }
+args = ["mcp", "--client", "codex-cli"]
+env = { ${Object.entries(env).map(([key,value])=>key+' = '+JSON.stringify(value)).join(', ')} }
 env_vars = ${JSON.stringify(envVars)}
 tool_timeout_sec = ${toolTimeoutSec}
 enabled_tools = ${JSON.stringify(c.tools)}
@@ -42,7 +43,7 @@ Use only the authorized Dalan MCP route for the delegated task. Do not perform t
 
 Pass the entire authorized assignment and the owner-selected relative local_context_file with require_local_context when required. Set the stable work ID at assignment.request_id; do not send top-level request_id with an offer or follow-up. On a first task with no IDs, pick a work ID unique to this task yourself (8-128 letters, digits, _ or -, not starting with a dash; add a random suffix), reuse it on any retry of the same task, and never decline because IDs are missing. Save the original work ID and subagent_id. Use dalan_work_offer once; on uncertainty recover or retry the same keyed offer exactly, never local repeat or a new job.
 
-Use dalan_work_recover with the original handle and request. For a new follow-up assignment call dalan_work_follow with the same subagent_id, original prior_request_id, and a distinct stable assignment.request_id. Report questions to the parent, not as completion. Wait in bounded dalan_wait slices of at most ${budget} seconds and honor the parent deadline. Tool or host wait expiry means pending; never infer cancellation or safe failover.
+Use dalan_work_recover with the original handle and request. For a new follow-up assignment call dalan_work_follow with the same subagent_id, original prior_request_id, and a distinct stable assignment.request_id. Report questions to the parent, not as completion. If the parent asks for a message when the job stops, call dalan_wait with call_me_back true. Once confirmed, report the pending job and its IDs to the parent. The message goes to the main session. Otherwise use dalan_wait in intervals of at most ${budget} seconds and honor the parent deadline. Tool or host wait expiry means pending; never infer cancellation or safe failover.
 
 Provide the exact decoded report.result as native final output with no rewriting; retain its receipt and IDs in native context. If the report is missing or clipped, keep the IDs and report that exact output is unverified rather than inventing it.
 """

@@ -274,7 +274,7 @@ test('a new folder keeps the Dalan home and the context folder that a plugin set
   for(const [h,plugin] of [['claude','plugins/dalan'],['codex','plugins/dalan']]) f.put(path.join(f.folder[h],plugin,'.mcp.json'),{mcpServers:{dalan:{command:'dalan',args:['mcp'],env:{...env,...more}}}});
   await configureRequesterPlugins({...f,candidate,version:'0.9.124',action:'on'});
   const built=h=>JSON.parse(fs.readFileSync(path.join(f.home,'requester-integrations/local/current',h,'.mcp.json'),'utf8')).mcpServers.dalan;
-  for(const h of ['claude','codex']) {const {DALAN_PLUGIN_TOOLS,...kept}=built(h).env;assert.ok(DALAN_PLUGIN_TOOLS.includes('dalan_wait'));assert.deepEqual(kept,{DALAN_TOOLS:'full',...env});}
+  for(const h of ['claude','codex']) {const {DALAN_PLUGIN_TOOLS,...kept}=built(h).env;assert.ok(DALAN_PLUGIN_TOOLS.includes('dalan_wait'));assert.deepEqual(kept,{DALAN_TOOLS:'full',...(h==='codex'?{DALAN_CODEX_TOOL_TIMEOUT_SEC:'335'}:{}),...env});}
 }));
 
 test('a new folder does not keep the home of another Dalan, which would run that Dalan\'s program',byHand(async f=>{
@@ -283,7 +283,7 @@ test('a new folder does not keep the home of another Dalan, which would run that
   await configureRequesterPlugins({...f,candidate,version:'0.9.124',action:'on'});
   for(const h of ['claude','codex']) {
     const {DALAN_PLUGIN_TOOLS,...env}=JSON.parse(fs.readFileSync(path.join(f.home,'requester-integrations/local/current',h,'.mcp.json'),'utf8')).mcpServers.dalan.env;
-    assert.deepEqual(env,{DALAN_TOOLS:'full',DALAN_HOME:f.home,DALAN_REQUESTER_CONTEXT_ROOT:context});
+    assert.deepEqual(env,{DALAN_TOOLS:'full',...(h==='codex'?{DALAN_CODEX_TOOL_TIMEOUT_SEC:'335'}:{}),DALAN_HOME:f.home,DALAN_REQUESTER_CONTEXT_ROOT:context});
   }
 }));
 

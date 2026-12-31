@@ -5,6 +5,7 @@ import { MAX_STATED_MINUTES } from './stated-minutes.mjs';
 import {artifactProjectionRefusal,matchesArtifactProjection,requestsOnwardProjection,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
 import {assignmentAttemptsSchema,validateAssignmentAttempts,INVALID_ATTEMPT_CONTROLS} from './assignment-attempt-controls.mjs';
 import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitMaxFor,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
+import { codexCallbacks, codexSession } from './codex-callback.mjs';
 import {WAIT_BATCH_MAX} from './wait-batch-summary.mjs';
 import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
@@ -668,7 +669,7 @@ const readingJobNote = (asked, sent) => asked.execution_scope === undefined && a
 
 // A client that names no session of its own is one session for as long as this program runs.
 const PROCESS_SESSION = randomUUID();
-async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
+async function submit(rawArgs, extraFlags = [], {forecast = false, canCallBack = false} = {}) {
   if(forecast)validateMcpSubmitControls({...rawArgs,dry_run:true});
   try { rawArgs = withResolvedConsumer(rawArgs); }
   catch (e) { return { isError: true, value: { error: e.message, code: e.code, fix: e.fix, request_certainty: 'not_sent' } }; }
@@ -756,7 +757,10 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   }
   const { run, value, error } = sent;
   // Only of a job that is there: a refusal can come as a value too, and then the command does not end with 0.
-  if (unwoken && run.code === 0 && !args.dry_run && !forecast) instead.result_return = `Nobody is woken when the result is there. Call dalan_wait with request_id ${assignment.request_id} now, or read it later with dalan_result.`;
+  if (run.code === 0 && !args.dry_run && !forecast) {
+    if (canCallBack) instead.result_return = `Call dalan_wait with request_id ${assignment.request_id} and call_me_back true to continue when the job stops. Keep this session open. Each message uses one turn of your own Codex plan. If unavailable, wait without call_me_back.`;
+    else if (unwoken) instead.result_return = `Nobody is woken when the result is there. Call dalan_wait with request_id ${assignment.request_id} now, or read it later with dalan_result.`;
+  }
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
   if (value !== undefined) return { value: { ...(repeated && value.duplicate === true ? { already_sent: alreadySentNote(assignment.request_id) } : {}), ...instead, ...(forecast ? {} : await noWorkerWarning(value, value.sent_to?.worker ?? args.worker)), ...(!forecast && !args.dry_run && run.code === 0 ? readingJobNote(rawArgs, assignment) : {}), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: run.code === 0 ? filled : filled.map(line => line.replace('the job carries your changes', value.request_certainty === 'unconfirmed' ? 'the job MAY carry your changes' : 'the job would carry your changes')) } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
@@ -794,7 +798,7 @@ const workConsumer = (args, handle, delivery) => args.consumer ?? (delivery === 
 const namedMcpReader = () => readerNames({env:process.env}).length ? [] : ['--consumer','owner-digest'];
 const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--peek'] : namedMcpReader());
 const readQuestions = id => readCli('questions', id);
-const submitJob = (args, flags = []) => {
+const submitJob = (args, flags = [], options) => {
   if (args.after === undefined && (args.pass_result !== undefined || args.on_failure !== undefined)) throw fail('pass_result and on_failure need after (the request ID of the job to wait for)');
   // The prior result is appended to a literal brief (held-followups withPriorResult); a structured objective has no
   // brief to append to and the bridge refuses it. Say so here, before anything is sent, with the way out.
@@ -805,7 +809,7 @@ const submitJob = (args, flags = []) => {
       throw fail('pass_result_requires_brief: pass_result needs a plain literal brief (top-level brief/task or assignment.brief) with no assignment.objective/stop_rule; put the objective and stop rule into the brief text and remove assignment.objective/stop_rule, or omit pass_result. Nothing was sent.');
   }
   return submit(args, [...flags, ...(args.follows ? ['--follows', args.follows] : []), ...(args.after ? ['--after', args.after] : []),
-    ...(args.pass_result === true ? ['--pass-result'] : []), ...(args.on_failure ? ['--on-failure', args.on_failure] : [])]);
+    ...(args.pass_result === true ? ['--pass-result'] : []), ...(args.on_failure ? ['--on-failure', args.on_failure] : [])], options);
 };
 
 // The command as it works here: under npx, or with a trial's home, a bare `dalan` does not exist or finds another bridge.
@@ -833,7 +837,7 @@ const applyFields = (id, job) => ({apply_command:applyCommand(id), apply_next:ap
 const unusableWait = id => `Dalan's reply was not usable. Call dalan_result with request_id ${id}. Do not send the job again.`;
 
 const handlers = {
-  async dalan_submit(args) { return asResult(await submitJob(args)); },
+  async dalan_submit(args, { root } = {}) { return asResult(await submitJob(args, [], {canCallBack:!!root})); },
   async dalan_forecast(args) { return asResult({...await submit(args, [], { forecast: true }),readCommand:"dalan submit --dry-run --stdin --json (give the same assignment as JSON on stdin)"}); },
   async dalan_correct(args) { return asResult(await submit(args, ['--revises', args.revises])); },
   async dalan_jobs(args) {
@@ -860,10 +864,18 @@ const handlers = {
   },
   dalan_untell: args => cliMutation('untell', [args.message_id, ...messageWorkerFlags(args.worker)]),
   dalan_accept: args => { if (args.note?.startsWith('-') || args.note?.includes('\u0000')) throw fail('note text must not start with a dash or contain NUL'); return cliMutation(args.verdict, [args.request_id, ...(args.note === undefined ? [] : ['--note', args.note]), '--actor-kind', 'agent', ...(args.expected_result_digest === undefined ? [] : ['--expected-result-digest', args.expected_result_digest])], args.request_id); },
-  async dalan_wait(args,{signal}={}) {
+  async dalan_wait(args,{signal,callbacks,root}={}) {
     const seconds=requesterWaitSeconds(args.timeout_seconds);
     if((args.request_id===undefined)===(args.request_ids===undefined)) throw fail('dalan_wait takes request_id for one job or request_ids for several');
     if(args.request_ids&&!(args.request_ids.length&&args.request_ids.every(id=>new RegExp(existingRequestId.pattern).test(id)))) throw fail('request_ids must hold the request_id of each job');
+    if (args.call_me_back) {
+      const ids = [...new Set(args.request_ids ?? [args.request_id])];
+      if (ids.length > WAIT_BATCH_MAX) throw fail(`dalan_wait takes at most ${WAIT_BATCH_MAX} jobs`);
+      if (!callbacks) throw fail('This Codex session cannot be called back. Call dalan_wait again without call_me_back.');
+      const error = await callbacks.arm(root, ids, signal);
+      if (error) throw fail(error);
+      return asResult({value:{message:'This session gets a message when the job stops. You may end your turn. Keep this session open. Each message uses one turn of your own Codex plan.'}});
+    }
     if(args.request_ids) return waitForSeveral([...new Set(args.request_ids)],seconds,signal);
     const run = await runCli(['wait', args.request_id, '--timeout', String(seconds), ...namedMcpReader()], { timeoutMs:requesterWaitChildMs(seconds),signal });
     const invalidReply=()=>asResult({isError:true,value:{code:'wait_reply_invalid',request_id:args.request_id,error:unusableWait(args.request_id)}});
@@ -1617,7 +1629,7 @@ async function waitForSeveral(ids,seconds,signal) {
     ...(finished?{next:'Read each finished job with dalan_result.'}:{})}});
 }
 export async function callTool(name, rawArgs, options) {
-  const tool = TOOLS.find(t => t.name === name);
+  const tool = toolsFor(options?.clientProfile).find(t => t.name === name);
   return tool ? invokeTool(tool, rawArgs,args=>handlers[name](args,options)) : null;
 }
 
@@ -1629,13 +1641,16 @@ const taskMethods = new Set(['tasks/get', 'tasks/update', 'tasks/cancel']);
 // whose maximum, schema and description say so; the call path lowers a longer request to the same cap.
 function toolsFor(profile) {
   const cap=requesterWaitMaxFor(profile);
-  if(cap>=WAIT_MAX) return TOOLS;
+  const codex = profile?.id === 'codex-cli' && !process.env[RUN_MARKER];
+  if(cap>=WAIT_MAX && !codex) return TOOLS;
   return TOOLS.map(tool=>tool.name!=='dalan_wait'?tool:{...tool,
-    description:tool.description.replace(`maximum ${WAIT_MAX}`,`maximum ${cap} on this client, which stops a tool call after ${profile.toolTimeoutSec} s`),
+    ...(codex ? {annotations:{...tool.annotations,readOnlyHint:false}} : {}),
+    description:(codex ? 'Set call_me_back true to return now and continue in the main Codex session when a job stops. Keep it open. Each message uses one turn of your own Codex plan. Otherwise wait here. ' : '') + tool.description.replace(`maximum ${WAIT_MAX}`,`maximum ${cap} on this client, which stops a tool call after ${profile.toolTimeoutSec} s`),
     inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,
+      ...(codex ? {call_me_back:{type:'boolean',description:'Send one message for jobs that stop together. Questions arrive at once. Wait up to 24 hours. Ignores timeout_seconds.'}} : {}),
       timeout_seconds:{...tool.inputSchema.properties.timeout_seconds,maximum:cap,description:`Seconds; values above ${cap} are lowered to ${cap} because this client stops a tool call after ${profile.toolTimeoutSec} s.`}}}});
 }
-export async function handleFrame(message, {requesterWork=localRequesterWork,signal,clientProfile,pluginTools}={}) {
+export async function handleFrame(message, {requesterWork=localRequesterWork,signal,clientProfile,pluginTools,callbacks}={}) {
   const candidateId = message?.id;
   if (candidateId !== undefined && candidateId !== null && typeof candidateId !== 'string' &&
       (typeof candidateId !== 'number' || !Number.isFinite(candidateId))) return rpcError(null, -32600, 'invalid request');
@@ -1699,6 +1714,7 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         if (params.name === delegateTool.name) {
           return hasTasks ? ok(await invokeTool(delegateTool, params.arguments, tasks.delegate)) : missingTasks();
         }
+        const root = callbacks && codexSession(meta);
         const workTool = workTools.find(tool=>tool.name===params.name);
         if(workTool) {
           if(workTool.name==='dalan_work_artifact'&&[params.arguments,params._meta].some(value=>isRecord(value)&&requestsOnwardProjection(value))) {
@@ -1711,14 +1727,28 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
             if(!hasTasks)return missingTasks();
             return rpcError(id,-32602,'This ordinary application tool does not use native Tasks; call dalan_delegate explicitly.');
           }
-          return ok(await invokeTool(workTool,params.arguments,args=>{
+          const answer = await invokeTool(workTool,params.arguments,args=>{
             const {contract_version,...operation}=args;
             return requesterWork(workTool.name,operation);
-          }));
+          });
+          if (root && !answer.isError) {
+            if (workTool.name === 'dalan_work_recover' && !params.arguments?.inspect_only)
+              callbacks.read(root, answer.structuredContent?.request_id, answer.structuredContent?.status);
+            if (workTool.name === 'dalan_work_questions' || workTool.name === 'dalan_work_answer')
+              callbacks.read(root, params.arguments.request_id, 'question');
+          }
+          return ok(answer);
         }
         const waitCap=params.name==='dalan_wait'&&isRecord(params.arguments)&&Number.isInteger(params.arguments.timeout_seconds)?requesterWaitMaxFor(clientProfile):WAIT_MAX;
         const callArgs=waitCap<params.arguments?.timeout_seconds?{...params.arguments,timeout_seconds:waitCap}:params.arguments;
-        const result = await callTool(params.name, callArgs,{signal});
+        const result = await callTool(params.name, callArgs,{signal,clientProfile,callbacks,root});
+        if (root && result && !result.isError) {
+          const value = result.structuredContent;
+          if (params.name === 'dalan_result' || params.name === 'dalan_wait')
+            callbacks.read(root, value?.request_id, value?.status);
+          if (params.name === 'dalan_questions' || params.name === 'dalan_answer')
+            callbacks.read(root, callArgs.id, 'question');
+        }
         return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
       }
       default: return rpcError(id, -32601, `method not found: ${method}`);
@@ -1769,6 +1799,10 @@ export async function main({ input = process.stdin, output = process.stdout, max
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
     throw new RangeError('invalid stdio frame limit');
   }
+  const codex = clientProfile?.id === 'codex-cli' && !process.env[RUN_MARKER];
+  const timeout = Number(env.DALAN_CODEX_TOOL_TIMEOUT_SEC);
+  if (codex && Number.isSafeInteger(timeout) && timeout >= 32) clientProfile = { ...clientProfile, toolTimeoutSec: timeout };
+  const callbacks = codex ? codexCallbacks(env, localWorkLink) : null;
   const inflight=new Set(), ownerWaits=new Map();
   const abortWaits=()=>{for(const controller of ownerWaits.values())controller.abort();};
   const admitted=new PassThrough();
@@ -1781,7 +1815,7 @@ export async function main({ input = process.stdin, output = process.stdout, max
   // Use the maintained framing transport but leave Dalan's raw application
   // extension routing on its exact revision. SDK core negotiation does not
   // itself supply a server-side Tasks projection.
-  wireOutput.on('close',abortWaits);
+  wireOutput.on('close', () => { abortWaits(); callbacks?.close(); });
   wire.onmessage=message=>{
     if(message?.method==='notifications/cancelled'&&message.id===undefined){
       ownerWaits.get(message.params?.requestId)?.abort();
@@ -1792,7 +1826,7 @@ export async function main({ input = process.stdin, output = process.stdout, max
       if(ownerWaits.has(message.id)){void send(rpcError(message.id,-32600,'Duplicate active request ID')).catch(()=>{});return;}
       controller=new AbortController();ownerWaits.set(message.id,controller);
     }
-    const work=answer(message,{requesterWork,signal:controller?.signal,clientProfile,pluginTools}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
+    const work=answer(message,{requesterWork,signal:controller?.signal,clientProfile,pluginTools,callbacks}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
       process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
       if(message?.method==='tools/call'&&message.params?.name==='claim'){
         try {
@@ -1818,8 +1852,10 @@ export async function main({ input = process.stdin, output = process.stdout, max
       catch { await send(rpcError(null,-32700,'parse error')); continue; }
       admitted.write(line+'\n');
     }
+    callbacks?.close();
     await Promise.all(inflight);
   } finally {
+    callbacks?.close();
     await wire.close();
     admitted.destroy();
   }
