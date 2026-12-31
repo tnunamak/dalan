@@ -19,11 +19,11 @@ function fixture(t, steps) {
   const view = operationId => { const s = steps[at]; return { scope, operationId, revision: at, state: s?.state ?? (s ? 'blocked' : 'complete'), resources: [],
     evidence: s?.why ? { known: true, value: { summary: s.why } } : { known: false, reason: 'setup-evidence-unavailable' },
     nextAction: s && { ...s, digest: `d${at}`, disclosure: { revision: '1', text: s.terms ?? DISCLOSURE, links: [{ href: 'https://example.test/terms' }] },
-      step: { permission: { label: s.permission } }, consent: { facts: [{ label: 'Payload readers', known: true, value: 'only this computer' }], consentFactsDigest: 'f', scope: { ...scope, operation: { id: operationId, revision: at } } } } }; };
+      step: { permission: { label: s.permission }, options: s.options }, consent: { facts: [{ label: 'Payload readers', known: true, value: 'only this computer' }], consentFactsDigest: 'f', scope: { ...scope, operation: { id: operationId, revision: at } } } } }; };
   const gozar = { async readSetupOperation(ref) { return view(ref.operationId); },
     async runSetupAction(command) {
       if (command.expectedSetupRevision !== at) throw Object.assign(new Error('consent mismatch'), { code: 'consent_mismatch' });
-      if (steps[at].kind === 'gozar-runs') { approvals.push(steps[at].id); at++; }
+      if (steps[at].kind === 'gozar-runs' || command.value === steps[at].options?.[0].value) { approvals.push(steps[at].id); at++; }
       return view(command.operationId);
     } };
   // `finish`: the person did the step before the answer.
@@ -56,10 +56,19 @@ test('a step that is not done yet says so and ends without an approval', async t
 });
 
 test('a step that changes while the person answers gets its own question', async t => {
-  const { run, asked, approvals } = fixture(t, [start, signIn]);
+  const { run, said, asked, approvals } = fixture(t, [start, signIn]);
   assert.equal(await run(['finish', 'n']), false);
   assert.deepEqual(approvals, [], 'the yes to the old step approves nothing new');
+  assert.ok(said.includes('This step changed while you answered, so nothing was done.'));
   assert.equal(asked.at(-1), 'Approve "Start the sign-in"? [y/N] ');
+});
+
+test('a wrong number is asked again, and an answer in time is used', async t => {
+  const choose = { id: 'node', kind: 'provide-value', label: 'Choose', valueLabel: 'Computer', permission: 'Use this computer', options: [{ label: 'host (account)', value: 'node-1' }] };
+  const { run, said, asked } = fixture(t, [choose]);
+  assert.equal(await run(['y', 'host', 'y', '1']), true);
+  assert.ok(said.includes('1. host (account)') && said.includes('That is not one of the numbers.'));
+  assert.equal(asked[1], 'Type the number of your choice (1-1): ');
 });
 
 test('terms that change are shown again, also when they change back', async t => {

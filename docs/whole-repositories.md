@@ -17,7 +17,7 @@ npm install -g @tnunamak/dalan
 dalan service install --worker muse --enable-workspace
 ```
 
-With an address that you already have, let it send everything to `127.0.0.1:8789` on this computer and keep the public `Host` header. Then put your address in place of `YOUR_HOST` ([what your server must pass on](service-setup.md#an-existing-reverse-proxy)):
+With an address that you already have, let it send everything to `127.0.0.1:8789` on this computer and keep the public `Host` header. Dalan does not check whether the address arrives. Put your address in place of `YOUR_HOST` ([what your server must pass on](service-setup.md#an-existing-reverse-proxy)):
 
 ```sh
 npm install -g @tnunamak/dalan
@@ -61,7 +61,7 @@ The command needs Claude Code 2.1.292 or newer. Now start a new Claude Code sess
 
 <a id="results"></a>
 
-**6. Read what came back.** Claude Code tells you when a job is finished and puts the change into your project. `dalan inbox` lists the finished jobs, and `dalan get ID` shows one: the report of the agent, which should name the tests it ran on its own computer and what came out, and a line that starts with `Tests:`. If that line says that Dalan has no test result, Dalan itself ran none; run your project's tests before you keep the change.
+**6. Read what came back.** Claude Code tells you when a job is finished, shows you the change and, when you agree, puts it into your project. `dalan inbox` lists the finished jobs, and `dalan get ID` shows one: the report of the agent, which should name the tests it ran on its own computer and what came out, and a line that starts with `Tests:`. If that line says that Dalan has no test result, Dalan itself ran none; run your project's tests before you keep the change.
 
 <a id="remove-dalan"></a>
 

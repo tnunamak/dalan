@@ -90,12 +90,15 @@ function stepQuestion(action) {
 async function drive({ gozar, ref, view, say, ask, askSecret, handoff, cancelling }) {
   // Cancellation offers are separate decisions, including disconnect versus remote revocation.
   // The state can change while the person reads. Gozar then refuses the answer to the old step; the new step gets its own question.
+  let refused = false;
   const answer = async command => {
     try { return await gozar.runSetupAction(command); }
     catch (error) {
       if (error?.code !== 'consent_mismatch') throw error;
       const now = await gozar.readSetupOperation(ref);
-      if (now.revision === command.expectedSetupRevision) throw error;
+      if (now.revision === command.expectedSetupRevision) throw Object.assign(new Error('This setup step changed while you answered. Nothing was done. Run the same command again.', { cause: error }), { code: error.code });
+      say('This step changed while you answered, so nothing was done.');
+      refused = true;
       return now;
     }
   };
@@ -157,21 +160,22 @@ async function drive({ gozar, ref, view, say, ask, askSecret, handoff, cancellin
       }
     } else if (action.kind === 'provide-value') {
       const options = action.step.options;
-      const typed = await ask(`${action.valueLabel ?? action.label}: `);
+      const typed = await ask(options ? `Type the number of your choice (1-${options.length}): ` : `${action.valueLabel ?? action.label}: `);
       if (!typed) return view;
       const value = options ? options[Number(typed) - 1]?.value : typed;
-      if (!value) return view;
+      if (!value) { say('That is not one of the numbers.'); attempted = false; continue; }
       next = await answer({ ...command, value });
     } else if (followed(action)) {
       // Only an observation: the person's word cannot complete a step, and the step they finished is already another one for Gozar.
       next = await gozar.readSetupOperation(ref);
     } else next = await answer(command);
-    attempted = !followed(action) && next.state === 'blocked';
+    attempted = !followed(action) && !refused && (next.state === 'blocked' || next.nextAction?.id === action.id);
     // An attempted effect can advance the revision even when it fails. Offer it again only on a new owner invocation.
-    if (next.nextAction?.id === action.id && next.nextAction.digest === action.digest && next.state === view.state) {
+    if (!refused && next.nextAction?.id === action.id && next.nextAction.digest === action.digest && next.state === view.state) {
       say(followed(action) ? 'Dalan does not see yet that this step is done.' : next.evidence.known ? next.evidence.value.summary : 'This step did not finish.');
       return next;
     }
+    refused = false;
     view = next;
   }
 }
