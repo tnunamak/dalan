@@ -114,3 +114,20 @@ test('says closed only when the address itself is gone, and takes over a new han
   assert.equal(read().state, 'open');
   state.active = false;
 });
+
+test('a previously proven address becomes unconfirmed after repeated provider read failures',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {configDir,state,urlFile}=setup();
+  fs.writeFileSync(path.join(configDir,'service-install.json'),JSON.stringify({gozar_home:'/gozar',route_handle:{kind:'durable',id:'d',generation:1}}));
+  let failed=false,now=0;
+  globalThis.__routePublicationStub={runtime:{async routeStatus({handle}){
+    if(failed)throw Object.assign(new Error('provider unavailable'),{code:'provider_unavailable'});
+    return {handle,state:'published',published:origin,verification:{validUntil:{known:false}}};
+  }}};
+  const looked=()=>new Promise(resolve=>setImmediate(resolve));
+  const read=watchServicePublication({home:path.join(configDir,'..','home'),configDir,origin,secret:'s',canWrite:()=>state.active,clock:()=>now});
+  await looked();assert.equal(read()?.state,'open');
+  failed=true;t.mock.timers.tick(5000);await looked();assert.equal(read()?.state,'open');assert.equal(fs.existsSync(urlFile),false);
+  now=UNCONFIRMED_AFTER_MS+1;t.mock.timers.tick(5000);await looked();assert.equal(read()?.state,'unconfirmed');
+  failed=false;t.mock.timers.tick(5000);await looked();assert.equal(read()?.state,'open');state.active=false;
+});

@@ -483,3 +483,11 @@ test('get says whether the caller\'s own live claim holds the job, and says slot
     slot_note:'Not yours; slot free. You hold no live claim on this job; it is queued. Claim it to work on it; otherwise leave it.'});
   assert.ok(live.claim_id);
 });
+
+test('never-sent submit wake does not ring after sole job was claimed by polling',t=>{
+  const f=fixture(t), initial=f.list()[0];
+  f.store.claim(request,'fixture-claimant',subject,6,null,'dot','fixture-acq',60000,null,connection);
+  assert.equal(f.tick(),0);
+  assert.equal(f.store.startAttempt(initial.id,null),null);
+  const row=f.list()[0];assert.equal(row.state,'suppressed');assert.equal(row.attempts,0);assert.equal(row.last_error,"job left the queue before this wake was sent");
+});

@@ -6287,11 +6287,15 @@ export class Store {
   }); }
   ownerQuestions(id) {
     const questions=this.questions(id);
+    const assignment=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+    const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id), ordinary=!this.isProtocolJob(id);
     const latest=this.db.prepare(`SELECT disposition,at FROM ordinary_question_answer_receipts
       WHERE request_id=? AND question_id=? ORDER BY rowid DESC LIMIT 1`);
     return questions.map(question=>{
       const answer_receipt=latest.get(id,question.question_id);
-      return answer_receipt?{...question,answer_receipt:{...answer_receipt}}:question;
+      const stale=ordinary&&!question.park&&question.answer==null&&!question.consumed_at&&
+        (assignment?.status!=='claimed'||claim?.state!=='active'||claim.claim_id!==question.claim_id||claim.epoch!==question.epoch||this.leaseExpired(claim));
+      return {...question,...(stale?{answerable:false}:{}),...(answer_receipt?{answer_receipt:{...answer_receipt}}:{})};
     });
   }
   continuingModelAnswerReadback(id,ownerToken,handle,questionId) {
@@ -8596,7 +8600,7 @@ export class Store {
       const ended=requeued?.(old,{parked:true})?.ended;
       this.updatePickupClock(old.worker);
       this.laneFreed();
-      if(ended) return {request_id:id,status:'finished',failed:ended.failed,
+      if(ended) return {request_id:id,status:'finished',receipt_id:ended.receipt_id,failed:ended.failed,
         abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
       return {request_id:id,status:'queued',waiting_for_question:{question_id:park.question_id,expires_at:iso(park.expires_ms)},
         abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
@@ -8618,7 +8622,7 @@ export class Store {
     if(after?.ended) {
       this.updatePickupClock(old.worker);
       this.laneFreed();
-      return {request_id:id,status:'finished',failed:after.ended.failed,abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
+      return {request_id:id,status:'finished',receipt_id:after.ended.receipt_id,failed:after.ended.failed,abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
     }
     const handedOver=after?.moved??null;
     if(this.isProtocolJob(id)) {
@@ -10275,6 +10279,7 @@ export class Store {
     this.retireOpenQuestionsInTransaction(id,this.stamp());
     this.lifecycle(id,'withdraw_work','owner',null,undefined,{scope:`job:${id}`,outcome:'done'});
     this.lifecycle(id,'cancelled','owner');
+    sameJobAttempts.settleTerminal(this,id);
     this.db.prepare("UPDATE notifications SET state='suppressed' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(id);
     this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(this.stamp(),id);
     return {request_id:id,status:'cancelled',cancelled:true};
@@ -10377,6 +10382,7 @@ export class Store {
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='expired' WHERE request_id=? AND status='queued'").run(at,row.request_id);
       dropFinishContinuations(this.db,row.request_id);
       this.lifecycle(row.request_id,'cancelled','system','expired',null);
+      sameJobAttempts.settleTerminal(this,row.request_id);
       this.db.prepare("UPDATE notifications SET state='suppressed',last_error='assignment expired' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(row.request_id);
       this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(at,row.request_id);
       cancelled.push(row.request_id);
@@ -10398,6 +10404,7 @@ export class Store {
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='skipped_by_worker' WHERE request_id=? AND status='queued'").run(at,id);
       dropFinishContinuations(this.db,id);
       this.lifecycle(id,'cancelled','system','skipped_by_worker',null);
+      sameJobAttempts.settleTerminal(this,id);
       this.db.prepare("UPDATE notifications SET state='suppressed',last_error='skipped by worker' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(id);
       this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(at,id);
     }
@@ -10608,6 +10615,11 @@ export class Store {
       let named; try { named=JSON.parse(row.body)?.data?.request_id; } catch { /* not an assignment event body */ }
       if(this.isReleaseProbeId(row.request_id)||named!==row.request_id&&this.isReleaseProbeId(named)){
         this.db.prepare("UPDATE notifications SET state='suppressed',last_error='explicit release diagnostic' WHERE id=?").run(id);
+        return null;
+      }
+      if(row.wake_kind==='submit'&&row.state==='pending'&&row.attempt_id===null&&row.attempts===0&&
+          this.db.prepare("SELECT 1 FROM assignments WHERE status<>'queued' AND request_id IN (?,?)").get(row.request_id,named??null)) {
+        this.db.prepare("UPDATE notifications SET state='suppressed',last_error=? WHERE id=?").run(unsentWakeRetired,id);
         return null;
       }
       if(!this.workerWakeSourceReady(row)) return null;

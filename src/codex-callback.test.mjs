@@ -64,3 +64,15 @@ test('a job running as a worker cannot ask for a turn', async t => {
   } }, { clientProfile });
   assert.equal(reply.result.isError, true);
 });
+
+test('ordinary first main-session submit waits for the existing identity registration, not the door probe',async ()=>{
+  const {codexCallbacks}=await import('./codex-callback.mjs');
+  let registered,done=false,called=0;const env={};
+  const c=codexCallbacks(env,{start:()=>({address:'session:codex:'+root,close(){}}),seen:async (actual,typed)=>{
+    assert.equal(actual.CODEX_THREAD_ID,root);assert.equal(typed,false);called++;await new Promise(resolve=>{registered=resolve;});
+  }});
+  c.observe({...mainOf(root),threadId:child});await c.beforeSubmit(root);assert.equal(called,0);
+  c.observe(mainOf(root));await c.beforeSubmit(child);assert.equal(called,0);
+  const first=c.beforeSubmit(root).then(()=>{done=true;});
+  await Promise.resolve();assert.equal(called,1);assert.equal(done,false);registered();await first;assert.equal(done,true);c.close();
+});
