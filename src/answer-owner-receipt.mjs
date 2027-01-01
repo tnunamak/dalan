@@ -30,7 +30,7 @@ export function ownerQuestionCommands(listing,job) {
   const now=Date.parse(listing.bridge_time);
   return {...listing,questions:listing.questions.map(q=>{
     if(typeof q?.question_id!=='string'||!q.question_id||q.question_id.startsWith('-')||q.answered_at||q.answer!=null||q.consumed_at||
-      q.disposition==='declined'||q.purpose&&q.purpose!=='clarification'||
+      q.answerable===false||q.disposition==='declined'||q.purpose&&q.purpose!=='clarification'||
       q.park&&(q.park.state!=='parked'||q.park.respondent==='human_owner'||Date.parse(q.park.expires_at)<=now))return q;
     return {...q,answer_command:`dalan answer ${shellId(job)} ${shellId(q.question_id)} "YOUR ANSWER"`};
   })};

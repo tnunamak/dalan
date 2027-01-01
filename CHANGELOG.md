@@ -10,6 +10,7 @@ Connecting a cloud agent now leads all the way to your first change, and the age
 - **A remote agent learns how to ask.** When it only writes "QUESTION:" or "BLOCKED:" in a progress note, Dalan tells it that this calls nobody, and how to ask so that your agent is called.
 - **A new approval without removing the address.** If the terms of your public address change, `dalan service open-address` shows them and asks you again. Until now you had to remove the address first. If the provider is signed in to another account, Dalan says so and asks you to switch back.
 - **Gozar 0.10.1.** Your public address and your approval stay as they are.
+- **Dalan shows what is really so.** An old question no longer offers an answer command that cannot work. A reply that you took back no longer reaches the remote agent as an answer. An address that Dalan cannot reach for some minutes is no longer shown as open. `dalan service go-back` names the version that runs now. A remote agent is not called for a job that it already has.
 
 The database keeps its number, 92. The list of tools that connected agents see stays the same.
 

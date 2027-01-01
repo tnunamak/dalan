@@ -130,6 +130,10 @@ export function agentMessages(db) {
       return {total:n,messages:page.map(unreadMessage),next_cursor:rows.length>UNREAD_PAGE_SIZE?
         {created_at:last.created_at,message_id:last.message_id}:null};
     },
+    // The worker sees active answers; the owner's history retains withdrawn ones.
+    answers(id,worker) {
+      return db.prepare("SELECT message_id,text,created_at FROM messages WHERE in_reply_to=? AND target_worker=? AND status<>'withdrawn' ORDER BY created_at,rowid").all(id,worker);
+    },
     open(id,at,{peek=false}={}) {
       const row=known(id);
       if(!peek) db.prepare('UPDATE agent_messages SET read_at=coalesce(read_at,?) WHERE message_id=?').run(at,id);

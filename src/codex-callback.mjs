@@ -1,4 +1,4 @@
-import { startDoor } from './agent-doors.mjs';
+import { startDoor, seenAgent } from './agent-doors.mjs';
 
 // Sub-agents share the session ID and have a server process each. Only a call that names the session's
 // own thread is from the main session; without a thread ID nobody can tell, so there is no callback.
@@ -12,15 +12,21 @@ export function codexSession(meta) {
 
 // Codex supplies the main thread identity in request metadata, sometimes only on its first tool call.
 // A helper shares the session ID. Never register on the strength of that ID alone.
-export function codexCallbacks(env) {
+export function codexCallbacks(env,{start=startDoor,seen=seenAgent}={}) {
   let door, closed = false;
   return {
     observe(meta) {
       const session = codexSession(meta);
       if (closed || !session || session.child || door || env.CODEX_THREAD_ID && env.CODEX_THREAD_ID !== session.root) return;
-      door = startDoor({ env: { ...env, CODEX_THREAD_ID: session.root }, client: 'codex' });
+      door = start({ env: { ...env, CODEX_THREAD_ID: session.root }, client: 'codex' });
       // The per-session stdio process also starts the CLI and sends the owner headers for this thread.
       if (door) env.CODEX_THREAD_ID = session.root;
+    },
+    // The door's command probe can outlast the first submit. Record only the already verified
+    // main session using the ordinary CLI's bounded, non-ringing seen operation.
+    async beforeSubmit(root) {
+      if(closed||!root||door?.address!=='session:codex:'+root)return;
+      try { await seen(env,false); } catch { /* old or unavailable bridge: normal submit fallback */ }
     },
     async status(root) {
       const state = root && door?.address === 'session:codex:' + root && await door.status();

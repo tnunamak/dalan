@@ -267,3 +267,12 @@ test('the release walk refuses an account that has had Dalan', () => {
     assert.deepEqual(dalanTraces(home), ['.local/share/dalan-one', '.config/systemd/user/dalan-0123456789.service']);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
+
+test('the OpenCode example names both actual configuration layouts and the fallback links to installation',()=>{
+  const guide=readme.slice(readme.indexOf('<summary>You work in opencode'));
+  assert.match(guide,/mcp\.servers\.dalan/);
+  assert.match(guide,/mcp\.dalan/);
+  assert.match(guide,/\$XDG_CONFIG_HOME\/opencode\/opencode\.json/);
+  const source=fs.readFileSync(new URL('../src/try.mjs',import.meta.url),'utf8');
+  assert.match(source,/follow step 2 of the example guide instead: \$\{docsUrl\('docs\/getting-started\.md','try-the-example'\)\}/);
+});
