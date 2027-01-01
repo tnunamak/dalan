@@ -79,7 +79,7 @@ dalan wake status
 
 A message starts the agent at once, a question or a result after two minutes. Results that end within ten minutes share a start. Each start uses your own plan: at most 20 a day for one agent and 100 in all. A message without a job to a T3 Code thread has other limits: the number of the remote agent that sent it ([below](#what-the-remote-agent-is-told)) and the one for all remote agents together ([how](../attention-recovery.md)). A thing starts an agent once, never twice. After that it is only named again: on the first day with each turn or answer, then once a day, until somebody has read it. The line names the message and who wrote it, never its words. A message that nobody has read for 30 minutes is on your own list too (`dalan status`).
 
-If a job expires in the queue, Dalan tells the sender that it ended. A final refusal also comes back to the sender. Cancelling your own job starts no turn. A job sent with `--deliver none` or `return_to: "none"` stays on the list and out of reminder messages, including when it waited for another job with `--after`.
+If a job expires in the queue, Dalan tells the sender that it ended. A final refusal also comes back to the sender. Cancelling your own job starts no turn. A job sent with `--deliver none` or `return_to: "none"` starts no turn for its sender, including when it waited for another job with `--after`. If nobody has read its result after a day, it is named once in the daily message to your own thread, if you have one.
 
 During a long turn each Dalan MCP tool reply checks what still waits, even with the Claude Code plugin. As with command replies, unread results and open questions appear after ten minutes. A failed check leaves the tool reply intact.
 

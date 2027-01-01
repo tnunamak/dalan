@@ -65,7 +65,7 @@ Compare the code with the one in your browser. Only if the code and worker match
 dalan connect approve CODE --worker muse
 ```
 
-Type the six characters in parentheses at the prompt and press Enter. A typing error approves nothing. You can try again while the code is pending. Look for `Approved` and let the browser return to the app. Leave scheduling for later.
+Type the six characters in parentheses at the prompt and press Enter. A typing error approves nothing. You can try again while the code is pending. Look for `Approved` and let the browser return to the app. The approval also prints a text that lets Muse look for jobs by itself. Keep it for step 7.
 
 **No matching code?** Approve nothing. If the window is still open, start sign-in again in the app and run `dalan connect pending` again. If the ten minutes are up, repeat `dalan connect start --worker muse` with your worker name. Then sign in again in the app with the same link. Run `dalan connect pending` and compare the new code.
 
@@ -108,7 +108,7 @@ Look for `Worker:` and the job's state. `queued` means it is waiting, `claimed` 
 
 Review the patch. Ask your coding agent to apply it if you want it, or tell it to leave your files alone. Check `git diff` and run your project's tests after applying.
 
-**Optional for Muse.** To have Muse look for later jobs every 15 minutes, paste the schedule from the approval into the same chat. Each check uses your allowance even when there is no job. Checks can run late and continue until you stop them. [Print the schedule again or stop it](workers/muse.md#let-muse-check-by-itself). In ChatGPT, ask in the chat for each job.
+**7. Let Muse take jobs by itself.** Paste the text from the approval once into the same chat. `dalan worker prompt muse --for muse` prints it again. Muse then looks for jobs every 15 minutes, and you no longer have to ask for each one. Each check uses some of your allowance even when there is no job. Checks can run late and continue [until you stop them](workers/muse.md#let-muse-check-by-itself). In ChatGPT, ask in the chat for each job.
 
 <a id="remove-dalan"></a>
 

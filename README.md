@@ -45,7 +45,7 @@ npm install -g @tnunamak/dalan
 
 **2. Connect a subagent.** Choose where it runs:
 
-- **In the cloud:** Your account must let you add a custom MCP connector. The agent reaches Dalan through a public HTTPS address that stays the same. The installer can set one up free for personal use with an account at the address provider. [Connect Muse, ChatGPT or another cloud agent and get your first change back](docs/whole-repositories.md). Finish there, including the steps for your repository and coding agent.
+- **In the cloud:** Your account must let you add a custom MCP connector. The agent reaches Dalan through a public HTTPS address that stays the same. The installer can set one up free for personal use with an account at the address provider. [Connect Muse, ChatGPT or another cloud agent and get your first change back](docs/whole-repositories.md). Finish there, including the steps for your repository and coding agent. After you paste one text, Muse looks for jobs every 15 minutes; a check can run late. ChatGPT takes a job when you ask it: "Take the next Dalan job."
 - **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files and run commands without asking. With [opencode](https://opencode.ai) 2, once you have installed it and checked the version that runs in your shell:
 
   ```sh

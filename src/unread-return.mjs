@@ -44,8 +44,8 @@ export function createUnreadReturn({store,workOwner,may,reaches,route=null,rules
   const namedIn=messageId=>db.prepare('SELECT request_id FROM unread_returns WHERE sender_message=?').all(messageId).map(row=>row.request_id);
   const forget=messageId=>{ db.prepare('UPDATE unread_returns SET sender_message=NULL WHERE sender_message=?').run(messageId); };
 
-  // No delivery also rules out starting the person's thread. The job stays in the status count.
-  const forPerson=()=>waiting().filter(row=>!quiet(row)&&(row.age>=rules.personMs||!row.sender?.thread||!reaches(row.sender.thread)));
+  // A sender that wants no call gets none, so the person hears of such a result after one day.
+  const forPerson=()=>waiting().filter(row=>row.age>=rules.personMs||!row.sender?.thread||quiet(row)||!reaches(row.sender.thread));
   function text(rows,at) {
     const line=(row,n)=>`${n}. ${row.request_id}: ${['completed','blocked','failed'].includes(row.outcome)?row.outcome:'ended'}, ${row.at.slice(0,10)}${row.sender??row.above?`, sent by ${(row.sender??row.above).thread??(row.sender??row.above).session.replace(/^session:/,'')}`:''}`;
     return [`[dalan] ${notReadWords(workOwner.forPerson().unread_results,at)}. ${rows.length} of them ${rows.length===1?'is':'are'} new here; each is named once, in at most one message a day:`,

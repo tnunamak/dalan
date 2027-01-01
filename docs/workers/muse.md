@@ -8,19 +8,19 @@ Muse, Meta's hosted agent, can claim Dalan jobs through a remote MCP server. It 
 2. Ask in a chat, "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. Ask me for the URL in a form." Put the [private link](../whole-repositories.md#connect) only in the form. Press **Connect** on the card. If Muse is waiting for you, tell it you filled in the form.
 3. Compare the code on Dalan's sign-in page with `dalan connect pending`. Only if it matches, run `dalan connect approve CODE --worker muse` with that code. [If the ten minutes run out](../whole-repositories.md#connect).
 4. Submit a job with `--worker muse`, and ask Muse to claim and finish that request ID.
-5. For later jobs, you can [let Muse check by itself](#let-muse-check-by-itself).
+5. So that you don't have to ask for each job, [let Muse check by itself](#let-muse-check-by-itself).
 
 Full walk-through, from Codex CLI as the requester: [Codex CLI to Muse](../codex-to-muse.md).
 
 ## Let Muse check by itself
 
-For an optional schedule, use the text from `dalan connect approve` or print it again:
+`dalan connect approve` prints a text for Muse. To print it again:
 
 ```sh
 dalan worker prompt muse --for muse
 ```
 
-Paste the schedule once into the chat where you connected Dalan. It asks Muse to check every 15 minutes and tell you when the first check runs. Look for that reply. After that, Muse stays quiet when there is no job.
+Paste it once into the chat where you connected Dalan. It asks Muse to check every 15 minutes and tell you when the first check runs. Look for that reply. After that, Muse stays quiet when there is no job.
 
 - **Waiting time.** A job can wait until the next check. A check can run late or pause if you use up your allowance. For an immediate request, say "Take the next Dalan job."
 - **Cost.** Each check uses some of your Muse allowance even when there is no job.

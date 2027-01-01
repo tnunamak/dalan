@@ -215,7 +215,7 @@ function scenario(t) {
     calls=store.agentCalls=createAgentCalls({store,workOwner,starts:messages.startsNow,log:event=>errors.push(event),
       openClosed:async({address,line})=>{session.push({address,line});return {accepted:true};}});
     store.unreadReturn=createUnreadReturn({store,workOwner,may:messages.may,reaches:messages.reaches,log:event=>{if(event.kind!=='unread_results_message')errors.push(event);},
-      route:{ready:()=>true,tell:async(_,text)=>{person.push(text);return 'delivered';}}});
+      route:{ready:()=>true,state:()=>'delivered',tell:async(_,text)=>{person.push(text);return 'delivered';}}});
   }
   start();
   t.after(()=>{store.db.close();fs.rmSync(root,{recursive:true,force:true});});
@@ -242,7 +242,7 @@ test('a progress blocker tells the worker how to ask, without turning its words 
   for(const reply of replies) { assert.equal(reply.terminal,false); assert.match(reply.request_action,/ask_question/); }
 });
 
-test('a held opt-out survives release and never calls a session, a thread or the daily recipient',async t=>{
+test('a held opt-out survives release and never calls a session or a thread; unread after a day, the person hears of it once',async t=>{
   const w=scenario(t), prior=w.submit('first_job'), id='after_job';
   w.calls.remember(at(A,'/work'));
   recordSender(w.store,id,{session:A,thread:THREAD});
@@ -254,7 +254,8 @@ test('a held opt-out survives release and never calls a session, a thread or the
   w.submit(id,{consumer:replay.consumer,session:null}); w.calls.elsewhere(id); settle(w.store,id,'released');
   w.finish(id); await w.pass(3*MIN);
   assert.match(w.owner.turnLine({consumer:A}),/after_job/);
-  await w.pass(25*HOUR); assert.deepEqual(w.session,[]); assert.deepEqual(w.sent,[]); assert.deepEqual(w.person,[]);
+  await w.pass(25*HOUR); await w.pass(25*HOUR); assert.deepEqual(w.session,[]); assert.deepEqual(w.sent,[]);
+  assert.equal(w.person.length,1); assert.match(w.person[0],/after_job/);
 });
 
 test('a continuing offer reaches the session above its helper after half an hour, once',async t=>{

@@ -72,14 +72,14 @@ test('the sender hears of it when it is ready, once more after a day, and after 
   w.read(id); assert.equal(w.owner.forPerson().unread_results.count,0);
 });
 
-test('no delivery keeps a result out of both reminder messages, and on the list for the person',async t=>{
+test('a job whose sender wants no call is not said again to its thread; the person hears of it after a day',async t=>{
   const w=world(t), id=w.finish({thread:A,returnThread:null}), other=w.finish({thread:A}); w.store.agentCalls={isQuiet:asked=>asked===id,aboutJobs:()=>[],rung:()=>0,callTime:()=>0};
   await w.pass(25*HOUR);
-  assert.equal(w.person.length,0); assert.equal(w.owner.forPerson().unread_results.count,2);
+  assert.equal(count(w.person,id),1); assert.equal(count(w.person,other),0); assert.equal(w.owner.forPerson().unread_results.count,2);
   await w.pass(DAY);
   assert.equal(count(w.threads.get(A).texts,other),2);
   assert.equal(count(w.threads.get(A).texts,id),0);
-  assert.equal(count(w.person,other),1); assert.equal(count(w.person,id),0);
+  assert.equal(count(w.person,other),1); assert.equal(count(w.person,id),1);
 });
 
 test('all that a thread did not read comes back in one message; what was read does not',async t=>{
