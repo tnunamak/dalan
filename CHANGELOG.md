@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.155
+
+A helper agent can no longer take all the memory of your computer.
+
+- **On a Mac, the trial finishes with opencode 1 too.** opencode 1 installs a package of its own when it starts in a new home folder, and on a Mac that took more and more memory and never ended. In the trial it now leaves that out. Outside the trial, use opencode 2 on a Mac.
+- **Dalan stops a job that takes too much memory,** with every agent. It counts the agent and everything that it started. It stops them when they hold more than half of the computer's memory while the computer is running out, or more than the computer has. Whoever sent the job reads how much it was. A big build on a computer with room goes on.
+- **Clearer guides.** One says that it is your choice whether Codex hands out work by itself, and the check for systemd no longer stops in a pager.
+
+The database keeps its number, 92. The list of tools that connected agents see stays the same.
+
 ## 0.9.154
 
 Somebody who starts from the README or from `npx @tnunamak/dalan try` now learns in time what they need and what they must do themselves.

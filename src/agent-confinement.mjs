@@ -172,6 +172,7 @@ export function removeAgentFolder(dir, platform = process.platform) {
 export function confined(argv, { cwd, home, env, userHome, named = [], folders = [], signIn = {}, network = true, platform = process.platform }) {
   [cwd, home] = [ownPlace(cwd), ownPlace(home)];
   const PATH = (env.PATH ?? '').split(path.delimiter).filter(path.isAbsolute);
+  const agent = path.basename(argv[0]);
   argv = [behindShim(argv[0], env, userHome), ...argv.slice(1)];
   const { roots, links } = programs(argv[0], PATH);
   const certificates = CERTIFICATES.filter(key => env[key] && fs.existsSync(env[key]));
@@ -189,6 +190,12 @@ export function confined(argv, { cwd, home, env, userHome, named = [], folders =
   // Otherwise Apple's git and python3 complain that they cannot write their cache, and opencode (1 and 2) that it cannot watch
   // files: the service for that tells of files everywhere, so it is closed.
   const quiet = { xcrun_nocache: '1', OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: '1', OPENCODE_DISABLE_FILEWATCHER: '1' };
+  // opencode 1 installs a package of its own in its settings folder when it first starts in a new home. On a Mac that installation
+  // takes memory without end (seen with 1.19.3, also without Dalan). It leaves it out where it cannot write.
+  if (platform === 'darwin' && agent === 'opencode') {
+    fs.mkdirSync(path.join(home, '.config'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(home, '.config', 'opencode'), { recursive: true, mode: 0o500 });
+  }
   if (platform === 'darwin') return { argv: ['/usr/bin/sandbox-exec', '-p', macProfile({ cwd, home, userHome, shown, links, hidden, network }), ...argv], env: { ...own, ...quiet }, filter: null };
   const file = path.join(home, 'tmp', '.sockets');
   fs.writeFileSync(file, socketFilter(), { mode: 0o600 });

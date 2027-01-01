@@ -29,6 +29,7 @@ import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { cliCommand, serviceInstallCommand } from './cli-name.mjs';
 import { endCommand, startCommand, whatIsLeft } from './worker-command.mjs';
+import { memoryWatch } from './worker-memory.mjs';
 import { AGENTS, agentMay, FREE_LIMIT_SHARED, NO_WORK_YET, filesChanged, isFreeLimit, logReader, saidSomething, signsEnv, testsNeedPermission, transcriptWorked } from './worker-signs.mjs';
 import { signInEnding } from './client-approval.mjs';
 import { tryCommand } from './try-command.mjs';
@@ -682,7 +683,8 @@ export async function runWorker(options, deps = {}) {
         const closed = new Promise(resolve => child.once('close', resolve));
         child.once('error', error => { exit = { error: error.code ?? error.message }; ended.abort(); });
         child.once('exit', (code, signal) => { exit = { code, signal }; ended.abort(); });
-        let why = null, beat = Date.now(), told = false, looked = false;
+        const memory = memoryWatch(processes, { env });
+        let why = null, heavy = null, beat = Date.now(), told = false, looked = false;
         job.given = new Set((job.owner_notes ?? []).map(note => note.id));
         try {
           while (!exit && !why) {
@@ -691,6 +693,7 @@ export async function runWorker(options, deps = {}) {
             else if (exit) break;
             else if (active.read() >= maxMs) why = 'time';
             else if (metLimit()) why = 'limit';
+            else if (heavy = memory()) why = 'memory';
             else {
               // Only a terminal can rewrite a line; a log file gets nothing while the command runs.
               const quietFor = silence();
@@ -736,6 +739,7 @@ export async function runWorker(options, deps = {}) {
         const atLimit = why === 'limit' || Boolean(named) || !why && (log.limit && (exit.code !== 0 || !output) || !exit.error && exit.code === 0 && limitMessage(output || errors.trim()) === 'only');
         const freeLimit = atLimit && (log.limit ? log.free : isFreeLimit(named ?? (output || errors)));
         if (why === 'time') cause = undone(`was stopped at the time limit of ${max}`, output, errors);
+        else if (why === 'memory') cause = undone(`was stopped by Dalan to protect this computer: ${heavy}`, output, errors);
         else if ((exit?.error || exit?.code !== 0 || atLimit) && elapsed < timing.fastMs) {
           // Not this job's fault, most likely: a used-up allowance, a missing sign-in. Only the command's own words could
           // tell which, so none is guessed. The job goes back, and no job is taken until a person starts the runner again.

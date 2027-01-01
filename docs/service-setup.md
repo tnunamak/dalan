@@ -9,7 +9,7 @@ Before you begin, [install the CLI and check its version](getting-started.md#ins
 ## Install and connect your agent
 
 - **macOS:** The installer uses a per-user LaunchAgent. Run it as your logged-in user, not with `sudo`.
-- **Linux:** The installer uses the systemd user manager. Run `systemctl --user status` first. If it cannot connect to the user bus or systemd is not running, use the [foreground trial](getting-started.md#verify-the-install-with-a-local-first-job) instead.
+- **Linux:** The installer uses the systemd user manager. Run `systemctl --user --no-pager status` first. If it cannot connect to the user bus or systemd is not running, use the [foreground trial](getting-started.md#verify-the-install-with-a-local-first-job) instead.
 - **Windows:** There is no native Windows service. Run Dalan inside WSL. Use the Linux service instructions only if systemd and its user manager are available in that distribution; otherwise use the foreground trial. The bridge stops when its WSL distribution stops.
 
 This example names your worker `assistant`. If you chose `muse`, `chatgpt` or another name, use it throughout. For a first job on your own repository, follow [the cloud setup](whole-repositories.md) instead. It turns on the repository tools. You choose which repositories to allow.
