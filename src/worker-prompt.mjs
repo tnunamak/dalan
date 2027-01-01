@@ -89,12 +89,12 @@ export function pickupLines(app, { trial = false } = {}) {
   const { prompt, why } = pickupPrompt(app, { trial }), { name } = PICKUP[app];
   if (!prompt) return `A ${name} chat does not take Dalan jobs by itself. ${why} For each job, tell ${name}: "${MANUAL_LINE}"`;
   return [
-    `This text asks ${name} to look for Dalan jobs every ${PICKUP_MINUTES} minutes. When ${name} is connected, paste it there once:`,
+    `To have ${name} look for Dalan jobs every ${PICKUP_MINUTES} minutes, paste the indented text once in the chat where you connected Dalan:`,
     '',
     prompt.replace(/^(?=.)/gm, '  '),
     '',
-    `A job then waits up to about ${PICKUP_MINUTES} minutes. Each check takes one job; the next job waits for the next check. Each check also uses some of your ${name} allowance when there is no job.`,
-    `A check like this has worked on one ${name} account. If ${name} asks you to allow something, jobs wait until you do.`,
-    `To stop it, tell ${name}: "${STOP_LINE}". Without it, tell ${name} for each job: "${MANUAL_LINE}"`,
+    `A check can run late. Each check uses some of your ${name} allowance even when there is no job.`,
+    `Look for the time of the first check in that chat. If ${name} asks for approval, jobs wait until you answer.`,
+    `To start a job at once, tell ${name}: "${MANUAL_LINE}" To stop the checks, tell ${name}: "${STOP_LINE}".`,
   ].join('\n');
 }

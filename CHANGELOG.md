@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.153
+
+Connecting a cloud agent now leads all the way to your first change, and the agent that gave away the work hears of more things by itself.
+
+- **From the install to the first change.** [One guide](docs/whole-repositories.md) leads from the public address to a patch with the output of its tests. It says what to do when the ten minutes for the sign-in run out, which name to give the connector, how to see who has the job, and how to read a patch before you apply it.
+- **Your agent hears when nobody took the job.** When a job ends because no agent began it in time, the T3 Code thread that sent it is told after two minutes instead of the next day.
+- **Your agent hears of waiting results during long work.** Each answer of a Dalan tool names results and questions that have waited ten minutes, also with the Dalan plugin.
+- **A remote agent learns how to ask.** When it only writes "QUESTION:" or "BLOCKED:" in a progress note, Dalan tells it that this calls nobody, and how to ask so that your agent is called.
+- **A new approval without removing the address.** If the terms of your public address change, `dalan service open-address` shows them and asks you again. Until now you had to remove the address first. If the provider is signed in to another account, Dalan says so and asks you to switch back.
+- **Gozar 0.10.1.** Your public address and your approval stay as they are.
+- **Dalan shows what is really so.** An old question no longer offers an answer command that cannot work. A reply that you took back no longer reaches the remote agent as an answer. An address that Dalan cannot reach for some minutes is no longer shown as open. `dalan service go-back` names the version that runs now. A remote agent is not called for a job that it already has.
+
+The database keeps its number, 92. The list of tools that connected agents see stays the same.
+
 ## 0.9.152
 
 A remote agent now reaches the coding agent that gave it the work, as a local helper does: with its result, its question and a note about its job, also while your agent rests.

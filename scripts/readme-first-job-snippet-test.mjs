@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { RETRY_NOTICE } from '../src/try-hosted.mjs';
+import { workerRunEvidenceLines } from '../src/worker-runs.mjs';
 import { askedVersion, dalanTraces, firstLinePatch, main, ownsUnit, readmeJson, unitOf, hideSecrets, lastLines, readmeCommand, readmeCommandStarting, readmeCommands, routeCheckNotes } from './stranger-walk.mjs';
 
 const readme = fs.readFileSync(new URL('../docs/getting-started.md', import.meta.url), 'utf8');
@@ -15,6 +16,13 @@ const start = readme.indexOf(heading);
 const section = start < 0 ? '' : readme.slice(start + heading.length).split('\n## ')[0];
 const block = [...section.matchAll(/```sh\n([\s\S]*?)```/g)][0]?.[1];
 const brief = block?.match(/--brief "([^"\n]+)"/)?.[1];
+
+test('the result guide shows the command and output as the terminal prints them', () => {
+  const page = fs.readFileSync(new URL('../docs/features/reading-results.md', import.meta.url), 'utf8');
+  const lines = workerRunEvidenceLines({ worker_runs: [{ command: 'npm test', exit_code: 1, output_tail: 'Tests: 1 failed, 2 passed' }] });
+  assert.equal(lines.length, 2);
+  assert.ok(page.includes(lines.join('\n')));
+});
 
 function hasShell(name) {
   return spawnSync(name, ['-c', 'exit 0']).status === 0;
@@ -258,4 +266,13 @@ test('the release walk refuses an account that has had Dalan', () => {
     fs.mkdirSync(path.join(home, '.local/share/dalan-one'), { recursive: true });
     assert.deepEqual(dalanTraces(home), ['.local/share/dalan-one', '.config/systemd/user/dalan-0123456789.service']);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('the OpenCode example names both actual configuration layouts and the fallback links to installation',()=>{
+  const guide=readme.slice(readme.indexOf('<summary>You work in opencode'));
+  assert.match(guide,/mcp\.servers\.dalan/);
+  assert.match(guide,/mcp\.dalan/);
+  assert.match(guide,/\$XDG_CONFIG_HOME\/opencode\/opencode\.json/);
+  const source=fs.readFileSync(new URL('../src/try.mjs',import.meta.url),'utf8');
+  assert.match(source,/follow step 2 of the example guide instead: \$\{docsUrl\('docs\/getting-started\.md','try-the-example'\)\}/);
 });

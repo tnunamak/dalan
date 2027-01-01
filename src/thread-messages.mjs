@@ -124,8 +124,18 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
         AND NOT EXISTS(SELECT 1 FROM thread_message_items i WHERE i.request_id=t.request_id AND i.question_id='')
       ORDER BY r.created_at`).all(...args,iso(at-rules.graceMs),iso(Math.max(from,oldest)))
       .filter(row=>!store.verificationSettling(row.request_id)&&!store.workOwner?.taken(row.request_id));
+    // A job ended by Dalan has no report. Use the same unread list as other clients (it excludes owner cancellations),
+    // and only the recorded return thread. The sender's name alone is not permission to call it.
+    const unread=store.workOwner?.unread();
+    for(const row of unread??[]) {
+      if(row.outcome!=='ended'||!row.thread||threadId!==null&&row.thread!==threadId||row.age<rules.graceMs||
+        row.age>rules.maxAgeMs||Date.parse(row.at)<from||store.agentCalls?.isQuiet(row.request_id)) continue;
+      const target=db.prepare(`SELECT t.thread_id,t.request_id,a.delivery FROM thread_returns t JOIN assignments a USING(request_id)
+        WHERE t.request_id=? AND t.closed IS NULL AND NOT EXISTS(SELECT 1 FROM thread_message_items i WHERE i.request_id=t.request_id AND i.question_id='')`).get(row.request_id);
+      if(target) results.push({...target,outcome:'ended',since:row.at});
+    }
     // Told before, or too old for a first message, and still not read a day later (src/unread-return.mjs).
-    const named=new Set(results.map(row=>row.request_id)), again=(store.unreadReturn?.forSender(threadId)??[]).filter(row=>row.since>=iso(from)&&!named.has(row.request_id));
+    const named=new Set(results.map(row=>row.request_id)), again=(store.unreadReturn?.forSender(threadId,unread)??[]).filter(row=>row.since>=iso(from)&&!named.has(row.request_id));
     // What a remote agent wrote about a job of this thread. Its ID stands where a question has its own, so it is named once, too.
     const notes=(store.agentCalls?.aboutJobs()??[]).map(row=>({thread_id:threadOf(row.request_id),request_id:row.request_id,question_id:row.message_id,delivery:'none',note:true,question:false,worker:row.worker,since:row.created_at}))
       .filter(row=>row.thread_id!==null&&(threadId===null||row.thread_id===threadId)&&!db.prepare('SELECT 1 FROM thread_message_items WHERE request_id=? AND question_id=?').get(row.request_id,row.question_id));
@@ -137,11 +147,11 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     const old=at-rules.maxAgeMs;
     const rows=db.prepare(`SELECT t.request_id,CASE WHEN a.request_id IS NULL THEN
           CASE WHEN t.created_ms<? AND NOT EXISTS(SELECT 1 FROM held_followups h WHERE h.request_id=t.request_id AND h.state='held') THEN 'never_ran' END
-        WHEN a.status='cancelled' THEN 'cancelled'
+        WHEN a.status='cancelled' AND a.cancelled_at<? THEN 'cancelled'
         WHEN EXISTS(SELECT 1 FROM thread_message_items i WHERE i.request_id=t.request_id AND i.question_id='') THEN 'told'
         WHEN a.status='finished' AND ${SETTLED_RESULT} THEN 'read'
         WHEN EXISTS(SELECT 1 FROM reports r WHERE r.request_id=t.request_id AND r.created_at<?) THEN 'old' END why
-      FROM thread_returns t LEFT JOIN assignments a USING(request_id) WHERE t.closed IS NULL`).all(old,iso(old));
+      FROM thread_returns t LEFT JOIN assignments a USING(request_id) WHERE t.closed IS NULL`).all(old,iso(old),iso(old));
     for(const row of rows) if(row.why!==null) db.prepare('UPDATE thread_returns SET closed=? WHERE request_id=?').run(row.why,row.request_id);
   }
 
@@ -299,6 +309,8 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
         // More notes than one message names are told as a number, and call nobody again.
         for(const item of [...items,...rest.filter(item=>item.note)]) if(!item.again) {
           db.prepare('INSERT INTO thread_message_items VALUES(?,?,?)').run(item.request_id,item.question_id,message_id);
+          // This moves the only notice of an expiry forward from the next day. Older versions check this record too.
+          if(item.outcome==='ended') store.unreadReturn?.said(item.request_id,message_id);
           if(item.note) store.agentCalls.called(item.question_id,callAt);
         }
         for(const item of [...items,...rest]) if(item.again) store.unreadReturn.said(item.request_id,message_id);

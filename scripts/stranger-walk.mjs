@@ -176,7 +176,7 @@ export function start(argv, { env, cwd, terminal = false }) {
 // Processes that still name a path of this run. A command line is no proof of who started a process: these are reported,
 // never stopped.
 const leftIn = marks => {
-  const listed = spawnSync('ps', ['-A', '-ww', '-o', 'pid=,args='], { encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL' });
+  const listed = spawnSync('ps', ['-A', '-ww', '-o', 'pid=,args='], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 10_000, killSignal: 'SIGKILL' });
   if (listed.error || listed.status !== 0) throw new Error(`ps did not answer: ${listed.error?.message ?? `exit ${listed.status}`}`);
   return listed.stdout.split('\n').filter(line => marks.some(mark => line.includes(mark))).map(line => Number.parseInt(line, 10)).filter(pid => pid > 0 && pid !== process.pid);
 };

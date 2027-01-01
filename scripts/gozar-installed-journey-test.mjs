@@ -183,7 +183,8 @@ async function installedJourney(t, cleanups) {
   let signalHandoff;
   const handoff = new Promise(resolve => { signalHandoff = resolve; });
   const run = runTry({ argv: ['--public', '--home', trial, '--port', String(appPort)],
-    env: { PATH: process.env.PATH, HOME: root, GOZAR_HOME: home, XDG_CONFIG_HOME: join(root, 'c'), XDG_STATE_HOME: join(root, 's') },
+    // Keep Node 24's SQLite warning out of the child CLI's one-line cleanup response.
+    env: { PATH: process.env.PATH, NODE_OPTIONS: '--disable-warning=ExperimentalWarning', HOME: root, GOZAR_HOME: home, XDG_CONFIG_HOME: join(root, 'c'), XDG_STATE_HOME: join(root, 's') },
     out: { write(text) {
       output += text;
       if (text.includes('Use this route?')) setImmediate(() => input.write('yes\n'));

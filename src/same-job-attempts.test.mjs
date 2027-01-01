@@ -574,10 +574,14 @@ test('T7: the hand-back cap moves a job once, and the next worker cap ends it wi
   assert.equal(f.store.handbackReserved('job_back','other','other'),false,'a moved job is not held for the worker that left it');
   for(let i=1;i<=2;i++) f.release('heron',f.claim('heron','job_back'),'still not');
   assert.equal(f.job('job_back').status,'queued');
-  const last=f.release('heron',f.claim('heron','job_back'),'giving it back');
+  const lastGrant=f.claim('heron','job_back');
+  const last=f.release('heron',lastGrant,'giving it back');
   assert.equal(last.released,true);
   const done=f.job('job_back');
   assert.deepEqual([done.status,done.report.outcome],['finished','failed']);
+  assert.deepEqual([last.status,last.receipt_id],['finished',done.report.receipt_id]);
+  const again=f.release('heron',lastGrant,'giving it back');
+  assert.deepEqual([again.status,again.receipt_id,again.duplicate],['finished',done.report.receipt_id,true]);
   assert.equal(done.report.summary,'attempts_exhausted: Dalan stopped after 6 attempts by 2 workers; none finished.');
   assert.match(done.report.result,/1\. lark: handed back after 0 min[\s\S]*6\. heron: handed back[\s\S]*Last progress notes:[\s\S]*giving it back[\s\S]*Dalan did not apply any of these attempts/);
   assert.equal(f.told('job_back').length,1,'one message at the cap; the end is the result itself');
@@ -3201,4 +3205,20 @@ test('a release that says no for safety after its run ended says "released" only
     if(openHold(f,'job_no')) assert.ok(f.store.workerOccupiedClaims('lark')>=places,'asking frees no place');
   }
   for(const kind of ['ordinary, free','late, free','late, held']) assert.ok(seen.has(kind),`${kind} did not happen: ${[...seen].join('; ')}`);
+});
+
+test('queued withdrawal and expiry close the attempt ledger',t=>{
+  const f=bridge(t);f.submit('job_expired');f.submit('job_withdrawn');
+  f.store.db.prepare("UPDATE assignments SET valid_until=?,valid_until_source='owner' WHERE request_id=?").run(new Date(start+1000).toISOString(),'job_expired');
+  f.tick(1001);assert.deepEqual([...f.store.sweepExpired()],['job_expired']);
+  assert.equal(f.job('job_expired').status,'cancelled');assert.equal(f.job('job_expired').attempts.closed,true);
+  assert.equal(f.store.cancelIfQueued('job_withdrawn').cancelled,true);assert.equal(f.job('job_withdrawn').attempts.closed,true);
+});
+
+test('an expired legacy question is historical, not answerable',t=>{
+  const f=bridge(t);f.submit('job_legacy_question');const c=f.claim('lark','job_legacy_question');
+  f.store.db.prepare("INSERT INTO job_questions(request_id,question_id,claim_id,epoch,worker,subject,text,asked_at,purpose) VALUES('job_legacy_question','q1',?,?,'lark',?,'Which one?',?,'clarification')").run(c.claim_id,c.epoch,subject,f.store.stamp());
+  assert.notEqual(f.store.ownerQuestions('job_legacy_question')[0].answerable,false);
+  f.tick(10*60*60_000);
+  assert.equal(f.store.ownerQuestions('job_legacy_question')[0].answerable,false);
 });

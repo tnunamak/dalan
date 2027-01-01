@@ -420,3 +420,14 @@ test('a message that comes while T3 is asked goes out only on a newer answer, an
   b.shut=null; b.look=null; b.pass(HOUR); await b.owner.flushNotes(); assert.equal(b.sent.length,1);
   during(()=>{}); b.pass(HOUR); await b.owner.notify('fern','one more'); await Promise.all(others); assert.equal(b.sent.length,2); assert.match(b.sent[1].message,/one more[^]*two[^]*three/);
 });
+
+test('worker readback excludes a withdrawn reply while owner history retains it',async t=>{
+  const b=bench(t);
+  const {message_id}=await b.owner.notify('fern','Which option?');
+  const answer=b.store.answerAgentMessage(message_id,'Use option one.');
+  b.store.untell(answer.message_id,'fern');
+  assert.deepEqual(agentMessages(b.store.db).answers(message_id,'fern'),[]);
+  const ok=b.store.answerAgentMessage(message_id,'Use option two.');
+  assert.deepEqual(agentMessages(b.store.db).answers(message_id,'fern').map(x=>x.text),['Use option two.']);
+  assert.equal(agentMessages(b.store.db).open(message_id,b.store.stamp()).replies.find(x=>x.message_id===answer.message_id).status,'withdrawn');
+});

@@ -1,71 +1,118 @@
 # Use Dalan on whole repositories
 
-Once installed, Dalan runs in the background. Your coding agent hands out whole tasks by itself, and an agent in the cloud reads the repositories you allow and sends back a patch.
+An agent in the cloud reads the GitHub repository you allow and sends back a patch. Send the job from your coding agent or a terminal.
 
-These steps are for Muse. For ChatGPT, type `chatgpt` wherever a command says `muse`. If the other agent runs on this computer, such as opencode, see [Getting started](getting-started.md#3-install-dalan-for-real-and-connect-a-worker): it needs no public address.
+Choose [Muse](workers/muse.md) in a country where it is available, or [ChatGPT](workers/chatgpt.md) on the web. Your account must allow custom MCP connectors with OAuth and tool calls. [Other agents](workers/README.md) have their own guides.
+
+The commands name the worker `muse`. For ChatGPT, replace `muse` with `chatgpt` throughout. Keep that name where other guides use `assistant` or `helper`. In the app, name the connector **Dalan**. **Dalan Trial** is for the trial only.
 
 ## Install it
 
-Before you begin, check the [CLI prerequisites](getting-started.md#1-install), including Git and Python 3.8 or newer on Dalan’s service PATH. If you did the public trial, first [save the results you want to keep](service-setup.md#move-from-a-trial-to-a-service), then [stop and remove it](connect-muse-or-chatgpt.md#stop).
+- Already installed Dalan from the README? Skip `npm install -g @tnunamak/dalan`. Otherwise run it once. [Check where Dalan looks for Git and Python](getting-started.md#1-install).
+- On Linux, run `systemctl --user status` first. You need a running systemd user manager. On a Mac, install as your usual user and stay logged in while jobs run.
+- Have your repository on GitHub with your work committed and pushed. For a private repository, sign in with the [GitHub CLI](https://cli.github.com) on this computer using `gh auth login`.
+- If you did the public trial, [save any results you want](service-setup.md#move-from-a-trial-to-a-service), then [stop and remove it](connect-muse-or-chatgpt.md#stop). If you set `DALAN_HOME` for the trial, run `unset DALAN_HOME`.
 
-**1. Know what the web address needs.** An agent in the cloud reaches Dalan through a public web address that stays the same. The installer offers to set one up. It names the provider and says what that costs and who can read the traffic, before you agree. The usual offer is free for personal use; you need an account with that provider and its app on this computer. If you already have an HTTPS address that leads to this computer, use the second command in step 2.
+**1. Choose a web address.** The installer offers a public HTTPS address that stays the same. It tells you the cost and who can read the traffic. The usual offer is free for personal use. You need the provider's account and app. You don't need to buy a domain.
 
-**2. Install Dalan.** The installer first asks you to accept that any program you run on this computer can use Dalan. Then it leads you through what is missing for the address: usually the provider's app, the sign-in, and one page where you allow the address. At the end it shows the terms and asks `Use this route?`. If it stops at a step, finish that step and run the same command again. `--enable-workspace` lets the other agent work on repositories you allow. On Linux, Dalan needs systemd.
+**2. Install the service.** Every program running under your account can use Dalan as you. If you accept that, type `y` at `Accept this and install?`. Use the command below unless you already run an HTTPS address.
 
 ```sh
-npm install -g @tnunamak/dalan
 dalan service install --worker muse --enable-workspace
 ```
 
-With an address that you already have, let it send everything to `127.0.0.1:8789` on this computer and keep the public `Host` header. Dalan does not check whether the address arrives. Put your address in place of `YOUR_HOST` ([what your server must pass on](service-setup.md#an-existing-reverse-proxy)):
+Follow the prompts to install the provider's app, sign in and allow the address. After each step, return to the terminal and type `y` when asked. Review the terms at `Use this route?` and type `y` to continue. If setup stops, finish the step it names and run the same command again. A cloud agent cannot reach `--local`.
+
+<details>
+<summary>I already run an HTTPS address</summary>
+
+[Configure your server](service-setup.md#an-existing-reverse-proxy) to forward to `127.0.0.1:8789` and keep the public `Host` header. Dalan does not check that the address reaches it. Replace `YOUR_HOST` with your server's public name and run this instead:
 
 ```sh
-npm install -g @tnunamak/dalan
 dalan service install --worker muse --enable-workspace --public-url https://YOUR_HOST --port 8789 --target 127.0.0.1:8789
 ```
 
-**3. Connect Muse.** The first command allows a sign-in for the next ten minutes. The second prints your private link from the default folder; if you chose another one, use the path that the installer printed.
+</details>
+
+Look for `Dalan is installed and running.` and the file path after `Connector URL (keep private)`.
+
+<a id="connect"></a>
+
+**3. Connect your agent.** Read the private link from that file. The command below uses the default folder. If you chose another, use the path from the installer. `dalan doctor` shows the selected folder on its `bridge home:` line.
 
 ```sh
-dalan connect start --worker muse
 cat ~/.local/share/dalan-service/resource-url
 ```
 
-Within the ten minutes, add the link:
+Have the app ready. The next command opens sign-in for ten minutes. Look for `window_open` set to `true` and the end time in `expires_at`.
 
-- **In Muse,** ask in a chat: "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. Ask me for the URL in a form." Put the link in the form, not in the chat. Tell Muse that you are done, then press Connect on the card.
-- **In ChatGPT,** in a browser: open [Plugins](https://chatgpt.com/plugins), then **+ → Add custom MCP server**. Accept the warning and choose **Create as a plugin**. Name it `Dalan`, paste the link, and choose OAuth if you are asked how to sign in.
+```sh
+dalan connect start --worker muse
+```
 
-Dalan's sign-in page opens in your browser and shows a code. Run `dalan connect pending` and look for the same code. If it is there, run the second command with that code in place of `CODE`. It shows a few characters and asks you to type them. If the code is not there, or the ten minutes are over, run `dalan connect start` again and connect once more; the link stays the same.
+- **Muse.** Ask in a chat, "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. Ask me for the URL in a form." Put the link only in the form. When the card appears, press **Connect**. If Muse is waiting for you, tell it you filled in the form.
+- **ChatGPT.** In [Plugins](https://chatgpt.com/plugins), choose **+ → Add custom MCP server**. Review the warning and choose **Create as a plugin**. Name it `Dalan`, paste the link and select **OAuth** if asked. [If you see Developer mode instead](connect-chatgpt.md#chatgpt-user-setup).
+
+Keep Dalan's sign-in page open in your browser. On the computer where you installed Dalan, run:
 
 ```sh
 dalan connect pending
+```
+
+Compare the code with the one in your browser. Only if the code and worker match, run the command after `APPROVE`. It looks like this with your code in place of `CODE`:
+
+```sh
 dalan connect approve CODE --worker muse
 ```
 
-**Let it take jobs by itself.** The approval prints a text. Paste it into Muse once to request a check every 15 minutes. The checks go on until you stop them, and each one uses some of your Muse allowance. A check can run late or skip a turn; a queued job does not prove a worker has claimed it. If a job does not move, look in Muse for a question whether it may use Dalan: jobs wait until you allow it. [More, and how to stop it](workers/muse.md#let-muse-check-by-itself). For manual ChatGPT pickup, tell it: "Take the next Dalan job."
+Type the six characters in parentheses at the prompt and press Enter. A typing error approves nothing. You can try again while the code is pending. Look for `Approved` and let the browser return to the app. The approval also prints a text that lets Muse look for jobs by itself. Keep it for step 7.
 
-**4. Allow a repository.** Write its name as on GitHub, for example `you/shop`. A fix starts from code that is on GitHub, so commit and push first. You need Git and Python 3.8 or newer. A private repository also needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
+**No matching code?** Approve nothing. If the window is still open, start sign-in again in the app and run `dalan connect pending` again. If the ten minutes are up, repeat `dalan connect start --worker muse` with your worker name. Then sign in again in the app with the same link. Run `dalan connect pending` and compare the new code.
+
+**4. Allow a repository.** `--enable-workspace` turned on repository tools. Now choose what the worker may read. Replace `OWNER/REPO` with its name on GitHub, for example `you/shop`. Check that the reply lists your worker and repository.
 
 ```sh
 dalan worker allow muse OWNER/REPO
 ```
 
-**5. Add Dalan to Claude Code,** for all your projects.
+For a [draft pull request](getting-started.md#apply-or-publish-a-patch), request it when you send the job. This needs permission to publish and passing checks on your Linux computer.
+
+**5. Send your first job.** Choose [a terminal](#from-a-terminal) or your coding agent. For Claude Code 2.1.292 or newer, install the plugin once:
 
 ```sh
 claude plugin install dalan --marketplace tnunamak/dalan
 ```
 
-The command needs Claude Code 2.1.292 or newer. Now start a new Claude Code session in the repository and ask for a feature, as you always do. You don't have to mention Dalan or Muse. For another coding agent, see [its guide](clients/README.md).
+Start a new session with `claude` in the repository. For [another coding agent](clients/README.md), follow its guide. For this example, substitute your worker and your test command.
+
+> Use Dalan to have Muse add a section to the README explaining how to run the tests. Have Muse run npm test on the change and return the patch, command, exit code and last lines of output. If it can't run the tests, ask it to say why. Show me the job ID and the patch before you apply it.
+
+If your coding agent starts waiting without showing the job ID, run `dalan recent-jobs` in another terminal. If you see no job, check `/mcp` for Dalan in the new session. You can also [ask a question without sharing a repository](getting-started.md#give-your-connected-agent-a-job). [Background jobs](clients/claude-code.md#delegate-and-get-the-result) appear in `/tasks` on Claude Code 2.1.332 or newer. For later work you can ask as usual. Your coding agent may do small edits itself.
+
+<a id="start-the-job"></a>
+
+**Start the job.** Open the Muse chat with the connector, or type `@` in a ChatGPT chat and choose **Dalan**. Say "Take the next Dalan job." Review any requests to let the agent use Dalan. The job waits for your answer.
 
 <a id="results"></a>
 
-**6. Read what came back.** Claude Code tells you when a job is finished, shows you the change and, when you agree, puts it into your project. `dalan inbox` lists the finished jobs, and `dalan get ID` shows one: the report of the agent, which should name the tests it ran on its own computer and what came out, and a line that starts with `Tests:`. If that line says that Dalan has no test result, Dalan itself ran none; run your project's tests before you keep the change.
+**6. Read what came back.** Replace `ID` with the job ID. You can run this even while your coding agent waits:
+
+```sh
+dalan get ID
+```
+
+Look for `Worker:` and the job's state. `queued` means it is waiting, `claimed` means a worker took it, and `finished` means a report came back. [If it stays queued](cookbook/08-troubleshooting.md#a-job-nobody-picks-up), check the same ID again. If the report says `blocked` or `failed`, read the reason before going on.
+
+- **The worker's tests.** Read its report. If it sent the commands separately, look for `worker runs` and `output 1` below it. [See an example and how to read more output](features/reading-results.md#test-output).
+- **Tests on your computer.** On Linux you can [let Dalan run them too](features/tested-results.md). The `Tests:` line tells you what Dalan recorded for the patch. It can say `Dalan has no test result for this change` even when the worker ran tests. On a Mac, Dalan does not run these checks.
+
+Review the patch. Ask your coding agent to apply it if you want it, or tell it to leave your files alone. Check `git diff` and run your project's tests after applying.
+
+**7. Let Muse take jobs by itself.** Paste the text from the approval once into the same chat. `dalan worker prompt muse --for muse` prints it again. Muse then looks for jobs every 15 minutes, and you no longer have to ask for each one. Each check uses some of your allowance even when there is no job. Checks can run late and continue [until you stop them](workers/muse.md#let-muse-check-by-itself). In ChatGPT, ask in the chat for each job.
 
 <a id="remove-dalan"></a>
 
-Before removing Dalan, review the parts you actually use: worker schedules, client integrations, bridge service and saved job history. They have separate lifetimes. The commands below cover the installed service, Claude Code plugin and npm CLI, not every external schedule or client connection. Review the service’s questions and the printed location of preserved jobs and private keys before deciding what to retain. See the relevant [worker guide](workers/README.md), [client guide](clients/README.md) and [service guide](service-setup.md) for other installed pieces.
+**Remove Dalan.** Stop any [worker schedule](workers/README.md) and remove the connector in the app. The commands below remove the [service](service-setup.md#remove-the-service), plugin and command. Keep the folder the service names if you need its saved jobs or keys.
 
 ```sh
 dalan service uninstall
@@ -73,19 +120,35 @@ claude plugin uninstall dalan
 npm uninstall -g @tnunamak/dalan
 ```
 
-[Getting started](getting-started.md) has the same steps in more detail, and says how Dalan can open a draft pull request from a patch.
-
 <a id="from-a-terminal"></a>
 
 ## Ask from a terminal
 
-This works with the installed version. Leave out `--change` to ask for an answer instead of a patch:
+After step 4, you can send the job yourself. In your repository, on the branch you pushed, replace `OWNER/REPO`, the worker name and the test command as needed. The command uses your current commit. Leave out `--change` for an answer without a patch.
 
 ```sh
-dalan submit --worker muse --repo you/shop --change --brief "Fix the failing cart test"
+dalan submit --worker muse --repo OWNER/REPO --base "$(git rev-parse HEAD)" --change --brief "Add a README section on running the tests. Run npm test on the change. Return the patch, command, exit code and last lines of output. If you cannot run it, say why."
 ```
 
-The job now waits until a worker takes it. A worker that looks for jobs by itself does that. If yours does not, tell it: "Take the next Dalan job." `dalan inbox` lists what came back in the last 72 hours (older ones: `dalan inbox --all --since all`), `dalan get ID` shows it, and `dalan apply ID --dir /path/to/your-copy` puts the patch into your copy of the repository. Review the diff and run your usual tests before treating the change as done.
+Copy the `Request ID:` value for `ID`. [Ask the worker to start](#start-the-job), then run:
+
+```sh
+dalan wait ID
+dalan get ID
+```
+
+If the wait times out, wait again with the same ID. [Read the report and test output](#results). For a completed patch, preview the files first:
+
+```sh
+dalan apply ID --dry-run
+```
+
+To read the patch, use the `dalan artifact` command it prints with a new filename in place of `NEW_FILE`. To keep the change, run the following in the same clean checkout, then run your tests:
+
+```sh
+dalan apply ID
+git diff
+```
 
 In `dalan get ID --json`, a progress item with `source: "dalan"` was recorded by the bridge, not written as a worker note. Ordinary worker notes remain in the same progress history. Older items may not have a source marker; identical wording is not evidence that a note came from Dalan.
 
@@ -104,5 +167,3 @@ In `dalan get ID --json`, a progress item with `source: "dalan"` was recorded by
 **Secrets in a repository.** Dalan withholds files with the usual names for secrets, such as `.env`, `prod.env`, `terraform.tfvars` or `serviceAccountKey.json`. In the files it does pass on, it hides the passwords and keys that it recognizes. Both work from a [list of names and shapes](usage.md#what-counts-as-sensitive), so a secret with another name or shape can be read. Keep secrets out of the repository.
 
 Treat a result like a pull request from someone you don't know: once it is applied, its code runs with your rights when the tests run. And every program that runs as you can use your Dalan as you.
-
-**On a Mac,** Dalan does not run owner-host checks on a patch. No owner-host check does not mean no tests ran: a worker may report tests it ran on its own computer. Review that evidence and run your own tests before relying on the patch. On Linux, Dalan can [run checks first](features/tested-results.md).

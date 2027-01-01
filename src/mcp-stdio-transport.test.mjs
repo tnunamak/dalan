@@ -295,7 +295,7 @@ test('only an identified Codex session gets callback instructions on submit, wit
   const calls = recordSpawns(t, () => ({request_id, status:'queued', verdict:'admissible'}));
   const args = {assignment:{schema_version:1,request_id,brief:'x',inputs:[],expected_output:'x',execution_scope:'read-only'},worker:'dot',execution:'none'};
   const send = async meta => (await handleFrame({jsonrpc:'2.0', id:1, method:'tools/call',
-    params:{name:'dalan_submit', arguments:args, _meta:meta}}, {clientProfile:{id:'codex-cli',toolTimeoutSec:340}, callbacks:{}})).result;
+    params:{name:'dalan_submit', arguments:args, _meta:meta}}, {clientProfile:{id:'codex-cli',toolTimeoutSec:340}, callbacks:{beforeSubmit:async()=>{}}})).result;
   const id = '00000000-0000-7000-8000-000000000001';
   const reply = await send({sessionId:id, threadId:id});
   assert.match(reply.structuredContent.result_return, /req_callback_offer.*call_me_back true.*turn.*plan/);
@@ -482,17 +482,18 @@ test('a correction by an agent stays with the repository of the job it corrects'
   await correct({assignment:{inputs:[{github_repo:'acme/project',base_sha:sha}],execution_scope:'implementation'}}); assert.equal(sent[5].scope_paths,undefined);
 });
 
-test('unread messages come with the welcome text and with a reply every five minutes, and a look that fails or hangs holds up nothing',async()=>{
-  let clock=0, looks=0, line='Dalan: 1 unread message'; const make=(look,env={})=>unreadMessages({env,now:()=>clock,waitMs:20,look:look??(async()=>{looks++;return line;})});
+test('each tool reply checks what still waits, even during a long turn, and a failed look leaves it intact',async()=>{
+  let looks=0, line='Dalan: 1 unread message'; const make=(look,env={})=>unreadMessages({env,waitMs:20,look:look??(async()=>{looks++;return line;})});
   const reply=()=>({jsonrpc:'2.0',id:1,result:{content:[{type:'text',text:'{}'}],structuredContent:{status:'finished'}}});
   const say=make(), go=(method,frame)=>say(method)(frame);
   assert.equal((await go('initialize',{result:{instructions:'Welcome.'}})).result.instructions,`${line} Welcome.`);
-  assert.deepEqual(await go('tools/call',reply()),reply(),'not again at once'); assert.equal(looks,1);
-  clock+=5*60_000; const told=await go('tools/call',reply());
+  const told=await go('tools/call',reply()); assert.equal(looks,2);
   assert.equal(told.result.content.at(-1).text,line); assert.deepEqual(told.result.structuredContent,{status:'finished',unread_messages:line});
   assert.deepEqual(await go('tools/list',{result:{tools:[]}}),{result:{tools:[]}});
-  clock+=5*60_000; line=null; assert.deepEqual(await go('tools/call',reply()),reply(),'read: nothing to say');
+  const afterRead=say('tools/call'); line=null; assert.deepEqual(await afterRead(reply()),reply(),'read: nothing to say');
+  assert.equal(looks,3);
   for(const look of [()=>new Promise(()=>{}),async()=>{throw new Error('down');}]) assert.deepEqual(await make(look)('tools/call')(reply()),reply());
   assert.equal(await make()('tools/call')(null),null);
   looks=0; for(const env of [{CLAUDE_PLUGIN_ROOT:'/x'},{DALAN_WORKER_RUN:'1'}]) await make(null,env)('initialize')(reply()); assert.equal(looks,0);
+  await make(null,{DALAN_WORKER_RUN:'1'})('tools/call')(reply()); assert.equal(looks,0);
 });

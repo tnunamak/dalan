@@ -25,9 +25,10 @@ export function watchServicePublication({ home, configDir, origin, secret, canWr
     fs.rmSync(urlFile, { force: true });
   };
   const refresh = async () => {
+    let ref;
     try {
       if (!canWrite()) return;
-      const ref = read();
+      ref = read();
       if (!ref.home || !ref.handle) { withdraw(); return; }
       const key = JSON.stringify([ref.home, ref.custody]);
       if (key !== runtimeKey) {
@@ -36,7 +37,15 @@ export function watchServicePublication({ home, configDir, origin, secret, canWr
       }
       let view;
       try { view = await readAddress(runtime, { ...ref, origin }); }
-      catch (error) { if (!isRemovedAddress(error, ref.handle)) throw error; }
+      catch (error) {
+        if (!isRemovedAddress(error, ref.handle)) {
+          if (canWrite() && JSON.stringify(read()) === JSON.stringify(ref) && ref.handle.kind === 'durable') {
+            unconfirmedSince ??= clock();
+            if (clock() - unconfirmedSince >= UNCONFIRMED_AFTER_MS && [undefined,'open','unconfirmed'].includes(seen?.state)) seen = { state: 'unconfirmed', origin };
+          }
+          throw error;
+        }
+      }
       if (!canWrite() || JSON.stringify(read()) !== JSON.stringify(ref)) return;
       // An address that Gozar cannot look at just now is neither open nor closed: what was seen last stays.
       const problem = view ? addressProblem(view, ref.target) : 'closed';
