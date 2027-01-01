@@ -295,7 +295,7 @@ test('only an identified Codex session gets callback instructions on submit, wit
   const calls = recordSpawns(t, () => ({request_id, status:'queued', verdict:'admissible'}));
   const args = {assignment:{schema_version:1,request_id,brief:'x',inputs:[],expected_output:'x',execution_scope:'read-only'},worker:'dot',execution:'none'};
   const send = async meta => (await handleFrame({jsonrpc:'2.0', id:1, method:'tools/call',
-    params:{name:'dalan_submit', arguments:args, _meta:meta}}, {clientProfile:{id:'codex-cli',toolTimeoutSec:340}, callbacks:{}})).result;
+    params:{name:'dalan_submit', arguments:args, _meta:meta}}, {clientProfile:{id:'codex-cli',toolTimeoutSec:340}, callbacks:{beforeSubmit:async()=>{}}})).result;
   const id = '00000000-0000-7000-8000-000000000001';
   const reply = await send({sessionId:id, threadId:id});
   assert.match(reply.structuredContent.result_return, /req_callback_offer.*call_me_back true.*turn.*plan/);
