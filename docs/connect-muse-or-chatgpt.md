@@ -1,11 +1,13 @@
 # Connect Muse or ChatGPT to Dalan
 
+This trial uses a connector named **Dalan Trial**. For your own repositories, [install the service and name the connector **Dalan**](whole-repositories.md).
+
 At the end of this page, Claude Code hands a failing test to Muse or ChatGPT, and the fix comes back into your terminal. If you have not tried Dalan yet, the [trial on your computer](getting-started.md#try-the-example) is easier and needs no public address.
 
 You need:
 
 - Claude Code
-- Muse, in the countries where Meta offers it, or ChatGPT. A personal ChatGPT plan works.
+- Muse, in the countries where Meta offers it, or ChatGPT. Your account must allow custom MCP connectors with OAuth.
 
 The trial uses a free temporary web address from an outside service, and in most cases that service could read or change what passes through it. So send it only the example that Dalan brings along, or a project without secrets. Dalan names the service and says this before you agree.
 
@@ -19,10 +21,10 @@ npx @tnunamak/dalan try --public --home ~/dalan-trial
 
 ## 2. Add the link to Muse or ChatGPT
 
-- **In Muse,** ask in a chat: "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan Trial. Ask me for the URL in a form." Put the link in the form, not in the chat. Tell Muse that you are done, then press Connect on the card.
-- **In ChatGPT,** in a browser: open [Plugins](https://chatgpt.com/plugins), then **+ → Add custom MCP server**. Accept the warning and choose **Create as a plugin**. Name it `Dalan Trial`, paste the link, and choose OAuth if you are asked how to sign in.
+- **In Muse,** ask in a chat: "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan Trial. Ask me for the URL in a form." Put the link in the form, not in the chat. Press **Connect** on the card. If Muse is waiting for you, tell it you filled in the form.
+- **In ChatGPT,** in a browser: open [Plugins](https://chatgpt.com/plugins), then **+ → Add custom MCP server**. Review the warning and choose **Create as a plugin**. Name it `Dalan Trial`, paste the link, and choose OAuth if you are asked how to sign in.
 
-**Compare the codes.** Muse or ChatGPT opens a page in your browser with a code, and your terminal shows one too. If the two are the same, type `y` in the terminal. If they differ, type `n` and start the sign-in again.
+**Compare the codes.** Dalan's sign-in page shows a code in your browser. Your terminal shows one too. If the two are the same, type `y` in the terminal. If they differ, type `n` and start the sign-in again.
 
 **Do the test job.** The terminal now prints a message. Paste it into a new chat with Muse or ChatGPT; in ChatGPT, first type `@` and choose Dalan Trial. If the agent asks whether it may use Dalan, allow it. Its report appears in the terminal; type `y` to accept it. The two are now connected.
 

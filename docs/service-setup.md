@@ -12,7 +12,7 @@ Before you begin, [install the CLI and check its version](getting-started.md#ins
 - **Linux:** The installer uses the systemd user manager. Run `systemctl --user status` first. If it cannot connect to the user bus or systemd is not running, use the [foreground trial](getting-started.md#verify-the-install-with-a-local-first-job) instead.
 - **Windows:** There is no native Windows service. Run Dalan inside WSL. Use the Linux service instructions only if systemd and its user manager are available in that distribution; otherwise use the foreground trial. The bridge stops when its WSL distribution stops.
 
-This example names your worker `assistant`. Choose another lowercase name if you prefer, and use it in every command.
+This example names your worker `assistant`. If you chose `muse`, `chatgpt` or another name, use it throughout. For a first job on your own repository, follow [the cloud setup](whole-repositories.md) instead. It turns on the repository tools. You choose which repositories to allow.
 
 For an agent on this computer (Claude Code, Codex CLI, opencode), add `--local` to the install command. The bridge then answers only on this computer: no route, no public address, no account. The install then prints the one command that starts your agent for each job, `dalan worker run`; it signs in by itself, so skip `dalan connect start` below. Codex CLI signs in itself: see [local worker clients](worker-clients.md). A hosted agent cannot reach a local-only service; give it a second one with its own `--home DIR`.
 
@@ -27,7 +27,7 @@ Run `dalan doctor --readiness` (or add `--json`) to inspect the selected bridge 
 
 Run `dalan setup` to save a route choice for future public runs. To resume cleanup, run `dalan setup --cancel OPERATION_ID` with the setup operation ID printed in the terminal. Review each offered action separately. Removing a resource, revoking its authorization and disconnecting a locally stored credential have separate effects.
 
-Install prints only the path of the file that holds the private connector URL (the `Connector URL (keep private)` line). Read the URL with `cat ~/.local/share/dalan-service/resource-url`, or with the `Home:` path install printed if you chose another home. Add it to the agent's MCP settings. Start sign-in in that client, then check the pending request:
+Install prints only the path of the file that holds the private connector URL (the `Connector URL (keep private)` line). Read the URL with `cat ~/.local/share/dalan-service/resource-url`, or with the `Home:` path install printed if you chose another home. Add it to the agent as **Dalan** and start sign-in there. [See the steps for Muse and ChatGPT](whole-repositories.md#connect). If ten minutes pass, repeat `dalan connect start --worker assistant` with your worker name and sign in again with the same link. Check the code on this computer:
 ```sh
 dalan connect pending
 ```
@@ -39,7 +39,7 @@ dalan connect approve CODE --worker assistant
 
 For a program on this computer (Codex CLI, for example) the line also has `--confirm-redirect` with the address that the code goes back to. Dalan refuses the short form there.
 
-Do not approve a code you did not request, and do not share the connector URL or codes.
+Type the six characters in parentheses when prompted. Keep the connector URL and codes private. Approve only a sign-in you started.
 
 Next, [send your first job](getting-started.md#give-your-connected-agent-a-job), using `assistant` as the worker name. Dalan queues jobs. Ask your agent to claim them, or let it [check by itself](pull-workers.md#ways-to-start-a-run). A new installation has no repository grants or permission to run host checks.
 
@@ -49,7 +49,7 @@ A hosted worker (ChatGPT, Claude, Muse and so on) cannot reach a computer behind
 
 Gozar supports Linux and macOS. On Windows (outside WSL) every route is refused.
 
-Which routes you see depends on what Dalan asks for and on what is set up on your computer. A service install asks for a stable address, so Gozar offers only routes that keep the same address across restarts. A trial (`dalan try --public`) accepts a temporary address, so its list can differ. Each offer says whether it needs an account, whether a relay can read your traffic, and what must be installed or signed in on this computer. Read that text before you approve. Routes that stop when the starting program stops, that use plain HTTP, or that only your private network can reach are not offered, because a hosted worker could not use them. Gozar's own documentation lists the providers it supports, with the setup and limits of each.
+Which routes you see depends on what Dalan asks for and on what is set up on your computer. A service install asks for a stable address, so Gozar offers only routes that keep the same address across restarts. A trial (`dalan try --public`) accepts a temporary address, so its list can differ. Each offer says whether it needs an account, whether a relay can read your traffic, and what must be installed or signed in on this computer. Read that text before you approve. Routes that stop when the starting program stops, that use plain HTTP, or that only your private network can reach are not offered, because a hosted worker could not use them. See [what each provider needs and costs](https://github.com/tnunamak/gozar/blob/main/docs/providers.md).
 
 Pass `--route NAME` to `dalan service install` or `dalan try --public` to choose an offered route by the name Gozar shows. A computer behind a home router usually has no lasting address yet. In a terminal, the install then offers to set one up, says what it costs and needs, and leads you through the missing steps. If you answer `n`, or if there is no terminal, it changes nothing and prints the three choices: `--local`, a provider that lacks only its setup on this computer, or an HTTPS address you already run.
 
@@ -61,7 +61,7 @@ If you already run an HTTPS address and a reverse proxy, you need no third-party
 
 | Check | What it proves | If you are not there yet |
 |---|---|---|
-| **Recorded install:** `dalan doctor --readiness --json` | `installation: completed` is historical local evidence for this home. The output still says `runtime: not-checked` and `managed_readiness: unqualified`. | Use `dalan paths --json` to check the selected home. A missing or unknown record does not say whether the service is running. |
+| **Recorded install:** `dalan doctor --readiness --json` | `installation: completed` is historical local evidence for this home. The output still says `runtime: not-checked` and `managed_readiness: unqualified`. | Read the `bridge home:` line in `dalan doctor`. A missing or unknown record does not say whether the service is running. |
 | **Running bridge:** `dalan status --json` | A reply proves the selected local bridge responded to the status read. It does not prove a worker is connected. | Verify the service in the same home using [the service checks](operations.md#restart-a-service-and-check-its-state). |
 | **Connected worker client:** In the actual worker client, find Dalan in its tools and call `list_pending` once without claiming a job. | A queue reply from that client proves its connector loaded and it can read the queue, even when it is empty. A saved config or an approved pairing alone does not prove this. | Use `dalan connect list` to check that you paired the intended worker, then check that exact client's tool list. |
 | **First job returned:** Keep the request ID from the text-only submit; start the worker as described there. Run `dalan wait REQUEST_ID` and `dalan get REQUEST_ID --json`. | The same request ID with `report.outcome: completed` and the requested report text is the first end-to-end proof. | Check that same request ID again if the wait timed out or the job is still queued. A queued job, a wake, a claim, or a blocked report is not a completed first job. |

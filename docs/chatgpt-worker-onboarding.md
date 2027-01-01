@@ -34,7 +34,7 @@ If the redirect differs from what ChatGPT showed, do not approve; restart the co
 
 ## 3. Add, pair and inspect the connector
 
-The current documented entry is **ChatGPT Plugins → plus → Add custom MCP server**. Supply a descriptive name and the bridge's exact resource URL, configure OAuth, review the risk warning, and create the personal plugin. Do not copy the quickstart's unauthenticated example. Inspect the discovered tools and install only for the intended account. [Connection guide](https://developers.openai.com/plugins/deploy/connect-chatgpt#add-the-mcp-server), [personal-plugin quickstart](https://developers.openai.com/plugins/quickstart)
+The current documented entry is **ChatGPT Plugins → plus → Add custom MCP server**. Review the warning and choose **Create as a plugin**. Name it `Dalan`, enter the bridge's exact resource URL and choose **OAuth** if asked. Do not copy the quickstart's unauthenticated example. Inspect the discovered tools and install only for the intended account. [Connection guide](https://developers.openai.com/plugins/deploy/connect-chatgpt#add-the-mcp-server), [personal-plugin quickstart](https://developers.openai.com/plugins/quickstart)
 
 If the UI instead shows **Settings → Apps → Advanced → Developer mode** and **Plugins → Create**, follow [ChatGPT user setup](connect-chatgpt.md#chatgpt-user-setup); the pairing and code-match checks are the same. For other UI differences, use current official guidance for the screen actually present.
 
@@ -91,7 +91,7 @@ Manually ask the already authorized cloud conversation to do exactly this (repla
 
 > Check the bridge once for REQUEST_ID only. Read it with get and stop if cancelled, revoked, mismatched or outside this text-only scope. Use list_pending to locate it. Before claiming, generate and privately save one random acquisition_id for this run. Never print this claim nonce (acquisition_id), even in diagnostics, examples or reports. Keep it in private saved run state and reuse it only for this acquisition. Use your stable claimant and that same acquisition_id on every claim retry. Save only the claim_id directly returned by your claim; do not borrow a grant from get. Read owner notes, send progress, echo the assigned nonce through a completed text finish using the current tool schema, then stop. Do not claim another job, call repository/check tools, create a Work/Codex task, invoke a model API, or add a schedule.
 
-For ChatGPT's documented direct plugin invocation, select the plugin using `@` in the intended authorized conversation; this is not permission to start a new Work task. [Official quickstart](https://developers.openai.com/plugins/quickstart) No push delivery or scheduled wake is assumed. A blocker must go through `progress` to the submitting owner, not to an unrelated person.
+For ChatGPT's documented direct plugin invocation, type `@` and choose **Dalan** in the intended authorized conversation; this is not permission to start a new Work task. [Official quickstart](https://developers.openai.com/plugins/quickstart) No push delivery or scheduled wake is assumed. A blocker must go through `progress` to the submitting owner, not to an unrelated person.
 
 After the worker finishes, the owner reads the bridge record, not just the chat reply:
 

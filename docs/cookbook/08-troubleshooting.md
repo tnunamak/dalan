@@ -4,7 +4,9 @@ Use this page when a job is not moving and you need to find out why.
 
 ## A job nobody picks up
 
-Queuing a job does not prove a worker started. Manual ChatGPT pickup needs a message; a scheduled worker still needs an actual run. After sleep or wake, recheck the original request ID, its reported status and whether a claim is still present before doing anything else. A missing response does not establish that the job disappeared or should be submitted again. See [docs/pull-workers.md](../pull-workers.md) for how workers are woken.
+Look in the worker's chat first. In ChatGPT, type `@` and choose **Dalan**. In Muse, open the chat with the connector. Ask "Take the next Dalan job." Check for a request to allow an action, a refusal or a pause in your account's allowance. A [scheduled check](../workers/muse.md#let-muse-check-by-itself) can run late.
+
+After sleep or a pause, use `dalan get REQUEST_ID` to check the same job. A queued job is still waiting. A claimed job already has a worker. Keep the same ID instead of sending it again. [How workers start](../pull-workers.md).
 
 Check the bridge and the queue:
 

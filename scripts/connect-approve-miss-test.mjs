@@ -57,8 +57,17 @@ test('a code that matches no pending pairing names expiry, a mistyped code and t
     assert.match(error.message, /mistyped/);
     assert.match(error.message, /start the sign-in again in the client/i);
     assert.match(error.message, /dalan connect pending/);
+    assert.doesNotMatch(error.message, /connect start/);
     return true;
   });
+});
+
+test('after the window closes, approval tells the owner to reopen it before signing in again', async () => {
+  const request = async route => route === '/connect/pending' ? { window: null, pending: [] }
+    : route === '/connect/approved' ? { approved: null } : assert.fail(`unexpected request ${route}`);
+  await assert.rejects(connectCommand(['approve', 'ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-23', '--worker', 'local'], {
+    request, operator: () => 'key', option: name => name === '--worker' ? 'local' : null, json: false,
+  }), /dalan connect start --worker local.*sign in again.*dalan connect pending/i);
 });
 
 test('notification failure reports the committed connection without retrying or exposing transport detail', async () => {

@@ -636,7 +636,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       if (native && confirmRedirect !== pairing.redirect_uri) throw new Error('native callback approval requires exact redirect confirmation');
       if (!native && confirmRedirect !== undefined) throw new Error('redirect confirmation is only valid for a native callback');
       const window = store.window();
-      if (!window || window.worker !== worker) throw new Error('no open pairing window for this worker; run dalan connect start');
+      if (!window || window.worker !== worker) throw new Error(`no open pairing window for this worker. Run dalan connect start --worker ${worker} and sign in again in the app`);
       // The interaction and the registered client must still be exactly what the owner saw.
       const interaction = store.find('Interaction', pairing.uid);
       const client = await provider.Client.find(pairing.client_id);

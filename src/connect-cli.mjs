@@ -12,6 +12,7 @@ import { callerHome, readDefaultHome } from './default-home.mjs';
 import { cliCommand, NPM_INSTALL_DALAN, NPX_DALAN, onlyThroughNpx, serviceInstallCommand } from './cli-name.mjs';
 import { COMMANDS } from './cli-help.mjs';
 import { isTrialHome, pickupAppFor, pickupLines } from './worker-prompt.mjs';
+import { validWorkerName } from './workers.mjs';
 const WAKE_POLL_SECONDS = 60;
 
 // `dalan connect ...`: the owner's side of the built-in authorization server. Every call goes through the owner Unix
@@ -410,6 +411,10 @@ export async function connectCommand(args, { request, operator, option, json, si
         if (replay) return json ? { result: replay } : { result: `Already approved ${q(replay.connection_id)} for worker ${q(worker)}. This is the original connection${replay.revoked ? ', which has since been revoked' : ''}; nothing new was approved.`, plain: true };
       }
       if (matches.length !== 1) {
+        if (!matches.length && !view.window) {
+          const command = dalanCommand();
+          throw new Error(`No pairing window is open. Run ${command} connect start --worker ${validWorkerName(worker) ? worker : 'NAME'}. Then sign in again in the app with the same link and compare the new code with ${command} connect pending.`);
+        }
         const reason = matches.length ? `More than one pending pairing matches this code. Run ${dalanCommand()} connect pending and compare codes before approval.`
           : `No pending pairing matches this code. The attempt may have expired (attempts last ${PAIRING_MINUTES} minutes) or the code may be mistyped. Start the sign-in again in the client, then compare codes with ${dalanCommand()} connect pending before approval.`;
         // Error text can end up in a transcript or log, so it names no other pending code; dalan connect pending shows them to the owner.
