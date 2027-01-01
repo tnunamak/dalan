@@ -111,7 +111,7 @@ The second lets Dalan start your agent for each job. The agent can then run any 
 dalan worker run assistant -- claude -p --allowedTools Bash --permission-mode acceptEdits
 ```
 
-For opencode 2 the command after `--` is `opencode run --standalone --auto`; for opencode 1 leave out `--standalone`. After a restart of the computer, start the second command again; it does not ask again while its sign-in lasts. Then go on with [step 4](#send-jobs-from-your-local-agent).
+For opencode 2 the command after `--` is `opencode run --standalone --auto`; for opencode 1 leave out `--standalone`. **On a Mac, use opencode 2:** opencode 1 may not finish its job there, and can use many gigabytes of memory. After a restart of the computer, start the second command again; it does not ask again while its sign-in lasts. Then go on with [step 4](#send-jobs-from-your-local-agent).
 
 **If your agent is hosted** (ChatGPT, Claude, Muse), it reaches Dalan over a public HTTPS address:
 
@@ -313,7 +313,7 @@ dalan worker deny assistant OWNER/REPO
 
 You need:
 
-- **Claude Code,** signed in with your own account. Dalan itself needs no account
+- **Claude Code,** signed in with your own account. Or use [only opencode](#only-opencode). Dalan itself needs no account
 - **macOS or Linux.** On Windows, use WSL.
 - **[Node.js](https://nodejs.org) 24 or newer, and Git**
 - **On Linux, `bubblewrap`,** which keeps opencode away from your other files. On Ubuntu: `sudo apt install bubblewrap`
@@ -324,7 +324,7 @@ You need:
 npx @tnunamak/dalan try --local
 ```
 
-**2. In a second terminal, let opencode wait for jobs.** The first line installs it. An older executable may still be first on your PATH, even after a successful global install. Check `opencode --version` before using the worker command below: it is for opencode 2; for opencode 1, leave out `--standalone`.
+**2. In a second terminal, let opencode wait for jobs.** The first line installs it. An older executable may still be first on your PATH, even after a successful global install. Check `opencode --version` before using the worker command below: it is for opencode 2; for opencode 1, leave out `--standalone`. **On a Mac, use opencode 2:** opencode 1 may not finish its job there, and can use many gigabytes of memory.
 
 ```sh
 npm install -g --allow-scripts=@opencode/cli @opencode/cli
@@ -352,7 +352,7 @@ Then say:
 
 1. Press Ctrl-C in the first two terminals, and close Claude Code.
 2. In the example's folder, run `claude mcp remove dalan --scope local`.
-3. Delete the folder `~/.local/share/dalan-trial`.
+3. Delete the trial's folder: `rm -rf ~/.local/share/dalan-trial`
 
 **Do you want to keep using Dalan?** Remove the trial as above, then [set it up](../README.md#quickstart). The lasting one starts empty and takes nothing over from the trial.
 
@@ -380,6 +380,8 @@ Without `--standalone`, Dalan cannot stop opencode 2.
 With `--auto`, opencode works without asking you. Dalan keeps it in its job's folder: it cannot change your other files or read your home folder. If your computer can't do that, Dalan says so and asks you before anything runs. opencode can still use the network, and servers on this computer. The provider of its free model can read the example. [More](worker-run.md#in-a-trial-the-agent-is-kept-in-its-jobs-folder)
 
 </details>
+
+<a id="only-opencode"></a>
 
 <details>
 <summary>You work in opencode, not in Claude Code?</summary>

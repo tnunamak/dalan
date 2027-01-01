@@ -97,7 +97,7 @@ claude plugin install dalan --marketplace tnunamak/dalan
 
 Did you already run `dalan service plugins on` and the Claude Code line it printed? Then skip this command: two Dalan plugins show every tool twice.
 
-For Codex CLI, run `dalan service plugins on`, then the `Codex:` line that it prints. [More about Codex](clients/codex-cli.md#let-codex-hand-out-work-by-itself)
+For Codex CLI, run `dalan service plugins on`, then the `Codex:` line that it prints, and add the Dalan line to `~/.codex/AGENTS.md`. [More about Codex](clients/codex-cli.md#let-codex-hand-out-work-by-itself)
 
 Start a new session of your coding agent in the repository. For [another coding agent](clients/README.md), follow its guide. For this example, substitute your worker and your test command.
 
@@ -136,13 +136,13 @@ claude plugin uninstall dalan
 npm uninstall -g @tnunamak/dalan
 ```
 
-With Codex CLI, use `codex plugin remove dalan@dalan-local` in place of the second line, and delete the Dalan line from `~/.codex/AGENTS.md`.
+With Codex CLI, use `codex plugin remove dalan@dalan-local && codex plugin marketplace remove dalan-local` in place of the second line, and delete the Dalan line from `~/.codex/AGENTS.md`.
 
 <a id="from-a-terminal"></a>
 
 ## Ask from a terminal
 
-After step 4, you can send the job yourself. In your repository, on the branch you pushed, replace `OWNER/REPO`, the worker name and the test command as needed. The command uses your current commit. Leave out `--change` for an answer without a patch.
+After step 4, you can send the job yourself. In your repository, on the branch you pushed, replace `OWNER/REPO`, the worker name and the test command as needed. The command uses your current commit. Leave out `--change` for an answer without a patch. The worker gets the repository from GitHub, not the files in your folder.
 
 ```sh
 dalan submit --worker muse --repo OWNER/REPO --base "$(git rev-parse HEAD)" --change --brief "Add a README section on running the tests. Run npm test on the change. Return the patch, command, exit code and last lines of output. If you cannot run it, say why."

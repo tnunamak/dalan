@@ -197,7 +197,7 @@ test('completed report notice and acceptance remain unchanged', async () => {
   }), true);
   assert.deepEqual(prompts, ['Is this answer right? Your y is only noted; it changes no files. [y/N] ']);
   assert.equal(accepted, 1);
-  assert.deepEqual(lines, [finishedNotice('req_fixture', job), 'Recorded as accepted.']);
+  assert.deepEqual(lines, [finishedNotice('req_fixture', job), 'The job asked for exactly: bridge first report', 'Recorded as accepted.']);
 });
 
 test('a report without the phrase that the job asked for gets no tick, and the person is told before the question', async () => {
@@ -213,7 +213,7 @@ test('a report without the phrase that the job asked for gets no tick, and the p
   assert.deepEqual(await review('Hello, I am here.', ''), [`${missing}Hello, I am here.`, 'Is this answer right? Your y is only noted; it changes no files. [y/N] ',
     'Not recorded. Decide later while the bridge runs:\n  dalan decide req_fixture not_useful']);
   assert.deepEqual(await review('', 'y'), [`${missing}(empty)`, 'Is this answer right? Your y is only noted; it changes no files. [y/N] ', 'ACCEPTED', 'Recorded as accepted.'], 'the decision stays with the person');
-  const [notice, , later] = await review('Here it is: "bridge first report".', '');
+  const [notice, , , later] = await review('Here it is: "bridge first report".', '');
   assert.match(notice, /^\n✔ Your worker finished req_fixture\. Report:/);
   assert.match(later, /dalan decide req_fixture accepted$/);
 });

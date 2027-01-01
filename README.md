@@ -50,10 +50,10 @@ npm reports a permissions error, or `dalan` is not found? [Two lines repair it](
 
 <a id="connect-your-own-worker"></a><a id="next-steps"></a>
 
-**2. Connect a subagent.** Choose where it runs:
+**2. Connect a subagent.** On Linux, run `systemctl --user --no-pager status` first. If it fails, Dalan cannot stay running there; use [the trial](docs/getting-started.md#try-the-example) instead. Choose where the subagent runs:
 
 - **In the cloud:** [Connect Muse, ChatGPT or another cloud agent and get your first change back](docs/whole-repositories.md). Finish there, including the steps for your repository and coding agent. After you paste one text, Muse looks for jobs every 15 minutes; a check can run late. ChatGPT takes a job only when you ask it: "Take the next Dalan job."
-- **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files and run commands without asking. On Linux, run `systemctl --user status` first: if it fails, Dalan cannot stay running there, but [the trial](docs/getting-started.md#try-the-example) still can. With [opencode](https://opencode.ai) 2, once you have installed it and checked the version that runs in your shell:
+- **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files and run commands without asking. With [opencode](https://opencode.ai) 2, once you have installed it and checked the version that runs in your shell (on a Mac, opencode 1 may not finish a job and can use many gigabytes of memory):
 
   ```sh
   dalan service install --worker helper --local --enable-workspace

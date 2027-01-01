@@ -430,6 +430,7 @@ const hasPhrase = job => String(job.report?.result ?? '').includes(REPORT);
 export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, stopRequested, ownCommand }) {
   say(finishedNotice(jobId, job));
   if (job.report?.outcome !== 'completed') return true;
+  if (hasPhrase(job)) say(`The job asked for exactly: ${REPORT}`);
   const answer = await ask('Is this answer right? Your y is only noted; it changes no files. [y/N] ');
   if (exited() && !stopRequested()) return false;
   if (answer?.trim().toLowerCase() === 'y') { await accept(); say('Recorded as accepted.'); }
@@ -851,7 +852,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       say(`Job ${jobId} is queued for your worker. Now let a real agent do it. ${agentMay(true)} Open a second terminal and run:`);
       const runLine = command => commandLine(`${ownCommand('worker', 'run', WORKER)} -- ${command}`);
       say(runLine((agent ?? AGENTS[0]).run));
-      if (agent?.older) say(`With ${agent.older.name}, run this instead:\n${runLine(agent.older.run)}`);
+      if (agent?.older) say(`With ${agent.older.name}, run this instead${process.platform === 'darwin' ? ' (on a Mac it may not finish, and can use many gigabytes of memory)' : ''}:\n${runLine(agent.older.run)}`);
       if (!agent) say(`This line starts ${AGENTS[0].name}, which has a free model. Dalan did not find it on this computer. Install it first, then run the line above:\n${commandLine('npm install -g --allow-scripts=@opencode/cli @opencode/cli')}\nDo you use Codex CLI? It can send the jobs. Let opencode do them here, or connect Codex by hand (link below).`);
       else if (agent.program !== AGENTS[0].program) say(`This line starts ${agent.name}, which uses your own plan. Dalan did not find ${AGENTS[0].name}, which has a free model: to use that, follow step 2 of the example guide instead: ${docsUrl('docs/getting-started.md','try-the-example')}.`);
       say(`For another agent, put its command after the two dashes. More: ${docsUrl('docs/worker-run.md')}`);

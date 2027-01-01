@@ -11,6 +11,8 @@ Somebody who starts from the README or from `npx @tnunamak/dalan try` now learns
 - **The trial fits Codex CLI.** It gives the line that lets Codex send the jobs, and says how to get opencode to do them.
 - **From the example to your own project.** The trial says that Claude Code needs its line again in each folder. At the end it says what stays behind and how to remove it, and its last link starts at the install. Closing its terminal window now stops it the way Ctrl-C does.
 - **A trial that cannot start names the error** before the details of the crash.
+- **When the trial is gone, the other terminal says so.** It tells you to start the trial again, not that nobody approved the sign-in. And before the trial asks whether an answer is right, it shows what the job asked for.
+- **On a Mac, use opencode 2.** opencode 1 may not finish its job there and can use many gigabytes of memory; the guides now say so.
 - **A helper agent leaves the main agent's results alone.** In Claude Code, the line about waiting results tells a subagent to leave them to the agent that started it.
 - **No second call for a job that was cancelled.** An agent that waits for several jobs is now told to read a cancelled one too.
 

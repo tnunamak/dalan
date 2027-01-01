@@ -692,6 +692,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
         }
         say('Hosted worker completed the demo.');
         say(`${WORKER_WROTE} Report:\n${workerLines(result)}`);
+        say(`The job asked for exactly: ${phrase}`);
         const answer = await askOnce('Is this answer right? Your y is only noted; it changes no files. [y/N] ');
         if (answer?.trim().toLowerCase() === 'y') { await keepTrying(() => dalan(['decide', requestId, 'accepted'])); /* the same decision again records nothing new */ say('Recorded as accepted.'); }
         else say(stopRequested() ? '\nNot recorded.' : `Not recorded. Decide later while the trial runs:\n${commandLine(ownCommand('decide', requestId, 'accepted'))}`);
