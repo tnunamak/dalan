@@ -53,7 +53,7 @@ const discover = async address => {
   const resource = (await hit(metadata)).json();
   assert.equal(resource.resource, address);
   const [issuer] = resource.authorization_servers;
-  const server = (await hit(new URL('/.well-known/oauth-authorization-server', issuer))).json();
+  const server = (await hit(new URL(`/.well-known/oauth-authorization-server${new URL(issuer).pathname}`.replace(/\/$/, ''), issuer))).json();
   assert.equal(server.issuer, issuer);
   return { resource, server };
 };
@@ -70,12 +70,14 @@ const signIn = async (address, { sendResource = true } = {}) => {
   const pageUrl = new URL(auth.headers.get('location'), pub).href, page = await hit(pageUrl, { jar });
   const code = /class="code">([A-Z0-9-]+)</.exec(page.text)?.[1];
   assert.ok(code, page.text);
-  return { code, page: page.text, client, server, async finish() {
+  return { code, page: page.text, client, server, async finish({ wrongFirst = null } = {}) {
     let step = await hit(pageUrl, { jar });
     for (let i = 0; i < 4 && !step.headers.get('location')?.startsWith(callback); i++) step = await hit(new URL(step.headers.get('location'), pub), { jar });
     const given = new URL(step.headers.get('location'));
     assert.equal(given.searchParams.get('iss'), server.issuer);
-    const tokens = await hit(server.token_endpoint, { method: 'POST', body: new URLSearchParams({ client_id: client, grant_type: 'authorization_code', code: given.searchParams.get('code'), redirect_uri: callback, code_verifier: verifier, ...(sendResource ? { resource: address } : {}) }) });
+    const exchange = endpoint => hit(endpoint, { method: 'POST', body: new URLSearchParams({ client_id: client, grant_type: 'authorization_code', code: given.searchParams.get('code'), redirect_uri: callback, code_verifier: verifier, ...(sendResource ? { resource: address } : {}) }) });
+    if (wrongFirst) assert.equal((await exchange(wrongFirst)).json().error, 'invalid_target');
+    const tokens = await exchange(server.token_endpoint);
     assert.equal(tokens.status, 200, tokens.text);
     return tokens.json();
   } };
@@ -126,6 +128,24 @@ try {
     assert.equal((await fetch(privateAddress, { method: 'POST', body: '{}', headers: { authorization: `Bearer ${first.tokens.access_token}` } })).status, 401, 'the sign-in of one address worked at the other');
     assert.equal(run('agents', 'on').status, 0);
   });
+  await check('a token or a code that comes to the other address is refused there and stays good at its own', async () => {
+    assert.equal(run('start', '--worker', 'lark').status, 0);
+    const own = await signIn(privateAddress);
+    const approved = run('approve', own.code, '--worker', 'lark');
+    assert.equal(approved.status, 0, approved.stderr);
+    const ends = [[privateAddress, own, await own.finish({ wrongFirst: first.server.token_endpoint })], [address, first, first.tokens]];
+    for (const [i, [at, who, tokens]] of ends.entries()) {
+      const refresh = (server, token) => hit(server.token_endpoint, { method: 'POST', body: new URLSearchParams({ client_id: who.client, grant_type: 'refresh_token', refresh_token: token }) });
+      const wrong = await refresh(ends[1 - i][1].server, tokens.refresh_token);
+      assert.equal(wrong.status, 400); assert.equal(wrong.json().error, 'invalid_target');
+      const right = await refresh(who.server, tokens.refresh_token);
+      assert.equal(right.status, 200, right.text);
+      assert.equal((await call(at, right.json().access_token)).status, 200);
+      if (who === first) first.tokens = right.json();
+    }
+    assert.equal(run('stop').status, 0);
+    seen = seen.filter(text => !text.includes(secret)); // the private address may name itself
+  });
   await check('a second account of the same product gets its own worker; an allowed agent passes its code on', async () => {
     fs.rmSync(path.join(root, '.dalan-test-human')); // nobody at a terminal from here on
     const opened = agent('--worker', 'muse-two');
@@ -154,6 +174,30 @@ try {
     const renewed = await hit(second.server.token_endpoint, { method: 'POST', body: new URLSearchParams({ client_id: second.client, grant_type: 'refresh_token', refresh_token: second.tokens.refresh_token }) });
     assert.equal(renewed.status, 200, renewed.text);
     assert.equal((await call(address, renewed.json().access_token)).status, 200);
+  });
+  await check('an agent cannot end a connection and then take that worker, nor one with a repository', async () => {
+    for (const name of ['muse', 'crane']) {
+      if (name === 'crane') {
+        assert.equal(spawnSync(process.execPath, ['bin/dot-worker.mjs', 'worker', 'add', name], { cwd: repo, env }).status, 0);
+        assert.equal(spawnSync(process.execPath, ['bin/dot-worker.mjs', 'worker', 'allow', name, 'example/project'], { cwd: repo, env }).status, 0);
+      }
+      const opened = agent('--worker', name);
+      assert.deepEqual([opened.added, opened.agents_may_connect, opened.needs_terminal], [false, false, true], name);
+      const thief = await signIn(address), refused = run('approve', thief.code, '--worker', name);
+      assert.notEqual(refused.status, 0); assert.match(refused.stderr, /human_confirmation_required/);
+    }
+    agent('stop');
+  });
+  await check('a worker removed or added in the file while Dalan runs is connected; a refused command adds none', async () => {
+    const file = () => JSON.parse(fs.readFileSync(path.join(config, 'workers.json'), 'utf8')).workers;
+    assert.notEqual(run('--worker', 'robin', '--minutes', '99').status, 0); assert.equal(file().robin, undefined);
+    assert.equal(agent('--worker', 'robin').added, true); agent('stop');
+    assert.equal(spawnSync(process.execPath, ['bin/dot-worker.mjs', 'worker', 'remove', 'robin'], { cwd: repo, env }).status, 0);
+    assert.equal(file().robin, undefined);
+    assert.equal(agent('--worker', 'robin').added, true); assert.deepEqual(file().robin.repos, []);
+    const robin = await signIn(address), approved = run('approve', robin.code, '--worker', 'robin');
+    assert.equal(approved.status, 0, approved.stderr);
+    assert.equal((await call(address, (await robin.finish()).access_token)).status, 200);
   });
   await check('without a window nobody can register or start a sign-in, and a refusal stores nothing', async () => {
     const before = agent('clients').clients.length;

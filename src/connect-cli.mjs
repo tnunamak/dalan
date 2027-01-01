@@ -302,7 +302,8 @@ async function connectAgent({ worker, replace: asked, minutes, json, request, he
     if (typed === null) return { result: `Stopped. Nothing was connected. To start again: ${again}`, plain: true };
     if (!normalizeCode(typed)) continue;
     const view = await readPending(request, headers, typed);
-    if (!view.window?.address || view.window.worker !== worker) throw over();
+    if (view.window && (!view.window.address || view.window.worker !== worker)) throw new Error(`Another command now waits for a sign-in of worker ${view.window.worker}. Nothing was connected here. When that one is done, run ${again} again.`);
+    if (!view.window) throw over();
     const [found] = view.pending;
     if (!found) { human.show('No sign-in has this code. Look at the page again: it must be open and show the code now.'); continue; }
     const { pairing } = await confirmAsShown(view, found, () => readPending(request, headers, typed), async (seen, item, notes) => {
@@ -411,7 +412,7 @@ export async function connectCommand(args, { request, operator, option, json, si
       // Turning it on is a wider yes, so a person gives it; turning it off needs nobody.
       if (word === 'on') {
         if (!human.interactive()) throw Object.assign(new Error(`${refusalText('human_confirmation_required')} Nothing was changed.`), { code: 'human_confirmation_required' });
-        const answer = await human.typed('An agent on this computer may then connect a new worker for you, with the code that you read on the sign-in page and give it. It can never replace a connected worker.\nType yes to allow it: ', 'yes');
+        const answer = await human.typed('An agent on this computer may then connect a new worker for you, with the code that you read on the sign-in page and give it. It can never take the place of a worker that you connected or gave a repository.\nType yes to allow it: ', 'yes');
         if (String(answer ?? '').trim().toLowerCase() !== 'yes') throw new Error('Nothing was changed.');
       }
       const result = word ? await request('/connect/agents', 'POST', { on: word === 'on' }, headers()) : await request('/connect/agents', 'GET', null, headers());

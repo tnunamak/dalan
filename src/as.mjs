@@ -241,6 +241,9 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
 
   // Serialize refresh exchanges so a duplicate cannot enter the provider before its receipt is committed.
   let refreshTail = Promise.resolve();
+  // The private and the ordinary address share one store. A token or code of the other address is refused before it counts as
+  // used: a client that came to the wrong sign-in server, after one failed request, must keep its connection.
+  const assertOwn = token => { if (token?.resource !== undefined && ![].concat(token.resource).includes(resource)) throw new errors.InvalidTarget(); };
   class BridgeProvider extends Provider {
     registerGrantType(name, handler, params, dupes) {
       // A code exchange completes a new pairing: fresh authority, held during a clock fault. A refresh of an existing grant is not
@@ -249,6 +252,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       if (name === 'authorization_code') return super.registerGrantType(name, async ctx => {
         // Any failure to read the clock also refuses, but only a clock refusal's own text is shown to the client.
         try { assertClock('completes no new pairing'); } catch (error) { throw Object.assign(new errors.OIDCProviderError(503, 'temporarily_unavailable'), { error_description: error.code === 'clock_unverified' ? error.message : 'clock_unverified: the bridge could not read its clock, so it completes no new pairing.', expose: true }); }
+        assertOwn(store.find('AuthorizationCode', ctx.oidc.params.code));
         return handler(ctx);
       }, params, dupes);
       if (name !== 'refresh_token') return super.registerGrantType(name, handler, params, dupes);
@@ -260,6 +264,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
         try {
           const tokenValue = ctx.oidc.params.refresh_token;
           const source = await ctx.oidc.provider.RefreshToken.find(tokenValue, { ignoreExpiration: true });
+          assertOwn(source);
           // Do not intercept other client authentication or sender-constrained credentials.
           if (!source || configuration.features.dPoP.enabled || configuration.features.mTLS.enabled || configuration.features.attestClientAuth.enabled || ctx.get('dpop') || ctx.oidc.client.clientAuthMethod !== 'none' || source.jkt || source['x5t#S256'] || source.attestationJkt) return await handler(ctx);
           const clientId = ctx.oidc.client.clientId;
@@ -530,7 +535,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     const factList = `<dl>${[...facts, ...(planShort ? [['Plan digest', planShort], ['Window ends', new Date(window.expires_at).toISOString()]] : [])].map(([label, value]) => `<dt>${html(label)}</dt><dd>${html(value)}</dd>`).join('')}</dl>`;
     const check = trial
       ? '<p>Look at the terminal where the trial runs. Wait a few seconds until it asks about this code, then answer <strong>y</strong> there. If it asks about another code, answer <strong>N</strong> and wait for this one. Close this page only if this code does not come.</p>'
-      : main ? `<p>On the computer where Dalan runs, type this code where <code>dalan connect</code> asks for it.${agentsMayConnect() ? ' Or give it to your own agent on that computer.' : ''}</p>`
+      : main ? `<p>On the computer where Dalan runs, type this code where <code>dalan connect</code> asks for it.${agentMayConnect(pairing.worker) ? ' Or give it to your own agent on that computer.' : ''}</p>`
       // For a program on the same computer the short command is refused: the line that `pending` prints also confirms the redirect.
       : native ? '<p>On the computer where Dalan runs, run <code>dalan connect pending</code>. If it shows this code, run the line that it prints after <strong>APPROVE</strong>.</p>'
       : `<p>On the computer where Dalan runs, check that <code>dalan connect pending</code> shows this code. Then run:</p><pre>dalan connect approve ${html(code)} --worker ${html(pairing.worker)}</pre>`;
@@ -577,6 +582,8 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     return { approved: true, connection_id: connection.connection_id, worker: pairing.worker, grant_id: connection.grant_id, client_id: pairing.client_id, redirect_uri: pairing.redirect_uri, redirect_origin: approval.redirectOrigin, approval, scopes: pairing.scopes.split(' '), replaced: replaced?.connection_id ?? null, ...extra };
   };
   const agentsMayConnect = () => store.setting('agents_may_connect') === 'on';
+  // An agent may pass on a code only for a worker that is new: one that never had a connection and may use no repository.
+  const agentMayConnect = worker => agentsMayConnect() && !workerRepos(worker)?.length && !store.connections().some(row => row.worker === worker);
   const known = worker => typeof worker === 'string' && workerNames().includes(worker);
   const ops = {
     addClient({ redirectUri, name } = {}) {
@@ -619,9 +626,13 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       if (minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(refusalText('pairing_window_too_long'));
       // An owner action: attempts left over from earlier windows are dropped. A window that is already open keeps its attempts.
       assertClock('opens no pairing window'); // before the purge: a refused start changes nothing
-      if (!store.window()) store.purgeUnapproved();
+      if (!store.window()) { store.purgeUnapproved(); store.makeRoomForClients(); }
       const window = store.openWindow(worker, minutes);
       return { worker, window_open: true, expires_at: new Date(window.expires_at).toISOString(), minutes };
+    },
+    assertMayOpen({ minutes = PAIRING_MINUTES } = {}) {
+      if (!Number.isInteger(minutes) || minutes < 1 || minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(`minutes must be an integer from 1 to ${PAIRING_WINDOW_MAX_MINUTES}`);
+      assertClock('opens no pairing window');
     },
     // A window for the ordinary address. Run again, it starts over: the person lost the page or the time, or typed a wrong name.
     open({ worker, minutes = PAIRING_MINUTES, replace = false }) {
@@ -629,13 +640,12 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       // A sign-in that has run out holds no place, so the person need not ask to replace it.
       const active = store.activeConnection(worker), replaces = replace || !!active && !store.signedIn(active);
       if (active && !replaces) throw new Error(`worker ${worker} is already connected. For another agent or account, choose another name. To give this worker's place, with its waiting jobs, to a new sign-in, add --replace`);
-      if (!Number.isInteger(minutes) || minutes < 1 || minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(`minutes must be an integer from 1 to ${PAIRING_WINDOW_MAX_MINUTES}`);
-      assertClock('opens no pairing window');
+      this.assertMayOpen({ minutes });
       if (store.window()?.door === 'open') store.closeWindow();
       if (!store.window()) { store.purgeUnapproved(); store.makeRoomForClients(); }
       const window = store.openWindow(worker, minutes, 'open');
       store.setSetting('ordinary_address', 'used');
-      return { worker, address: openResource, expires_at: new Date(window.expires_at).toISOString(), minutes, replaces, agents_may_connect: agentsMayConnect() };
+      return { worker, address: openResource, expires_at: new Date(window.expires_at).toISOString(), minutes, replaces, agents_may_connect: agentMayConnect(worker) };
     },
     agents({ on } = {}) {
       if (on !== undefined) {
@@ -652,7 +662,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       const window = store.window(), open = window?.door === 'open';
       const waiting = window ? store.pendingPairings().filter(p => p.worker === window.worker) : [];
       const listed = code === undefined ? open ? [] : waiting : waiting.filter(p => p.code === normalizeCode(code));
-      return { ...(open ? { waiting: waiting.length, agents_may_connect: agentsMayConnect() } : {}), authorization_endpoint_fingerprint: fingerprint(issuer + '/auth'), window: window ? { ...(open ? { address: openResource } : {}), worker: window.worker, expires_at: new Date(window.expires_at).toISOString(), ...(store.windowFull(window) ? { full: true } : {}) } : null, pending: listed.map(p => ({ ...pendingView(p), ...planView(p, window) })) };
+      return { ...(open ? { waiting: waiting.length, agents_may_connect: agentMayConnect(window.worker) } : {}), authorization_endpoint_fingerprint: fingerprint(issuer + '/auth'), window: window ? { ...(open ? { address: openResource } : {}), worker: window.worker, expires_at: new Date(window.expires_at).toISOString(), ...(store.windowFull(window) ? { full: true } : {}) } : null, pending: listed.map(p => ({ ...pendingView(p), ...planView(p, window) })) };
     },
     // Read-only: the connection an earlier approval of this code made, so a repeated approval after a lost reply can be answered.
     approvedPairing({ code }) {
@@ -692,8 +702,8 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       const window = store.window();
       if (!window || window.worker !== worker) throw new Error(`no open pairing window for this worker. Run dalan connect start --worker ${worker} and sign in again in the app`);
       // The interaction and the registered client must still be exactly what the owner saw.
-      // An agent passes on a code that it cannot read anywhere itself, for a new connection only, and only where the owner said so.
-      if (through === 'agent' && !(agentsMayConnect() && window.door === 'open' && !replace)) {
+      // An agent passes on a code that it cannot read anywhere itself, for a new worker only, and only where the owner said so.
+      if (through === 'agent' && !(agentMayConnect(worker) && window.door === 'open' && !replace)) {
         throw Object.assign(new Error(refusalText('human_confirmation_required')), { code: 'human_confirmation_required' });
       }
       const interaction = store.find('Interaction', pairing.uid);
