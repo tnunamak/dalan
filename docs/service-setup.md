@@ -173,7 +173,11 @@ It shows the address and its terms, and asks you to type the first characters of
 
 If the opening or a pause (`gozar suspend`) is cut off halfway, `dalan status` says so and the same command finishes it. If the address stays without a proof for several minutes, `dalan status` says that as well. If the address was removed and another program on this computer uses it now, for example a second install of Dalan, `dalan status` says that too, and the command leaves it alone.
 
-Where Gozar's own record says that nobody closed the address, or that it was only paused with `gozar suspend`, your earlier approval still counts, and the command opens it without a question.
+An update keeps your approval for the same address, local port and terms. If nobody closed the address, or you only paused it with `gozar suspend`, the command opens it without a question.
+
+If the terms change, for example if the provider can now read your traffic, `dalan status` tells you to run `dalan service open-address`. It shows the current terms and asks for a new approval. You can keep the address without removing it first.
+
+If the provider is signed in to another account, switch back to the account you used for the address. Dalan checks the address again automatically.
 
 Two other cases look alike, and `dalan status` and the alert tell them apart:
 
