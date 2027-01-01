@@ -90,6 +90,7 @@
     "node --test scripts/dalan-setup-test.mjs",
     "node --test scripts/gozar-installed-setup-test.mjs",
     "node --test scripts/gozar-installed-journey-test.mjs",
+    "node --test scripts/gozar-upgrade-test.mjs",
     "node --test scripts/gozar-dispatch-recovery-test.mjs",
     "node --test scripts/gozar-installed-service-origin-test.mjs",
     "node --test src/service-address.test.mjs",

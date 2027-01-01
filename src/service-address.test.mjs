@@ -14,7 +14,7 @@ import { acquireUpdateLock } from './service-update-lock.mjs';
 
 const target = '127.0.0.1:18765';
 
-async function world(t, { old = true } = {}) {
+async function world(t, initial) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'service-address-'));
   fs.chmodSync(root, 0o700);
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -31,7 +31,7 @@ async function world(t, { old = true } = {}) {
     return testing.createRouteApi({ manifest: registry.manifest, root: registry.root, registryLineage: { id: 'dalan-test', replaces: [] }, readContext: testing.fakeReadContext({ home: gozarHome }) });
   };
   const query = buildQuery({ home: gozarHome, target, usage: { kind: 'durable', routeId: 'dalan-main' }, address: 'stable' });
-  const first = await open('before', old ? await import('gozar-0.7.2/testing') : current);
+  const first = await open('before', initial ?? await import('gozar-0.7.2/testing'));
   const approved = (await first.catalogRoutes(query)).candidates[0];
   const saved = await first.ensureRoute({ ...query, approval: approvalFor(approved) });
   let gozar = await open('now', current);
@@ -142,7 +142,7 @@ test('an address that the user removed with Gozar opens again at the same place 
 });
 
 test('an install without such an address has nothing to open', async t => {
-  const w = await world(t, { old: false });
+  const w = await world(t, current);
   fs.writeFileSync(w.receipt, JSON.stringify({ schema_version: 1, home: w.home }));
   await assert.rejects(w.run(), /nothing to open/);
   assert.match(addressText({ state: 'closed', origin: 'https://a.invalid' }, "/tmp/it's"), /open-address --home '/);
@@ -192,38 +192,38 @@ test('an opening that is cut off during its last check is finished by the same c
   assert.equal((await w.status()).state, 'usable');
 });
 
-test('a paused address whose opening got no answer says how to open it again', async t => {
+test('after a lost answer Gozar confirms the exact rule it restored from a pause without a new approval', async t => {
   const w = await world(t);
   await w.gozar.suspendRoute({ home: w.query.home, handle: w.saved.handle });
   const hear = w.loseAnswer('provider_failed');
   await assert.rejects(w.run());
   hear();
   assert.equal(addressProblem(await w.read()), 'unfinished');
-  await assert.rejects(w.run(), error => error.message.includes(`cannot finish it from here`) && error.message.includes(stopAddressCommand({ home: w.query.home, handle: w.saved.handle })));
-  const { handle } = await w.read();
-  await w.gozar.closeRoute({ home: w.query.home, handle, mode: 'remove' });
-  assert.equal((await w.run()).published, true);
-  assert.equal(w.asked.length, 1);
+  const before = w.rules();
+  assert.deepEqual(await w.run(), { origin: w.saved.origin, opened: true, published: true });
+  assert.deepEqual(w.rules(), before);
+  assert.equal((await w.status()).state, 'usable');
+  assert.deepEqual(w.asked, []);
 });
 
 test('the command that removes an address runs as it is printed, in a terminal that knows no gozar', t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "it's-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   fs.chmodSync(home, 0o700);
-  const { stdout } = spawnSync('/bin/sh', ['-c', stopAddressCommand({ home, handle: { id: 'dalan-main' } })], { encoding: 'utf8', env: { HOME: home, PATH: '/usr/bin:/bin' } });
-  assert.match(stdout, /Durable route dalan-main was not removed\. No record exists\./);
+  const { stdout, stderr } = spawnSync('/bin/sh', ['-c', stopAddressCommand({ home, handle: { id: 'dalan-main' } })], { encoding: 'utf8', env: { HOME: home, PATH: '/usr/bin:/bin', NODE_OPTIONS: process.env.NODE_OPTIONS } });
+  assert.match(stdout, /Durable route dalan-main was not removed\. No record exists\./, stderr);
 });
 
 test('an address that needs a new approval says so instead of asking for patience', () => {
   const view = { handle: { kind: 'durable' }, state: 'unverified' };
   assert.equal(addressProblem(view), null);
   assert.equal(addressProblem({ ...view, consentChange: { reason: 'review-requested' } }), 'terms');
-  assert.match(addressText({ state: 'terms', origin: 'https://a.invalid', stop: 'STOP' }, '/h'), /needs a new approval.*To remove it: STOP$/);
+  assert.ok(addressText({ state: 'terms', origin: 'https://a.invalid' }, '/h').endsWith(openAddressCommand('/h')));
 });
 
 test('a command that is needed to help is the end of the text, so that it can be copied', () => {
-  for (const state of ['renamed', 'elsewhere', 'blocked', 'terms', 'removing', 'refused_approved']) assert.match(addressText({ state, origin: 'https://a.invalid', stop: 'STOP' }, '/h'), / STOP$/, state);
-  for (const state of ['taken', 'unfinished', 'pausing', 'unconfirmed', 'terms_while_asking', 'closed']) assert.match(addressText({ state, origin: 'https://a.invalid' }, '/h'), / service open-address --home '?\/h'?$/, state);
+  for (const state of ['renamed', 'elsewhere', 'blocked', 'removing', 'refused_approved']) assert.match(addressText({ state, origin: 'https://a.invalid', stop: 'STOP' }, '/h'), / STOP$/, state);
+  for (const state of ['taken', 'unfinished', 'pausing', 'unconfirmed', 'terms', 'terms_while_asking', 'closed']) assert.match(addressText({ state, origin: 'https://a.invalid' }, '/h'), / service open-address --home '?\/h'?$/, state);
 });
 
 test('a pause that the provider did not finish is told, and the command opens the address without a question', async t => {
@@ -238,20 +238,42 @@ test('a pause that the provider did not finish is told, and the command opens th
   assert.equal(addressProblem(await w.status()), null);
 });
 
-test('a paused address whose provider changed its terms says how to remove it, and opens again after that', async t => {
-  for (const finished of [true, false]) {
-    const w = await world(t), stop = stopAddressCommand({ home: w.query.home, handle: w.saved.handle });
-    if (!finished) w.refuseWrites(true);
-    const pause = w.gozar.suspendRoute({ home: w.query.home, handle: w.saved.handle });
-    if (finished) await pause; else await assert.rejects(pause);
-    if (!finished) w.refuseWrites(false);
+for (const state of ['open', 'paused', 'pausing']) {
+  test(`changed traffic readers require fresh approval in open-address when ${state}`, async t => {
+    const w = await world(t, await import('gozar-0.7.6/testing'));
+    if (state !== 'open') {
+      if (state === 'pausing') w.refuseWrites(true);
+      const pause = w.gozar.suspendRoute({ home: w.query.home, handle: w.saved.handle });
+      if (state === 'paused') await pause; else await assert.rejects(pause);
+      if (state === 'pausing') w.refuseWrites(false);
+    }
     await w.newTerms();
-    await assert.rejects(w.run(), error => /needs a new approval/.test(error.message) && error.message.endsWith(stop));
-    const api = w.api();
-    await api.closeRoute({ home: w.query.home, handle: (await w.read()).handle, mode: 'remove' });
+    await assert.rejects(w.run(w.human(() => 'no')), { code: 'human_confirmation_mismatch' });
+    assert.equal((await w.read()).published, null);
+    assert.ok(w.asked[0].includes(w.saved.origin) && w.asked[0].includes(target));
+    assert.match(w.asked[0], /provider can read traffic.*Fake edge/);
+    assert.doesNotMatch(w.asked[0], /approvalToken|candidateToken/);
     assert.equal((await w.run()).published, true);
-    assert.equal(w.asked.filter(text => /can be reached from the internet/.test(text)).length, 1);
-  }
+    assert.equal(w.asked.length, 2);
+    assert.equal((await w.status()).published, w.saved.origin);
+    assert.equal((await w.run()).opened, false);
+    assert.equal(w.asked.length, 2);
+  });
+}
+
+test('a review for a different listener is refused before asking or approving', async t => {
+  const w = await world(t);
+  await w.newTerms();
+  const api = w.api(), review = api.reviewRouteConsent;
+  api.reviewRouteConsent = async ref => {
+    const offer = await review(ref);
+    offer.scope.query.target = '127.0.0.1:1';
+    return offer;
+  };
+  api.approveRouteConsent = () => assert.fail('approved a different listener');
+  await assert.rejects(w.run(), { code: 'route_conflict' });
+  assert.deepEqual(w.asked, []);
+  assert.equal((await w.read()).published, null);
 });
 
 test('an opening that is cut off, and whose repair the provider refuses, is finished by the same command with one more yes', async t => {
@@ -347,7 +369,7 @@ test('another entry at the address is left alone and is not called closed', asyn
 const withEnsure = (w, ensure) => new Proxy(w.api(), { get: (api, name) => name === 'ensureRoute' ? query => ensure(query, api) : typeof api[name] === 'function' ? api[name].bind(api) : api[name] });
 
 test('an address that Gozar refuses also with a fresh approval ends with the command that removes it', async t => {
-  const w = await world(t, { old: false });
+  const w = await world(t, current);
   w.closeOutside(); await w.status();
   const gozar = withEnsure(w, () => { throw Object.assign(new Error('the entry differs'), { code: 'route_conflict' }); });
   await assert.rejects(openServiceAddress({ home: w.home }, { env: {}, gozar, human: w.human(), out: () => {} }), error => {
@@ -360,7 +382,7 @@ test('an address that Gozar refuses also with a fresh approval ends with the com
 });
 
 test('terms that change while the question is on the screen ask for the same command again', async t => {
-  const w = await world(t, { old: false });
+  const w = await world(t, current);
   w.closeOutside(); await w.status();
   const change = w.human();
   const typed = change.typed; change.typed = async (...a) => { await w.newTerms(); return typed(...a); };

@@ -32,7 +32,8 @@ export function addressText({ state, origin, stop }, home) {
   if (state === 'unfinished') return `The public address ${origin} was being opened and that was cut off, so agents outside this computer may not reach Dalan. ${running} A person can finish it, in their own terminal: ${open}`;
   if (state === 'pausing') return `The public address ${origin} was being closed and that was cut off, so it is not sure whether agents outside this computer reach Dalan. ${running} A person can open it again, in their own terminal: ${open}`;
   if (state === 'blocked') return `The last change to the public address ${origin} was cut off, and Gozar cannot finish it from here. ${running} ${remove}`;
-  if (state === 'terms') return `The public address ${origin} needs a new approval, because something about it changed since the last one, for example the terms of its provider. Until then it is not sure whether agents outside this computer reach Dalan. ${running} ${remove}`;
+  if (state === 'account') return `The provider of ${origin} is signed in to another account. Switch back to the account you used for this address. Dalan will check it again with your existing approval.`;
+  if (state === 'terms') return `Your approval no longer covers the current terms for ${origin}. To review them and approve again, run ${open}`;
   if (state === 'refused_approved') return `Gozar did not open the public address ${origin} again, although a person approved it, because its record of the address no longer fits what the provider offers now. The address stays closed. ${running} ${remove}`;
   if (state === 'terms_while_asking') return `What the provider of the public address ${origin} does with it changed while the question was on the screen, so the approval does not count and the address was not opened. ${running} Run the same command again and read what it shows now: ${open}`;
   if (state === 'unconfirmed') return `The public address ${origin} has not answered a check for several minutes, so agents outside this computer may not reach Dalan. ${running} Dalan goes on checking. If this computer is online and the message stays, a person can open the address again, in their own terminal: ${open}`;
@@ -45,8 +46,8 @@ export function addressText({ state, origin, stop }, home) {
 // learned that its own write succeeded. `releasing`: a removal did not come to its end. `suspending`: neither did a pause, or the closing
 // that comes before an opening. null: it works, or nobody can tell now.
 const PROBLEMS = { lost: 'closed', suspended: 'closed', address_changed: 'renamed', uncertain: 'taken', creating: 'unfinished', suspending: 'pausing', releasing: 'removing' };
-const OPENS = ['closed', 'unfinished', 'pausing'];
-const REMOVES = ['renamed', 'elsewhere', 'terms', 'removing'];
+const OPENS = ['closed', 'unfinished', 'pausing', 'terms'];
+const REMOVES = ['renamed', 'elsewhere', 'removing'];
 // What the service reports. The command that removes the address goes along only where it helps.
 export const addressReport = (problem, { origin, ...ref }) => ({ state: problem, origin, ...(REMOVES.includes(problem) && { stop: stopAddressCommand(ref) }) });
 // Every install calls its address `dalan-main`. Two installs with one Gozar home are told apart by the local target alone.
@@ -54,6 +55,7 @@ export function addressProblem(view, target) {
   if (view?.handle?.kind !== 'durable') return null;
   const leadsTo = view.hostConfiguration?.target;
   if (target && leadsTo?.known && leadsTo.value !== target) return 'elsewhere';
+  if (view.state === 'unknown' && view.verification?.failure?.reason === 'PROVIDER_OTHER_ACCOUNT') return 'account';
   if (view.state === 'unverified' && view.consentChange) return 'terms';
   return PROBLEMS[view.state] ?? null;
 }
@@ -91,6 +93,37 @@ function savedAddress(home) {
   return reference?.handle && { ...reference, save: handle => writeAtomic(referenceFile, JSON.stringify({ ...readJson(referenceFile), handle })) };
 }
 
+// Review the retained rule itself. A new catalog offer could name a different provider or another address.
+async function reviewTerms(gozar, view, query, human) {
+  const { home, target, origin } = query, { handle } = view;
+  const review = await gozar.reviewRouteConsent({ home, handle });
+  const { scope, disclosures, approvalToken, consentFactsDigest } = review;
+  if (view.origin !== origin || !view.hostConfiguration?.target?.known || view.hostConfiguration.target.value !== target ||
+      handle.kind !== 'durable' || handle.id !== query.usage.routeId || scope.kind !== 'route' ||
+      scope.query.usage.kind !== 'durable' || scope.query.usage.routeId !== handle.id ||
+      scope.reviewHandle !== handle.id || scope.handleGeneration !== handle.generation ||
+      scope.query.target !== target || (scope.query.expectedOrigin !== null && scope.query.expectedOrigin !== origin)) {
+    throw new RouteError('route_conflict', 'The address or local listener changed. Dalan did not approve it.');
+  }
+  const digest = createHash('sha256').update(JSON.stringify(['review-address', origin, target, handle, approvalToken, consentFactsDigest])).digest('hex');
+  const { traffic, address, protocols } = disclosures;
+  const reads = traffic.providerCanReadPayload === null ? 'It is unknown whether the provider can read traffic'
+    : traffic.providerCanReadPayload ? 'The provider can read traffic' : 'The provider cannot read traffic';
+  await requireHuman({ human, digest, what: `approve the new terms for ${origin}`, preview: [
+    `If you approve, ${origin} can forward traffic to ${target} again.`,
+    `Provider: ${scope.providerId}. Reach: ${disclosures.reach} over ${disclosures.transport}.`,
+    `${reads}. Readers: ${traffic.readers.join(', ') || 'none listed'}. TLS ends at: ${traffic.tlsTermination}.`,
+    `Connection details visible to: ${traffic.metadataVisibleTo.join(', ') || 'none listed'}.`,
+    `Address: ${address.stability} (${address.scope}). Ports: ${address.ports?.join(', ') ?? 'chosen by the provider'}.`, ...address.conditions,
+    `Ownership: ${disclosures.ownership}. Lifetimes: ${disclosures.lifetimes.join(', ')}. Supervision: ${disclosures.supervision}.`,
+    `Protocols: ${Object.entries(protocols).map(([name, value]) => name + ' ' + value).join(', ')}.`,
+    ...describeDisclosure({ consent: review, disclosure: disclosures.disclosure }), `Digest: ${digest}`,
+  ].join('\n') });
+  const approved = await gozar.approveRouteConsent({ home, handle, approvalToken, consentFactsDigest });
+  // A review never lifts a pause or a user stop. The exact saved query must still pass Gozar's checks.
+  return approved.state === 'suspended' ? gozar.ensureRoute(query) : approved;
+}
+
 export async function openServiceAddress({ home }, { env = process.env, gozar, human = humanSeam, out = console.log } = {}) {
   const saved = savedAddress(home);
   if (!saved || saved.handle.kind !== 'durable') throw new Error(`Dalan keeps no public address for the install in ${home}, so there is nothing to open. An address of your own is opened where you set it up.`);
@@ -112,6 +145,7 @@ export async function openServiceAddress({ home }, { env = process.env, gozar, h
   try { view = await readAddress(gozar, saved); }
   catch (error) { if (!isRemovedAddress(error, saved.handle)) throw refused(error, `Dalan cannot tell whether the public address${saved.origin ? ` ${saved.origin}` : ''} is open. Nothing was changed.`); }
   const origin = view?.origin ?? saved.origin, target = view?.hostConfiguration?.target?.value ?? saved.target;
+  if (saved.origin && origin !== saved.origin) throw new RouteError('address_changed', 'Gozar returned a different address. Dalan did not take it over.');
   if (!origin || !target) throw new Error('Gozar no longer knows this address, and Dalan did not save what it needs to ask for it again. Run the setup of this install again.');
   const problem = view ? addressProblem(view, saved.target) : 'closed', stop = stopAddressCommand(saved);
   if (problem && !OPENS.includes(problem)) throw new Error(`Nothing was changed. ${addressText({ state: problem, origin, stop }, home)}`);
@@ -129,35 +163,42 @@ export async function openServiceAddress({ home }, { env = process.env, gozar, h
   let approvalSent = false;
   try {
     // Gozar first notes that the address was ended. Where its record says that nobody ended it, the approval still counts and this opens it.
-    try { view = await gozar.ensureRoute(query); }
+    let review = problem === 'terms';
+    try { if (!review) view = await gozar.ensureRoute(query); }
     catch (error) {
-      if (!['stopped_by_user', 'route_conflict', 'consent_required'].includes(error?.code)) throw error;
-      const { candidate } = await chooseRoute({ gozar, query });
-      const approval = approvalFor(candidate);
-      // The token inside is good for one use, so the typed answer counts for this address, this provider and this one approval.
-      const digest = createHash('sha256').update(JSON.stringify(['open-address', origin, target, candidate.providerId, approval])).digest('hex');
-      await requireHuman({ digest, what: `open ${origin} again`, human,
-        preview: [`Public address: ${origin}`, 'If you go on, this computer can be reached from the internet at this address again.', ...describeCandidate(candidate), ...describeDisclosure(candidate), `Digest: ${digest}`].join('\n') });
+      if (error?.code === 'consent_mismatch' && view?.state === 'suspended') review = true;
+      else {
+        if (!['stopped_by_user', 'route_conflict', 'consent_required'].includes(error?.code)) throw error;
+        const { candidate } = await chooseRoute({ gozar, query });
+        const approval = approvalFor(candidate);
+        // The token inside is good for one use, so the typed answer counts for this address, this provider and this one approval.
+        const digest = createHash('sha256').update(JSON.stringify(['open-address', origin, target, candidate.providerId, approval])).digest('hex');
+        await requireHuman({ digest, what: `open ${origin} again`, human,
+          preview: [`Public address: ${origin}`, 'If you go on, this computer can be reached from the internet at this address again.', ...describeCandidate(candidate), ...describeDisclosure(candidate), `Digest: ${digest}`].join('\n') });
+        approvalSent = true;
+        view = await gozar.ensureRoute({ ...query, approval, reconsent: true });
+      }
+    }
+    // A pause cut off halfway can hide a change in terms until the pause finishes.
+    if (review || addressProblem(view, saved.target) === 'terms') {
       approvalSent = true;
-      view = await gozar.ensureRoute({ ...query, approval, reconsent: true });
+      view = await reviewTerms(gozar, view, query, human);
     }
   } catch (error) {
+    if (String(error.code).startsWith('human_')) throw error;
     // The provider can have made the entry although its answer never came.
     const now = await readAddress(gozar, saved).then(found => addressProblem(found, saved.target), failed => isRemovedAddress(failed, saved.handle) ? 'closed' : null);
     const fail = message => { throw Object.assign(new Error(message, { cause: error }), { code: error.code }); };
-    // The provider changed what it does since the approval, and Gozar takes no new approval for the old record: only removing it helps.
-    // With an approval just given it is that approval which no longer fits, and the next question shows the new terms.
     if (error.code === 'consent_mismatch') fail(addressText({ state: approvalSent ? 'terms_while_asking' : 'terms', origin, stop }, home));
     // Asking once more would end the same way: Gozar compares its old record with an entry that its provider now describes differently.
     if (error.code === 'route_conflict' && approvalSent && now === 'closed') fail(addressText({ state: 'refused_approved', origin, stop }, home));
     if (now === 'closed' || !now) throw refused(error, now ? 'Dalan did not open the public address.' : `Dalan cannot tell whether the public address ${origin} is open now. dalan status shows it when Dalan can look again.`);
-    if (!OPENS.includes(now)) { if (String(error.code).startsWith('human_')) throw error; fail(addressText({ state: now, origin, stop }, home)); }
+    if (!OPENS.includes(now)) fail(addressText({ state: now, origin, stop }, home));
     if (error.code === 'cleanup_debt') fail(addressText({ state: 'blocked', origin, stop }, home));
     fail(`${refused(error, 'Dalan did not open the public address.').message} ${addressText({ state: now, origin }, home)}`);
   }
   if (view.origin !== origin) throw new RouteError('address_changed', 'Gozar returned a different address. Dalan did not take it over.');
   keep(view);
-  // A pause that was cut off hides that the terms changed until it is undone.
   if (addressProblem(view, saved.target) === 'terms') throw new Error(addressText({ state: 'terms', origin, stop }, home));
   const published = isPublished(view);
   // Another handle means that it was opened anew, also when somebody paused it only now and no question was due.
