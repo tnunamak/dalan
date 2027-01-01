@@ -45,7 +45,7 @@ The code goes into a terminal on the computer. If a coding agent works for you o
 dalan connect agents on
 ```
 
-Then ask that agent: "Connect my Muse to Dalan as worker muse-two." It gives you the address for the app. When the page shows the code, send the code to that agent. It can connect a new worker in this way, but it can never replace a connected one. `dalan connect agents off` ends this.
+Then ask that agent: "Connect my Muse to Dalan as worker muse-two." It gives you the address for the app. When the page shows the code, send the code to that agent. This works for a new worker only. Dalan refuses it for one that was connected before. It is a guard against mistakes, not against a program that means harm: [what it protects](../design/ordinary-address.md#may-an-agent-approve). `dalan connect agents off` ends this.
 
 ## Add a worker
 

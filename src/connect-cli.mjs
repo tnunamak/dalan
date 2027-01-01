@@ -412,7 +412,7 @@ export async function connectCommand(args, { request, operator, option, json, si
       // Turning it on is a wider yes, so a person gives it; turning it off needs nobody.
       if (word === 'on') {
         if (!human.interactive()) throw Object.assign(new Error(`${refusalText('human_confirmation_required')} Nothing was changed.`), { code: 'human_confirmation_required' });
-        const answer = await human.typed('An agent on this computer may then connect a new worker for you, with the code that you read on the sign-in page and give it. It can never take the place of a worker that you connected or gave a repository.\nType yes to allow it: ', 'yes');
+        const answer = await human.typed('An agent on this computer may then connect a new worker for you, with the code that you read on the sign-in page and give it. Dalan refuses this for a worker that was connected before or has a repository. That guards against mistakes, not against a program on this computer that means harm.\nType yes to allow it: ', 'yes');
         if (String(answer ?? '').trim().toLowerCase() !== 'yes') throw new Error('Nothing was changed.');
       }
       const result = word ? await request('/connect/agents', 'POST', { on: word === 'on' }, headers()) : await request('/connect/agents', 'GET', null, headers());
