@@ -47,8 +47,8 @@ function world(t,{on=true,wake=[A],firstAt=Date.parse('2026-01-05T12:00:00Z')}={
             return 'delivered';
           }}});
     },
-    finish({thread=null,consumer=thread?`t3:${thread}`:'session:claude:00000000-0000-4000-8000-000000000001'}={}) {
-      const id=`fixture_job_${String(++jobs).padStart(4,'0')}`; w.messages.record(id,thread); recordSender(store,id,{session:null,thread});
+    finish({thread=null,returnThread=thread,consumer=thread?`t3:${thread}`:'session:claude:00000000-0000-4000-8000-000000000001'}={}) {
+      const id=`fixture_job_${String(++jobs).padStart(4,'0')}`; w.messages.record(id,returnThread); recordSender(store,id,{session:null,thread});
       store.submit({schema_version:1,request_id:id,title:'Inert',brief:'One scoped fixture',inputs:[],execution_scope:'read-only',expected_output:'text'},{mode:'none',consumer},'','fixture-owner-token');
       store.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(consumer,id);
       store.finish(id,store.claim(id,'fixture-run','local-principal',40,null,'dot',`acq-${id}`,60000).claim_id,'completed','WORKER WORDS','WORKER WORDS','local-principal'); return id;
@@ -72,10 +72,14 @@ test('the sender hears of it when it is ready, once more after a day, and after 
   w.read(id); assert.equal(w.owner.forPerson().unread_results.count,0);
 });
 
-test('a job whose sender wants no call is not said again to its thread; the person hears of it after a day',async t=>{
-  const w=world(t), id=w.finish({thread:A}), other=w.finish({thread:A}); w.store.agentCalls={isQuiet:asked=>asked===id,aboutJobs:()=>[],rung:()=>0,callTime:()=>0};
-  await w.pass(25*HOUR); const said=w.threads.get(A).texts.join('\n'); assert.ok(said.includes(other));
-  assert.equal(w.threads.get(A).texts.filter(text=>text.includes('not read')&&text.includes(id)).length,0); assert.equal(w.person.filter(text=>text.includes(id)).length,1);
+test('no delivery keeps a result out of both reminder messages, and on the list for the person',async t=>{
+  const w=world(t), id=w.finish({thread:A,returnThread:null}), other=w.finish({thread:A}); w.store.agentCalls={isQuiet:asked=>asked===id,aboutJobs:()=>[],rung:()=>0,callTime:()=>0};
+  await w.pass(25*HOUR);
+  assert.equal(w.person.length,0); assert.equal(w.owner.forPerson().unread_results.count,2);
+  await w.pass(DAY);
+  assert.equal(count(w.threads.get(A).texts,other),2);
+  assert.equal(count(w.threads.get(A).texts,id),0);
+  assert.equal(count(w.person,other),1); assert.equal(count(w.person,id),0);
 });
 
 test('all that a thread did not read comes back in one message; what was read does not',async t=>{

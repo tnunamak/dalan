@@ -4,7 +4,9 @@ A worker can stop and ask. You can tell a worker something while it works. Both 
 
 ## The worker asks a question
 
-The worker asks with `ask_question` (on catalogs that offer it) or with a `progress` note that starts with `QUESTION:`. The job stays claimed, and `dalan wait` returns exit code 3. For a question from `ask_question`, Dalan also [calls your agent](#a-remote-agent-writes-to-you), if you allowed that. A `QUESTION:` note calls nobody.
+When a worker needs an answer, it uses `ask_question` if its tools offer it. Dalan shows the question in `dalan questions`, returns exit code 3 from `dalan wait` and [calls your agent](#a-remote-agent-writes-to-you) if you allowed that.
+
+A `progress` note starting with `QUESTION:` or `BLOCKED:` can also stop a wait. It leaves the job claimed and creates no question to answer. The reply tells the worker that the note calls nobody and how to ask. If the worker cannot go on or ask, it can finish with outcome `blocked`.
 
 Answer from a shell:
 
@@ -76,6 +78,12 @@ dalan wake status
 ```
 
 A message starts the agent at once, a question or a result after two minutes. Results that end within ten minutes share a start. Each start uses your own plan: at most 20 a day for one agent and 100 in all. A message without a job to a T3 Code thread has other limits: the number of the remote agent that sent it ([below](#what-the-remote-agent-is-told)) and the one for all remote agents together ([how](../attention-recovery.md)). A thing starts an agent once, never twice. After that it is only named again: on the first day with each turn or answer, then once a day, until somebody has read it. The line names the message and who wrote it, never its words. A message that nobody has read for 30 minutes is on your own list too (`dalan status`).
+
+If a job expires in the queue, Dalan tells the sender that it ended. A final refusal also comes back to the sender. Cancelling your own job starts no turn. A job sent with `--deliver none` or `return_to: "none"` stays on the list and out of reminder messages, including when it waited for another job with `--after`.
+
+During a long turn each Dalan MCP tool reply checks what still waits, even with the Claude Code plugin. As with command replies, unread results and open questions appear after ten minutes. A failed check leaves the tool reply intact.
+
+A job follows its session or T3 Code thread. A change of account in the same thread keeps the job. Opening another session in the same folder does not establish who sent a job. Use `dalan inbox` to find work from other sessions.
 
 ### Choose who gets messages
 
