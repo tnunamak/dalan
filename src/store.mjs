@@ -330,7 +330,7 @@ const heldFor=reason=>/^thread held: latest run /.test(reason)?'parent_stopped':
 // request; next_action stays the queued-work hint from nextQueued.
 export function nonterminalOutcome(id,receipt) {
   const next=receipt.blocker_forwarded
-    ? `Request ${id} remains open. Resolve the blocker within scope or call finish with outcome blocked; progress is not finish.`
+    ? `Request ${id} remains open. This progress note does not call the sender's agent. If you need an answer, use ask_question if available. Otherwise resolve the blocker within scope or call finish with outcome blocked.`
     : `Keep working on request ${id}. Send progress about every minute. Call finish when done; progress is not finish.`;
   return {...receipt,terminal:false,request_action:next};
 }

@@ -135,6 +135,14 @@ test('Codex registers only the main session, reconnects, queues supplied lines a
   assert.equal(f.doors.length, 0);
   const result = await callback(host);
   assert.match(result.content[0].text, /session has a door/);
+  f.notice = 'Dalan: one waiting';
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await callback(host)).content.at(-1).text, f.notice);
+    const route = f.requests.at(-1).route;
+    assert.ok(route.startsWith('/owner-inbox/turn?'));
+    assert.equal(new URLSearchParams(route.split('?')[1]).get('consumer'), 'session:codex:' + uuid);
+  }
+  f.notice = null;
   const first = f.doors[0].payload;
   assert.equal(first.process.pid, host.child.pid);
   assert.equal(first.process.start, processStart(host.child.pid));

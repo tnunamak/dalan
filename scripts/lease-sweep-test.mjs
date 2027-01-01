@@ -230,7 +230,7 @@ for(const [name,end] of [['break-clear',s=>s.clearBreak()],['break-tool-call',s=
 // Receipt outcomes are snapshots of the current grant, not permission to act after a stop.
 const openOutcome=(receipt,id,blocker=false)=>{
   const next=blocker
-    ? `Request ${id} remains open. Resolve the blocker within scope or call finish with outcome blocked; progress is not finish.`
+    ? `Request ${id} remains open. This progress note does not call the sender's agent. If you need an answer, use ask_question if available. Otherwise resolve the blocker within scope or call finish with outcome blocked.`
     : `Keep working on request ${id}. Send progress about every minute. Call finish when done; progress is not finish.`;
   assert(JSON.stringify({terminal:receipt.terminal,request_action:receipt.request_action})===JSON.stringify({terminal:false,request_action:next}),'open outcome: '+JSON.stringify(receipt));
 };

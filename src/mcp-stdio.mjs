@@ -5,7 +5,7 @@ import { MAX_STATED_MINUTES } from './stated-minutes.mjs';
 import {artifactProjectionRefusal,matchesArtifactProjection,requestsOnwardProjection,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
 import {assignmentAttemptsSchema,validateAssignmentAttempts,INVALID_ATTEMPT_CONTROLS} from './assignment-attempt-controls.mjs';
 import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitMaxFor,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
-import { startDoor } from './agent-doors.mjs';
+import { ownerLink, startDoor } from './agent-doors.mjs';
 import { codexCallbacks, codexSession } from './codex-callback.mjs';
 import {WAIT_BATCH_MAX} from './wait-batch-summary.mjs';
 import {PassThrough, Writable} from 'node:stream';
@@ -54,7 +54,7 @@ import { assertPortableRequesterMetadata, assertRequesterContextSelector, captur
 import { isLiteralScopePath, secretTextPlace, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
 import { returnThread } from './requester-thread.mjs';
-import { consumerCandidates, sentByHeader, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
+import { consumerCandidates, sentBy, sentByHeader, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 import { programFile } from './follow-current.mjs';
 import { RUN_MARKER } from './worker-command.mjs';
@@ -1793,23 +1793,23 @@ async function* inputFrames(input, limit) {
   if (used || discard) yield read();
 }
 
-// A remote agent can write to the user without a job. Where no chat thread gets that, the user's agent hears of it here, whatever its client:
-// with the welcome text, and then with a reply at most every five minutes, until somebody has read it. The Claude Code plugin has hooks that
-// say it. A look that fails or takes long says nothing and holds up nothing.
-const MESSAGE_LOOK_MS=5*60_000, MESSAGE_WAIT_MS=2_000;
-export function unreadMessages({env=process.env,look=async()=>parseJson((await runCli(['inbox','--messages'],{timeoutMs:10_000,env})).stdout??'')?.notice,now=Date.now,waitMs=MESSAGE_WAIT_MS}={}) {
-  const off=!!env[RUN_MARKER]||!!env.CLAUDE_PLUGIN_ROOT; let last=-Infinity;
-  /** Starts a look when one is due and gives what to do with the reply. */
+// A turn can last hours. Ask the same private socket as 'inbox --messages' after each tool finishes,
+// so a read in that call counts and a wait can report what arrived meanwhile. Never start a CLI per reply.
+export function unreadMessages({env=process.env,address=()=>null,waitMs=2_000,look=async()=>{
+  const {session,thread}=sentBy(env), consumer=address()??session;
+  const query=new URLSearchParams({messages:'1',...(consumer?{consumer}:{}),...(thread?{thread}:{})});
+  return (await ownerLink(env).call('/owner-inbox/turn?'+query,{timeoutMs:waitMs})).line;
+}}={}) {
   return method=>{
-    const asked=!off&&(['initialize','server/discover'].includes(method)||method==='tools/call'&&now()-last>=MESSAGE_LOOK_MS);
+    const asked=!env[RUN_MARKER]&&(method==='tools/call'||!env.CLAUDE_PLUGIN_ROOT&&['initialize','server/discover'].includes(method));
     if(!asked) return async frame=>frame;
-    last=now();
-    const found=Promise.resolve().then(look).catch(()=>null);
     return async frame=>{
+      const result=frame?.result;
+      if(!result||typeof result.instructions!=='string'&&!Array.isArray(result.content)) return frame;
+      const found=Promise.resolve().then(look).catch(()=>null);
       let timer; const line=await Promise.race([found,new Promise(done=>{timer=setTimeout(done,waitMs,null);})]); clearTimeout(timer);
-      const result=frame?.result; if(typeof line!=='string'||!line||!result) return frame;
+      if(typeof line!=='string'||!line) return frame;
       if(typeof result.instructions==='string') return {...frame,result:{...result,instructions:`${line} ${result.instructions}`}};
-      if(!Array.isArray(result.content)) return frame;
       return {...frame,result:{...result,content:[...result.content,{type:'text',text:line}],
         ...(isRecord(result.structuredContent)?{structuredContent:{...result.structuredContent,unread_messages:line}}:{})}};
     };
@@ -1843,7 +1843,7 @@ export async function main({ input = process.stdin, output = process.stdout, max
   const retry = !door && !clientProfile && (env.CLAUDE_PLUGIN_ROOT || env.CLAUDECODE) ? setTimeout(connect, 2000) : null;
   const closeDoors = () => { clearTimeout(retry); callbacks?.close(); door?.close(); };
   const inflight=new Set(), ownerWaits=new Map();
-  const withMessages=unreadMessages({env});
+  const withMessages=unreadMessages({env,address:()=>door?.address});
   const abortWaits=()=>{for(const controller of ownerWaits.values())controller.abort();};
   const admitted=new PassThrough();
   const wireOutput=typeof output?.listeners==='function'?output:new Writable({
