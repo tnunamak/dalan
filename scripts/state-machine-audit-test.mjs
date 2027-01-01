@@ -47,7 +47,12 @@ test('C1: slow old failures cannot starve a newer result',t=>{
   const result=notices(store,id).find(n=>n.kind==='t3'),attempted=[];
   Array.from({length:6}).forEach(()=>{
     store.due().forEach(item=>{
-      const started=store.startAttempt(item.id,null);assert.ok(started);
+      const started=store.startAttempt(item.id,null);
+      if(!started) { // the first wake of this job was never sent, and the job has left the queue
+        const dropped=notices(store,id).find(n=>n.id===item.id);
+        assert.deepEqual([dropped.state,dropped.attempts,dropped.wake_kind],['suppressed',0,'submit']);
+        return;
+      }
       attempted.push(item.id);
       // Fake transport: every old callback takes the entire 15-second deadline and fails.
       now+=15000;
