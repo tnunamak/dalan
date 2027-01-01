@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "independent reading of the whole change at b83b4d343; after it two test files changed and one finding of the reading was repaired, 2026-12-31",
-    "head_sha": "99651485a5bd85896f09789f9d180a9188bbe338",
+    "review_id": "independent reading of the whole change at b83b4d343; the nine later repairs of another author were read by the release owner, 2026-12-31",
+    "head_sha": "352674a1601b1a0bc0ddd8e7ce2c822285b0c7c8",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.153",
     "release_id": "v0.9.153",
-    "commit": "99651485a5bd85896f09789f9d180a9188bbe338"
+    "commit": "352674a1601b1a0bc0ddd8e7ce2c822285b0c7c8"
   },
   "rollback_proof": {
     "status": "not_observed",
