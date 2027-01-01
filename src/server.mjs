@@ -2678,7 +2678,7 @@ function aboutOf(about,worker) {
 /** What a remote agent wrote itself, where it is now, and the answers. */
 function ownMessage(messageId,worker) {
   const row=agentMessages(store.db).get(messageId); if(!row||row.worker!==worker) throw new Error('message not found');
-  const answers=store.db.prepare('SELECT message_id,text,created_at FROM messages WHERE in_reply_to=? AND target_worker=? ORDER BY created_at,rowid').all(messageId,worker);
+  const answers=agentMessages(store.db).answers(messageId,worker);
   return {...agentReceipt(row,agentCalls.receipt(messageId)),you_wrote:row.text,written_at:row.created_at,answers};
 }
 async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null,handoffReservation=null) {

@@ -842,9 +842,15 @@ const applyFields = (id, job) => ({apply_command:applyCommand(id), apply_next:ap
 const unusableWait = id => `Dalan's reply was not usable. Call dalan_result with request_id ${id}. Do not send the job again.`;
 
 const handlers = {
-  async dalan_submit(args, { root } = {}) { return asResult(await submitJob(args, [], {canCallBack:!!root})); },
+  async dalan_submit(args, { root, callbacks } = {}) {
+    if(!args.dry_run&&args.consumer===undefined&&args.return_to===undefined)await callbacks?.beforeSubmit(root);
+    return asResult(await submitJob(args, [], {canCallBack:!!root}));
+  },
   async dalan_forecast(args) { return asResult({...await submit(args, [], { forecast: true }),readCommand:"dalan submit --dry-run --stdin --json (give the same assignment as JSON on stdin)"}); },
-  async dalan_correct(args) { return asResult(await submit(args, ['--revises', args.revises])); },
+  async dalan_correct(args,{root,callbacks}={}) {
+    if(!args.dry_run&&args.consumer===undefined&&args.return_to===undefined)await callbacks?.beforeSubmit(root);
+    return asResult(await submit(args, ['--revises', args.revises]));
+  },
   async dalan_jobs(args) {
     const cli=['recent-jobs'];
     if(args.limit!==undefined) cli.push('--limit',String(args.limit));

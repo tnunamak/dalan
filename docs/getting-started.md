@@ -390,7 +390,9 @@ In step 3, run this in the place of the two `claude` lines, then start `opencode
 DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan setup --client opencode --write
 ```
 
-To take Dalan out again, delete the `dalan` entry in `~/.config/opencode/opencode.json`.
+The command writes the current OpenCode 2 settings as `mcp.servers.dalan`. If you use an older OpenCode whose settings expect `mcp.dalan`, move only the generated Dalan entry up one level, as shown in the [OpenCode client guide](clients/opencode.md); restart OpenCode (including its background service, if running).
+
+To take Dalan out again, remove that Dalan entry from `$XDG_CONFIG_HOME/opencode/opencode.json` (default `~/.config/opencode/opencode.json`), leaving the other servers as they are.
 
 </details>
 

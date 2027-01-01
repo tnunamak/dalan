@@ -483,7 +483,14 @@ test('a change of the data format keeps the full copy from before, and go-back r
   assert.equal(f.result().message, f.done.message);
   assert.match(f.done.message, /1\.0\.0 cannot read the new format.*run dalan service go-back/s);
   assert.deepEqual(serviceStatus({ home: f.home }).kept_updates, [{ path: f.done.kept, remedy: f.done.message }]);
-  const asked = await goBackService({ home: f.home }, f.seams);
+  // A later same-format release can be active while the saved format-changing journal stays.
+  const activePackage=path.join(fs.realpathSync(path.join(f.home,'current')),'package.json'), originalPackage=fs.readFileSync(activePackage,'utf8');
+  let asked;
+  try {
+    fs.writeFileSync(activePackage,JSON.stringify({...JSON.parse(originalPackage),version:'1.9.9'}));
+    asked=await goBackService({home:f.home},f.seams);
+    assert.equal(asked.current_version,'1.9.9');
+  } finally { fs.writeFileSync(activePackage,originalPackage); }
   assert.equal(asked.outcome, 'go_back_requires_yes');
   assert.match(asked.message, /Every job, result and setting since then is lost, and access that you took away since then comes back.*Nothing was changed\./);
   await assert.rejects(goBackService({ home: f.home, yes: true }, { ...f.seams, freeBytes: () => 1e6 }), /Nothing was changed\. Free some space/);

@@ -360,6 +360,7 @@ test('question commands are additive, quoted, and only for pending clarification
     {question_id:'expired',park:{state:'parked',respondent:'parent_agent',expires_at:'2026-01-01T00:00:00Z'}},
     {question_id:'ready',park:{state:'input_ready',respondent:'parent_agent'}},
     {question_id:'-option'},
+    {question_id:'legacy-stale',answerable:false},
   ];
   const listing={request_id:'fixture:job',bridge_time:'2026-01-02T00:00:00Z',questions};
   const result=ownerQuestionCommands(listing,listing.request_id);
