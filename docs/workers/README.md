@@ -21,20 +21,31 @@ Hosted chat agents, coding CLIs and your own programs all qualify. Dalan does no
 
 ## Connect any worker
 
-On the bridge computer, open a pairing window for a worker name:
+**1. Start at the computer where Dalan runs.** In a terminal there:
 
 ```sh
-dalan connect start --worker NAME
+dalan connect --worker NAME
 ```
 
-In the worker's client, add a custom MCP server (some apps call it a connector) with the private connector URL. Install prints only the path of the file that holds it (`Connector URL (keep private): in …/resource-url`). Read it on the bridge computer with `cat ~/.local/share/dalan-service/resource-url` (use the `Home:` path install printed if you chose a different home). Do not share it. Start the client's sign-in. Then, on the bridge computer:
+It adds a worker of that name if there is none, prints an address that ends in `/mcp`, and waits. The address holds no secret, so you can paste it into a chat.
+
+**2. Give the address to your agent.** In its settings, add a custom MCP server (some apps call it a connector) with OAuth. Or ask in a chat: "Add a remote MCP server with OAuth. Name it Dalan. The address is ADDRESS."
+
+**3. Type the code.** The agent opens a Dalan page that shows a code. Type it in the terminal. Dalan shows which app asks and what it may do. Type `yes` if you started this sign-in. You have ten minutes. If the time runs out, run the command again and start the sign-in again in the app.
+
+Use another name for a second account of the same product. To disconnect one worker, run `dalan connect revoke NAME`; the others stay connected.
+
+Workers that were connected with the private link (`https://HOST/<secret>/mcp`) go on working. You don't need to connect them again. [What protects the address](../design/ordinary-address.md).
+
+### Connect from your phone
+
+The code goes into a terminal on the computer. If a coding agent works for you on that computer, you can let it pass the code on. Allow it once, in a terminal:
 
 ```sh
-dalan connect pending
-dalan connect approve CODE --worker NAME
+dalan connect agents on
 ```
 
-Approve only when the code matches the one on the sign-in page and the worker name is right. A client on your own computer also needs `--confirm-redirect` with the redirect that `pending` shows. To disconnect a worker, run `dalan connect revoke NAME`.
+Then ask that agent: "Connect my Muse to Dalan as worker muse-two." It gives you the address for the app. When the page shows the code, send the code to that agent. It can connect a new worker in this way, but it can never replace a connected one. `dalan connect agents off` ends this.
 
 ## Add a worker
 
@@ -44,7 +55,7 @@ Approve only when the code matches the one on the sign-in page and the worker na
 dalan worker add NAME
 ```
 
-Names are lowercase letters, digits, `-` and `_`, up to 32 characters, starting with a letter. The command adds `NAME` to `workers.json` with no repository access, keeps the previous file as `workers.json.bak`, writes an audit line, and prints the one command that restarts your service so it takes effect (`systemctl --user restart UNIT.service` on Linux, a `launchctl kickstart -k` command on macOS). After the restart, run `dalan connect start --worker NAME` and the steps above. Grant repositories with `dalan worker allow NAME OWNER/REPO`.
+Names are lowercase letters, digits, `-` and `_`, up to 32 characters, starting with a letter. The command adds `NAME` to `workers.json` with no repository access, keeps the previous file as `workers.json.bak`, writes an audit line, and prints the one command that restarts your service so it takes effect (`systemctl --user restart UNIT.service` on Linux, a `launchctl kickstart -k` command on macOS). After the restart, connect it with the steps above. `dalan connect --worker NAME` adds the worker too, without a restart. Grant repositories with `dalan worker allow NAME OWNER/REPO`.
 
 `dalan service install --worker a --worker b` on an existing home also adds names that are missing. It refuses a worker set that leaves one out, because that would drop the worker and its repository grants.
 

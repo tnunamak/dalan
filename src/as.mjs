@@ -5,7 +5,7 @@ import { Provider, errors } from 'oidc-provider';
 import { ACCEPTED_SCOPES, ADVERTISED_SCOPES, canonicalScopes, offeredAcceptedScopes } from './scopes.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { acquireAsOwner, asFiles, LIFETIMES, PAIRING_MINUTES, PAIRING_CODE_LENGTH, PAIRING_WINDOW_MAX_MINUTES, loadAsConfig, loadKeys, isLoopbackCallback, matchesCallback, parseAsConfig, parseCallbackPattern, parseNativeLoopback, saveAsCallbacks, untrusted } from './as-files.mjs';
+import { acquireAsOwner, asFiles, LIFETIMES, PAIRING_MINUTES, isCodeLength, PAIRING_WINDOW_MAX_MINUTES, loadAsConfig, loadKeys, isLoopbackCallback, matchesCallback, parseAsConfig, parseCallbackPattern, parseNativeLoopback, saveAsCallbacks, untrusted } from './as-files.mjs';
 import { AsStore, LIMITS, normalizeCode, showCode } from './as-store.mjs';
 import { matchRegisteredRedirect, validateRedirectUri } from './redirect-policy.mjs';
 import { approvalFacts, approvalRecord, approvalWho, describeClient } from './client-approval.mjs';
@@ -52,11 +52,28 @@ function page(res, status, title, body, { refresh = 0 } = {}) {
 
 export function createAs(options) {
   const owner = options.owner ?? acquireAsOwner(options.dir);
-  try { return createOwnedAs(options, owner); }
+  try {
+    const as = createOwnedAs(options, owner);
+    // The ordinary address: https://HOST/mcp, for an app whose person can only paste an address into a chat. It is a second door
+    // to the same record of approvals, with its own issuer, resource and discovery, and none of its answers holds the private path.
+    // docs/design/ordinary-address.md says what protects it in place of the path.
+    try {
+      const origin = as.publicUrl.origin;
+      const door = createOwnedAs({ ...options, resource: `${origin}/mcp`, appLine: null }, owner, as);
+      // It does not exist for the public until the owner first uses it, so an update opens nothing. From then on it stays: a page
+      // whose time is over, and a worker whose sign-in ended, must still be told what to do next.
+      let used = false;
+      const serves = () => used ||= as.store.setting('ordinary_address') === 'used';
+      as.open = { resource: door.resource, path: '/mcp', serves, verifyBearer: door.verifyBearer,
+        handle: async (req, res) => serves() && door.handle(req, res) };
+    } catch (error) { as.close(); throw error; }
+    return as;
+  }
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], workerAccess = () => null, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }), appLine = null, trial = false }, owner) {
+function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], workerAccess = () => null, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }), appLine = null, trial = false }, owner, main = null) {
+  // main: set for the ordinary address. Store, keys and owner operations are those of the private one.
   // trial: this is the Dalan of a running `dalan try`. Its owner decides, never a request. The person answers in that terminal, so
   // a trial's pages show no command: `dalan` may not be installed there, and without the trial's home it would ask another Dalan.
   // clockState is a read-only view of the bridge's one W4 authority clock (settlement.readClock). The AS keeps no clock of its own:
@@ -80,10 +97,10 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
   const OFFERED = offeredAcceptedScopes(t3Tools);
   const config = loadAsConfig(dir, { allowHttp, loopback });
   // Ownership precedes every key-state write and stays held while this provider can sign.
-  owner.pruneKeys(now());
+  if (!main) owner.pruneKeys(now());
   const keys = loadKeys(dir); // missing, damaged or non-working keys stop the start
   const files = asFiles(dir);
-  const store = new AsStore(files.db, { now, limits: config.limits, managedOwner, assertClock });
+  const store = main?.store ?? new AsStore(files.db, { now, limits: config.limits, managedOwner, assertClock });
   // Only a Dalan that was started with a line to an app has lenders (app-approval.mjs, docs/app-approval.md). Without it
   // nothing below changes: no other grant type, client method or record.
   const approvals = appLine ? appApprovals(store, appLine) : null;
@@ -91,8 +108,11 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
   if (app) store.appClient = app.client;
   const publicUrl = new URL(config.public_url);
   const resourceUrl = new URL(resource);
-  const issuer = builtinIssuer(publicUrl,resourceUrl);
-  const PREFIX = new URL(issuer).pathname;
+  const issuer = main ? publicUrl.origin : builtinIssuer(publicUrl,resourceUrl);
+  const PREFIX = main ? '/oauth' : new URL(issuer).pathname;
+  // The open window, when it is for this address. Each address accepts only its own.
+  const doorWindow = () => { const window = store.window(); return window && (window.door === 'open') === !!main ? window : null; };
+  const STARTS = main ? 'dalan connect --worker NAME' : 'dalan connect start --worker NAME';
   const secure = publicUrl.protocol === 'https:';
   if (!secure && !allowHttp && !loopback) throw new Error('as: an http public_url needs the explicit test flag');
   let patterns = config.patterns;
@@ -190,7 +210,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       resourceIndicators: {
         enabled: true,
         // A lender names no address: it must not depend on the port.
-        defaultResource: async (ctx, client) => app?.byClient(client?.clientId) ? resource : undefined,
+        defaultResource: async (ctx, client) => main || app?.byClient(client?.clientId) ? resource : undefined, // the ordinary address serves one resource, so an app may leave it out
         useGrantedResource: async () => true,
         getResourceServerInfo: async (ctx, indicator) => {
           if (indicator !== resource) throw new errors.InvalidTarget();
@@ -317,7 +337,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     const refuse = (status, title, text) => { ctx.status = status; ctx.type = 'html'; ctx.body = `<!doctype html><title>${title}</title><h1>${title}</h1><p>${text}</p>`; };
     if (route === '/reg' && ctx.method === 'POST') {
       const reject = (status, error, description) => { ctx.status = status; ctx.body = { error, error_description: description }; };
-      if (!store.window()) return reject(403, 'access_denied', 'Open a pairing window before registering.');
+      if (!doorWindow()) return reject(403, 'access_denied', main ? `Not accepting connections right now. Ask the person to run ${STARTS} on the computer where Dalan runs, then register again.` : 'Open a pairing window before registering.');
       if (!store.reserveRegistration()) return reject(429, 'temporarily_unavailable', 'Registration limit reached. Reuse the client this worker already registered. If you cannot, ask the owner to run dalan connect reset, then retry.');
       if (Number(ctx.get('content-length')) > 8192) return reject(413, 'invalid_client_metadata', 'Registration body exceeds 8192 bytes.');
       const normalized = await normalizeRegistration(ctx.req);
@@ -349,15 +369,15 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
         return;
       }
     }
-    if (route === '/auth' && store.window() && store.interactionsFull()) {
+    if (route === '/auth' && doorWindow() && store.interactionsFull()) {
       ctx.set('retry-after', '60');
       return refuse(503, 'Busy', trial ? 'Too many sign-ins are waiting. Look at the terminal where the trial runs: it says how to clear them. Then start the sign-in again in your app.'
         : 'Too many connection attempts are waiting. Ask the owner to run dalan connect reset, then retry.');
     }
-    if (route === '/auth' && !store.window()) {
+    if (route === '/auth' && !doorWindow()) {
       return refuse(403, 'Not accepting connections', trial
         ? 'This Dalan trial is not waiting for a sign-in right now. If its terminal still waits for one, try again in a few seconds. If not, stop the trial there and start it again.'
-        : 'This Dalan is not accepting new connections right now. On the computer where it runs, start with: <code>dalan connect start --worker NAME</code>. Then start the sign-in again in your app.');
+        : `This Dalan is not accepting new connections right now. On the computer where it runs, start with: <code>${STARTS}</code>. Then start the sign-in again in your app.`);
     }
     await next();
     // Discovery tells the truth about what this server accepts (the library lists modes and types it also supports).
@@ -365,7 +385,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       ctx.body = { ...ctx.body, response_modes_supported: ['query'], response_types_supported: ['code'] };
     }
   });
-  store.onGrantRevoked = (grantId, reason) => {
+  if (!main) store.onGrantRevoked = (grantId, reason) => {
     log({ kind: 'as_grant_revoked', reason });
     const connection=store.connectionByGrant(grantId);
     if(connection) onConnectionRevoked(connection.connection_id,reason);
@@ -379,12 +399,14 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
   }
   const callback = provider.callback();
   const purge = () => { try { const r = store.purge(); if (r.expired || r.stale_clients) log({ kind: 'as_purge', ...r }); } catch { log({ kind: 'as_purge_error' }); } };
-  purge();
-  const purgeTimer = setInterval(purge, 600000); purgeTimer.unref();
+  const purgeTimer = main ? null : setInterval(purge, 600000);
+  if (!main) { purge(); purgeTimer.unref(); }
 
   // ---- public HTTP surface --------------------------------------------------------------------------------------
   const hostOk = req => String(req.headers.host ?? '').toLowerCase() === publicUrl.host.toLowerCase();
-  const WELL_KNOWN = { [`/.well-known/oauth-authorization-server${PREFIX}`]: '/.well-known/oauth-authorization-server', [`/.well-known/openid-configuration${PREFIX}`]: '/.well-known/openid-configuration' };
+  // Some apps look for the ordinary address's documents with its path at the end.
+  const WELL_KNOWN = main ? Object.fromEntries(['oauth-authorization-server', 'openid-configuration'].flatMap(name => ['', '/mcp'].map(end => [`/.well-known/${name}${end}`, `/.well-known/${name}`])))
+    : { [`/.well-known/oauth-authorization-server${PREFIX}`]: '/.well-known/oauth-authorization-server', [`/.well-known/openid-configuration${PREFIX}`]: '/.well-known/openid-configuration' };
   const interactionPath = /^\/interaction\/([A-Za-z0-9_-]{10,64})$/;
 
   async function handle(req, res) {
@@ -437,7 +459,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     req.url = alias ? alias : (req.url.slice(PREFIX.length) || '/');
     if (!req.url.startsWith('/')) req.url = `/${req.url}`;
     for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
-    await store.admission.run(store.window()?.generation, () => callback(req, res));
+    await store.admission.run(doorWindow()?.generation, () => callback(req, res));
   }
 
   // ---- the browser's side of an interaction ---------------------------------------------------------------------
@@ -475,12 +497,13 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     if (req.method !== 'GET') { res.writeHead(405, { allow: 'GET' }); res.end(); return; }
     let details;
     // One answer for an unknown, expired, finished or guessed attempt: the same status and text, whatever the reason. The owner's own status view shows the reason.
-    const unavailable = () => page(res, 404, 'Connection attempt unavailable', '<p>This sign-in has ended or was already used. Go back to the app that you are connecting and start the sign-in again.</p>');
+    const unavailable = () => page(res, 404, 'Connection attempt unavailable', `<p>This sign-in has ended or was already used. ${main ? `On the computer where Dalan runs, run <code>${STARTS}</code> again. Then start the sign-in again in your app.` : 'Go back to the app that you are connecting and start the sign-in again.'}</p>`);
     try { details = await provider.interactionDetails(req, res); } catch { return unavailable(); }
     // The cookie names the interaction. The path must name the same one.
     if (details.uid !== uid) return unavailable();
-    const window = store.window();
+    const window = doorWindow();
     let pairing = store.pairingByUid(uid);
+    if (pairing && pairing.resource !== resource) return unavailable(); // started at the other address
     const client = await provider.Client.find(details.params.client_id);
     if (!pairing) {
       if (!window) return unavailable();
@@ -495,6 +518,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     }
     if (pairing.state === 'approved') return complete(req, res, details, pairing, client);
     if (pairing.state !== 'pending' && pairing.state !== 'approving') return unavailable();
+    if (main && pairing.expires_at <= now()) return page(res, 410, 'The time is over', `<p>The sign-in was open for a few minutes only. Nothing was connected.</p><p>On the computer where Dalan runs, run <code>dalan connect --worker ${html(pairing.worker)}</code> again. Then start the sign-in again in your app.</p>`);
     if (pairing.expires_at <= now() || !window || window.worker !== pairing.worker || pairing.worker_generation !== store.workerGeneration(pairing.worker)) return unavailable();
     const code = showCode(pairing.code);
     const native = isLoopbackCallback(new URL(pairing.redirect_uri));
@@ -506,10 +530,12 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     const factList = `<dl>${[...facts, ...(planShort ? [['Plan digest', planShort], ['Window ends', new Date(window.expires_at).toISOString()]] : [])].map(([label, value]) => `<dt>${html(label)}</dt><dd>${html(value)}</dd>`).join('')}</dl>`;
     const check = trial
       ? '<p>Look at the terminal where the trial runs. Wait a few seconds until it asks about this code, then answer <strong>y</strong> there. If it asks about another code, answer <strong>N</strong> and wait for this one. Close this page only if this code does not come.</p>'
+      : main ? `<p>On the computer where Dalan runs, type this code where <code>dalan connect</code> asks for it.${agentsMayConnect() ? ' Or give it to your own agent on that computer.' : ''}</p>`
       // For a program on the same computer the short command is refused: the line that `pending` prints also confirms the redirect.
       : native ? '<p>On the computer where Dalan runs, run <code>dalan connect pending</code>. If it shows this code, run the line that it prints after <strong>APPROVE</strong>.</p>'
       : `<p>On the computer where Dalan runs, check that <code>dalan connect pending</code> shows this code. Then run:</p><pre>dalan connect approve ${html(code)} --worker ${html(pairing.worker)}</pre>`;
-    const caution = native
+    const caution = main ? '<p>The client name and redirect above are set by the app and are not verified. Use this code only if you started this sign-in yourself.</p>'
+      : native
       ? '<p>Native client, identity not verified: host and name prove nothing. The owner approves only the code that the person at this browser reads from this page. The redirect confirmation is only a typo check, not proof of identity.</p>'
       : '<p>The client name and redirect above are set by the app and are not verified. The owner approves only the code that matches this page.</p>';
     // The page reloads itself, which would close a <details> element while somebody reads it. So the facts stay open, at the end.
@@ -531,8 +557,9 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
 
   // ---- owner operations (called from the owner Unix socket only) -------------------------------------------------
   // The owner CLI never prints the bridge path secret (approve output checks this), so show the resource's origin and shape only.
-  const shownResource = resource => `${new URL(resource).origin}/<secret>/mcp`;
-  const shownIssuer = `${publicUrl.origin}/<secret>/oauth`; // the issuer carries the secret path prefix too
+  const openResource = `${publicUrl.origin}/mcp`;
+  const shownResource = resource => resource === openResource ? resource : `${new URL(resource).origin}/<secret>/mcp`;
+  const shownIssuer = main ? issuer : `${publicUrl.origin}/<secret>/oauth`; // the issuer carries the secret path prefix too
   const fingerprint = value => createHash('sha256').update(value).digest('base64url');
   const pendingView = pairing => {
     const shown = describeClient({ name: pairing.client_name, clientId: pairing.client_id, redirectUri: pairing.redirect_uri, worker: pairing.worker, issuer: shownIssuer, resource: '', scopes: [] });
@@ -549,6 +576,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     const approval = approvalRecord({ worker: pairing.worker, issuer: shownIssuer, resource: shownResource(pairing.resource), clientId: pairing.client_id, redirectUri: pairing.redirect_uri, scopes: pairing.scopes.split(' '), approvedAt: connection.created_at, connectionId: connection.connection_id });
     return { approved: true, connection_id: connection.connection_id, worker: pairing.worker, grant_id: connection.grant_id, client_id: pairing.client_id, redirect_uri: pairing.redirect_uri, redirect_origin: approval.redirectOrigin, approval, scopes: pairing.scopes.split(' '), replaced: replaced?.connection_id ?? null, ...extra };
   };
+  const agentsMayConnect = () => store.setting('agents_may_connect') === 'on';
   const known = worker => typeof worker === 'string' && workerNames().includes(worker);
   const ops = {
     addClient({ redirectUri, name } = {}) {
@@ -595,21 +623,47 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       const window = store.openWindow(worker, minutes);
       return { worker, window_open: true, expires_at: new Date(window.expires_at).toISOString(), minutes };
     },
+    // A window for the ordinary address. Run again, it starts over: the person lost the page or the time, or typed a wrong name.
+    open({ worker, minutes = PAIRING_MINUTES, replace = false }) {
+      if (!known(worker)) throw new Error(`unknown worker ${JSON.stringify(untrusted(worker, 64))}`);
+      // A sign-in that has run out holds no place, so the person need not ask to replace it.
+      const active = store.activeConnection(worker), replaces = replace || !!active && !store.signedIn(active);
+      if (active && !replaces) throw new Error(`worker ${worker} is already connected. For another agent or account, choose another name. To give this worker's place, with its waiting jobs, to a new sign-in, add --replace`);
+      if (!Number.isInteger(minutes) || minutes < 1 || minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(`minutes must be an integer from 1 to ${PAIRING_WINDOW_MAX_MINUTES}`);
+      assertClock('opens no pairing window');
+      if (store.window()?.door === 'open') store.closeWindow();
+      if (!store.window()) { store.purgeUnapproved(); store.makeRoomForClients(); }
+      const window = store.openWindow(worker, minutes, 'open');
+      store.setSetting('ordinary_address', 'used');
+      return { worker, address: openResource, expires_at: new Date(window.expires_at).toISOString(), minutes, replaces, agents_may_connect: agentsMayConnect() };
+    },
+    agents({ on } = {}) {
+      if (on !== undefined) {
+        if (typeof on !== 'boolean') throw new Error('on must be true or false');
+        store.setSetting('agents_may_connect', on ? 'on' : 'off');
+        log({ kind: 'connect_agents_setting', on });
+      }
+      return { agents_may_connect: agentsMayConnect() };
+    },
     reset() { return store.reset(); },
     stop() { return { closed: store.closeWindow() }; },
-    pending() {
-      const window = store.window();
-      return { authorization_endpoint_fingerprint: fingerprint(issuer + '/auth'), window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString(), ...(store.windowFull(window) ? { full: true } : {}) } : null, pending: window ? store.pendingPairings().filter(p => p.worker === window.worker).map(p => ({ ...pendingView(p), ...planView(p, window) })) : [] };
+    // At the ordinary address anybody can start a sign-in, so its attempts are not listed: the one whose code is given is shown.
+    pending({ code } = {}) {
+      const window = store.window(), open = window?.door === 'open';
+      const waiting = window ? store.pendingPairings().filter(p => p.worker === window.worker) : [];
+      const listed = code === undefined ? open ? [] : waiting : waiting.filter(p => p.code === normalizeCode(code));
+      return { ...(open ? { waiting: waiting.length, agents_may_connect: agentsMayConnect() } : {}), authorization_endpoint_fingerprint: fingerprint(issuer + '/auth'), window: window ? { ...(open ? { address: openResource } : {}), worker: window.worker, expires_at: new Date(window.expires_at).toISOString(), ...(store.windowFull(window) ? { full: true } : {}) } : null, pending: listed.map(p => ({ ...pendingView(p), ...planView(p, window) })) };
     },
     // Read-only: the connection an earlier approval of this code made, so a repeated approval after a lost reply can be answered.
     approvedPairing({ code }) {
-      if (typeof code !== 'string' || normalizeCode(code).length !== PAIRING_CODE_LENGTH) return null;
+      if (typeof code !== 'string' || !isCodeLength(normalizeCode(code))) return null;
       const row = store.pairingByCode(code);
       if (!row?.connection_id || !['approved', 'done'].includes(row.state) || !row.plan_digest) return null;
       return { code: showCode(row.code), worker: row.worker, plan_digest: row.plan_digest, plan_digest_short: shortDigest(row.plan_digest), connection_id: row.connection_id };
     },
-    async approve({ code, worker, replace = false, confirm_redirect: confirmRedirect, expectedClientId, plan_digest: planDigest }) {
-      if (typeof code !== 'string' || normalizeCode(code).length !== PAIRING_CODE_LENGTH) throw new Error('invalid pairing code');
+    async approve({ code, worker, replace = false, confirm_redirect: confirmRedirect, expectedClientId, plan_digest: planDigest, through = null }) {
+      if (typeof code !== 'string' || !isCodeLength(normalizeCode(code))) throw new Error('invalid pairing code');
+      if (![null, 'agent'].includes(through)) throw new Error('through must be agent');
       if (typeof replace !== 'boolean') throw new Error('replace must be true or false');
       // The approval names the plan the owner was shown. Without it nothing is consumed.
       const planChanged = detail => Object.assign(new Error(refusalText('pairing_plan_changed', detail)), { code: 'pairing_plan_changed' });
@@ -638,6 +692,10 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       const window = store.window();
       if (!window || window.worker !== worker) throw new Error(`no open pairing window for this worker. Run dalan connect start --worker ${worker} and sign in again in the app`);
       // The interaction and the registered client must still be exactly what the owner saw.
+      // An agent passes on a code that it cannot read anywhere itself, for a new connection only, and only where the owner said so.
+      if (through === 'agent' && !(agentsMayConnect() && window.door === 'open' && !replace)) {
+        throw Object.assign(new Error(refusalText('human_confirmation_required')), { code: 'human_confirmation_required' });
+      }
       const interaction = store.find('Interaction', pairing.uid);
       const client = await provider.Client.find(pairing.client_id);
       if (!interaction || !sameRequest(pairing, interaction.params ?? {}, client)) throw new Error('the pending request changed or expired; not approved');
@@ -657,7 +715,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
         grant.addOIDCScope(wanted.join(' '));
         grant.addResourceScope(pairing.resource, wanted.filter(scope => scope !== 'openid').join(' '));
         grantId = await grant.save();
-        committed = store.commitApproval({ code: pairing.code, worker, grantId, snapshot: pairing, replace, plan });
+        committed = store.commitApproval({ code: pairing.code, worker, grantId, snapshot: pairing, replace, plan, through });
       } catch (error) {
         // Nothing committed. A plan that changed, or a clock that stopped being verified, while the grant was saved puts
         // the pairing back as pending, so the owner can approve again once the preview/clock is right; any other failure ends it.
@@ -668,13 +726,15 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       // Committed: from here the new connection stands. A later failure is reported, and a repeated approval returns this connection.
       const { connection_id, replaced } = committed;
       if (replaced) store.revokeGrant(replaced.grant_id, 'replaced');
-      log({ kind: 'connection_approved', connection_id, worker, client_id: pairing.client_id, replaced: !!replaced });
+      // Anybody can find the ordinary address, so it stops taking sign-ins as soon as the one that was asked for is in.
+      if (window.door === 'open') store.closeWindow();
+      log({ kind: 'connection_approved', connection_id, worker, client_id: pairing.client_id, replaced: !!replaced, ...(through ? { through } : {}) });
       return approvalResult(store.connectionByGrant(grantId), pairing, replaced);
     },
     list() {
       const window = store.window();
       return { window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString() } : null, callbacks: patterns.map(p => p.pattern),
-        connections: store.connections().map(c => ({ connection_id: c.connection_id, worker: c.worker, client_id: c.client_id, redirect_uri: c.redirect_uri, redirect_origin: validateRedirectUri(c.redirect_uri).origin ?? null, scopes: c.scopes.split(' '), created_at: new Date(c.created_at).toISOString(), revoked_at: c.revoked_at === null ? null : new Date(c.revoked_at).toISOString(), revoked_reason: c.revoked_reason, signed_in: c.revoked_at === null && store.signedIn(c) })) };
+        connections: store.connections().map(c => ({ connection_id: c.connection_id, worker: c.worker, ...(c.approved_through ? { approved_through: c.approved_through } : {}), client_id: c.client_id, redirect_uri: c.redirect_uri, redirect_origin: validateRedirectUri(c.redirect_uri).origin ?? null, scopes: c.scopes.split(' '), created_at: new Date(c.created_at).toISOString(), revoked_at: c.revoked_at === null ? null : new Date(c.revoked_at).toISOString(), revoked_reason: c.revoked_reason, signed_in: c.revoked_at === null && store.signedIn(c) })) };
     },
     revoke({ worker, expectedClientId }) {
       if (!known(worker)) throw new Error('unknown worker');
@@ -729,7 +789,8 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       const scopes = lender ? granted : canonicalScopes(String(token.scope ?? '').split(' '));
       if (!scopes.size || [...scopes].some(s => !granted.has(s))) throw new Error('invalid bearer scope');
       trace.auth_outcome = 'success'; trace.auth_reason = 'verified';
-      return { subject: ACCOUNT, scopes, issuer, client_id: token.clientId, connection_id: connection.connection_id, builtin: true, connection: { worker: connection.worker }, ...(lender ? { lender: true } : {}) };
+      // One issuer name inside the bridge, whichever address was used: it identifies this installation.
+      return { subject: ACCOUNT, scopes, issuer: main?.issuer ?? issuer, client_id: token.clientId, connection_id: connection.connection_id, builtin: true, connection: { worker: connection.worker }, ...(lender ? { lender: true } : {}) };
     } catch (error) {
       trace.auth_outcome = 'failure'; trace.auth_reason = reason;
       throw error;
@@ -745,5 +806,5 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     view: app,
     serve: deps => approvals.serve({ ...deps, signIn: { provider, account: ACCOUNT, resource, issuerPath: PREFIX, assertClock } }),
   });
-  return { app: served, provider, store, issuer, resource, publicUrl, config: { ...config, issuer }, hostOk, handle, ops, verifyBearer, stillStands, close() { clearInterval(purgeTimer); store.close(); owner.release(); } };
+  return { app: served, provider, store, issuer, resource, publicUrl, config: { ...config, issuer }, resources: [resource, openResource], hostOk, handle, ops, verifyBearer, stillStands, close() { clearInterval(purgeTimer); store.close(); owner.release(); } };
 }

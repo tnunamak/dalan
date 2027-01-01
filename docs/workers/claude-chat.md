@@ -4,9 +4,11 @@
 
 ## Connect
 
-1. On the bridge computer: `dalan connect start --worker claude`.
-2. In Claude, open Customize, then Connectors, then add a custom connector with the full private connector URL. Claude registers itself and opens the Dalan sign-in page. Its callback is `https://claude.ai/api/mcp/auth_callback`.
-3. On the bridge computer, compare the code with `dalan connect pending`, then `dalan connect approve CODE --worker claude`.
+**Start at the computer where Dalan runs, before you open Claude.**
+
+1. In a terminal there, run `dalan connect --worker claude`. It prints an address that ends in `/mcp`, and waits. The address holds no secret.
+2. In Claude, open Customize, then Connectors, then add a custom connector with that address. Claude registers itself and opens the Dalan sign-in page. Its callback is `https://claude.ai/api/mcp/auth_callback`.
+3. The page shows a code. Type it in the terminal. Read which app asks and what it may do, then type `yes`. If the time runs out, run the command again and start the sign-in again in the app.
 4. Submit a job with `--worker claude`. In a chat with the connector turned on, ask Claude to claim and finish that request ID.
 
 Exact steps, including plans managed by an organization: [Claude worker onboarding](../claude-worker-onboarding.md).

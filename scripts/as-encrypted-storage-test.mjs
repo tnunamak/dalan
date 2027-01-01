@@ -15,7 +15,7 @@ try {
   const db = new DatabaseSync(file);
   db.exec('DELETE FROM as_storage_meta');
   db.prepare('INSERT INTO oidc VALUES(?,?,?,?,?,?,?,?,?)').run('RefreshToken', secret, JSON.stringify({ grantId: 'grant', aud: secret, uid: 'uid', userCode: 'user' }), 'grant', 'uid', 'user', null, Date.now(), null);
-  db.prepare('INSERT INTO connections VALUES(?,?,?,?,?,?,?,?,?,?)').run('connection', 'worker', 'grant', 'client', 'https://example.test/cb', secret, 'scope', Date.now(), null, null);
+  db.prepare('INSERT INTO connections(connection_id,worker,grant_id,client_id,redirect_uri,resource,scopes,created_at,revoked_at,revoked_reason) VALUES(?,?,?,?,?,?,?,?,?,?)').run('connection', 'worker', 'grant', 'client', 'https://example.test/cb', secret, 'scope', Date.now(), null, null);
   db.close();
   store = new AsStore(file);
   assert.equal(store.find('RefreshToken', secret).aud, secret);
@@ -36,7 +36,7 @@ try {
   assert.throws(() => new AsStore(file), /encrypted storage could not be opened/);
   fs.writeFileSync(keyFile, key, { mode: 0o600 });
   const moved = new DatabaseSync(file);
-  moved.exec("INSERT INTO connections SELECT 'other','other-worker','other-grant',client_id,redirect_uri,resource,scopes,created_at,revoked_at,revoked_reason FROM connections WHERE connection_id='connection'");
+  moved.exec("INSERT INTO connections(connection_id,worker,grant_id,client_id,redirect_uri,resource,scopes,created_at,revoked_at,revoked_reason) SELECT 'other','other-worker','other-grant',client_id,redirect_uri,resource,scopes,created_at,revoked_at,revoked_reason FROM connections WHERE connection_id='connection'");
   moved.close();
   assert.throws(() => new AsStore(file), /encrypted storage could not be opened/);
   const corrupt = new DatabaseSync(file); corrupt.exec("DELETE FROM connections WHERE connection_id='other'"); corrupt.prepare("UPDATE oidc SET payload='broken'").run(); corrupt.close();

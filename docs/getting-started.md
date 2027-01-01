@@ -117,20 +117,26 @@ For opencode 2 the command after `--` is `opencode run --standalone --auto`; for
 
 ```sh
 dalan service install --worker assistant
-dalan connect start --worker assistant
 ```
-
-`connect start` opens a sign-in window for 10 minutes. It prints the window's settings as JSON; without an error, the window is open. If time runs out, repeat `dalan connect start --worker assistant` with your worker name. Start sign-in again in the app with the same link and compare the new code.
 
 The install shows each route it can use and asks before it opens one. A computer behind a home router needs one of two things: a provider that keeps your address the same, or an HTTPS address you already run. The install offers to set up a provider that is free for personal use and needs an account ([what each provider needs](https://github.com/tnunamak/gozar/blob/main/docs/providers.md)). The free addresses that `dalan try --public` uses end with the trial. See [service setup](service-setup.md#how-your-bridge-gets-a-public-address).
 
-The install writes the private connector URL to a file and prints the file's path. Read it and [add it to your agent as **Dalan**](whole-repositories.md#connect). If you already ran `connect start`, go straight to the app.
+Then stay at this computer and run:
 
 ```sh
+dalan connect --worker assistant
+```
+
+It prints an address that ends in `/mcp`, and waits. The address holds no secret. [Add it to your agent as **Dalan**](whole-repositories.md#connect). The agent opens a Dalan page with a code. Type the code in the terminal, read which app asks, and type `yes`. You have ten minutes. If the time runs out, run the command again and start the sign-in again in the app.
+
+**If an agent on this computer signs in to Dalan by itself** (Codex CLI, for example), install with `--local`. Open the sign-in, and add the connector URL from this file to the agent:
+
+```sh
+dalan connect start --worker assistant
 cat ~/.local/share/dalan-service/resource-url
 ```
 
-Compare the code your agent's browser page shows with the code here:
+When the agent's page shows a code, compare it with the one here:
 
 ```sh
 dalan connect pending
@@ -142,9 +148,7 @@ Only if they match, approve it with your code:
 dalan connect approve CODE --worker assistant
 ```
 
-Type the six characters in parentheses at the prompt to approve.
-
-**If an agent on this computer signs in to Dalan by itself** (Codex CLI, for example), install with `--local` and then follow the same steps from `dalan connect start` on. To approve, copy the command that `pending` prints after `APPROVE`: it also names the address the code goes back to, and the short form is refused. See [local worker clients](worker-clients.md).
+For a program on this computer, copy the command that `pending` prints after `APPROVE`: it also names the address the code goes back to, and the short form is refused. Type the six characters in parentheses at the prompt. See [local worker clients](worker-clients.md).
 
 Keep the connector URL and pairing codes private. Worker-specific steps are in the [worker guides](workers/README.md).
 

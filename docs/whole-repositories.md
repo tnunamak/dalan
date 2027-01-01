@@ -44,40 +44,22 @@ Look for `Dalan is installed and running.` and the file path after `Connector UR
 
 <a id="connect"></a>
 
-**3. Connect your agent.** Read the private link from that file. The command below uses the default folder. If you chose another, use the path from the installer. `dalan doctor` shows the selected folder on its `bridge home:` line.
+**3. Connect your agent.** Stay at the computer where you installed Dalan, and have the app ready. In a terminal, run:
 
 ```sh
-cat ~/.local/share/dalan-service/resource-url
+dalan connect --worker muse
 ```
 
-Have the app ready. The next command opens sign-in for ten minutes. Look for `window_open` set to `true` and the end time in `expires_at`.
+For ChatGPT: `dalan connect --worker chatgpt`
 
-```sh
-dalan connect start --worker muse
-```
+It prints an address that ends in `/mcp`, and waits. You have ten minutes. The address holds no secret, so you can paste it into a chat.
 
-For ChatGPT: `dalan connect start --worker chatgpt`
+- **Muse.** Ask in a chat, "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. The address is ADDRESS", with the printed address in place of `ADDRESS`. When the card appears, press **Connect**.
+- **ChatGPT.** In [Plugins](https://chatgpt.com/plugins), choose **+ → Add custom MCP server**. Review the warning and choose **Create as a plugin**. Name it `Dalan`, paste the address and select **OAuth** if asked. [If you see Developer mode instead](connect-chatgpt.md#chatgpt-user-setup).
 
-- **Muse.** Ask in a chat, "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. Ask me for the URL in a form." Put the link only in the form. When the card appears, press **Connect**. If Muse is waiting for you, tell it you filled in the form.
-- **ChatGPT.** In [Plugins](https://chatgpt.com/plugins), choose **+ → Add custom MCP server**. Review the warning and choose **Create as a plugin**. Name it `Dalan`, paste the link and select **OAuth** if asked. [If you see Developer mode instead](connect-chatgpt.md#chatgpt-user-setup).
+Dalan's sign-in page opens and shows a code. Type the code in the terminal and press Enter. Dalan shows which app asks and what it may do. Type `yes` only if you started this sign-in. Look for `Connected as worker` and let the browser return to the app. For Muse, the command also prints a text that lets it look for jobs by itself. Keep it for step 7.
 
-Keep Dalan's sign-in page open in your browser. On the computer where you installed Dalan, run:
-
-```sh
-dalan connect pending
-```
-
-Compare the code with the one in your browser. Only if the code and worker match, run the command after `APPROVE`. It looks like this with your code in place of `CODE`:
-
-```sh
-dalan connect approve CODE --worker muse
-```
-
-For ChatGPT: `dalan connect approve CODE --worker chatgpt`
-
-Type the six characters in parentheses at the prompt and press Enter. A typing error approves nothing. You can try again while the code is pending. Look for `Approved` and let the browser return to the app. The approval also prints a text that lets Muse look for jobs by itself. Keep it for step 7.
-
-**No matching code?** Approve nothing. If the window is still open, start sign-in again in the app and run `dalan connect pending` again. If the ten minutes are up, repeat `dalan connect start --worker muse` with your worker name. Then sign in again in the app with the same link. Run `dalan connect pending` and compare the new code.
+**Time over, or no sign-in has the code?** Nothing was connected. Run the command again and start the sign-in again in the app. To connect from your phone, see [this guide](workers/README.md#connect-from-your-phone).
 
 **4. Allow a repository.** `--enable-workspace` turned on repository tools. Now choose what the worker may read. Replace `OWNER/REPO` with its name on GitHub, for example `you/shop`. Check that the reply lists your worker and repository.
 

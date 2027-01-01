@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomInt, randomUUID, randomBytes, createCipheriv, createDecipheriv, createHmac } from 'node:crypto';
 import path from 'node:path';
 import { errors } from 'oidc-provider';
-import { PAIRING_MINUTES, PAIRING_WINDOW_MAX_MINUTES, PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH } from './as-files.mjs';
+import { PAIRING_MINUTES, PAIRING_WINDOW_MAX_MINUTES, PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH, TYPED_CODE_LENGTH } from './as-files.mjs';
 import { refusalText } from './requester-advice.mjs';
 
 // Storage of the built-in authorization server. One SQLite file (WAL, synchronous FULL) holds
@@ -15,11 +15,14 @@ import { refusalText } from './requester-advice.mjs';
 //   windows       the open pairing window (at most one row)
 // Statements are synchronous, so a single statement or a BEGIN IMMEDIATE block is atomic inside this process.
 export const LIMITS = Object.freeze({ clients: 100, staleClientMs: 24 * 3600 * 1000 });
+// One window of the ordinary address. Anyone can find that address, so strangers can use up places; the owner never sees their
+// attempts, and a window of the private address counts its own.
+export const OPEN_LIMITS = Object.freeze({ registrations: 30, interactions: 30 });
 const GRANTABLE = ['AccessToken', 'AuthorizationCode', 'RefreshToken'];
 const ATTEMPT_WINDOW_MS = 3600 * 1000; // the per-worker and service-wide attempt ceilings count this far back
 
-// One pairing code: crypto randomness, 26 x 5 bits = 130 bits.
-export const newPairingCode = () => Array.from({ length: PAIRING_CODE_LENGTH }, () => PAIRING_CODE_ALPHABET[randomInt(PAIRING_CODE_ALPHABET.length)]).join('');
+// One pairing code: crypto randomness, 5 bits a character; 26 characters are 130 bits.
+export const newPairingCode = (length = PAIRING_CODE_LENGTH) => Array.from({ length }, () => PAIRING_CODE_ALPHABET[randomInt(PAIRING_CODE_ALPHABET.length)]).join('');
 
 import { normalizeCode } from './as-files.mjs';
 import { APP_APPROVAL_REDIRECT } from './app-line-messages.mjs';
@@ -85,10 +88,16 @@ export class AsStore {
       CREATE TABLE IF NOT EXISTS worker_generations(worker TEXT PRIMARY KEY, generation INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS attempt_log(kind TEXT NOT NULL, worker TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS attempt_log_at ON attempt_log(kind,at);
+      CREATE TABLE IF NOT EXISTS as_settings(name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
     `);
     const columns = this.db.prepare('PRAGMA table_info(windows)').all().map(c => c.name);
     if (!columns.includes('registrations')) this.db.exec('ALTER TABLE windows ADD COLUMN registrations INTEGER NOT NULL DEFAULT 0');
     if (!columns.includes('generation')) this.db.exec('ALTER TABLE windows ADD COLUMN generation TEXT');
+    // The address this window is for: 'open' is the ordinary one, NULL the private one.
+    if (!columns.includes('door')) this.db.exec('ALTER TABLE windows ADD COLUMN door TEXT');
+    const connectionColumns = this.db.prepare('PRAGMA table_info(connections)').all().map(c => c.name);
+    // 'agent' when an agent of the owner passed the code on (agentsMayConnect); NULL when a person approved at a terminal.
+    if (!connectionColumns.includes('approved_through')) this.db.exec('ALTER TABLE connections ADD COLUMN approved_through TEXT');
     const pairingColumns = this.db.prepare('PRAGMA table_info(pairings)').all().map(c => c.name);
     if (!pairingColumns.includes('worker_generation')) this.db.exec('ALTER TABLE pairings ADD COLUMN worker_generation INTEGER');
     if (!pairingColumns.includes('plan_digest')) this.db.exec('ALTER TABLE pairings ADD COLUMN plan_digest TEXT');
@@ -306,7 +315,7 @@ export class AsStore {
       // A request that was parsing during reset or stop/start must not recreate cleared state.
       if (!window || window.generation !== this.admission.getStore()) throw new errors.InvalidRequest('pairing window changed; retry', 403);
       if (model === 'Client' && this.clientCount() >= LIMITS.clients) throw new errors.InvalidClientMetadata('the client registration limit is reached');
-      if (model === 'Interaction' && (this.interactionsFull() || !this.#recordAttempt('interaction', window.worker))) throw new errors.InvalidRequest('Too many connection attempts are waiting. Ask the owner to run dalan connect reset, then retry.', 503);
+      if (model === 'Interaction' && (this.interactionsFull() || !this.#recordAttempt('interaction', window))) throw new errors.InvalidRequest('Too many connection attempts are waiting. Ask the owner to run dalan connect reset, then retry.', 503);
     }
     const expires = typeof expiresIn === 'number' ? now + expiresIn * 1000 : null; // the exact recorded expiry, no grace: a record is dead at expires_at
     const grantId = GRANTABLE.includes(model) || model === 'Grant' ? payload.grantId ?? null : null;
@@ -420,15 +429,15 @@ export class AsStore {
 
   // ---- pairing window --------------------------------------------------------------------------------------------
   // A window is never extended: the owner stops it and starts a new one, which is a new generation for the worker.
-  openWindow(worker, minutes) {
+  openWindow(worker, minutes, door = null) {
     if (!Number.isInteger(minutes) || minutes < 1) throw new Error('minutes must be a positive integer');
     if (minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(refusalText('pairing_window_too_long'));
     return this.tx(() => {
       const now = this.now(), open = this.window();
       if (open && open.worker !== worker) throw new Error(`a pairing window for ${open.worker} is open until ${new Date(open.expires_at).toISOString()}; stop it first`);
       if (open) throw new Error(refusalText('pairing_window_open', `A pairing window for ${worker} is already open until ${new Date(open.expires_at).toISOString()} and cannot be extended.`));
-      this.db.prepare('INSERT INTO windows(id,worker,opened_at,expires_at,registrations,generation) VALUES(1,?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET worker=excluded.worker,opened_at=excluded.opened_at,expires_at=excluded.expires_at,registrations=0,generation=excluded.generation')
-        .run(worker, now, now + minutes * 60000, randomUUID());
+      this.db.prepare('INSERT INTO windows(id,worker,opened_at,expires_at,registrations,generation,door) VALUES(1,?,?,?,0,?,?) ON CONFLICT(id) DO UPDATE SET worker=excluded.worker,opened_at=excluded.opened_at,expires_at=excluded.expires_at,registrations=0,generation=excluded.generation,door=excluded.door')
+        .run(worker, now, now + minutes * 60000, randomUUID(), door);
       this.#bumpGeneration(worker);
       return this.window();
     });
@@ -438,8 +447,10 @@ export class AsStore {
   #bumpGeneration(worker) {
     this.db.prepare('INSERT INTO worker_generations(worker,generation) VALUES(?,1) ON CONFLICT(worker) DO UPDATE SET generation=generation+1').run(worker);
   }
-  #recordAttempt(kind, worker) {
-    const now = this.now(), since = now - ATTEMPT_WINDOW_MS, limit = kind === 'registration' ? this.limits.registrations : this.limits.interactions;
+  #limitsOf(window) { return window?.door === 'open' ? OPEN_LIMITS : this.limits; }
+  // The two addresses count apart, so attempts at the ordinary one never use up the private one.
+  #recordAttempt(what, { worker, door }) {
+    const now = this.now(), since = now - ATTEMPT_WINDOW_MS, limit = this.#limitsOf({ door })[`${what}s`], kind = door === 'open' ? `open_${what}` : what;
     const count = (sql, ...args) => this.db.prepare(`SELECT count(*) n FROM attempt_log WHERE kind=? AND at>? ${sql}`).get(kind, since, ...args).n;
     // The per-window limit comes from the config. Over the last hour a worker may use 10 windows' worth, and the whole service 20.
     if (count('AND worker=?', worker) >= limit * 10 || count('') >= limit * 20) return false;
@@ -457,17 +468,25 @@ export class AsStore {
   reserveRegistration() {
     return this.tx(() => {
       const window = this.window();
-      if (!window || window.registrations >= this.limits.registrations || !this.#recordAttempt('registration', window.worker)) return false;
+      if (!window || window.registrations >= this.#limitsOf(window).registrations || !this.#recordAttempt('registration', window)) return false;
       this.db.prepare('UPDATE windows SET registrations=registrations+1 WHERE id=1').run();
       return true;
     });
   }
+  // Apps that registered themselves and have no connection.
+  #dropUnconnectedClients() {
+    return this.db.prepare(`DELETE FROM oidc WHERE model='Client' AND id NOT IN (SELECT client_id FROM static_clients)
+      AND id NOT IN (SELECT client_id FROM connections)
+      AND id NOT IN (SELECT client_id FROM pairings WHERE state IN ('approving','approved'))`).run().changes;
+  }
+  // Strangers' registrations of earlier windows must not fill the places of this one.
+  makeRoomForClients() { return this.clientCount() > LIMITS.clients - OPEN_LIMITS.registrations ? this.#dropUnconnectedClients() : 0; }
+  setting(name) { return this.db.prepare('SELECT value FROM as_settings WHERE name=?').get(name)?.value ?? null; }
+  setSetting(name, value) { this.db.prepare('INSERT INTO as_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value').run(name, value); }
   reset() {
     return this.tx(() => {
       const result = this.#purgeUnapproved();
-      const clients = this.db.prepare(`DELETE FROM oidc WHERE model='Client' AND id NOT IN (SELECT client_id FROM static_clients)
-        AND id NOT IN (SELECT client_id FROM connections)
-        AND id NOT IN (SELECT client_id FROM pairings WHERE state IN ('approving','approved'))`).run().changes;
+      const clients = this.#dropUnconnectedClients();
       this.db.prepare('UPDATE windows SET registrations=0,generation=? WHERE id=1').run(randomUUID());
       return { ...result, clients, window_open: !!this.window() };
     });
@@ -475,9 +494,9 @@ export class AsStore {
 
   // ---- pairings --------------------------------------------------------------------------------------------------
   // Idempotent for one interaction: a page reload shows the same code.
-  interactionsFull() { return this.db.prepare("SELECT count(*) n FROM oidc WHERE model='Interaction' AND expires_at>?").get(this.now()).n >= this.limits.interactions; }
+  interactionsFull() { return this.db.prepare("SELECT count(*) n FROM oidc WHERE model='Interaction' AND expires_at>?").get(this.now()).n >= this.#limitsOf(this.window()).interactions; }
   // The next app or sign-in is refused, although the window is open: anyone with the connector URL can use up its places.
-  windowFull(window) { return window.registrations >= this.limits.registrations || this.interactionsFull(); }
+  windowFull(window) { return window.registrations >= this.#limitsOf(window).registrations || this.interactionsFull(); }
   // Unapproved attempts (pending pairings and their interactions). Attempts being approved or already approved are kept.
   purgeUnapproved() { return this.tx(() => this.#purgeUnapproved()); }
   #purgeUnapproved() {
@@ -491,9 +510,9 @@ export class AsStore {
     const existing = this.db.prepare('SELECT * FROM pairings WHERE uid=?').get(uid);
     if (existing) return this.#resource(existing);
     const now = this.now();
-    if (this.db.prepare("SELECT count(*) n FROM pairings WHERE state='pending' AND expires_at>?").get(now).n >= this.limits.interactions) throw new Error('too many pending pairings');
+    if (this.db.prepare("SELECT count(*) n FROM pairings WHERE state='pending' AND expires_at>?").get(now).n >= this.#limitsOf(window).interactions) throw new Error('too many pending pairings');
     for (let attempt = 0; attempt < 20; attempt++) {
-      const code = newPairingCode();
+      const code = newPairingCode(window.door === 'open' ? TYPED_CODE_LENGTH : PAIRING_CODE_LENGTH);
       try {
         // A pairing never outlives its window, and is bound to the worker's generation at this moment.
         this.db.prepare(`INSERT INTO pairings(code,uid,worker,client_id,client_name,redirect_uri,resource,scopes,created_at,expires_at,state,worker_generation)
@@ -556,7 +575,7 @@ export class AsStore {
   failPairing(code) { this.db.prepare("UPDATE pairings SET state='failed' WHERE code=? AND state='approving'").run(code); }
   releasePairing(code) { this.db.prepare("UPDATE pairings SET state='pending',private_invite_receipt=NULL WHERE code=? AND state='approving'").run(code); }
   // One transaction: the pairing becomes approved, the connection row appears, and (with replace) the old connection ends.
-  commitApproval({ code, worker, grantId, snapshot, replace, plan }) {
+  commitApproval({ code, worker, grantId, snapshot, replace, plan, through = null }) {
     const outcome=this.tx(() => {
       // The approval checked the clock before awaiting the client lookup and grant save; that proof is stale by now.
       // Require a current proof in this exact commit, before raw time or expiry is trusted for the new connection.
@@ -589,8 +608,8 @@ export class AsStore {
         this.#bumpGeneration(worker); // the connection rotated: older codes of this worker are stale
       }
       const connectionId = randomUUID();
-      this.db.prepare('INSERT INTO connections(connection_id,worker,grant_id,client_id,redirect_uri,resource,scopes,created_at) VALUES(?,?,?,?,?,?,?,?)')
-        .run(connectionId, worker, grantId, snapshot.client_id, snapshot.redirect_uri, this.#seal(snapshot.resource, `connections:${connectionId}`), snapshot.scopes, now);
+      this.db.prepare('INSERT INTO connections(connection_id,worker,grant_id,client_id,redirect_uri,resource,scopes,created_at,approved_through) VALUES(?,?,?,?,?,?,?,?,?)')
+        .run(connectionId, worker, grantId, snapshot.client_id, snapshot.redirect_uri, this.#seal(snapshot.resource, `connections:${connectionId}`), snapshot.scopes, now, through);
       const done = this.db.prepare("UPDATE pairings SET state='approved',grant_id=?,connection_id=?,plan_digest=? WHERE code=? AND state='approving'").run(grantId, connectionId, plan.expected, code);
       if (done.changes !== 1) throw new Error('pairing is no longer being approved');
       if(privateUse)this.db.prepare('INSERT INTO w6_private_invite_uses VALUES(?,?,?)').run(privateUse.invite,privateUse.receipt,now);

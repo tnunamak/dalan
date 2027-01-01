@@ -93,7 +93,7 @@ import { startLine, stoppedLine } from './worker-prompt.mjs';
 import { agentOf, agentStartLine, shownAgent, shownEarlierAgent, trialWorkerFor } from './trial-agent.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { approvalAccess } from './client-approval.mjs';
-import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, ownWorkers, lenderRecord } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
+import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, validWorkerName, lenderNames, ownWorkers, lenderRecord } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import { ableFirst, cannotRunWarning, needsCommands } from './worker-commands.mjs';
 import {resolveContinuingWorker,choosableWorkers,earlierWorkerRefusal,pickupWarningFor} from './workers.mjs';
 import {publicTitleWarnings} from './public-text.mjs';
@@ -194,7 +194,7 @@ import { endedSignInResult } from './ended-sign-in.mjs';
 import { checkPrivateBridgeDirectory, checkPrivateBridgeDb, readStartupCredential } from './private-startup-files.mjs';
 import { inspectManagedServiceStartup, repairInterruptedManagedOwnerPublish, bindManagedServiceOwner, managedServiceDataPath, readServiceOperatorKey, pinManagedServiceOwnerOnStart } from './service-home-binding.mjs';
 import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
-import { createSignal } from './signal.mjs';
+import { createSignal, forgetWakeAddress, keepWakeAddress } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import {createRegistryArchiveRead, createToolRegistry, createT3PostHandler, RegistryError, registryMcpErrorResult, projectToolGrants} from './tool-registry.mjs';
@@ -885,7 +885,7 @@ const workerAccess=worker=>approvalAccess({worker,grants:toolRegistry.listGrants
   t3:t3ToolsEnabled&&hasCapability(workers,worker,'t3'),t3ReadTools,t3ReadToolsOff:t3ReadToolsOff(),nowMs:store.nowMs()});
 // Built-in authorization server (DALAN_AUTH_MODE=builtin): the bridge issues and checks its own opaque tokens. Without it,
 // DALAN_AUTH_MODE=oauth keeps the external-issuer path (Keycloak JWTs) exactly as it was.
-let as=null;
+let as=null,openOauth=null;
 if(builtinMode) {
   const { createAs } = await import('./as.mjs');
   const mcpUrl=oauth.OAUTH_AUDIENCE;
@@ -894,6 +894,8 @@ if(builtinMode) {
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`),
     clockState:()=>store.settlement.readClock()});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
+  // The ordinary address (as.mjs): its own documents, which never name the private one.
+  openOauth={...oauth,OAUTH_ISSUER:as.publicUrl.origin,OAUTH_AUDIENCE:as.open.resource,OAUTH_RESOURCE_METADATA:new URL(`/.well-known/oauth-protected-resource${as.open.path}`,as.publicUrl).href};
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
   store.approvalEnded=worker=>as.store.approvalEnded(worker);
 }
@@ -909,7 +911,7 @@ const signal=as?createSignal({dir:configDir,store,workerNames:()=>ownWorkers(wor
 if(signal)store.signalPollSubject=worker=>{
   if(!signal.configured(worker))return null;
   const connection=as.store.activeConnection(worker);
-  return connection?.resource===as.resource&&as.store.connectionIsLive(connection.connection_id)&&
+  return as.resources.includes(connection?.resource)&&as.store.connectionIsLive(connection.connection_id)&&
     canonicalScopes(connection.scopes?.split(/\s+/)??[]).has('dalan.work')?builtinAccount:null;
 };
 if(as)store.runnerState=worker=>{
@@ -3407,7 +3409,7 @@ const workerRelease=createWorkerInstructionRelease(store.db,{version:packageVers
   activation:readEnv('DALAN_RELEASE_ACTIVATION_ID'),tools:availableWorkerTools,recordNow:!updateUnconfirmed});
 const workerListen=createWorkerListenBoundary({identity:serverInfo,workerRelease});
 function releaseTargets(){
-  if(as)return builtinReleaseTargets(as.store,{issuer:as.issuer,subject:builtinAccount,resource:as.resource,workers:[...workers.workers.keys()]});
+  if(as)return builtinReleaseTargets(as.store,{issuer:as.issuer,subject:builtinAccount,resources:as.resources,workers:[...workers.workers.keys()]});
   // External grants without a complete connection pin cannot distinguish
   // authenticated rotations; do not credit a previous actor by worker label.
   return [...workers.workers].flatMap(([worker,profile])=>(profile.connections??[]).map(pin=>({...pin,worker})));
@@ -3546,7 +3548,7 @@ if(requesterRoute.code&&requesterRoute.code!=='a2a_requester_not_configured'){
 const refuseInHold=(res,hold)=>hold==='service_updating'?refuseDuringUpdate(res):json(res,503,quiesceProblem());
 // Nothing is stored or changed here. A tool call is answered before its sign-in is looked at: the answer says nothing about any
 // job, and a 401 would send the client to a token endpoint that is closed for the same moment.
-async function answerInHold(req,res,outcome,hold) {
+async function answerInHold(req,res,outcome,hold,door) {
   if(oauth&&!(req.headers.authorization??'').startsWith('Bearer ')) return refuseInHold(res,hold);
   let rpc=null;
   try { rpc=JSON.parse(decodeMcpRequestBody(await readBodyBytes(req,outcome.state))); } catch { /* refused below */ }
@@ -3559,20 +3561,22 @@ async function answerInHold(req,res,outcome,hold) {
   if(!CONNECTING_METHODS.has(rpc.method)) return refuseInHold(res,hold);
   let principal={local:true,subject:'local-principal',scopes:new Set(offeredScopes(t3ToolsEnabled))};
   try {
-    if(oauth) principal=as?await as.verifyBearer(req.headers.authorization,outcome.state):await verifyBearer(req.headers.authorization,oauth,outcome.state);
+    if(oauth) principal=as?await door.verifyBearer(req.headers.authorization,outcome.state):await verifyBearer(req.headers.authorization,oauth,outcome.state);
     principal.worker=resolveWorker(workers,principal,{requesterOnly,requesterConnections});
   } catch { return refuseInHold(res,hold); }
   return answer(await dispatch(rpc,principal));
 }
 const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)=>{
-  const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
+  const atOpen=!!as&&req.url===as.open.path&&as.open.serves(), atMcp=atOpen||req.url===publicPath;
+  const door=atOpen?as.open:as, doorOauth=atOpen?openOauth:oauth; // the address this request came to
+  const outcome=atMcp?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
   if(req.url.includes(`/${secret}/`)) keepConnection(req); // the MCP path, sign-in and discovery
   try {
     // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
     // A worker's call gets its answer below, after the checks of the route.
     const hold=updateWindowOpen()?'service_updating':sealing()?'bridge_quiescing':null;
     if(!hold) settleClosedWindow();
-    if(hold&&(req.url!==publicPath||req.method!=='POST')) return refuseInHold(res,hold);
+    if(hold&&(!atMcp||req.method!=='POST')) return refuseInHold(res,hold);
     if(loopback && !loopbackRequestAllowed(req, `http://127.0.0.1:${port}`)) { log({kind:'mcp_inbound',status:403,route:'loopback',ua:uaToken(req)}); res.writeHead(403); res.end(); return; }
     // Both authentication modes serve only the configured public Host, including discovery and verifier routes.
     if(as||oauth) normalizeRequestHost(req,new URL(as?as.publicUrl:oauth.OAUTH_AUDIENCE).origin); // a route may send the default port written out (name:443)
@@ -3581,6 +3585,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     if(!as && req.url==='/.well-known/oauth-protected-resource' && oauthMetadata && req.method==='GET') return json(res,200,protectedResource(oauthMetadata));
     // RFC 9728 / MCP auth: clients first try metadata suffixed with the MCP path, whose resource is the exact MCP URL.
     if(req.url===`/.well-known/oauth-protected-resource${publicPath}` && oauthMetadata && req.method==='GET') { if(as)res.setHeader('Cache-Control','no-store'); log({kind:'mcp_inbound',status:200,route:'resource_metadata',http_method:req.method,auth_header_present:false,ua:uaToken(req)}); return json(res,200,protectedResource(oauthMetadata,new URL(publicPath,oauthMetadata.OAUTH_AUDIENCE).href)); }
+    if(as?.open.serves()&&req.method==='GET'&&['','/mcp'].some(end=>req.url===`/.well-known/oauth-protected-resource${end}`)) { res.setHeader('Cache-Control','no-store'); log({kind:'mcp_inbound',status:200,route:'resource_metadata',http_method:req.method,auth_header_present:false,ua:uaToken(req)}); return json(res,200,protectedResource(openOauth)); }
     if((req.url==='/a2a'||req.url==='/a2a/agent-card')&&requesterRoute.code!=='a2a_requester_not_configured'){
       if(!a2aRequester)return json(res,503,{error:requesterRoute.code});
       let principal;
@@ -3605,11 +3610,12 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       return res.writeHead(405).end();
     }
     if(signal&&signal.handle(req,res)) return;
-    if(hold) return await answerInHold(req,res,outcome,hold);
-    if(as&&req.url!==publicPath&&await trackRestartEffect(()=>as.handle(req,res))) return;
-    if(req.url!==publicPath) { log({kind:'mcp_inbound',status:404,route:'other',http_method:req.method,path_shape:pathShape(req.url),auth_header_present:(req.headers.authorization??'').startsWith('Bearer '),ua:uaToken(req)}); res.writeHead(404); res.end(); return; }
+    if(hold) return await answerInHold(req,res,outcome,hold,door);
+    if(as&&!atMcp&&await trackRestartEffect(async()=>await as.handle(req,res)||await as.open.handle(req,res))) return;
+    if(!atMcp) { log({kind:'mcp_inbound',status:404,route:'other',http_method:req.method,path_shape:pathShape(req.url),auth_header_present:(req.headers.authorization??'').startsWith('Bearer '),ua:uaToken(req)}); res.writeHead(404); res.end(); return; }
     let principal={local:true,subject:'local-principal',scopes:new Set(offeredScopes(t3ToolsEnabled))};
-    if(oauth) { try { principal=as?await as.verifyBearer(req.headers.authorization,outcome.state):await verifyBearer(req.headers.authorization,oauth,outcome.state); } catch { res.writeHead(401,{'WWW-Authenticate':challenge(oauth)});res.end();return; } }
+    if(oauth) { try { principal=as?await door.verifyBearer(req.headers.authorization,outcome.state):await verifyBearer(req.headers.authorization,oauth,outcome.state); } catch { res.writeHead(401,{'WWW-Authenticate':challenge(doorOauth)});res.end();return; } }
+    if(atOpen) keepConnection(req); // after the sign-in was checked: anybody can find this address
     try { principal.worker=resolveWorker(workers,principal,{requesterOnly,requesterConnections}); } catch(error) {
       outcome.state.auth_reason=error.code??'unknown_connection';
       log({kind:'connection_denied',reason:error.code??'unknown_connection',client_id:principal.client_id??null});
@@ -3665,7 +3671,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       res.once('close',()=>listenerGone.abort());
       const stillAuthorized=async()=>{try{
         if(listenerGone.signal.aborted)return false;
-        const fresh=as?await as.verifyBearer(req.headers.authorization):await verifyBearer(req.headers.authorization,oauth);
+        const fresh=as?await door.verifyBearer(req.headers.authorization):await verifyBearer(req.headers.authorization,oauth);
         return fresh.issuer===principal.issuer&&fresh.subject===principal.subject&&(fresh.client_id??null)===(principal.client_id??null)&&(fresh.connection_id??null)===(principal.connection_id??null)&&
           resolveWorker(workers,fresh,{requesterOnly,requesterConnections})===principal.worker&&fresh.scopes.has('dalan.read');
       }catch{return false;}};
@@ -5190,12 +5196,33 @@ const adminServer=http.createServer(async(req,res)=>{
         const declared=mode===null?{}:{worker_mode:declareWorkerMode(store.db,body.worker,mode,store.nowMs())};
         return json(res,200,{...pairing,...declared,...ownerWorkerDestinations()});
       }
+      // `dalan connect --worker NAME`: a worker of that name is made when there is none, in the running bridge, with no repository.
+      if(url.pathname==='/connect/open'&&req.method==='POST') {
+        const name=body.worker;
+        if(!validWorkerName(name)) throw new Error('a worker name has lowercase letters, digits, - and _, up to 32 characters, and starts with a letter');
+        if(legacyProfile) throw new Error('this Dalan has no worker file, so it cannot add a worker. Set it up with dalan init --worker NAME');
+        const lent=lenderNames(configDir);
+        if(lent===null||lent.has(name)) throw new Error(lent?`the name ${name} belongs to a computer that was approved from an app; choose another name`:'Dalan cannot read which names belong to other people\'s computers. Run dalan doctor');
+        // Asked first: a refused window leaves no new worker behind.
+        const open=as.store.window();
+        if(open&&open.door!=='open') throw new Error(`a pairing window for ${open.worker} is open until ${new Date(open.expires_at).toISOString()}; wait, or close it with dalan connect stop`);
+        const added=!workers.workers.has(name);
+        if(added) {
+          addWorker(workersFile,name,{},names=>{keepWakeAddress(configDir,names.filter(other=>!lent.has(other)));forgetWakeAddress(configDir,name);});
+          workers.workers.set(name,loadWorkers(workersFile,{builtin:true,auditGrants:true}).workers.get(name));
+          registerWorkerTools([name]);
+        }
+        return json(res,200,{...as.ops.open({worker:name,...(body.minutes!==undefined?{minutes:body.minutes}:{}),replace:body.replace===true}),added});
+      }
+      if(url.pathname==='/connect/agents'&&req.method==='POST') return json(res,200,ops.agents({on:body.on}));
+      if(url.pathname==='/connect/agents'&&req.method==='GET') return json(res,200,ops.agents());
+      if(url.pathname==='/connect/pending'&&req.method==='POST') return json(res,200,ops.pending({code:String(body.code??'')}));
       if(url.pathname==='/connect/reset'&&req.method==='POST') return json(res,200,ops.reset());
       if(url.pathname==='/connect/stop'&&req.method==='POST') return json(res,200,ops.stop());
       if(url.pathname==='/connect/pending'&&req.method==='GET') return json(res,200,ops.pending());
       if(url.pathname==='/connect/approved'&&req.method==='POST') return json(res,200,{approved:ops.approvedPairing({code:body.code})});
       if(url.pathname==='/connect/approve'&&req.method==='POST') {
-        const approval=await ops.approve({code:body.code,worker:body.worker,plan_digest:body.plan_digest,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect,expectedClientId:body.expected_client_id});
+        const approval=await ops.approve({code:body.code,worker:body.worker,plan_digest:body.plan_digest,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect,expectedClientId:body.expected_client_id,...(body.through!==undefined?{through:body.through}:{})});
         // Only a fresh human approval starts a relationship. A repeated approval of an already used code (a lost reply) commits nothing
         // new, so it never revives a worker the owner removed after that pairing. The doctor self-check approval is synthetic, not a
         // human-confirmed pairing (M-026): its exact registered client (named by expected_client_id, already matched in approve) and

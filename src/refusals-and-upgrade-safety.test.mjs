@@ -25,7 +25,7 @@ test('every refusal this change covers names its cause and the next step', () =>
     assert.match(refusalText(code), new RegExp(`^${code}: .+ .+`));
   }
   assert.match(adviceFor('capacity_full').fix, /max_claimed_outer_assignments/);
-  assert.match(adviceFor('relationship_ended').fix, /dalan connect start --worker NAME.*approve the pairing/);
+  assert.match(adviceFor('relationship_ended').fix, /dalan connect --worker NAME.*approve the pairing/);
   assert.doesNotMatch(adviceFor('relationship_ended').fix, /worker allow/);
   assert.match(adviceFor('sensitive_policy_unavailable').fix, /chmod 600/);
   assert.match(adviceFor('owner_request_refused').fix, /dalan get ID/);

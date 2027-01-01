@@ -1050,7 +1050,7 @@ try {
     const rows = main.sql('SELECT worker,client_id FROM connections WHERE revoked_at IS NULL ORDER BY worker');
     assert.deepEqual(rows.map(r => r.worker), ['duet', 'lark']);
     // One active connection per worker is enforced by the database itself.
-    assert.throws(() => main.sql("INSERT INTO connections VALUES('dup','lark','grant-dup','c','https://x','r','dot-bridge.read',1,NULL,NULL)"), /UNIQUE/);
+    assert.throws(() => main.sql("INSERT INTO connections(connection_id,worker,grant_id,client_id,redirect_uri,resource,scopes,created_at,revoked_at,revoked_reason) VALUES('dup','lark','grant-dup','c','https://x','r','dot-bridge.read',1,NULL,NULL)"), /UNIQUE/);
     // A second approval for a worker that has a connection needs --replace.
     main.start_window('lark');
     const flow = await vendor.begin(); const refused = main.approve(flow.code, 'lark', false); assert.notEqual(refused.code, 0); assert.match(refused.stderr + refused.stdout, /--replace/); assert.match(refused.stderr + refused.stdout, /every queued and future job for worker lark, including briefs approved before the switch/);

@@ -4,9 +4,11 @@ ChatGPT can take Dalan jobs through a custom MCP connector. You need an account 
 
 ## Connect
 
-1. On the bridge computer: `dalan connect start --worker chatgpt`. If you did not install with `--worker chatgpt`, run `dalan worker add chatgpt` first and restart the service as it prints; `connect start` refuses a name that is not a configured worker.
-2. On the web, open [Plugins](https://chatgpt.com/plugins), then **+ → Add custom MCP server**. Review the warning and choose **Create as a plugin**. Name it `Dalan`, paste the [private link](../whole-repositories.md#connect) and choose **OAuth** if asked.
-3. Compare the code on Dalan's sign-in page with `dalan connect pending`. Only if it matches, run `dalan connect approve CODE --worker chatgpt` with that code. [If the ten minutes run out](../whole-repositories.md#connect).
+**Start at the computer where Dalan runs, before you open ChatGPT.**
+
+1. In a terminal there, run `dalan connect --worker chatgpt`. It prints an address that ends in `/mcp`, and waits. The address holds no secret.
+2. On the web, open [Plugins](https://chatgpt.com/plugins), then **+ → Add custom MCP server**. Review the warning and choose **Create as a plugin**. Name it `Dalan`, paste the address and choose **OAuth** if asked.
+3. A Dalan page opens and shows a code. Type it in the terminal. Read which app asks and what it may do, then type `yes`. If the time runs out, run the command again and start the sign-in again in the app.
 4. Submit a job with `--worker chatgpt`. In a chat, type `@`, choose **Dalan** and ask it to take the job.
 
 Exact screens and checks: [connect ChatGPT](../connect-chatgpt.md) and [ChatGPT worker onboarding](../chatgpt-worker-onboarding.md).

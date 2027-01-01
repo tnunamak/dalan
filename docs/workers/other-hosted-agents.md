@@ -20,27 +20,20 @@ Name the worker when you install. To add one later, run `dalan worker add NAME` 
 dalan service install --worker my-worker
 ```
 
-## Get the connector URL
-
-Install saves a private connector URL, `https://HOST/<secret>/mcp`, in a file and prints the path of that file. Read it with `cat ~/.local/share/dalan-service/resource-url`. Treat it like a password: paste it only into the agent's connector settings.
-
 ## Connect
 
-1. On the bridge computer, open a pairing window:
+Start at the computer where Dalan runs, before you open the agent.
+
+1. In a terminal there:
 
    ```sh
-   dalan connect start --worker my-worker
+   dalan connect --worker my-worker
    ```
 
-2. In the agent's settings, add a custom MCP server (some apps call it a connector). Paste the connector URL. Start its sign-in. The agent registers itself and opens a Dalan page with a code.
-3. On the bridge computer, compare the code and approve it:
+   It prints an address that ends in `/mcp`, and waits. The address holds no secret, so you can paste it into a chat.
 
-   ```sh
-   dalan connect pending
-   dalan connect approve CODE --worker my-worker
-   ```
-
-   Approve only when the code matches the one on the sign-in page and the worker name is the one you meant.
+2. In the agent's settings, add a custom MCP server (some apps call it a connector) with that address. Start its sign-in. The agent registers itself and opens a Dalan page with a code.
+3. Type the code in the terminal. Read which app asks and what it may do, then type `yes`. If the time runs out, run the command again and start the sign-in again in the app.
 
 ## Check that it is connected
 

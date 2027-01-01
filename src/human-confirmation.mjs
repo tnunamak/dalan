@@ -91,6 +91,11 @@ export const humanSeam = {
   // A person at a real terminal, never somebody standing in: only there is "always" offered.
   terminal: () => Boolean(process.stdin.isTTY && process.stdout.isTTY),
   show: text => { process.stderr.write(text + '\n'); },
+  // A free answer, such as the code from a sign-in page. Nobody stands in for it.
+  async ask(prompt) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+    try { return await new Promise(resolve => { rl.once('close', () => resolve(null)); rl.question(prompt, resolve); }); } finally { rl.close(); }
+  },
   async typed(prompt, expected, env = process.env) {
     if (stoodInFor(env)) return expected;
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
