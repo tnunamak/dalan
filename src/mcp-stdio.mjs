@@ -470,7 +470,7 @@ function withOwnCommands(value, rows = true) {
   if (Array.isArray(out.requester_advice)) out.requester_advice = out.requester_advice.map(item => isRecord(item) ? { ...item, fix: ownText(item.fix) } : item);
   // The sender is an agent, and only its user can start such a worker.
   if (rows && typeof out.how_it_starts === 'string' && !out.how_it_starts.includes('Tell your user'))
-    out.how_it_starts = `Tell your user this at once, before you wait; the job does not start by itself. ${out.how_it_starts}`;
+    out.how_it_starts = `Tell your user this at once, before you wait; the job may not start by itself. ${out.how_it_starts}`;
   for (const key of ['inbox_continuation', 'older_unread_continuation']) if (isRecord(out[key])) out[key] = { ...out[key], next: ownText(out[key].next) };
   if (Array.isArray(out.verification_evidence?.reasons)) out.verification_evidence = { ...out.verification_evidence,
     reasons: out.verification_evidence.reasons.map(reason => isRecord(reason) && reason.fix ? { ...reason, fix: ownText(reason.fix) } : reason) };
@@ -1820,8 +1820,8 @@ export function unreadMessages({env=process.env,address=()=>null,waitMs=2_000,lo
       const found=Promise.resolve().then(look).catch(()=>null);
       let timer; const line=await Promise.race([found,new Promise(done=>{timer=setTimeout(done,waitMs,null);})]); clearTimeout(timer);
       if(typeof line!=='string'||!line) return frame;
-      // A Claude Code helper shares this process with the agent that started it, and its read would count as that agent's.
-      const said=env.CLAUDE_PLUGIN_ROOT||env.CLAUDECODE?`${line} If another agent started you as a helper, do not read these: they belong to that agent.`:line;
+      // A Claude Code subagent shares this process with the agent that started it, and its read would count as that agent's.
+      const said=env.CLAUDE_PLUGIN_ROOT||env.CLAUDECODE?`${line} If you are a subagent inside another agent's session, leave these to it, except jobs that you sent.`:line;
       if(typeof result.instructions==='string') return {...frame,result:{...result,instructions:`${said} ${result.instructions}`}};
       return {...frame,result:{...result,content:[...result.content,{type:'text',text:said}],
         ...(isRecord(result.structuredContent)?{structuredContent:{...result.structuredContent,unread_messages:said}}:{})}};

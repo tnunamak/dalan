@@ -8,7 +8,7 @@ Choose [Muse](workers/muse.md) in a country where it is available, or [ChatGPT](
 
 **Check this first for ChatGPT.** Open [Plugins](https://chatgpt.com/plugins) and look for **+ → Add custom MCP server**. If it is not there, and **Settings → Apps → Advanced → Developer mode** is not there either, this account cannot do Dalan jobs. Use [an agent on this computer](../README.md#connect-your-own-worker) instead.
 
-The commands name the worker `muse`. The line for ChatGPT stands below each one. Keep that name where other guides use `assistant` or `helper`. In the app, name the connector **Dalan**. **Dalan Trial** is for the trial only.
+The commands name the worker `muse`. The line for ChatGPT stands below each one in the setup; later, put `chatgpt` in place of `muse`. Keep that name where other guides use `assistant` or `helper`. In the app, name the connector **Dalan**. **Dalan Trial** is for the trial only.
 
 ## Install it
 

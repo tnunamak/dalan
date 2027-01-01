@@ -280,6 +280,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
 
   const terminal = muteableTerminal(input, out);
   const lines = readline.createInterface({ input, terminal: terminal.terminal, output: terminal.output });
+  lines.on('error', () => {}); // a closed terminal refuses raw mode; the stop goes on without it
   let inputEnded = false;
   lines.once('close', () => { inputEnded = true; });
   const stopRequested = () => signal?.aborted || inputEnded;

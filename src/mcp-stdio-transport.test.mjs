@@ -498,5 +498,5 @@ test('each tool reply checks what still waits, even during a long turn, and a fa
   await make(null,{DALAN_WORKER_RUN:'1'})('tools/call')(reply()); assert.equal(looks,0);
   // A Claude Code helper shares the process of the agent that started it, and its read would count as that agent's.
   line='Dalan: 1 waiting'; for(const env of [{CLAUDE_PLUGIN_ROOT:'/x'},{CLAUDECODE:'1'}])
-    assert.match((await make(null,env)('tools/call')(reply())).result.content.at(-1).text,/^Dalan: 1 waiting If another agent started you as a helper, do not read these/);
+    assert.match((await make(null,env)('tools/call')(reply())).result.content.at(-1).text,/^Dalan: 1 waiting If you are a subagent inside another agent's session, leave these to it/);
 });

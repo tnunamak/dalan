@@ -10,7 +10,7 @@ Somebody who starts from the README or from `npx @tnunamak/dalan try` now learns
 - **The guide gives the command for ChatGPT under each one for Muse,** and says when to skip the second Dalan plugin.
 - **The trial fits Codex CLI.** It gives the line that lets Codex send the jobs, and says how to get opencode to do them.
 - **From the example to your own project.** The trial says that Claude Code needs its line again in each folder. At the end it says what stays behind and how to remove it, and its last link starts at the install. Closing its terminal window now stops it the way Ctrl-C does.
-- **A helper agent leaves the main agent's results alone.** In Claude Code, the line about waiting results tells a helper that they belong to the agent that started it.
+- **A helper agent leaves the main agent's results alone.** In Claude Code, the line about waiting results tells a subagent to leave them to the agent that started it.
 - **No second call for a job that was cancelled.** An agent that waits for several jobs is now told to read a cancelled one too.
 
 The database keeps its number, 92. The list of tools that connected agents see stays the same.

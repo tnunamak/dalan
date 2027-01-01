@@ -1321,6 +1321,7 @@ test('every command the walk prints sits alone on a line, runs the checkout CLI 
       [home, ...cli, 'connect', 'approve', declined.code, '--worker', 'local', '--confirm-redirect', 'http://localhost:43161/callback'],
       [home, ...cli, 'decide', jobId, 'accepted'],
       ['claude', 'mcp', 'add', 'dalan', '--env', home, '--', ...cli, 'mcp'],
+      ['claude', 'mcp', 'remove', 'dalan', '--scope', 'local'], // only when this folder has an earlier trial's entry
       [home, ...cli, 'worker', 'allow', 'local', 'OWNER/REPO'],
       ['claude', 'mcp', 'remove', 'dalan', '--scope', 'local'], // as the trial ends
     ]);

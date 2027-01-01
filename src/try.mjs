@@ -454,7 +454,7 @@ export function connectAgent({ agent, home, cli, ownCommand }) {
 // before the entry of an installed Dalan.
 export const removeFromClaude = 'If you added this trial to Claude Code, remove it there when you no longer use the trial, also if you install Dalan. Close Claude Code first, because it could write the entry back. In each folder where you added it, run:\n  claude mcp remove dalan --scope local';
 const REMOVE_ENTRY = { codex: 'If you added this trial to Codex CLI, take it out when you no longer use the trial:\n  codex mcp remove dalan',
-  opencode: 'If you added this trial to opencode, take it out when you no longer use the trial: delete the "dalan" entry in ~/.config/opencode/opencode.json.' };
+  opencode: 'If you added this trial to opencode, take it out when you no longer use the trial: delete the "dalan" entry in your opencode settings, normally ~/.config/opencode/opencode.json.' };
 export const removeFrom = agent => REMOVE_ENTRY[agent?.program] ?? removeFromClaude;
 const worksWithClaude = agent => !Object.hasOwn(REMOVE_ENTRY, agent?.program ?? '');
 // Claude Code refuses a name that the folder has, such as the entry of an earlier trial.

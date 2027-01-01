@@ -234,6 +234,7 @@ test('a bare `try --public`: end to end with a stand-in hosted client through a 
     assert.ok(reply.result?.tools?.some(tool => tool.name === 'list_pending'), 'the response contains the Dalan tools list');
     assert.equal((await fetch(url, { headers: { authorization: `Bearer ${token}` } })).status, 405, 'the optional GET stream is refused');
   } finally {
+    run.input.emit('error', Object.assign(new Error('setRawMode EIO'), { code: 'EIO' })); // a closed terminal refuses raw mode: everything below is still cleaned up
     const result = await run.close();
     assert.equal(result.error, undefined, String(result.error?.message));
   }

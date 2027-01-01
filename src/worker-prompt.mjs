@@ -16,7 +16,7 @@ const COMMAND = '-- COMMAND (for example: -- opencode run --standalone --auto).'
 // A `dalan worker run` that has ended takes nothing, and no agent sits behind its sign-in that could be told to.
 export const stoppedLine = worker => `The runner of ${worker} (dalan worker run) is not running, so nobody takes this job now. ${START}${worker} ${COMMAND}`;
 export const startLine = worker =>
-  `Nothing shows that ${worker} is waiting for jobs. If it is an agent in the cloud, such as ChatGPT or Muse, tell it there: "Take the next Dalan job." If it is an agent on this computer: ${START}${worker} ${COMMAND}`;
+  `Nothing shows that ${worker} is waiting for jobs. If it is an agent in the cloud that does not check on a schedule, such as ChatGPT, tell it there: "Take the next Dalan job." If it is an agent on this computer: ${START}${worker} ${COMMAND}`;
 
 // This is a local scheduling ceiling, not a grant, a wake source, or a tool permission.
 export function standingWorkerPrompt({ maxConcurrent = 1 } = {}) {

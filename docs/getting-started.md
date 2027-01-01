@@ -54,7 +54,7 @@ unset DALAN_HOME
 dalan try --local </dev/null
 ```
 
-Look for `✔ Self-check passed`, then `Stopped. Trial home kept at ~/.local/share/dalan-trial`. The bridge stops and the demo grant and files are removed, but that trial home and its job history stay. Dalan starts a private loopback bridge, submits a text job to its built-in demo worker, reads the finished report and stops. The check needs no agent account or public route. If Git and Python are available, it also checks a temporary synthetic repository; neither is needed for the text job. To keep the local bridge open for your own worker, omit `</dev/null` and stop it later with Ctrl-C.
+Look for `✔ Self-check passed`, then `Stopped. Trial home kept at ~/.local/share/dalan-trial`. The bridge stops and Dalan's own test files are removed, but that trial home and its job history stay. Dalan starts a private loopback bridge, submits a text job to its built-in demo worker, reads the finished report and stops. The check needs no agent account or public route. If Git and Python are available, it also checks a temporary synthetic repository; neither is needed for the text job. To keep the local bridge open for your own worker, omit `</dev/null` and stop it later with Ctrl-C.
 
 ### 2. Try it in one command
 
