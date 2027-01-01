@@ -468,6 +468,9 @@ function withOwnCommands(value, rows = true) {
   const out = { ...value };
   for (const key of ['fix', 'next_step', 'next', 'result_waits', 'how_it_starts']) if (typeof out[key] === 'string' || Array.isArray(out[key])) out[key] = ownText(out[key]);
   if (Array.isArray(out.requester_advice)) out.requester_advice = out.requester_advice.map(item => isRecord(item) ? { ...item, fix: ownText(item.fix) } : item);
+  // The sender is an agent, and only its user can start such a worker.
+  if (rows && typeof out.how_it_starts === 'string' && !out.how_it_starts.includes('Tell your user'))
+    out.how_it_starts = `Tell your user this at once, before you wait; the job does not start by itself. ${out.how_it_starts}`;
   for (const key of ['inbox_continuation', 'older_unread_continuation']) if (isRecord(out[key])) out[key] = { ...out[key], next: ownText(out[key].next) };
   if (Array.isArray(out.verification_evidence?.reasons)) out.verification_evidence = { ...out.verification_evidence,
     reasons: out.verification_evidence.reasons.map(reason => isRecord(reason) && reason.fix ? { ...reason, fix: ownText(reason.fix) } : reason) };
@@ -1640,9 +1643,9 @@ async function waitForSeveral(ids,seconds,signal,reader) {
   if(!Object.hasOwn(requesterWaitExitCodes,value?.status)||rows.length!==ids.length||
     rows.some((row,n)=>row?.request_id!==ids[n]||!Object.hasOwn(requesterWaitExitCodes,row.status)))
     return asResult({isError:true,value:{code:'wait_reply_invalid',error:`The states of these jobs could not be read. Read each one with ${reader}.`}});
-  const jobs=rows.map(({request_id,status})=>({request_id,status})), finished=jobs.filter(row=>row.status==='finished').length;
+  const jobs=rows.map(({request_id,status})=>({request_id,status})), ended=jobs.filter(row=>['finished','cancelled'].includes(row.status)).length;
   return asResult({value:{status:value.status,jobs,still_open:ids.filter(id=>value.open?.includes(id)),
-    ...(finished?{next:`Read each finished job with ${reader}.`}:{})}});
+    ...(ended?{next:`Read each finished or cancelled job with ${reader}.`}:{})}});
 }
 export async function callTool(name, rawArgs, options) {
   const tool = toolsFor(options?.clientProfile).find(t => t.name === name);
@@ -1817,9 +1820,11 @@ export function unreadMessages({env=process.env,address=()=>null,waitMs=2_000,lo
       const found=Promise.resolve().then(look).catch(()=>null);
       let timer; const line=await Promise.race([found,new Promise(done=>{timer=setTimeout(done,waitMs,null);})]); clearTimeout(timer);
       if(typeof line!=='string'||!line) return frame;
-      if(typeof result.instructions==='string') return {...frame,result:{...result,instructions:`${line} ${result.instructions}`}};
-      return {...frame,result:{...result,content:[...result.content,{type:'text',text:line}],
-        ...(isRecord(result.structuredContent)?{structuredContent:{...result.structuredContent,unread_messages:line}}:{})}};
+      // A Claude Code helper shares this process with the agent that started it, and its read would count as that agent's.
+      const said=env.CLAUDE_PLUGIN_ROOT||env.CLAUDECODE?`${line} If another agent started you as a helper, do not read these: they belong to that agent.`:line;
+      if(typeof result.instructions==='string') return {...frame,result:{...result,instructions:`${said} ${result.instructions}`}};
+      return {...frame,result:{...result,content:[...result.content,{type:'text',text:said}],
+        ...(isRecord(result.structuredContent)?{structuredContent:{...result.structuredContent,unread_messages:said}}:{})}};
     };
   };
 }

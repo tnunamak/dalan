@@ -64,13 +64,13 @@ Step 2 is optional. Skip to step 3 for the lasting setup. To try Dalan with a ho
 dalan try --public
 ```
 
-To try it with an agent on this computer (Claude Code, Codex CLI, or opencode), with no public address:
+To try it with an agent on this computer (opencode or Claude Code), with no public address:
 
 ```sh
 dalan try --local
 ```
 
-With `--local`, leave that terminal running. Open a second terminal and run the `dalan worker run local -- ...` line it prints; for another agent, put that agent's command after the `--`. With `--public`, follow the terminal: add the connector it prints to your agent, approve only the sign-in code that matches, and paste the prompt it gives you into the agent's chat. Success is a report that comes back to your terminal.
+With `--local`, leave that terminal running. Open a second terminal and run the `dalan worker run local -- ...` line it prints; for another agent, put that agent's command after the `--`. Codex CLI can send the jobs of a trial, but that line cannot start it to do them, because it gets no sign-in there: [connect it by hand](worker-clients.md#native-cli-worker-codex-cli). With `--public`, follow the terminal: add the connector it prints to your agent, approve only the sign-in code that matches, and paste the prompt it gives you into the agent's chat. Success is a report that comes back to your terminal.
 
 A trial is temporary. It grants no access to your repositories, and the public trial ends after three hours at most. Keep private code and secrets out of it. Ctrl-C stops it. If you used `--home DIR`, rerun with the same `--home DIR` to clean up a route that did not close.
 
@@ -353,6 +353,8 @@ Then say:
 1. Press Ctrl-C in the first two terminals, and close Claude Code.
 2. In the example's folder, run `claude mcp remove dalan --scope local`.
 3. Delete the folder `~/.local/share/dalan-trial`.
+
+**Do you want to keep using Dalan?** Remove the trial as above, then [set it up](../README.md#quickstart). The lasting one starts empty and takes nothing over from the trial.
 
 <details>
 <summary>Something looks different?</summary>

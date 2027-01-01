@@ -21,11 +21,11 @@ Dalan is a small open-source program on your own computer. It works with your Gi
 
 [**Set it up**](#quickstart) · [Try it on an example project first](docs/getting-started.md#try-the-example)
 
-You ask as you always do. Your coding agent decides what to hand out, and you carry nothing from one window to another.
+You ask as you always do. Your coding agent decides what to hand out. Muse and agents on your computer then start by themselves; ChatGPT needs one short message from you for each job. The work comes back to the session that asked.
 
 An agent that does a part of the work for another one is called a subagent. Your coding agent may already start some on your own computer. Dalan adds remote ones, in the cloud accounts that you already have, from any provider. They work side by side with the local ones, and your coding agent uses them in the same way.
 
-- **Whole features, on your own GitHub repositories.** A remote subagent reads the repository, makes the change and can run the tests on its own machine. You get a patch, or a [draft pull request](docs/features/steward.md#workers-you-trust) if you turn that on.
+- **Whole features, on your own GitHub repositories.** A remote subagent reads the repository and makes the change. Its report says which tests it ran, if any. You get a patch, or a [draft pull request](docs/features/steward.md#workers-you-trust) if you turn that on.
 - **Several at once.** Connect more than one agent, and the parts of a big request run side by side.
 - **From any provider.** Any agent that speaks MCP can be a subagent, under the account you have with it.
 
@@ -33,7 +33,12 @@ An agent that does a part of the work for another one is called a subagent. Your
 
 ## Set it up
 
-You need Claude Code 2.1.292 or newer, [Node.js](https://nodejs.org) 24 or newer, Git and Python 3.8 or newer, on macOS, Linux with systemd, or [WSL](docs/compatibility.md). Another coding agent? [See its guide](docs/clients/README.md).
+You need Claude Code 2.1.292 or newer, or [Codex CLI](docs/clients/codex-cli.md), [Node.js](https://nodejs.org) 24 or newer, Git and Python 3.8 or newer, on macOS, Linux with systemd, or [WSL](docs/compatibility.md). Another coding agent? [See its guide](docs/clients/README.md).
+
+For a subagent in the cloud, check two things first. For one on this computer, skip them.
+
+- **Your cloud account can add a custom MCP connector.** In ChatGPT, open [Plugins](https://chatgpt.com/plugins) and look for **+ → Add custom MCP server**. [Not there?](docs/whole-repositories.md#check-first)
+- **You can use Tailscale, or already run a public HTTPS address.** The cloud agent reaches your computer through that address. The installer can set one up with Tailscale, free for personal use. You need a Tailscale account, its app on this computer and, on Linux, `sudo` once. In a company's Tailscale network, an administrator must allow it.
 
 **1. Install Dalan.**
 
@@ -41,11 +46,13 @@ You need Claude Code 2.1.292 or newer, [Node.js](https://nodejs.org) 24 or newer
 npm install -g @tnunamak/dalan
 ```
 
+npm reports a permissions error, or `dalan` is not found? [Two lines repair it](docs/getting-started.md#1-install). Do not use `sudo`.
+
 <a id="connect-your-own-worker"></a><a id="next-steps"></a>
 
 **2. Connect a subagent.** Choose where it runs:
 
-- **In the cloud:** Your account must let you add a custom MCP connector. The agent reaches Dalan through a public HTTPS address that stays the same. The installer can set one up free for personal use with an account at the address provider. [Connect Muse, ChatGPT or another cloud agent and get your first change back](docs/whole-repositories.md). Finish there, including the steps for your repository and coding agent. After you paste one text, Muse looks for jobs every 15 minutes; a check can run late. ChatGPT takes a job when you ask it: "Take the next Dalan job."
+- **In the cloud:** [Connect Muse, ChatGPT or another cloud agent and get your first change back](docs/whole-repositories.md). Finish there, including the steps for your repository and coding agent. After you paste one text, Muse looks for jobs every 15 minutes; a check can run late. ChatGPT takes a job only when you ask it: "Take the next Dalan job."
 - **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files and run commands without asking. With [opencode](https://opencode.ai) 2, once you have installed it and checked the version that runs in your shell:
 
   ```sh
@@ -62,11 +69,15 @@ dalan worker allow helper OWNER/REPO
 claude plugin install dalan --marketplace tnunamak/dalan
 ```
 
-**4. Work as always.** Start a new Claude Code session in that repository, because an open one does not hand out work yet, and ask for something, for example:
+**Codex CLI instead of Claude Code:** in place of the second line, run `dalan service plugins on`, then the `Codex:` line that it prints. To let Codex hand out work by itself, also add the line it prints to `~/.codex/AGENTS.md`. [More about Codex](docs/clients/codex-cli.md#let-codex-hand-out-work-by-itself)
+
+**4. Work as always.** Start a new session of your coding agent in that repository, because an open one does not hand out work yet, and ask for something, for example:
 
 > Make this library work in German, French, Spanish and Italian too. Each language gets its own grammar rules, a test file with at least 250 words, and a page in the docs.
 
-You don't have to mention Dalan. Claude Code does small edits itself, hands out whole parts, and tells you when the work is back and [which tests ran](docs/whole-repositories.md#results). On Claude Code 2.1.332 or newer, [background jobs](docs/clients/claude-code.md#delegate-and-get-the-result) appear in `/tasks`.
+You don't have to mention Dalan. With ChatGPT, do mention it: "Use Dalan for one part of this." Then open ChatGPT, type `@`, choose **Dalan** and say "Take the next Dalan job." Until you do, the job waits.
+
+Your coding agent does small edits itself, hands out whole parts, and tells you when the work is back and [which tests ran](docs/whole-repositories.md#results). On Claude Code 2.1.332 or newer, [background jobs](docs/clients/claude-code.md#delegate-and-get-the-result) appear in `/tasks`.
 
 <a id="other-agents"></a>
 

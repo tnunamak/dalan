@@ -275,7 +275,7 @@ try {
     assert.doesNotMatch(text, /connect start|connect approve|unqualified/);
     assert.match(text, /^ {2}claude mcp add --scope user dalan -- "\$\(command -v dalan\)" mcp$/m);
     // The entry of a trial, which Claude Code keeps for one project, comes before this one there.
-    assert.match(text, /that entry still wins in its project\. In that project, run:\n {2}claude mcp remove dalan --scope local$/m);
+    assert.match(text, /that entry still wins in its project\. In each folder where you added it, run:\n {2}claude mcp remove dalan --scope local$/m);
     assert.doesNotMatch(text, /DALAN_HOME/, 'a plain dalan finds this home');
     // What the running service records about connections decides whether the screen says that nobody is connected.
     const signIns = new DatabaseSync(path.join(defaultPath(local.home, '.config/dot-bridge'), 'as.sqlite'));

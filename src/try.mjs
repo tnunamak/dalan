@@ -425,7 +425,7 @@ const hasPhrase = job => String(job.report?.result ?? '').includes(REPORT);
 export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, stopRequested, ownCommand }) {
   say(finishedNotice(jobId, job));
   if (job.report?.outcome !== 'completed') return true;
-  const answer = await ask('Accept this result? [y/N] ');
+  const answer = await ask('Is this answer right? Your y is only noted; it changes no files. [y/N] ');
   if (exited() && !stopRequested()) return false;
   if (answer?.trim().toLowerCase() === 'y') { await accept(); say('Recorded as accepted.'); }
   else say(stopRequested() ? '\nNot recorded.' : `Not recorded. Decide later while the bridge runs:\n${commandLine(ownCommand('decide', jobId, hasPhrase(job) ? 'accepted' : 'not_useful'))}`);
@@ -436,20 +436,29 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
 // version can update it, sign it in or take seconds, so the lines for both versions of opencode are printed.
 export const installedAgent = env => agentsHere(env)[0] ?? null;
 // The agent that the person works in and that sends the jobs: Claude Code when it is there, as in the README.
-export const sendingAgent = env => agentsHere(env).find(({ program }) => program === 'claude') ?? installedAgent(env);
-function agentsHere(env) {
+const CODEX = { program: 'codex', name: 'Codex CLI' }; // it can send a trial's jobs; no printed line lets it do them
+export const sendingAgent = env => { const here = agentsHere(env, [...AGENTS, CODEX]); return ['claude', 'codex', 'opencode'].map(name => here.find(({ program }) => program === name)).find(Boolean) ?? null; };
+function agentsHere(env, agents = AGENTS) {
   const executable = file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
-  return AGENTS.filter(({ program }) => ownPathFolders(env).some(dir => executable(path.join(dir, program))));
+  return agents.filter(({ program }) => ownPathFolders(env).some(dir => executable(path.join(dir, program))));
 }
 
 // How the agent that a person works in gets Dalan's tools, with this trial's home.
 export function connectAgent({ agent, home, cli, ownCommand }) {
   if (agent?.program === 'opencode') return commandBlock('For opencode:', ownCommand('setup', '--client', 'opencode', '--write'));
+  // `setup` and not `codex mcp add`: only `setup` sets the long time limit that dalan_wait needs.
+  if (agent?.program === 'codex') return commandBlock('For Codex CLI: this prints a few lines. Paste them at the end of ~/.codex/config.toml.', ownCommand('setup', '--client', 'codex-cli'));
   return commandBlock('For Claude Code, in that folder:', `claude mcp add dalan --env DALAN_HOME=${shellQuote(home)} -- ${cli === NPX_DALAN ? 'npx -y @tnunamak/dalan' : cli} mcp`);
 }
 // For the end of a trial that printed the Claude Code line. Claude Code keeps that entry for the one project, and there it comes
 // before the entry of an installed Dalan.
-export const removeFromClaude = 'If you added this trial to Claude Code, remove it there when you no longer use the trial, also if you install Dalan. Close Claude Code first, because it could write the entry back. In that project, run:\n  claude mcp remove dalan --scope local';
+export const removeFromClaude = 'If you added this trial to Claude Code, remove it there when you no longer use the trial, also if you install Dalan. Close Claude Code first, because it could write the entry back. In each folder where you added it, run:\n  claude mcp remove dalan --scope local';
+const REMOVE_ENTRY = { codex: 'If you added this trial to Codex CLI, take it out when you no longer use the trial:\n  codex mcp remove dalan',
+  opencode: 'If you added this trial to opencode, take it out when you no longer use the trial: delete the "dalan" entry in ~/.config/opencode/opencode.json.' };
+export const removeFrom = agent => REMOVE_ENTRY[agent?.program] ?? removeFromClaude;
+const worksWithClaude = agent => !Object.hasOwn(REMOVE_ENTRY, agent?.program ?? '');
+// Claude Code refuses a name that the folder has, such as the entry of an earlier trial.
+export const CLAUDE_HAS_DALAN = '   If Claude Code says that "dalan" exists already, run this first, then the line above again:\n  claude mcp remove dalan --scope local';
 // A first real job: the example project's failing tests. The sender's agent puts the files in the job, so it needs no repository.
 export const firstQuestion = who => `"npm test fails. Have ${who} fix it with Dalan."`;
 
@@ -459,11 +468,12 @@ Next, have it fix something. Open another terminal:
 1. ${exampleLine(example)}
 ${commandLine(`cd ${shellQuote(example)}`)}
 2. Connect the agent that you work in. ${connectAgent({ agent, home, cli, ownCommand })}
-   Other agents: ${docsUrl('docs/clients/README.md')}
+${worksWithClaude(agent) ? `${CLAUDE_HAS_DALAN}\n` : ''}   Other agents: ${docsUrl('docs/clients/README.md')}
 3. Start that agent there and ask it: ${firstQuestion('another agent')}
-The same works in a small project of your own. For a whole repository, let jobs read it on GitHub first:
+The same works in a small project of your own.${worksWithClaude(agent) ? ' Run the line of step 2 in its folder first: Claude Code keeps it for one folder only.' : ''}
+For a whole repository, let jobs read it on GitHub first:
 ${commandLine(ownCommand('worker', 'allow', WORKER, 'OWNER/REPO'))}
-   Then tell that agent, in a checkout of the repository: "Use Dalan to make this change: ..."
+   Then go to your checkout of it${worksWithClaude(agent) ? ', run the line of step 2 there too' : ''}, start that agent and say: "Use Dalan to make this change: ..."
 Leave this terminal and the worker's terminal open.`;
 
 export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: () => performance.now(), sleep }, beforeCommand = null, hosted = {}, spawnServer = spawn } = {}) {
@@ -652,7 +662,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     if (!exited) { killed = true; server.kill('SIGKILL'); await stopped; }
   };
 
-  let cleanupOnExit = false, failure, claudeShown = false;
+  let cleanupOnExit = false, failure, leaving = null;
   // What the bridge says about the sign-in it ends as it stops.
   let signInEnded = false, signInNotEnded = null;
   const stoppedByOwner = Symbol('trial stopped');
@@ -700,7 +710,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       throw error;
     }
     errorContext.started = true;
-    say(`✔ Bridge up on http://127.0.0.1:${port}. Loopback only. Log: ${logFile}`);
+    say(`✔ Dalan is running at http://127.0.0.1:${port}, for this computer only. Log: ${logFile}`);
     const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(configDir, 'env'), 'utf8'))?.[1];
     registerSecret(secret);
     const mcpUrl = `http://127.0.0.1:${port}/${secret}/mcp`;
@@ -778,7 +788,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       if (done.status !== 'finished' || done.report?.result !== REPORT) throw new Error(`demo job did not finish as expected: ${done.status}`);
       await dalan(['decide', demoId, 'accepted']);
       const firstJobSeconds = ((clock.now() - started - pausedMs) / 1000).toFixed(1);
-      let selfCheck = `a demo worker, approved by this command, finished a job`;
+      let selfCheck = `a built-in test agent did a job`;
 
       // 2. A repository job: refused before a grant, then finished by the same demo worker through the real claim path.
       if (demoRepo.bare) {
@@ -805,7 +815,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         const repoDone = await job(repoId);
         if (repoDone.status !== 'finished' || !repoDone.report?.result?.includes(DEMO_TITLE) || !repoDone.report.result.includes(demoRepo.sha)) throw new Error(`repository demo job did not finish as expected: ${repoDone.status}`);
         await dalan(['decide', repoId, 'accepted']);
-        selfCheck += '; the repository grant works and a second repository is refused';
+        selfCheck += '; it could read the one repository it was allowed, and no other';
       }
       say(`✔ Self-check passed in ${firstJobSeconds} s: ${selfCheck}.`);
       if (!demoRepo.bare) say(demoRepo.skipped);
@@ -837,7 +847,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       const runLine = command => commandLine(`${ownCommand('worker', 'run', WORKER)} -- ${command}`);
       say(runLine((agent ?? AGENTS[0]).run));
       if (agent?.older) say(`With ${agent.older.name}, run this instead:\n${runLine(agent.older.run)}`);
-      if (!agent) say(`This line starts ${AGENTS[0].name}, but Dalan did not find opencode or Claude Code on your PATH.`);
+      if (!agent) say(`This line starts ${AGENTS[0].name}, which has a free model. Dalan did not find it on this computer. Install it first, then run the line above:\n${commandLine('npm install -g --allow-scripts=@opencode/cli @opencode/cli')}\nDo you use Codex CLI? It can send the jobs. Let opencode do them here, or connect Codex by hand (link below).`);
       else if (agent.program !== AGENTS[0].program) say(`This line starts ${agent.name}, which uses your own plan. Dalan did not find ${AGENTS[0].name}, which has a free model: to use that, follow step 2 of the example guide instead: ${docsUrl('docs/getting-started.md','try-the-example')}.`);
       say(`For another agent, put its command after the two dashes. More: ${docsUrl('docs/worker-run.md')}`);
       say('');
@@ -851,7 +861,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         sayPrompt('When it is connected, send it:');
       }
       say('');
-      say('Waiting for your worker. Ctrl-C stops the bridge.');
+      say('Waiting for the agent in your second terminal. Ctrl-C stops the trial.');
 
       const seen = new Set();
       const tellWhenFull = fullWindowNotice(say, ownCommand('connect', 'reset'));
@@ -865,7 +875,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       };
       const pendingSoon = () => keepTrying(pendingNow);
       const deadlines = new Map();
-      const showNext = () => { const sender = sendingAgent(env); claudeShown = sender?.program !== 'opencode'; say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent: sender, home, cli, ownCommand, example })}`); };
+      const showNext = () => { const sender = sendingAgent(env); leaving = removeFrom(sender); say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent: sender, home, cli, ownCommand, example })}`); };
       const firstJob = () => job(jobId).catch(orDeleted);
       while (!exited && !stopRequested()) {
         const current = await keepTrying(firstJob);
@@ -963,10 +973,10 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   }
   if (signInNotEnded) say(`Could not end your worker's sign-in (${safeDiagnostic(signInNotEnded, 300)}). The next start of this trial ends it.`);
   if (killed) say("The trial's Dalan did not stop in time and was killed. Its sign-in is still recorded; nothing can use it now, and the next start of this trial ends it.");
-  if (claudeShown) say(removeFromClaude);
+  if (leaving) say(`${leaving}\nAlso press Ctrl-C in the terminal where "dalan worker run" is open.`);
   if (failure) throw failure;
-  say(`Stopped. Trial home kept at ${home}; delete it to start over.${killed ? '' : ' The demo grant and files are removed.'}${signInEnded ? ' Your worker\'s sign-in has ended.' : ''}`);
-  say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);
+  say(`Stopped. Trial home kept at ${home}; delete it to start over.${killed ? '' : ' Dalan\'s own test files are removed.'}${signInEnded ? ' Your worker\'s sign-in has ended.' : ''}`);
+  say(`This was a trial: it works only while it is open. To use Dalan every day, on your own repositories, install it: ${docsUrl('README.md', 'quickstart')}`);
 }
 
 export { cliCommand };
@@ -975,18 +985,21 @@ export { cliCommand };
 function orDeleted(error) { if (/"code":"deleted"/.test(error.message)) return { status: 'deleted' }; throw error; }
 
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, sendingAgent, connectAgent, firstQuestion, removeFromClaude, orDeleted };
+export const tryInternals = { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, sendingAgent, connectAgent, firstQuestion, removeFromClaude, removeFrom, CLAUDE_HAS_DALAN, orDeleted };
 
+const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 export async function main() {
   const controller = new AbortController();
   // The first signal starts the stop. Later ones are ignored so the cleanup can finish: npx forwards the terminal's
   // Ctrl-C to this process, so one keypress can arrive twice. The stop is bounded (server 5 s, revoke 30 s).
   const requestStop = () => controller.abort();
-  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, requestStop);
+  for (const sig of STOP_SIGNALS) process.on(sig, requestStop);
+  // A closed terminal is a normal stop: writing to it must not end the cleanup.
+  for (const stream of [process.stdout, process.stderr]) stream.on('error', requestStop);
   const errorContext = { started: false };
   errorContext.shellCli = shellQuote(path.resolve(process.argv[1] ?? path.join(repo, 'bin/dalan.mjs')));
   errorContext.cli = cliCommand(process.argv[1], process.env);
   try { await runTry({ argv: process.argv.slice(3), signal: controller.signal, errorContext }); }
   catch (error) { process.stderr.write(`dalan: ${await describeTryError(error, errorContext)}\n`); process.exitCode = 1; }
-  finally { for (const sig of ['SIGINT', 'SIGTERM']) process.off(sig, requestStop); }
+  finally { for (const sig of STOP_SIGNALS) process.off(sig, requestStop); }
 }

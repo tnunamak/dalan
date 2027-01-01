@@ -481,7 +481,7 @@ async function trial(t, env = {}, beforeRunner) {
   const says = pattern => until(() => pattern.test(out()), childOutput(child), { timeoutMs: 90_000, label: String(pattern) })
     .catch(error => { throw new Error(`${error.message}\n${out()}${err()}`); });
   t.after(async () => { await stopChild(child, { signal: 'SIGINT', graceMs: 15_000 }); });
-  await says(/Waiting for your worker\./);
+  await says(/Waiting for the agent/);
   const before = await beforeRunner?.(home);
   // Kept in its job's folder, as for a person, where this computer can do that.
   const open = confinementRefusal(node, { dir: home, env: process.env, userHome: w.user }) ? ['--unconfined'] : [];

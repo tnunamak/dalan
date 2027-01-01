@@ -541,8 +541,8 @@ test('an offline packed install returns a first job with the built-in worker and
     });
     assert.equal(run(['--version']).trim(), pkg.version);
     const stdout = run(['try', '--local', '--home', path.join(home, 'trial')]);
-    assert.match(stdout, /Bridge up on http:\/\/127\.0\.0\.1:\d+\. Loopback only/);
-    assert.match(stdout, /Self-check passed in [\d.]+ s: a demo worker, approved by this command, finished a job\./);
+    assert.match(stdout, /Dalan is running at http:\/\/127\.0\.0\.1:\d+, for this computer only/);
+    assert.match(stdout, /Self-check passed in [\d.]+ s: a built-in test agent did a job\./);
     assert.match(stdout, /^Stopped\. Trial home kept /m);
   } finally {
     try { makeWritable(root); } catch { /* cleanup below reports what it cannot remove */ }

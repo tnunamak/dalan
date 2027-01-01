@@ -30,6 +30,9 @@ export const ALLOWED = [
   { test: file => file === 'src/test-support/gozar-contract.json', why: 'the frozen Gozar route-contract fixture, vendored verbatim and sha256-pinned in scripts/gozar-route-contract-test.mjs; not shipped' },
   { test: file => /^docs\/(history|design|research)\//.test(file), why: 'non-shipped historical or design references only' },
 ];
+// A newcomer must know before the install which account the address needs, so these two pages may say that one name, and no other.
+const NAMED_FOR_NEWCOMERS = new Set(['README.md', 'docs/whole-repositories.md']);
+const withoutName = (file, text) => NAMED_FOR_NEWCOMERS.has(file) ? text.replaceAll('Tailscale', '') : text;
 const allowedBy = file => ALLOWED.find(rule => rule.test(file))?.why ?? null;
 
 export function scan({ only = [] } = {}) {
@@ -43,7 +46,7 @@ export function scan({ only = [] } = {}) {
     let buffer;
     try { buffer = fs.readFileSync(full); } catch (error) { if (error.code === 'ENOENT') continue; throw new Error(`cannot read ${file}: ${error.code}`); } // a deleted-but-listed path is not a consumer
     if (buffer.includes(0)) continue; // binary
-    buffer.toString('utf8').split('\n').forEach((text, index) => { if (matches(text)) found.push({ file, line: index + 1, kind: 'content', match: firstMatch(text) }); });
+    buffer.toString('utf8').split('\n').forEach((line, index) => { const text = withoutName(file, line); if (matches(text)) found.push({ file, line: index + 1, kind: 'content', match: firstMatch(text) }); });
   }
   return { scanned: files.length, residuals: found.map(item => ({ ...item, allowedBy: allowedBy(item.file) })) };
 }
@@ -58,6 +61,11 @@ if (import.meta.url === `file://${process.argv[1]}` && argv.includes('--inventor
   test('the scanner flags a provider the way the gate defines it, and only that', () => {
     for (const bad of ['--expose tailscale', 'NGROK_AUTHTOKEN', 'exposeTailscale', 'cloudflared', 'tailscaled', 'localhost.run', 'a funnel rule', 'TS_FUNNEL_PORT', 'applyFunnel', 'x.ts.net']) assert.equal(matches(bad), true, bad);
     for (const ok of ['observeOpen', 'parts.netloc', 'ZnJwYnJwZnJw', 'a Gozar route', 'the frame', 'inlet', 'funnelled'.replace('funnelled', 'unfunneled')]) assert.equal(matches(ok), false, ok);
+  });
+  test('the two newcomer pages may say Tailscale; every other provider name and every other page still fails', () => {
+    assert.equal(matches(withoutName('README.md', 'You need a Tailscale account.')), false);
+    for (const [file, text] of [['README.md', 'use ngrok'], ['README.md', 'tailscale funnel 443'], ['docs/usage.md', 'You need a Tailscale account.']])
+      assert.equal(matches(withoutName(file, text)), true, `${file}: ${text}`);
   });
   test('no tracked file or file name outside the allowed locations names a route provider', () => {
     const { scanned, residuals } = scan({ only });

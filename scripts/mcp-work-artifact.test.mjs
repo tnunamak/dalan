@@ -242,6 +242,7 @@ test('the line that marks a worker\'s words does not use up the room of the repo
     assert.deepEqual(rest,{request_id:'fixture-long',expected_output:'A list.'},'a queued job with a long brief arrives as values, without the brief');
     assert.match(brief_left_out,/50000 bytes.*dalan get fixture-long --json/);
     assert.equal(long.structuredContent.status,'queued');
+    assert.equal(long.structuredContent.how_it_starts,'Tell your user this at once, before you wait; the job does not start by itself. It waits.','only the user can start such a worker');
     assert.deepEqual(JSON.parse(long.content[0].text),long.structuredContent);
   } finally { childProcess.spawn=original;syncBuiltinESMExports(); }
 });

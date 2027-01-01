@@ -135,7 +135,7 @@ else {
   }).listen(0, '127.0.0.1', () => {
     const file = process.env.HOME + '/url';
     fs.writeFileSync(file, 'http://127.0.0.1:' + server.address().port + '/made-up-password/mcp');
-    console.log('MCP URL file: ' + file + '\\nJob req_made-up is queued\\nWaiting for your worker');
+    console.log('MCP URL file: ' + file + '\\nJob req_made-up is queued\\nWaiting for the agent');
   });
 }
 `;

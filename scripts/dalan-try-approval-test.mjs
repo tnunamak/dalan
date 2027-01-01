@@ -12,7 +12,7 @@ test('an approval goes to the code on the screen, never to a newer one that bega
   try {
     const url = await tryUrl(run);
     const jobId = (await run.until(/Job (req_[-\w]+) is queued for your worker/))[1];
-    await run.until(/Waiting for your worker/);
+    await run.until(/Waiting for the agent/);
     const first = await beginPairing(url, { redirect: 'http://localhost:43171/callback', clientName: 'first', timeoutMs: 500 });
     await run.until(new RegExp(`code\\s+${first.code}`));
     await run.until(/Approve this connection for worker "local"\? /);
@@ -40,7 +40,7 @@ test('an approval answered after the attempt was withdrawn is refreshed, not fat
   try {
     const url = await tryUrl(run);
     const jobId = (await run.until(/Job (req_[-\w]+) is queued for your worker/))[1];
-    await run.until(/Waiting for your worker/);
+    await run.until(/Waiting for the agent/);
     const first = await beginPairing(url, { redirect: 'http://localhost:43181/callback', clientName: 'first', timeoutMs: 500 });
     await run.until(new RegExp(`code\\s+${first.code}`));
     await run.until(/Approve this connection for worker "local"\? /);
@@ -70,7 +70,7 @@ async function approveRaceRun(name, change) {
   const run = await liveTry(name, { beforeCommand: async args => { if (args[1] === 'approve' && hook) { const fire = hook; hook = null; await fire(); } } });
   const url = await tryUrl(run);
   const jobId = (await run.until(/Job (req_[-\w]+) is queued for your worker/))[1];
-  await run.until(/Waiting for your worker/);
+  await run.until(/Waiting for the agent/);
   const first = await beginPairing(url, { redirect: 'http://localhost:43191/callback', clientName: 'first', timeoutMs: 500 });
   await run.until(new RegExp(`code\\s+${first.code}`));
   await run.until(/Approve this connection for worker "local"\? /);
@@ -91,7 +91,7 @@ test('an approval answered after the attempt expired says it expired and names t
   try {
     const url = await tryUrl(run);
     await run.until(/Job (req_[-\w]+) is queued for your worker/);
-    await run.until(/Waiting for your worker/);
+    await run.until(/Waiting for the agent/);
     const first = await beginPairing(url, { redirect: 'http://localhost:43201/callback', clientName: 'first', timeoutMs: 500 });
     await run.until(new RegExp(`code\\s+${first.code}`));
     await run.until(/Approve this connection for worker "local"\? /);
@@ -137,7 +137,7 @@ test('a native attempt that a newer one follows before the approval runs is appr
   try {
     const url = await tryUrl(run);
     const jobId = (await run.until(/Job (req_[-\w]+) is queued for your worker/))[1];
-    await run.until(/Waiting for your worker/);
+    await run.until(/Waiting for the agent/);
     const first = await beginPairing(url, { redirect: 'http://localhost:43191/callback', clientName: 'first', timeoutMs: 500 });
     await run.until(new RegExp(`code\\s+${first.code}`));
     await run.until(/Approve this connection for worker "local"\? /);

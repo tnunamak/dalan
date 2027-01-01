@@ -15,7 +15,7 @@ import { PassThrough } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { beginPairing, openSession, workJob } from '../src/demo-worker.mjs';
 import { checkPublicIdentity, verifyPublicReady } from '../src/try-exposure.mjs';
-import { connectAgent, finishedNotice, installedAgent, reviewFinishedJob, sendingAgent, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry, tryInternals } from '../src/try.mjs';
+import { connectAgent, finishedNotice, installedAgent, nextSteps, reviewFinishedJob, sendingAgent, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry, tryInternals } from '../src/try.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { WORKER_INSTRUCTIONS } from '../src/worker-instructions.mjs';
 import { every, until } from '../src/test-support/until.mjs';
@@ -175,7 +175,7 @@ test('finished outcomes only offer acceptance for completed reports', async () =
     assert.match(lines.join('\n'), /Your worker did not complete req_fixture/);
     assert.ok(lines.join('\n').includes(`Outcome: ${outcome ?? 'unknown'}.`));
     assert.match(lines.join('\n'), /Summary:\n  \| Needs owner input/);
-    assert.doesNotMatch(lines.join('\n'), /Your worker finished|Accept this result|Recorded as accepted/);
+    assert.doesNotMatch(lines.join('\n'), /Your worker finished|Is this answer right|Recorded as accepted/);
     assert.deepEqual(prompts, []);
     assert.equal(accepted, 0);
   }
@@ -195,7 +195,7 @@ test('completed report notice and acceptance remain unchanged', async () => {
     accept: async () => { accepted++; },
     exited: () => false, stopRequested: () => false, ownCommand: () => '',
   }), true);
-  assert.deepEqual(prompts, ['Accept this result? [y/N] ']);
+  assert.deepEqual(prompts, ['Is this answer right? Your y is only noted; it changes no files. [y/N] ']);
   assert.equal(accepted, 1);
   assert.deepEqual(lines, [finishedNotice('req_fixture', job), 'Recorded as accepted.']);
 });
@@ -210,9 +210,9 @@ test('a report without the phrase that the job asked for gets no tick, and the p
     return events;
   };
   const missing = '\nYour worker finished req_fixture, but the job asked for the exact phrase "bridge first report", and it is not in the report:\n  | ';
-  assert.deepEqual(await review('Hello, I am here.', ''), [`${missing}Hello, I am here.`, 'Accept this result? [y/N] ',
+  assert.deepEqual(await review('Hello, I am here.', ''), [`${missing}Hello, I am here.`, 'Is this answer right? Your y is only noted; it changes no files. [y/N] ',
     'Not recorded. Decide later while the bridge runs:\n  dalan decide req_fixture not_useful']);
-  assert.deepEqual(await review('', 'y'), [`${missing}(empty)`, 'Accept this result? [y/N] ', 'ACCEPTED', 'Recorded as accepted.'], 'the decision stays with the person');
+  assert.deepEqual(await review('', 'y'), [`${missing}(empty)`, 'Is this answer right? Your y is only noted; it changes no files. [y/N] ', 'ACCEPTED', 'Recorded as accepted.'], 'the decision stays with the person');
   const [notice, , later] = await review('Here it is: "bridge first report".', '');
   assert.match(notice, /^\n✔ Your worker finished req_fixture\. Report:/);
   assert.match(later, /dalan decide req_fixture accepted$/);
@@ -255,7 +255,7 @@ function startTry(args, { cwd = runCwd, env = {} } = {}) {
 async function startAutoTry(home, options) {
   const run = startTry(['--home', home], options);
   try {
-    const match = await run.until(/Bridge up on http:\/\/127\.0\.0\.1:(\d+)\. Loopback only\./, 90_000);
+    const match = await run.until(/Dalan is running at http:\/\/127\.0\.0\.1:(\d+), for this computer only\./, 90_000);
     run.home = home;
     return { run, port: Number(match[1]) };
   } catch (error) {
@@ -337,7 +337,8 @@ test('the trial names the agent that is on the PATH, opencode first as the READM
   assert.equal(found(['claude']), 'claude -p --allowedTools Bash --permission-mode acceptEdits');
   // The one who sends the jobs is another question: there the README has Claude Code first.
   const sends = programs => sendingAgent({ PATH: fakeAgents(`agents-${randomUUID()}`, programs) })?.program ?? null;
-  assert.deepEqual([sends(['claude', 'opencode']), sends(['claude']), sends(['opencode']), sends([])], ['claude', 'claude', 'opencode', null]);
+  assert.deepEqual([sends(['claude', 'opencode']), sends(['claude']), sends(['opencode']), sends(['codex']), sends(['codex', 'opencode']), sends([])], ['claude', 'claude', 'opencode', 'codex', 'codex', null]);
+  assert.equal(found(['codex']), null, 'no printed line lets Codex do the jobs of a trial');
   assert.equal(found(['opencode']), 'opencode run --standalone --auto');
   assert.equal(installedAgent({ PATH: fakeAgents('agents-older', ['opencode']) }).older.run, 'opencode run --auto', 'opencode 1 does not know --standalone');
   assert.equal(found([]), null);
@@ -357,6 +358,12 @@ test('the agent that a person works in is connected with the command for that ag
   assert.deepEqual(argvOf(line('claude', 'npx @tnunamak/dalan')), ['claude', 'mcp', 'add', 'dalan', '--env', "DALAN_HOME=/it's", '--', 'npx', '-y', '@tnunamak/dalan', 'mcp']);
   assert.deepEqual(argvOf(line(null, 'dalan')).slice(-3), ['--', 'dalan', 'mcp']);
   assert.equal(line('opencode', 'dalan'), "  DALAN_HOME='/h' dalan setup --client opencode --write");
+  assert.equal(line('codex', 'dalan'), "  DALAN_HOME='/h' dalan setup --client codex-cli");
+  // At the end each one is told how to take out its own entry, and only Claude Code keeps an entry for one folder.
+  assert.deepEqual(['claude', 'codex', 'opencode'].map(program => /claude mcp remove|codex mcp remove|opencode\.json/.exec(tryInternals.removeFrom({ program }))[0]), ['claude mcp remove', 'codex mcp remove', 'opencode.json']);
+  const steps = program => nextSteps({ agent: { program }, home: '/h', cli: 'dalan', ownCommand, example: runCwd });
+  assert.match(steps('claude'), /exists already[\s\S]*one folder only[\s\S]*run the line of step 2 there too/);
+  for (const program of ['codex', 'opencode']) assert.doesNotMatch(steps(program), /claude|Claude Code/);
 });
 
 test('option parsing is strict', () => {
@@ -665,7 +672,7 @@ test('local trial retains its files when the child stop cannot be confirmed', { 
   assert.match(lines.join(''), /Could not confirm the trial bridge stopped/);
   assert.equal(started, true, 'the trial reached the child stop path');
   assert.equal(cleanupAttempted, false, 'do not remove the demo while the child may still be running');
-  assert.doesNotMatch(lines.join(''), /The demo grant and files are removed/);
+  assert.doesNotMatch(lines.join(''), /Dalan's own test files are removed/);
 });
 
 test('local trial refuses startup if stale demo cleanup failed', async t => {
@@ -771,7 +778,7 @@ test('a port lost to another process between the check and the bind is retried o
   });
   try {
     for(let waited=0;free===undefined;waited+=100) {
-      const ready=/Bridge up on http:\/\/127\.0\.0\.1:(\d+)/.exec(out);
+      const ready=/Dalan is running at http:\/\/127\.0\.0\.1:(\d+)/.exec(out);
       if(ready){free=Number(ready[1]);break;}
       if(waited>90_000)throw new Error(`no retry after ${lost}:\n${scrub(out)}`);
       await new Promise(resolve=>setTimeout(resolve,100));
@@ -789,7 +796,7 @@ test('a port lost to another process between the check and the bind is retried o
 
 test('Ctrl-C during the demo stops try promptly', { timeout: 120_000 }, async () => {
   const { run } = await startAutoTry(path.join(tmp, 'early-stop'));
-  await run.until(/Bridge up on/);
+  await run.until(/Dalan is running at/);
   assert.equal(await bridgeClosed(run.home), false, 'this trial bridge is listening before Ctrl-C');
   run.child.kill('SIGINT');
   const exit = await run.exitsWithin(15_000, 'Ctrl-C while the demo was running');
@@ -802,14 +809,14 @@ test('Ctrl-C during the demo stops try promptly', { timeout: 120_000 }, async ()
 test('a second signal during the stop does not cut the cleanup short', { timeout: 90_000 }, async () => {
   // npx forwards the terminal's Ctrl-C to the command it runs, so try can get SIGINT twice in quick succession.
   const { run } = await startAutoTry(path.join(tmp, 'double-signal'));
-  await run.until(/Waiting for your worker/, 60_000);
-  run.child.kill('SIGINT');
+  await run.until(/Waiting for the agent in your second terminal/, 60_000);
+  run.child.kill('SIGHUP'); // a closed terminal window stops the trial the same way
   await new Promise(resolve => setTimeout(resolve, 50));
   run.child.kill('SIGINT');
   const exit = await run.exitsWithin(45_000, 'two signals during the stop');
   assert.equal(exit.signal, null, `killed by ${exit.signal}\nstdout:\n${scrub(run.stdout)}`);
   assert.equal(exit.code, 0, run.stderr);
-  assert.match(run.stdout, /Stopped\. Trial home kept at .*The demo grant and files are removed\./);
+  assert.match(run.stdout, /Stopped\. Trial home kept at .*Dalan's own test files are removed\./);
   assert.ok(await bridgeClosed(run.home), 'this trial bridge stopped with the command');
 });
 
@@ -826,7 +833,7 @@ test('one persisted trial home cleans up on EOF, rejects route changes and reuse
     first.child.stdin.end();
     const exit = await first.exitsWithin(60_000, 'input ended before the demo finished');
     assert.equal(exit.code, 0, first.stderr);
-    assert.match(first.stdout, /Self-check passed in [\d.]+ s: a demo worker, approved by this command, finished a job; the repository grant works and a second repository is refused\./);
+    assert.match(first.stdout, /Self-check passed in [\d.]+ s: a built-in test agent did a job; it could read the one repository it was allowed, and no other\./);
     assert.match(first.stdout, /Input ended, so nobody can approve a worker\. Stopping the bridge\. To connect your worker, run:\n/);
     assert.deepEqual(commandLines(first.stdout).map(argvOf).filter(argv => argv[0] === 'node'), [['node', path.resolve(dalanBin), 'try', '--home', home]], 'the command that connects your own client');
     // The repository step: refused before any grant, then granted exactly one repository and finished by the real claim path.
@@ -915,7 +922,7 @@ test('one persisted trial home cleans up on EOF, rejects route changes and reuse
     again.child.stdin.end();
     const exit = await again.exitsWithin(60_000, 'same-home restart');
     assert.equal(exit.code, 0, again.stderr);
-    assert.match(again.stdout, new RegExp(`Bridge up on http://127\\.0\\.0\\.1:${port}`));
+    assert.match(again.stdout, new RegExp(`Dalan is running at http://127\\.0\\.0\\.1:${port}`));
     assert.match(again.stdout, /Input ended, so nobody can approve a worker\. Stopping the bridge\./);
     assert.equal(fs.readFileSync(asJson, 'utf8'), routeIdentity, 'the same route identity was reused');
     assert.equal(fs.statSync(home).mode & 0o777, 0o700);
@@ -935,7 +942,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     assert.doesNotMatch(run.stdout, /For other shells/);
     const url = await tryUrl(run);
     const jobId = (await run.until(/Job (req_[-\w]+) is queued for your worker/))[1];
-    await run.until(/Waiting for your worker/);
+    await run.until(/Waiting for the agent in your second terminal/);
     // One thing to do comes first. What only a connection by hand needs is not in the way.
     assert.match(run.stdout, /Job req_[-\w]+ is queued for your worker\. Now let a real agent do it\. The agent can then run any command and change files in the folder of its job, and use the network and servers on this computer, without asking you, so that it can run the project's tests\. Open a second terminal and run:\n {2}DALAN_HOME=\S+ .* worker run local -- opencode run --standalone --auto\n/);
     assert.doesNotMatch(run.stdout, /secret hidden|Callbacks:|send it:/);
@@ -998,7 +1005,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     assert.ok(prompt.length < 230, `the prompt stays short (${prompt.length} characters)`);
     await workJob(url, token, jobId, { claimant: 'stand-in', report: 'bridge first report' });
     await run.until(/Your worker finished req_[-\w]+\. Report:\n  \| bridge first report/);
-    await run.until(/Accept this result\? \[y\/N\]/);
+    await run.until(/Is this answer right\?[^\n]*\[y\/N\]/);
     run.child.stdin.write('y\n');
     await run.until(/Recorded as accepted\.\nThe bridge stays up[\s\S]*Leave this terminal and the worker's terminal open\./);
     // Nobody has to find out alone how the agent they work in, and a repository of theirs, come in.
@@ -1017,9 +1024,9 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     run.child.kill('SIGKILL');
   }
   // "Undo: stop the trial" is true: the worker's sign-in ended with it.
-  assert.match(run.stdout, /Stopped\. Trial home kept at .* The demo grant and files are removed\. Your worker's sign-in has ended\./);
+  assert.match(run.stdout, /Stopped\. Trial home kept at .* Dalan's own test files are removed\. Your worker's sign-in has ended\./);
   // Claude Code would go on using the entry of a trial that is gone, also after an install.
-  assert.equal(run.stdout.match(/In that project, run:\n {2}claude mcp remove dalan --scope local\n/g)?.length, 1);
+  assert.equal(run.stdout.match(/In each folder where you added it, run:\n {2}claude mcp remove dalan --scope local\n/g)?.length, 1);
   const db = new DatabaseSync(spawnSync('find', [home, '-name', 'as.sqlite'], { encoding: 'utf8' }).stdout.trim(), { readOnly: true });
   try { assert.equal(db.prepare('SELECT count(*) AS n FROM connections WHERE revoked_at IS NULL').get().n, 0, 'no sign-in outlives the trial'); } finally { db.close(); }
   assert.ok(await bridgeClosed(run.home), 'this trial bridge stopped with the command');
@@ -1036,7 +1043,7 @@ test('a local clone can be granted: an exact clone override given to try reaches
   const home = path.join(tmp, 'local-clone-home');
   const { run, port } = await startAutoTry(home, { env: { DALAN_GITHUB_REPO_URL_LOCAL_SMY_HCLONE: clone, GITHUB_CLONE_BASE_URL: 'http://127.0.0.1:9' } });
   try {
-    await run.until(/Waiting for your worker/);
+    await run.until(/Waiting for the agent in your second terminal/);
     const bridge = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(port) };
     const dalan = args => spawnSync(process.execPath, [dalanBin, ...args], { env: bridge, cwd: runCwd, encoding: 'utf8', timeout: 60_000 });
     assert.equal(dalan(['worker', 'allow', 'local', 'local/my-clone']).status, 0);
@@ -1056,10 +1063,10 @@ test('without python3 one check is skipped with the fix, not as an error, and th
   run.child.stdin.end();
   const exit = await run.exitsWithin(60_000, 'try without python3');
   assert.equal(exit.code, 0, run.stderr);
-  assert.match(run.stdout, /Self-check passed in [\d.]+ s: a demo worker, approved by this command, finished a job\./);
+  assert.match(run.stdout, /Self-check passed in [\d.]+ s: a built-in test agent did a job\./);
   assert.match(run.stdout, /Self-check passed.*\nSkipped the example repository: could not run python3 --version\. Questions without a repository still work\. For repository jobs, install Python 3\.8 or newer if needed and make sure python3 is on your PATH, then try again\.\n/);
   // Every trial names its log once, on the line that says it is up. Nothing after that sends the person there.
-  assert.doesNotMatch(run.stdout.replace(/^✔ Bridge up on \S+ Loopback only\. Log: \S+\n/m, ''), /dalan: |server\.log|error/i);
+  assert.doesNotMatch(run.stdout.replace(/^✔ Dalan is running at \S+ for this computer only\. Log: \S+\n/m, ''), /dalan: |server\.log|error/i);
   assertNoLooseCommands(run.stdout);
   assert.deepEqual(commandLines(run.stdout).map(argvOf).find(argv => argv[0] === 'node'), ['node', path.resolve(dalanBin), 'try', '--home', path.join(tmp, 'no-python')]);
   assert.doesNotMatch(run.stdout, /Granted dalan-demo/);
@@ -1124,15 +1131,15 @@ for (const [name, advance] of waitPoints) {
     try {
       const url = await tryUrl(run);
       const jobId = (await run.until(/Job (req_[-\w]+) is queued for your worker/))[1];
-      await run.until(/Waiting for your worker/);
+      await run.until(/Waiting for the agent in your second terminal/);
       const pairing = await beginPairing(url, { redirect: 'http://localhost:43131/callback', clientName: 'stand-in client' });
       await run.until(/Approve this connection for worker "local"\?/);
       if (name !== 'approval') {
         await advance(run);
         await workJob(url, await pairing.complete(), jobId, { claimant: 'stand-in', report: 'bridge first report' });
-        if (name === 'the bridge stays up') { await run.until(/Accept this result\? \[y\/N\]/); run.input.write('y\n'); }
+        if (name === 'the bridge stays up') { await run.until(/Is this answer right\?[^\n]*\[y\/N\]/); run.input.write('y\n'); }
       }
-      await run.until(name === 'approval' ? /Approve this connection/ : name === 'acceptance' ? /Accept this result\? \[y\/N\]/ : /The bridge stays up/);
+      await run.until(name === 'approval' ? /Approve this connection/ : name === 'acceptance' ? /Is this answer right\?[^\n]*\[y\/N\]/ : /The bridge stays up/);
       const pid = bridgePid(run.port);
       assert.ok(pid, 'found the bridge process');
       process.kill(pid, 'SIGKILL');
@@ -1182,7 +1189,7 @@ test('a client that retries after the owner approved is asked again until the wo
   try {
     const url = await tryUrl(run);
     const jobId = (await run.until(/Job (req_[-\w]+) is queued for your worker/))[1];
-    await run.until(/Waiting for your worker/);
+    await run.until(/Waiting for the agent in your second terminal/);
 
     // The owner approves, but the client's sign-in never finishes (its callback fails): it never claims anything.
     const failed = await beginPairing(url, { redirect: 'http://localhost:43141/callback', clientName: 'first try', timeoutMs: 500 });
@@ -1215,7 +1222,7 @@ test('from the command line, a bridge that dies after the report is accepted end
     await run.until(/Approve this connection for worker "local"\?/);
     run.child.stdin.write('y\n');
     await workJob(url, await pairing.complete(), jobId, { claimant: 'stand-in', report: 'bridge first report' });
-    await run.until(/Accept this result\? \[y\/N\]/);
+    await run.until(/Is this answer right\?[^\n]*\[y\/N\]/);
     run.child.stdin.write('y\n');
     await run.until(/The bridge stays up/);
     process.kill(bridgePid(port), 'SIGKILL');
@@ -1232,7 +1239,7 @@ test('from the command line, a bridge that dies after the report is accepted end
 test('try emits only a private resource URL file path, never the path credential', { timeout: 300_000 }, async () => {
   const run = await liveTry('private-url', { argv: ['--verbose'] });
   try {
-    await run.until(/Waiting for your worker/, 250_000);
+    await run.until(/Waiting for the agent in your second terminal/, 250_000);
     const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(defaultPath(run.home, '.config/dot-bridge', 'env'), 'utf8'))?.[1];
     assert.match(secret, /^[0-9a-f]{64}$/);
     assert.ok(!run.fullOut.includes(secret), 'stdout carries the path credential');
@@ -1260,7 +1267,7 @@ test('the CLI never prints or logs the path credential, on success or on failure
   const okHome = path.join(tmp, 'cli-secret-ok');
   const { run: ok } = await startAutoTry(okHome);
   try {
-    await ok.until(/Waiting for your worker/, 250_000);
+    await ok.until(/Waiting for the agent in your second terminal/, 250_000);
     // kill -9 of `try` alone: its Dalan goes too, so nothing keeps serving the worker.
     // A connection held on its owner socket closes as that Dalan ends, but that alone does
     // not prove its listener is gone, so the listener is asked again until it refuses.
@@ -1289,7 +1296,7 @@ test('every command the walk prints sits alone on a line, runs the checkout CLI 
   try {
     const url = await tryUrl(run);
     const jobId = (await run.until(/Job (req_[-\w]+) is queued for your worker/))[1];
-    await run.until(/Waiting for your worker/);
+    await run.until(/Waiting for the agent in your second terminal/);
     const declined = await beginPairing(url, { redirect: 'http://localhost:43161/callback', clientName: 'declined', timeoutMs: 500 });
     await run.until(/Approve this connection for worker "local"\? /);
     run.input.write('n\n');
@@ -1300,7 +1307,7 @@ test('every command the walk prints sits alone on a line, runs the checkout CLI 
     await run.until(/Approve this connection for worker "local"\? /);
     run.input.write('y\n');
     await workJob(url, await pairing.complete(), jobId, { claimant: 'stand-in', report: 'bridge first report' });
-    await run.until(/Accept this result\? \[y\/N\] /);
+    await run.until(/Is this answer right\?[^\n]*\[y\/N\] /);
     run.input.write('n\n');
     await run.until(/Not recorded\. Decide later while the bridge runs:\n/);
     run.input.end();
