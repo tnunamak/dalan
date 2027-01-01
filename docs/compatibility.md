@@ -1,6 +1,6 @@
 # What runs where
 
-Dalan needs Node.js 24 or later. This page shows what works on each operating system, so you can check before you install. Each "No" or "Linux only" below comes from the code or from another page of these docs; the linked pages give the detail.
+Dalan needs Node.js 24 or later.
 
 | | Linux | macOS | Windows (inside WSL) |
 |---|---|---|---|
@@ -39,5 +39,6 @@ Run `dalan doctor` to see whether this host is ready. See [Operations](operation
 
 ## Requester clients and workers
 
-- Any agent that can run a shell command can send jobs with the `dalan` command. Agents with MCP support can also use Dalan's local tools. Each client's setup and limits are in [Requester clients](clients/README.md).
-- A worker is the hosted agent (or a local agent) that does the job. Workers connect over MCP from ChatGPT, Claude, Gemini and others. See [Workers](workers/README.md).
+- **Send jobs** from Claude Code, Claude Desktop, Codex CLI, Cursor, Gemini CLI, opencode, T3 Code, VS Code with Copilot, Windsurf, Zed or a terminal. [Set up your coding agent](clients/README.md).
+- **Do jobs in the cloud** with ChatGPT, Claude Duet, Claude chat, Gemini or Muse. [Connect a cloud agent](whole-repositories.md).
+- **Do jobs on a computer you control** with Claude Code, Codex CLI, Gemini CLI, opencode or your own program. [Choose a worker](workers/README.md).

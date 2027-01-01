@@ -1,14 +1,16 @@
 # Turn on tested results for a repository
 
-Without this, a job on your repository comes back as a patch that nobody ran. With it, the worker runs the repository's tests on your computer before it finishes, and the result says what passed. You turn it on once for each repository.
+A worker can run tests on its own computer and send you [the output](reading-results.md#test-output). On Linux, you can also let Dalan run your tests here before a patch comes back. On a Mac, review the patch and run your own tests.
+
+Check the [Linux requirements](../compatibility.md#what-host-checks-need-on-linux) with `dalan doctor`. Then choose the repository and check the test command Dalan proposes:
 
 ```sh
 dalan checks enable OWNER/REPO --dir ~/code/REPO
 ```
 
-Dalan reads the repository, shows the commands it will use and the limits it will apply, and asks `y/N`. Pass `--yes` to skip the question (you need it when there is no terminal). It then writes two owner files and, on Linux, turns host checks on for the installed service. It prints the restart command to run. Then it runs the repository's tests once on the code as it is committed, for at most ten minutes, and says if they pass. If they fail there already, every job would come back as failed: repair the tests, name another command or turn the check off. If the bridge keeps its own copy of the repository, `--dir` is optional.
+Dalan reads the repository, shows the commands it will use and the limits it will apply, and asks `y/N`. Pass `--yes` to skip the question (you need it when there is no terminal). It then writes two owner files and, on Linux, turns host checks on for the installed service. It prints the restart command to run. Then it runs the repository's tests once on the code as it is committed, for at most ten minutes, and says if they pass. If they fail there, repair the tests, name another command or turn the check off. If the bridge keeps its own copy of the repository, `--dir` is optional.
 
-Host checks need Linux. On macOS and Windows the command says so and writes nothing; jobs on the repository return without Dalan's own checks; the worker may have tested.
+A pass during setup covers the committed code only. A job that allows access to [only a few files](../getting-started.md#ask-for-a-change) can skip the check. Read the `Tests:` line in `dalan get REQUEST_ID` for each patch.
 
 ## What it detects
 
@@ -28,7 +30,7 @@ Host checks need Linux. On macOS and Windows the command says so and writes noth
 
 A JavaScript repository whose test script calls `bun`, `deno`, `yarn` or `pnpm`, or that has workspaces, needs a lock file or a command of your own.
 
-Proved end to end on Linux, with setup prepared once and the check passing offline: `uv`, `pip` with a virtual environment, Cargo, Go and npm, with and without a lock file. The Maven, Gradle, Bundler and .NET defaults are not yet proved. Some of their tools fetch more on the first offline run than the setup step fetched; for example, Maven's `dependency:go-offline` can miss test plugins. If such a check fails offline, give it a setup command that fetches what the test needs (see "A different command" below); for example, run the tests once during setup.
+Some tools need more packages than the setup step fetched. For example, Maven's `dependency:go-offline` can miss test plugins. If such a check fails offline, give it a setup command that fetches what the test needs (see "A different command" below). You can run the tests once during setup.
 
 The setup step lists its input files (manifests and lock files). If a job changes one of them, the check is refused, because the job could otherwise change what setup runs. The test command runs without network.
 

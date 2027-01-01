@@ -78,7 +78,7 @@ A trial is temporary. It grants no access to your repositories, and the public t
 
 ### 3. Install Dalan for real and connect a worker
 
-The lasting setup runs Dalan as a user service and connects one worker. This example names the worker `assistant`. Repository jobs are off until you turn them on. Add `--enable-workspace` to `dalan service install` now, or run `dalan service workspace on` later; that keeps your data and workers.
+The lasting setup runs Dalan as a user service and connects one worker. This example names the worker `assistant`. If you already chose `muse`, `chatgpt` or another name, use it in place of `assistant` throughout. Repository jobs are off until you turn them on. Add `--enable-workspace` to `dalan service install` now, or run `dalan service workspace on` later; that keeps your data and workers.
 
 If you tried the trial first, [save any reports you want to keep](service-setup.md) and stop the trial with Ctrl-C. Use a fresh service home and sign in again; do not reuse the trial home. If you exported the trial’s `DALAN_HOME`, unset it first:
 
@@ -120,11 +120,11 @@ dalan service install --worker assistant
 dalan connect start --worker assistant
 ```
 
-`connect start` opens a sign-in window for 10 minutes. It prints the window's settings as JSON; without an error, the window is open. Run it again if the time is over.
+`connect start` opens a sign-in window for 10 minutes. It prints the window's settings as JSON; without an error, the window is open. If time runs out, repeat `dalan connect start --worker assistant` with your worker name. Start sign-in again in the app with the same link and compare the new code.
 
 The install shows each route it can use and asks before it opens one. A computer behind a home router needs one of two things: a provider that keeps your address the same, or an HTTPS address you already run. The install offers to set up a provider that is free for personal use and needs an account ([what each provider needs](https://github.com/tnunamak/gozar/blob/main/docs/providers.md)). The free addresses that `dalan try --public` uses end with the trial. See [service setup](service-setup.md#how-your-bridge-gets-a-public-address).
 
-The install writes the private connector URL to a file and prints the file's path. Read it, add it to your agent's MCP settings and start the agent's sign-in:
+The install writes the private connector URL to a file and prints the file's path. Read it and [add it to your agent as **Dalan**](whole-repositories.md#connect). If you already ran `connect start`, go straight to the app.
 
 ```sh
 cat ~/.local/share/dalan-service/resource-url
@@ -142,7 +142,7 @@ Only if they match, approve it with your code:
 dalan connect approve CODE --worker assistant
 ```
 
-Dalan then asks you to type a few characters it shows; that is your approval.
+Type the six characters in parentheses at the prompt to approve.
 
 **If an agent on this computer signs in to Dalan by itself** (Codex CLI, for example), install with `--local` and then follow the same steps from `dalan connect start` on. To approve, copy the command that `pending` prints after `APPROVE`: it also names the address the code goes back to, and the short form is refused. See [local worker clients](worker-clients.md).
 
@@ -287,7 +287,7 @@ The same grant lets a job return a patch. Save this as `change-job.json`, with y
 dalan submit --worker assistant --consumer owner-digest --file change-job.json --wait
 ```
 
-The worker changes files, may run tests on its own machine, and hands in a patch. Leave `--execution` out. On Linux, an approved check for this repository then runs on your computer only when the job's scope lets the check read the whole repository (for example `scope_paths: ["."]`), or when you have widened that repository's check read scope. With `scope_paths: ["README.md"]` as above, Dalan instead warns that the patch is untested. `--execution none` only skips Dalan's checks there; it does not stop the worker from running commands. If no command may run at all, say so in the brief. To get changes back tested by Dalan, [turn on tested results](features/tested-results.md).
+The worker changes files, may run tests on its own machine, and hands in a patch. Ask for [the command, exit code and output](features/reading-results.md#test-output) in the brief. Leave `--execution` out. On Linux, an approved check for this repository then runs on your computer only when the job's scope lets the check read the whole repository (for example `scope_paths: ["."]`), or when you have widened that repository's check read scope. With `scope_paths: ["README.md"]` as above, Dalan instead warns that the patch is untested. `--execution none` only skips Dalan's checks there; it does not stop the worker from running commands. If no command may run at all, say so in the brief. To get changes back tested by Dalan, [turn on tested results](features/tested-results.md).
 
 ### Apply or publish a patch
 

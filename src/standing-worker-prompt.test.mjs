@@ -85,11 +85,11 @@ test('the text to paste once says how often it checks, takes one job and says ho
   }
   const muse=pickupLines('muse');
   assert.match(muse,/use the Dalan connector and do this/);
-  // It worked on one account, so the words ask and do not promise.
-  assert.match(muse,/^This text asks Muse to look for Dalan jobs every 15 minutes\./);
+  assert.ok(muse.startsWith('For each job, tell Muse: "Take the next Dalan job."'));
+  assert.match(muse,/Optional: .*look for Dalan jobs every 15 minutes/);
   assert.doesNotMatch(muse,/by itself/);
-  assert.match(muse,/has worked on one Muse account/);
-  assert.match(muse,/also uses some of your Muse allowance when there is no job/);
+  assert.match(muse,/time of the first check in that chat/);
+  assert.match(muse,/uses some of your Muse allowance even when there is no job/);
   assert.match(muse,/To stop it, tell Muse/);
   assert.equal(pickupPrompt('chatgpt').prompt,null);
   assert.doesNotMatch(pickupLines('chatgpt'),/\n|minutes/);

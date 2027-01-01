@@ -27,9 +27,9 @@ A client you have not listed here follows the same flow: give it the complete MC
 
 ## ChatGPT user setup
 
-1. In ChatGPT on the web, open **Plugins → + → Add custom MCP server**. Enter a name and the owner's complete MCP URL, and select **OAuth**. If you see **Settings → Apps → Advanced → Developer mode** instead, turn that on, then use **Plugins → Create**. [Worker onboarding section 3](chatgpt-worker-onboarding.md#3-add-pair-and-inspect-the-connector) has the steps in detail; the pairing and code-match checks are the same.
+1. On the web, open **Plugins → + → Add custom MCP server**. Review the warning and choose **Create as a plugin**. If you see **Settings → Apps → Advanced → Developer mode** instead, turn that on, then use **Plugins → Create**.
 
-   Let ChatGPT discover the OAuth settings and select its offered Dynamic Client Registration, which registers this client with Dalan. Review the risk acknowledgement and choose **Create**. Do not enter static client credentials. A browser page should show a pairing code; keep it open.
+   Name it `Dalan`, paste the owner's complete MCP URL and choose **OAuth** if asked. Select automatic client registration if offered. Leave the Dalan sign-in page with the code open. [More about registration](chatgpt-worker-onboarding.md#3-add-pair-and-inspect-the-connector).
 
 2. Ask the owner to inspect the exact pending attempt on the bridge computer.
 
@@ -43,7 +43,7 @@ A client you have not listed here follows the same flow: give it the complete MC
    dalan connect approve CODE --worker NAME
    ```
 
-   The owner replaces `CODE` with the matched code. Approval should let the waiting browser return to ChatGPT. A saved connector is not yet proof of a working job.
+   The owner replaces `CODE` with the matched code. Approval should let the waiting browser return to ChatGPT. Next, send a job.
 
 3. As requester, save the [first-job JSON](manual-setup.md#submit-finish-and-read-the-result) from the manual setup with a new request ID, then submit it to this worker.
 
@@ -51,7 +51,7 @@ A client you have not listed here follows the same flow: give it the complete MC
    dalan submit --worker NAME --execution none --consumer owner-digest --file first-job.json --json
    ```
 
-   The response contains that request ID. In a new ChatGPT conversation, use **+** to attach the connector. Send the manual setup's worker prompt with this request ID. Submission alone does not start ChatGPT.
+   The response contains that request ID. In a new ChatGPT conversation, type `@` and choose **Dalan**. Send the manual setup's worker prompt with this request ID. Submission alone does not start ChatGPT.
 
    After you start the worker, run wait and get in the requester shell.
 
@@ -72,6 +72,6 @@ If ChatGPT says “Couldn't discover OAuth settings” or “Some app settings w
 
 HTTP 421 means the incoming Host does not match the configured public origin, including any non-default port. Preserve Host through the proxy; forwarding a different `X-Forwarded-Host` does not fix it. See [network setup](service-setup.md).
 
-If the pairing window expired, open it again with `dalan connect start --worker NAME`, restart connection in ChatGPT and compare the new code with pending attempts. If registration is refused, read the reason, then compare the redirect's exact scheme, host and path with what ChatGPT shows for this connection. Public discovery probes do not prove browser approval, token exchange or authenticated MCP calls work.
+If the pairing window expired, open it again with `dalan connect start --worker NAME`, restart connection in ChatGPT and compare the new code with pending attempts. If registration is refused, read the reason, then compare the redirect's exact scheme, host and path with what ChatGPT shows for this connection.
 
 This guide covers ChatGPT on the web; set up a mobile browser separately. Repeat the first job after you reconnect or change endpoint settings, and configure [wake hooks or schedules](pull-workers.md) only after manual jobs work.

@@ -5,30 +5,30 @@ Muse, Meta's hosted agent, can claim Dalan jobs through a remote MCP server. It 
 ## Connect
 
 1. On the bridge computer: `dalan connect start --worker muse`. If you did not install with `--worker muse`, run `dalan worker add muse` first and restart the service as it prints; `connect start` refuses a name that is not a configured worker.
-2. Ask Muse in the chat: "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. Ask me for the URL in a form." Put the full private connector URL in the form, not in the chat. Tell Muse that you are done, then press Connect on the card. Muse's callback is `https://agent.meta.ai/api/hatch/oauth/callback`.
-3. On the bridge computer, compare the code with `dalan connect pending`, then `dalan connect approve CODE --worker muse`.
+2. Ask in a chat, "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. Ask me for the URL in a form." Put the [private link](../whole-repositories.md#connect) only in the form. Press **Connect** on the card. If Muse is waiting for you, tell it you filled in the form.
+3. Compare the code on Dalan's sign-in page with `dalan connect pending`. Only if it matches, run `dalan connect approve CODE --worker muse` with that code. [If the ten minutes run out](../whole-repositories.md#connect).
 4. Submit a job with `--worker muse`, and ask Muse to claim and finish that request ID.
-5. To stop asking for each job, paste the text that `connect approve` printed into Muse, once. See [let Muse check by itself](#let-muse-check-by-itself).
+5. For later jobs, you can [let Muse check by itself](#let-muse-check-by-itself).
 
 Full walk-through, from Codex CLI as the requester: [Codex CLI to Muse](../codex-to-muse.md).
 
 ## Let Muse check by itself
 
-`dalan connect approve` prints a text for Muse. To print it again:
+For an optional schedule, use the text from `dalan connect approve` or print it again:
 
 ```sh
 dalan worker prompt muse --for muse
 ```
 
-Paste it into Muse once. It asks Muse for a recurring task that checks for Dalan jobs every 15 minutes, takes one job in each run, finishes it, and stays silent when there is no job.
+Paste the schedule once into the chat where you connected Dalan. It asks Muse to check every 15 minutes and tell you when the first check runs. Look for that reply. After that, Muse stays quiet when there is no job.
 
-- **Waiting time.** A single job usually waits up to about 15 minutes. It can take longer: each check takes one job, and a late check or a question from Muse adds to it.
-- **Cost.** Each check uses some of your Muse allowance, also when there is no job.
-- **Permission.** If Muse asks you to allow something, jobs wait until you do. Meta says that Muse does not take many important actions without your approval by default, and that you can change this in Settings ([Connectors](https://www.meta.com/help/superintelligence/1687253048996149/)).
-- **Stop.** Tell Muse "Stop checking for Dalan jobs", or tap the Assistant icon, then Upcoming. The task has no end date: Meta says recurring tasks continue until you cancel them ([Muse help](https://www.meta.com/help/superintelligence/1484325780075655/)).
+- **Waiting time.** A job can wait until the next check. A check can run late or pause if you use up your allowance. For an immediate request, say "Take the next Dalan job."
+- **Cost.** Each check uses some of your Muse allowance even when there is no job.
+- **Permission.** Look in that chat for Dalan activity or an approval request. Muse may ask again for a different action. Work waits until you approve it. [Connector settings](https://www.meta.com/help/superintelligence/1687253048996149/).
+- **Stop.** Tell Muse "Stop checking for Dalan jobs". The [recurring task](https://www.meta.com/help/superintelligence/1484325780075655/) continues until you cancel it.
 
 ## What to expect
 
-- For a shorter wait than 15 minutes, Muse needs a wake hook on its side that checks the worker's signal URL (`dalan connect signal-token --worker muse`) and starts a run when work is waiting. See [waking a worker](../pull-workers.md).
-- Give Muse whole jobs, also long ones. Do not tell it to stop after some minutes: it then hands longer jobs back unfinished.
+- If a job stays queued, check the chat for an unanswered request or a refusal. [Troubleshooting](../cookbook/08-troubleshooting.md#a-job-nobody-picks-up).
+- Give Muse a clear goal and say what to return, including [the output of any tests](../features/reading-results.md#test-output).
 - If a run ends before its job is done, the job normally goes back to the queue, and a later run can continue from the progress saved in Dalan. If Dalan cannot tell whether the old run still acts, the job waits until that is settled. The earlier chat, and work that was not saved in Dalan, may be lost.

@@ -9,7 +9,7 @@ A requester is the agent that sends work: your coding agent, or you at a termina
   { "mcpServers": { "dalan": { "command": "dalan", "args": ["mcp"], "env": { "DALAN_TOOLS": "short" } } } }
   ```
 
-  For Codex CLI, Cursor, Gemini CLI, VS Code Copilot, Claude Desktop, OpenCode, Windsurf and Zed, `dalan setup --client NAME` prints the right entry for that client's settings file and `--write` merges it. Without an installed `dalan`, run it as `npx @tnunamak/dalan setup --client NAME`; the entry then starts Dalan with `npx`. See [local MCP profiles](#local-mcp-profiles-what-each-client-row-says).
+  For Codex CLI, Cursor, Gemini CLI, VS Code Copilot, Claude Desktop, OpenCode, Windsurf and Zed, `dalan setup --client NAME` prints the right entry for that client's settings file and `--write` merges JSON entries. For Codex CLI, paste the printed TOML yourself. Without an installed `dalan`, run it as `npx @tnunamak/dalan setup --client NAME`; the entry then starts Dalan with `npx`. See [local MCP profiles](#local-mcp-profiles-what-each-client-row-says).
 
   Desktop apps may not inherit your terminal's PATH. On the macOS or Linux bridge host, use `command -v dalan` and `command -v node` to see what your shell resolves. For a profile that launches without a shell, use its print-only setup output rather than pasting a shell alias or shim. On Windows, PowerShell's `Get-Command -Name node.exe, dalan.cmd -CommandType Application -ErrorAction SilentlyContinue` is a path check only. Finding those files does not make native Windows a Dalan host.
 
@@ -34,7 +34,7 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 
 ## Local MCP profiles: what each client row says
 
-`dalan setup --client NAME` and `dalan mcp --client NAME` read one capability table, `src/requester-client-profile.mjs`. This page and that table are checked against each other by a test, so a change to a row has to change both. A profile only shapes what Dalan offers and prints. It never authorizes anything: the bridge's own grants decide what a job may do, and a client name reported on the wire selects nothing.
+Use the same client name for `dalan setup --client NAME` and `dalan mcp --client NAME`. The profile selects the settings and tools Dalan offers. Your permissions still decide what a job can do.
 
 | `NAME` | Native MCP Tasks | Push | Elicitation | Agent shell | Tool limit | Config file and format | Guide |
 |---|---|---|---|---|---|---|---|
@@ -51,9 +51,9 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 - **Agent shell.** Claude Desktop is the one row whose agent has no terminal. It cannot install Dalan, check `dalan status` or run the CLI-only features, so it names those steps for you to run. Its entry holds absolute paths because the app starts the command without a shell.
 - **Push.** After `dalan wake on`, Dalan starts a turn in Claude Code, Codex, OpenCode and T3 Code when something waits ([how](../features/messaging.md#a-remote-agent-writes-to-you)).
 - **Elicitation.** Several of these clients document elicitation, but Dalan does not rely on it. Worker questions go through `dalan_questions` and `dalan_answer` in every client.
-- **Tool limit.** Dalan shows 11 tools, or 27 with `DALAN_TOOLS=full` (`dalan_delegate` not counted). A test keeps that under each documented limit.
+- **Tool limit.** Dalan shows 11 tools, or 27 with `DALAN_TOOLS=full` (`dalan_delegate` not counted).
 - **`--write`.** For plain JSON, this adds the `dalan` entry, leaves an identical entry alone, and preserves other servers and settings. `--path FILE` selects a different file. A differing `dalan` entry is left untouched unless you explicitly use `--write --replace-existing`.
-- **Switching bridges.** First run `dalan setup --client NAME --home ABSOLUTE_BRIDGE_HOME` to print just the proposed entry. Keep the same `--command` if you set one. If you mean to switch that settings file to the other bridge, rerun with `--write --replace-existing` and your original `--path` if you used one. The old entry and its environment are never printed. TOML remains print-only. No row has been run against a live client session; each guide says what its source checked.
+- **Switching bridges.** First run `dalan setup --client NAME --home ABSOLUTE_BRIDGE_HOME` to print just the proposed entry. Keep the same `--command` if you set one. If you mean to switch that settings file to the other bridge, rerun with `--write --replace-existing` and your original `--path` if you used one. The old entry and its environment are never printed. TOML remains print-only.
 
 How to read the table:
 

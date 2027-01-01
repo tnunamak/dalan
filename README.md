@@ -45,7 +45,7 @@ npm install -g @tnunamak/dalan
 
 **2. Connect a subagent.** Choose where it runs:
 
-- **In the cloud:** a hosted subagent reaches Dalan through a public web address. The installer helps you set one up; that is free for personal use and needs an account with the address provider. [Connect Muse, ChatGPT or another cloud agent](docs/whole-repositories.md). Those steps include step 3, so go on with step 4 here. After you paste one text, Muse can look for jobs every 15 minutes; a check can run late. ChatGPT takes a job when you ask it: "Take the next Dalan job."
+- **In the cloud:** Your account must let you add a custom MCP connector. The agent reaches Dalan through a public HTTPS address that stays the same. The installer can set one up free for personal use with an account at the address provider. [Connect Muse, ChatGPT or another cloud agent and get your first change back](docs/whole-repositories.md). Finish there, including the steps for your repository and coding agent.
 - **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files and run commands without asking. With [opencode](https://opencode.ai) 2, once you have installed it and checked the version that runs in your shell:
 
   ```sh
@@ -66,7 +66,7 @@ claude plugin install dalan --marketplace tnunamak/dalan
 
 > Make this library work in German, French, Spanish and Italian too. Each language gets its own grammar rules, a test file with at least 250 words, and a page in the docs.
 
-You don't have to mention Dalan. Claude Code does small edits itself, hands out whole parts, and tells you when the work is back and [which tests ran](docs/whole-repositories.md#results). Meanwhile, the list under the prompt shows what is out.
+You don't have to mention Dalan. Claude Code does small edits itself, hands out whole parts, and tells you when the work is back and [which tests ran](docs/whole-repositories.md#results). On Claude Code 2.1.332 or newer, [background jobs](docs/clients/claude-code.md#delegate-and-get-the-result) appear in `/tasks`.
 
 <a id="other-agents"></a>
 
