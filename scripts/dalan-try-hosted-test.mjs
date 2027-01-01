@@ -720,10 +720,12 @@ test('handoff text: the same text for the same inputs, with no unfilled value, a
   // Each app's words are those of its own page.
   const page = name => fs.readFileSync(path.join(repo, 'docs/workers', name), 'utf8');
   assert.match(text, /ChatGPT on the web: open Plugins, then \+, then Add custom MCP server\./);
-  assert.match(page('chatgpt.md'), /open Plugins, then \+, then Add custom MCP server/);
+  assert.match(page('chatgpt.md'), /open \[Plugins\]\([^)]+\), then \*\*\+ → Add custom MCP server\*\*/);
   assert.match(text, /Claude: open Customize, then Connectors, then add a custom connector\./);
   assert.match(page('claude-chat.md'), /open Customize, then Connectors, then add a custom connector/);
-  for (const muse of [text, page('muse.md')]) assert.match(muse, /"Create a custom connector for a remote MCP server, with OAuth\. Name it Dalan( Trial)?\. Ask me for the URL in a form\." Put the .*URL in the form, not in the chat\./);
+  for (const muse of [text, page('muse.md')]) assert.match(muse, /"Create a custom connector for a remote MCP server, with OAuth\. Name it Dalan( Trial)?\. Ask me for the URL in a form\."/);
+  assert.match(text, /Put the .*URL in the form, not in the chat\./);
+  assert.match(page('muse.md'), /Put the \[private link\]\([^)]+\) only in the form\./);
   assert.equal(handoffText({ url: 'https://x.example/s/mcp' }), text);
   assert.match(hostedPrompt('req_1', 'bridge first report abcd1234'), /claim only req_1,.*\(bridge first report abcd1234\)/);
 });
