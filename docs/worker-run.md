@@ -120,7 +120,7 @@ This stops mistakes, not a hostile agent. Outside a trial the command runs with 
 - **Three jobs in a row that fail within 30 s** also stop the runner.
 - **A runner that was killed** stops what its command left running when you start it again, then puts that job back if it is still its own. If it cannot prove that the command has stopped, it says so and takes no job. On Linux that includes a program that may be the command's but does not show it, such as a key agent that the command started: the message gives its process number.
 
-**Too much memory.** Dalan stops a job in two cases: the agent and everything it started hold more than half of the computer's memory while the computer is running out, or they hold more than the computer has. The sender then reads how much it was. A big build or test run on a computer with room goes on. This holds for every agent, also outside a trial.
+**Too much memory.** Dalan stops a job in two cases: the agent and everything it started hold more than half of the computer's memory while the computer is running out (on Linux: less than a tenth of it and less than 4 GB left; on a Mac: the system calls it critical), or they hold more than the computer has. The sender then reads how much it was. A big build or test run on a computer with room goes on. This holds for every agent, also outside a trial.
 
 ## Not covered
 

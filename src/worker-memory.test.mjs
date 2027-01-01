@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { memoryOf, memoryWatch, tooMuch } from './worker-memory.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { linuxRoom, memoryOf, memoryWatch, tooMuch } from './worker-memory.mjs';
+import { scratchDir } from './test-support/scratch.mjs';
 import { runner, world } from './test-support/worker-run-world.mjs';
 
 const GB = 1024 ** 3;
@@ -11,6 +14,24 @@ test('heavy work is stopped only when the computer suffers', () => {
   assert.equal(tooMuch({ total, short: true, used: 7 * GB }), false, 'another program took the memory');
   assert.equal(tooMuch({ total, short: true, used: 9 * GB }), true);
   assert.equal(tooMuch({ total, short: false, used: 17 * GB }), true, 'it holds more than the computer has');
+});
+test('a tenth of a big computer is not running out', () => {
+  assert.equal(linuxRoom(12 * GB, 125 * GB), 'tight');
+  assert.equal(linuxRoom(3 * GB, 125 * GB), 'short');
+  assert.equal(linuxRoom(3 * GB, 16 * GB), 'tight');
+  assert.equal(linuxRoom(1.5 * GB, 16 * GB), 'short');
+  assert.equal(linuxRoom(9 * GB, 16 * GB), 'roomy');
+});
+test('a file that a process only reads through memory does not count', { skip: process.platform !== 'linux' && 'a Mac leaves such pages out itself' }, async t => {
+  if (!/^Pss_Anon:/m.test(fs.readFileSync('/proc/self/smaps_rollup', 'utf8'))) return t.skip('this kernel cannot tell them apart');
+  const file = path.join(scratchDir('memory-file-'), 'big');
+  fs.writeFileSync(file, Buffer.alloc(300 * 1024 ** 2, 1));
+  const child = spawn('python3', ['-c', 'import mmap,sys,time\nf=open(sys.argv[1],"rb");m=mmap.mmap(f.fileno(),0,prot=mmap.PROT_READ)\nsum(m[i] for i in range(0,len(m),4096));print(1,flush=True);time.sleep(60)', file], { stdio: ['ignore', 'pipe', 'inherit'] });
+  try {
+    await new Promise(resolve => child.stdout.once('data', resolve));
+    assert.ok(Number(/^Rss:\s+(\d+)/m.exec(fs.readFileSync(`/proc/${child.pid}/smaps_rollup`, 'utf8'))[1]) > 300 * 1024, 'the file is in memory');
+    assert.ok(memoryOf([child.pid]) < 100 * 1024 ** 2);
+  } finally { child.kill('SIGKILL'); }
 });
 test('one short peak stops nothing, and a computer with room is not searched', () => {
   const rooms = ['short', 'tight', 'short', 'short', 'roomy'];

@@ -6,11 +6,13 @@ import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { readFixtureEnv } from './env.mjs';
 
-// Linux: a page that several processes share counts once in all. 0 for a process that has ended.
+// Linux: a page that several processes share counts once in all. A file that is only read does not count: the system can drop it
+// at any time. Before Linux 5.9 the two cannot be told apart. 0 for a process that has ended.
 function linuxBytes(pid) {
   try {
     const text = fs.readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8');
-    return ['Pss', 'SwapPss'].reduce((sum, key) => sum + Number(new RegExp(`^${key}:\\s+(\\d+) kB`, 'm').exec(text)?.[1] ?? 0) * 1024, 0);
+    const keys = /^Pss_Anon:/m.test(text) ? ['Pss_Anon', 'Pss_Shmem', 'SwapPss'] : ['Pss', 'SwapPss'];
+    return keys.reduce((sum, key) => sum + Number(new RegExp(`^${key}:\\s+(\\d+) kB`, 'm').exec(text)?.[1] ?? 0) * 1024, 0);
   } catch { return 0; }
 }
 // macOS: what Activity Monitor calls "Memory" (ri_phys_footprint of proc_pid_rusage), asked as in worker-command.mjs.
@@ -20,7 +22,8 @@ const macBytes = pids => Number(spawnSync('/usr/bin/perl', ['-e', MAC_FOOTPRINT]
 export const memoryOf = (pids, platform = process.platform) => platform === 'darwin' ? macBytes(pids) : pids.reduce((sum, pid) => sum + linuxBytes(pid), 0);
 
 // How much room the computer has: 'roomy' (no job needs a look), 'tight' or 'short'. Linux: by what is available, less than a half or
-// less than a tenth. macOS: the system's own level (1 normal, 2 warning, 4 critical).
+// less than a tenth and less than 4 GB, because a tenth of a big computer is still much. macOS: the system's own level (1 normal, 2 warning, 4 critical).
+export const linuxRoom = (available, total) => available < total / 10 && available < 4 * 1024 ** 3 ? 'short' : available < total / 2 ? 'tight' : 'roomy';
 function roomNow(platform = process.platform) {
   if (platform === 'darwin') {
     const level = Number(spawnSync('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'], { encoding: 'utf8', timeout: 5000 }).stdout);
@@ -28,8 +31,7 @@ function roomNow(platform = process.platform) {
   }
   try {
     const text = fs.readFileSync('/proc/meminfo', 'utf8'), of = key => Number(new RegExp(`^${key}:\\s+(\\d+)`, 'm').exec(text)[1]);
-    const left = of('MemAvailable') / of('MemTotal');
-    return left < 0.1 ? 'short' : left < 0.5 ? 'tight' : 'roomy';
+    return linuxRoom(of('MemAvailable') * 1024, of('MemTotal') * 1024);
   } catch { return 'roomy'; }
 }
 

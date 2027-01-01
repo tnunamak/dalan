@@ -683,17 +683,22 @@ export async function runWorker(options, deps = {}) {
         const closed = new Promise(resolve => child.once('close', resolve));
         child.once('error', error => { exit = { error: error.code ?? error.message }; ended.abort(); });
         child.once('exit', (code, signal) => { exit = { code, signal }; ended.abort(); });
-        const memory = memoryWatch(processes, { env });
-        let why = null, heavy = null, beat = Date.now(), told = false, looked = false;
+        let why = null, heavy = null, stopsHeavy = null, beat = Date.now(), told = false, looked = false;
         job.given = new Set((job.owner_notes ?? []).map(note => note.id));
+        // On a clock of its own: a computer that runs out of memory answers the loop below late.
+        const memory = memoryWatch(processes, { env }), guard = setInterval(() => {
+          if (heavy || exit || why || !(heavy = memory())) return;
+          stopsHeavy = stopped(record, { own: true, graceMs: timing.stopMs }).catch(error => { stopsHeavy = null; report(firstLine(error.message)); });
+          ended.abort();
+        }, timing.tickMs);
         try {
           while (!exit && !why) {
             await delay(Math.min(timing.tickMs, Math.max(1, maxMs - active.read())), undefined, { signal: AbortSignal.any([stop, ended.signal]) }).catch(() => {});
             if (stop.aborted) why = 'stopped';
+            else if (heavy) why = 'memory';
             else if (exit) break;
             else if (active.read() >= maxMs) why = 'time';
             else if (metLimit()) why = 'limit';
-            else if (heavy = memory()) why = 'memory';
             else {
               // Only a terminal can rewrite a line; a log file gets nothing while the command runs.
               const quietFor = silence();
@@ -721,6 +726,9 @@ export async function runWorker(options, deps = {}) {
           }
         } finally {
           elapsed = active.stop();
+          clearInterval(guard);
+          await stopsHeavy;
+          if (heavy && !why) why = 'memory'; // the loop ended with the command, before it saw this
           // Also after an exit: whatever the command left running is stopped before its folder is read.
           await stopped(record, { own: true, graceMs: why === 'stopped' ? timing.stopMs : timing.graceMs, hurry: force });
         }
