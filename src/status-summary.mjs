@@ -380,8 +380,8 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   let state = 'Dalan is working.', todo = 'nothing. To send a job: ' + `${cli} submit --help`;
   if (paused) { state = `Dalan is running but paused${pauseEnds(status)}, so no job is handed out${status.pause_reason ? ` (${terminalSafeLine(status.pause_reason)})` : ''}.`; todo = `${cli} resume`; }
   else if (holding) { state = 'Dalan is running, but new jobs wait until a backup is verified.'; todo = `${cli} backup`; }
-  else if (!workers.length) { state = 'Dalan is running, but it has no worker yet.'; todo = `${cli} worker add NAME, then ${cli} connect start --worker NAME`; }
-  else if (never.length === workers.length) { state = `Dalan is running, but no worker has connected yet.`; todo = `connect one: ${cli} connect start --worker ${never[0].name} (steps: ${CONNECT_URL})`; }
+  else if (!workers.length) { state = 'Dalan is running, but it has no worker yet.'; todo = `${cli} worker add NAME, then ${cli} connect --worker NAME`; }
+  else if (never.length === workers.length) { state = `Dalan is running, but no worker has connected yet.`; todo = `connect one: ${cli} connect --worker ${never[0].name} (steps: ${CONNECT_URL})`; }
   // Known at once, without any waiting: nobody takes these jobs until a person starts the runner again.
   else if (waiting.some(w => w.stopped)) {
     const down = waiting.filter(w => w.stopped), n = down.reduce((sum, w) => sum + w.queued, 0);
@@ -393,7 +393,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   else if (late.length) {
     const names = late.map(w => w.name).join(', ');
     state = `Dalan is running, but ${plural(late.reduce((n, w) => n + w.queued, 0), 'job')} wait${late.reduce((n, w) => n + w.queued, 0) === 1 ? 's' : ''} for ${names}, which ${late.length === 1 ? 'has' : 'have'} not come for work.`;
-    todo = `see if an agent is connected: ${cli} connect list. If so, wake it: paste the output of ${cli} worker prompt ${late[0].name} into that agent. If not, ${late[0].push ? '' : `start one: ${elsewhere} worker run ${late[0].name} -- COMMAND, or `}connect one: ${cli} connect start --worker ${late[0].name}`;
+    todo = `see if an agent is connected: ${cli} connect list. If so, wake it: paste the output of ${cli} worker prompt ${late[0].name} into that agent. If not, ${late[0].push ? '' : `start one: ${elsewhere} worker run ${late[0].name} -- COMMAND, or `}connect one: ${cli} connect --worker ${late[0].name}`;
   }
   else if (workers.some(w => w.silent)) {
     const silent = workers.filter(w => w.silent), names = silent.map(w => w.name).join(', '), it = silent.length === 1 ? 'it' : 'them';

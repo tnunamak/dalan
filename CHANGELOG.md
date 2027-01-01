@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.156
+
+You connect an agent with one address that holds no secret, and a short code.
+
+- **One command: `dalan connect --worker NAME`.** It adds the worker while Dalan runs, and prints one address, `https://HOST/mcp`. Paste it into the agent's settings or into a chat. The agent opens a page with a short code. Type the code in the terminal, read which app asks, and type `yes`. This also works for an agent that takes an address only in its chat.
+- **A second account of the same product** is the same command with another name. You can remove each one alone with `dalan connect revoke NAME`.
+- **Connected agents stay connected.** Nothing changes for an agent that uses the private link. The new address answers only after you use the command for the first time. [What protects it](docs/design/ordinary-address.md).
+- **From your phone.** `dalan connect agents on` lets your own agent on that computer pass on the code that you read on the page. It is off until you turn it on in a terminal. It works for a new worker only: Dalan refuses it for one that was connected before or has a repository. Turn it on only when you trust the agents that run as you.
+- **When the time is over, the page says so** and names the command to run again.
+- **The guides begin at the computer where Dalan runs,** before you open the other app.
+
+The database keeps its number, 92. The list of tools that connected agents see stays the same.
+
 ## 0.9.155
 
 A helper agent can no longer take all the memory of your computer.

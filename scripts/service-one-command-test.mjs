@@ -359,7 +359,7 @@ try {
   fs.writeFileSync(plistFile, plistOriginal);
   const lines = []; await serviceMain(['install', '--accept-same-uid', '--worker', 'muse', '--route', 'work'], { ...mac.seams, out: line => lines.push(line) });
   const text = lines.join('\n');
-  assert.match(text, /Connector URL \(keep private\): in .*resource-url/); assert.match(text, /Next: dalan connect start --worker muse/); assert.match(text, /Check: dalan doctor --auth/);
+  assert.match(text, /Connector URL \(keep private\): in .*resource-url/); assert.match(text, /Next: dalan connect --worker muse/); assert.match(text, /Check: dalan doctor --auth/);
   assert.ok(!text.includes(fs.readFileSync(first.resource_url_file, 'utf8').trim()), 'the secret URL is never printed');
 
   // the updater controls the launchd agent
@@ -791,14 +791,14 @@ try {
     assert.ok(said.includes(`Plain dalan commands still use the install in ${one.home}. To use this one, run this first in your terminal: export DALAN_HOME='${secondHome}' (or put that line in your shell profile to keep it)`), said.join('\n'));
     // Each next step works as printed: it names the new install, because a plain command reaches the first one.
     const here = `DALAN_HOME='${secondHome}' dalan`;
-    for (const line of [`Next: ${here} connect start --worker muse`, `Check: ${here} doctor --auth`]) assert.ok(said.includes(line), said.join('\n'));
+    for (const line of [`Next: ${here} connect --worker muse`, `Check: ${here} doctor --auth`]) assert.ok(said.includes(line), said.join('\n'));
     assert.ok(said.some(line => line === 'Updates: automatic, once a day' || line === `Dalan does not update itself. To turn that on: ${here} service auto-update on`), said.join('\n'));
     assert.deepEqual(said.filter(line => /(?<!' )\bdalan (?:connect|doctor|service|worker)\b/.test(line)), [], 'no plain command is printed');
     fs.renameSync(one.home, `${one.home}.gone`);
     const only = await install('--home', secondHome);
     assert.equal(only.default_home, secondHome);
     assert.equal(readDefaultHome(two.env), secondHome, 'a default that no longer exists is replaced');
-    assert.ok(said.includes('Next: dalan connect start --worker muse'), 'the default install needs no prefix');
+    assert.ok(said.includes('Next: dalan connect --worker muse'), 'the default install needs no prefix');
     said.length = 0;
     const removed = await serviceMain(['uninstall', '--home', secondHome], { ...two.seams, confirmRouteStop: async () => true, out: line => said.push(line) });
     assert.equal(removed.was_default, true);

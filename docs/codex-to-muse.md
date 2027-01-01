@@ -25,7 +25,7 @@ dalan status
 dalan doctor --auth
 ```
 
-Install keeps the bridge's state in `~/.local/share/dalan-service`, which `dalan` remembers; no `DALAN_HOME` is needed. A new worker has no repository grants, and host checks stay off. Open the private connector URL file that install printed and use its entire URL in step 2. Do not substitute the public hostname alone or a loopback URL. For an existing HTTPS reverse proxy, see the [service guide](service-setup.md#an-existing-reverse-proxy).
+Install keeps the bridge's state in `~/.local/share/dalan-service`, which `dalan` remembers; no `DALAN_HOME` is needed. A new worker has no repository grants, and host checks stay off. For an existing HTTPS reverse proxy, see the [service guide](service-setup.md#an-existing-reverse-proxy).
 
 **Check:** install prints the path of the private connector URL file, and `dalan doctor --auth` passes. `dalan status` returns the queue state. The public check proves reachability and sign-in, not that Muse has finished a job.
 
@@ -39,32 +39,23 @@ https://agent.meta.ai/api/hatch/oauth/callback
 
 A curated Muse name and icon appear only when the redirect's exact origin is `https://agent.meta.ai`. A lookalike host, another port or plain HTTP shows only the generic label. The label is a convenience and never a reason to approve.
 
-Start a pairing window:
+In a terminal on the bridge computer, run:
 
 ```sh
-dalan connect start --worker muse
+dalan connect --worker muse
 ```
 
-In Muse, add a remote MCP server with the complete URL from `resource-url`. Start its OAuth sign-in and leave the Dalan sign-in page open. These are general actions, not names of Muse controls.
+It prints an address that ends in `/mcp`, and waits for a code. The address holds no secret. In a Muse chat, ask: "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. The address is ADDRESS", with the printed address. Press **Connect** on the card.
 
-On the bridge computer:
-
-```sh
-dalan connect pending
-```
-
-Compare the code with the one in your browser. Check that the worker is `muse`, the redirect is the one Muse showed for this connection (the value above, unless Muse's documentation says otherwise) and the resource identifies your bridge. Check the scopes: ordinary jobs need `dalan.read` and `dalan.work`. The older `dot-bridge.read` and `dot-bridge.work` names are aliases. The bridge also advertises `t3.read` and `t3.write`; those names do not replace the Dalan job scopes. Do not approve an unexpected connection or rely on its client name, which the app supplies.
-
-Replace `CODE` with your matching pending code:
+A Dalan page opens and shows a code. Type it in the terminal. Check that the app's return address is the one above and that the worker is `muse`, then type `yes`. Look for `Connected as worker muse`. Ordinary jobs need the scopes `dalan.read` and `dalan.work`.
 
 ```sh
-dalan connect approve CODE --worker muse
 dalan connect list
 ```
 
 Complete the sign-in in the browser and return to Muse. Do not add `--replace` to resolve a conflict casually: it transfers this worker's queued and future jobs to the new connection.
 
-**Check:** approval prints `Approved "CODE" for worker "muse".` with your actual code, then a text that asks Muse to look for jobs every 15 minutes. The connection list contains worker `muse` with `revoked_at: null`. Ask Muse to list pending Dalan jobs; a successful reply, even an empty list, confirms tool access.
+**Check:** the command prints `Connected as worker muse`, then a text that asks Muse to look for jobs every 15 minutes. The connection list contains worker `muse` with `revoked_at: null`. Ask Muse to list pending Dalan jobs; a successful reply, even an empty list, confirms tool access.
 
 ## 3. Add the local requester to Codex
 
@@ -136,7 +127,7 @@ Do not use `rejected`: it is not a supported decision word. This records your re
 ## Troubleshooting
 
 - **The public check fails.** Run `dalan doctor --auth` and read its failing step. Running `dalan service install` again with the same options is safe; it changes nothing that already works.
-- **The sign-in page says `Not accepting connections` or `Connection attempt invalid or expired`.** Open a new pairing window with `dalan connect start --worker muse`, restart sign-in in Muse, and compare the new code with `dalan connect pending`.
+- **The sign-in page says `Not accepting connections` or `Connection attempt invalid or expired`.** Run `dalan connect --worker muse` again, then restart sign-in in Muse. With the private link, compare the new code with `dalan connect pending`.
 - **Registration is refused.** The bridge refuses a redirect that is not a valid HTTPS URL, or that carries credentials or a fragment. Read the reason, compare the redirect with what Muse's connection flow shows, then restart sign-in. Do not approve a connection whose redirect you cannot match to the client you started.
 - **Codex cannot reach the bridge.** A CLI error beginning `cannot reach the bridge:` means the selected home's bridge is not running. Run `dalan status --json` and `dalan service status` in an owner shell. If the Codex entry sets `DALAN_HOME`, check that it is the absolute path of the running bridge's home. Do not register the public URL as Codex's requester endpoint.
 - **Approval says the worker already has an active connection.** Inspect `dalan connect list`. Continue with the existing intended Muse connection, or deliberately revoke it before pairing again. Do not approve a different client just because it calls itself Muse.

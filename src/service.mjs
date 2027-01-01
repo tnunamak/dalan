@@ -1350,7 +1350,7 @@ export async function serviceMain(argv, seams = {}) {
       if (result.local) {
         for (const line of localNextLines({ worker, home: result.home, env })) print(line);
       } else {
-        out(`Next: ${dalan} connect start --worker ${worker}`);
+        out(`Next: ${dalan} connect --worker ${worker}`);
         out(`Check: ${dalan} doctor --auth`);
       }
     }

@@ -179,6 +179,10 @@ export const PAIRING_WINDOW_MAX_MINUTES = 10;
 // A pairing code is the secret of one pairing: 26 characters of a 32-letter alphabet are 130 bits from crypto randomness.
 export const PAIRING_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
 export const PAIRING_CODE_LENGTH = 26;
+// At the ordinary address the owner types the code from the page, and only there is it looked up: on the owner's socket, never on
+// the public listener. 8 characters are 40 bits, for at most OPEN_LIMITS.interactions attempts in ten minutes.
+export const TYPED_CODE_LENGTH = 8;
+export const isCodeLength = code => [PAIRING_CODE_LENGTH, TYPED_CODE_LENGTH].includes(code.length);
 export const LIFETIMES = Object.freeze({ idToken: 600, session: 3600, interaction: 600, skew: 75 });
 export const JWKS_RETAIN_MS = (LIFETIMES.idToken + LIFETIMES.skew) * 1000;
 export const COOKIE_RETAIN_MS = (Math.max(LIFETIMES.session, LIFETIMES.interaction) + LIFETIMES.skew) * 1000;

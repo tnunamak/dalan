@@ -4,17 +4,23 @@ Muse, Meta's hosted agent, can claim Dalan jobs through a remote MCP server. It 
 
 ## Connect
 
-1. On the bridge computer: `dalan connect start --worker muse`. If you did not install with `--worker muse`, run `dalan worker add muse` first and restart the service as it prints; `connect start` refuses a name that is not a configured worker.
-2. Ask in a chat, "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. Ask me for the URL in a form." Put the [private link](../whole-repositories.md#connect) only in the form. Press **Connect** on the card. If Muse is waiting for you, tell it you filled in the form.
-3. Compare the code on Dalan's sign-in page with `dalan connect pending`. Only if it matches, run `dalan connect approve CODE --worker muse` with that code. [If the ten minutes run out](../whole-repositories.md#connect).
+**Start at the computer where Dalan runs, before you open Muse.**
+
+1. In a terminal there, run `dalan connect --worker muse`. It prints an address that ends in `/mcp`, and waits. The address holds no secret.
+2. In a Muse chat, ask: "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. The address is ADDRESS", with the printed address in place of `ADDRESS`. Press **Connect** on the card.
+3. A Dalan page opens and shows a code. Type it in the terminal. Read which app asks and what it may do, then type `yes`. If the time runs out, run the command again and start the sign-in again in the app. You have ten minutes.
 4. Submit a job with `--worker muse`, and ask Muse to claim and finish that request ID.
 5. So that you don't have to ask for each job, [let Muse check by itself](#let-muse-check-by-itself).
 
 Full walk-through, from Codex CLI as the requester: [Codex CLI to Muse](../codex-to-muse.md).
 
+**A second Muse account?** Run `dalan connect --worker muse-two`, or any other name. Each account gets its own worker, and `dalan connect revoke NAME` removes one without the others.
+
+**Not at the computer?** See [connect from your phone](README.md#connect-from-your-phone).
+
 ## Let Muse check by itself
 
-`dalan connect approve` prints a text for Muse. To print it again:
+The command prints a text for Muse. To print it again:
 
 ```sh
 dalan worker prompt muse --for muse

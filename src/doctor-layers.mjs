@@ -74,7 +74,7 @@ export function buildDoctorLayers(facts) {
   const identity = expired === null
     ? [finding('token_expiry', 'unknown', 'token_expiry_not_observed', `${cli} doctor reads expired connections from the running service's built-in sign-in; start the service on the current release (${cli} service update --home ${homeArg}), then run ${cli} doctor again`)]
     : expired.length === 0 ? [finding('token_expiry', 'ok', 'no_expired_grants')]
-      : expired.map(name => finding('token_expiry', 'blocked', `worker_${name}_grant_expired`, `the connection of worker "${name}" has expired; pair it again: ${cli} connect start --worker ${name}`));
+      : expired.map(name => finding('token_expiry', 'blocked', `worker_${name}_grant_expired`, `the connection of worker "${name}" has expired; pair it again: ${cli} connect --worker ${name} (or ${cli} connect start --worker ${name}, when the agent uses the private link)`));
   if(supplying&&setup.origin!=='verified')identity.push(finding('origin_assurance','unknown','origin_not_verified',
     'the owner must verify the selected origin; a claimed origin, link, or callback alone is not proof'));
   for(const [role,key] of [['worker','worker_mcp'],['requester','requester_mcp']])

@@ -32,7 +32,7 @@ try {
     // (c) The refusal says when it ended and names only connect start plus
     // the owner's approval as the way back, never `worker allow`.
     assert.ok(refusal.includes(ended.ended_at), `refusal states the ended time: ${refusal}`);
-    assert.match(refusal, /dalan connect start --worker NAME/);
+    assert.match(refusal, /dalan connect --worker NAME/);
     assert.match(refusal, /approv/i);
     assert.doesNotMatch(refusal, /worker allow/);
 

@@ -27,19 +27,15 @@ Run `dalan doctor --readiness` (or add `--json`) to inspect the selected bridge 
 
 Run `dalan setup` to save a route choice for future public runs. To resume cleanup, run `dalan setup --cancel OPERATION_ID` with the setup operation ID printed in the terminal. Review each offered action separately. Removing a resource, revoking its authorization and disconnecting a locally stored credential have separate effects.
 
-Install prints only the path of the file that holds the private connector URL (the `Connector URL (keep private)` line). Read the URL with `cat ~/.local/share/dalan-service/resource-url`, or with the `Home:` path install printed if you chose another home. Add it to the agent as **Dalan** and start sign-in there. [See the steps for Muse and ChatGPT](whole-repositories.md#connect). If ten minutes pass, repeat `dalan connect start --worker assistant` with your worker name and sign in again with the same link. Check the code on this computer:
+Then connect your agent. In a terminal on this computer, run `dalan connect --worker assistant` with your worker name. It prints an address to give to the agent, and asks for the code from the page that the agent opens. [See the steps for Muse and ChatGPT](whole-repositories.md#connect).
+
+Install also keeps a private connector URL in a file and prints its path (the `Connector URL (keep private)` line). You need it only for an agent that you connect with `dalan connect start`, for example a program on this computer. Then compare the code with the one that this command shows:
+
 ```sh
 dalan connect pending
 ```
 
-Compare the pending code with the code in your client. Only if they match, run the line that `pending` prints after `APPROVE`. For a hosted agent it is this command, with your code:
-```sh
-dalan connect approve CODE --worker assistant
-```
-
-For a program on this computer (Codex CLI, for example) the line also has `--confirm-redirect` with the address that the code goes back to. Dalan refuses the short form there.
-
-Type the six characters in parentheses when prompted. Keep the connector URL and codes private. Approve only a sign-in you started.
+Only if they match, run the line that `pending` prints after `APPROVE`. For a program on this computer (Codex CLI, for example) the line also has `--confirm-redirect` with the address that the code goes back to. Dalan refuses the short form there. Type the six characters in parentheses when prompted. Keep the connector URL and codes private. Approve only a sign-in you started.
 
 Next, [send your first job](getting-started.md#give-your-connected-agent-a-job), using `assistant` as the worker name. Dalan queues jobs. Ask your agent to claim them, or let it [check by itself](pull-workers.md#ways-to-start-a-run). A new installation has no repository grants or permission to run host checks.
 

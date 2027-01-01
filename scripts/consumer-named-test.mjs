@@ -367,7 +367,7 @@ test('a worker that may take the repository but whose relationship ended is name
     assert.equal(body.detail, 'this change names no worker, and the relationship has ended for each worker that may take it: alpha', JSON.stringify(body));
     const said = JSON.stringify(requesterErrorFields(Object.assign(new Error(body.error), { kind: 'http', http_status: reply.status, ...body, request_certainty: 'declined' }), { mutationSent: true, action: 'submit' }));
     assert.match(said, /relationship .* has ended: alpha/);
-    assert.match(said, /dalan connect start --worker NAME/);
+    assert.match(said, /dalan connect --worker NAME/);
     assert.doesNotMatch(said, /worker allow|No worker is allowed/);
   } finally { await bridge.stop(); }
 });
@@ -390,7 +390,7 @@ test('a worker that is not allowed and whose relationship ended is told both, an
     assert.match(unnamed.error, /No worker is allowed for you\/elsewhere.*relationship has also ended for: alpha\./);
     const named = await said('you/shop', 'read-only', { worker: 'alpha' });
     assert.equal(named.error, 'The relationship with worker "alpha" has ended: pair it again.', JSON.stringify(named));
-    assert.match(JSON.stringify(named), /dalan connect start --worker alpha/);
+    assert.match(JSON.stringify(named), /dalan connect --worker alpha/);
     const both = await said('you/elsewhere', 'read-only', { worker: 'alpha' });
     assert.match(both.error, /has ended, and it is not allowed for you\/elsewhere/, JSON.stringify(both));
   } finally { await bridge.stop(); }

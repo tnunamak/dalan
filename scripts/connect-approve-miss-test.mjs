@@ -67,7 +67,7 @@ test('after the window closes, approval tells the owner to reopen it before sign
     : route === '/connect/approved' ? { approved: null } : assert.fail(`unexpected request ${route}`);
   await assert.rejects(connectCommand(['approve', 'ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-23', '--worker', 'local'], {
     request, operator: () => 'key', option: name => name === '--worker' ? 'local' : null, json: false,
-  }), /dalan connect start --worker local.*sign in again.*dalan connect pending/i);
+  }), /dalan connect --worker local .*connect start, when the agent uses the private link.*sign in again/i);
 });
 
 test('notification failure reports the committed connection without retrying or exposing transport detail', async () => {

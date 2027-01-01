@@ -33,13 +33,13 @@ export function compatibleReleaseReply(result,aborted=false) {
     result.ok!==false&&result.accepted!==false&&result.denied!==true;
 }
 
-export function builtinReleaseTargets(store,{issuer,subject,resource,workers=['dot','muse']}) {
+export function builtinReleaseTargets(store,{issuer,subject,resource,resources=[resource],workers=['dot','muse']}) {
   // The on-disk resource is sealed. Only the vetted AsStore projection is
   // comparable to the current resource, and connectionIsLive fences the grant.
   return [...new Set(workers)].flatMap(worker=>{
     try{
       const row=store.activeConnection(worker);
-      return row&&row.resource===resource&&store.connectionIsLive(row.connection_id)
+      return row&&resources.includes(row.resource)&&store.connectionIsLive(row.connection_id)
         ? [{worker,connection_id:row.connection_id,client_id:row.client_id,issuer,subject}]:[];
     }catch{return [];}
   });

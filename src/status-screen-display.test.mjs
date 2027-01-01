@@ -89,11 +89,11 @@ test('the same input gives the same screen, whatever order the workers arrive in
 
 test('fresh setup, a worker that never connected, and a pause keep their next action at the top', () => {
   const none = screenOf({by_worker: {}});
-  assert.deepEqual(none.slice(0,3), ['Dalan is running, but it has no worker yet.', 'Waiting for you: nothing', 'Do now: dalan worker add NAME, then dalan connect start --worker NAME']);
+  assert.deepEqual(none.slice(0,3), ['Dalan is running, but it has no worker yet.', 'Waiting for you: nothing', 'Do now: dalan worker add NAME, then dalan connect --worker NAME']);
   assert.ok(!none.includes('Workers'));
   const solo = screenOf({by_worker: {solo: doc(null)}});
   assert.equal(solo[0], 'Dalan is running, but no worker has connected yet.');
-  assert.match(solo[2], /^Do now: connect one: dalan connect start --worker solo /);
+  assert.match(solo[2], /^Do now: connect one: dalan connect --worker solo /);
   const paused = screenOf({...busy(), paused: true});
   assert.match(paused[0], /^Dalan is running but paused, so no job is handed out/);
   assert.equal(paused[2], 'Do now: dalan resume');

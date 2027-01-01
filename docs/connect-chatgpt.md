@@ -15,35 +15,25 @@ A client you have not listed here follows the same flow: give it the complete MC
    dalan doctor --auth
    ```
 
-   Status shows the running bridge. Read the complete MCP URL from the private connector URL file that install printed. It has the form `https://HOST/<secret>/mcp`; enter the actual URL only in connector setup. A localhost URL cannot reach the bridge from ChatGPT's servers.
+   Status shows the running bridge.
 
-2. Open a pairing window for that worker.
+2. In a terminal on that computer, run:
 
    ```sh
-   dalan connect start --worker NAME
+   dalan connect --worker NAME
    ```
 
-   The response shows an open window for `NAME`; the default is ten minutes. No callback list is needed: ChatGPT registers itself, and you compare its redirect when you approve.
+   It prints an address that ends in `/mcp`, and waits for a code. You have ten minutes. The address holds no secret. An address of this computer only, such as `localhost`, cannot be reached by ChatGPT's servers.
 
 ## ChatGPT user setup
 
 1. On the web, open **Plugins → + → Add custom MCP server**. Review the warning and choose **Create as a plugin**. If you see **Settings → Apps → Advanced → Developer mode** instead, turn that on, then use **Plugins → Create**.
 
-   Name it `Dalan`, paste the owner's complete MCP URL and choose **OAuth** if asked. Select automatic client registration if offered. Leave the Dalan sign-in page with the code open. [More about registration](chatgpt-worker-onboarding.md#3-add-pair-and-inspect-the-connector).
+   Name it `Dalan`, paste the address and choose **OAuth** if asked. Select automatic client registration if offered. [More about registration](chatgpt-worker-onboarding.md#3-add-pair-and-inspect-the-connector).
 
-2. Ask the owner to inspect the exact pending attempt on the bridge computer.
+2. Dalan's sign-in page opens and shows a code. Type it in the terminal where the command waits.
 
-   ```sh
-   dalan connect pending --verbose
-   ```
-
-   Match the code on the browser page, worker `NAME`, resource, client ID, redirect and requested scopes. The client name is untrusted text; a curated ChatGPT label appears only for an exact `https://chatgpt.com` redirect and does not replace the code match. ChatGPT may use the stable redirect or a callback-ID-specific redirect described in [Check the redirect](chatgpt-worker-onboarding.md#2-check-the-redirect-before-approval). If attempts are ambiguous or a value differs unexpectedly, resolve that before approval.
-
-   ```sh
-   dalan connect approve CODE --worker NAME
-   ```
-
-   The owner replaces `CODE` with the matched code. Approval should let the waiting browser return to ChatGPT. Next, send a job.
+   Dalan shows which app asks, the address it returns to and what it may do. For ChatGPT that address is at `https://chatgpt.com`. The app's own name proves nothing. Type `yes` only if you started this sign-in. The browser then returns to ChatGPT. Next, send a job.
 
 3. As requester, save the [first-job JSON](manual-setup.md#submit-finish-and-read-the-result) from the manual setup with a new request ID, then submit it to this worker.
 
@@ -72,6 +62,6 @@ If ChatGPT says “Couldn't discover OAuth settings” or “Some app settings w
 
 HTTP 421 means the incoming Host does not match the configured public origin, including any non-default port. Preserve Host through the proxy; forwarding a different `X-Forwarded-Host` does not fix it. See [network setup](service-setup.md).
 
-If the pairing window expired, open it again with `dalan connect start --worker NAME`, restart connection in ChatGPT and compare the new code with pending attempts. If registration is refused, read the reason, then compare the redirect's exact scheme, host and path with what ChatGPT shows for this connection.
+If the time is over, run `dalan connect --worker NAME` again and restart the connection in ChatGPT. If registration is refused, read the reason, then compare the redirect's exact scheme, host and path with what ChatGPT shows for this connection.
 
 This guide covers ChatGPT on the web; set up a mobile browser separately. Repeat the first job after you reconnect or change endpoint settings, and configure [wake hooks or schedules](pull-workers.md) only after manual jobs work.

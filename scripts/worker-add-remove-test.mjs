@@ -64,7 +64,7 @@ try {
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stdout, /added worker muse/);
   assert.match(run.stdout, /Restart your Dalan service so it takes effect/, 'with no installed service the reply still says a restart is needed');
-  assert.match(run.stdout, /dalan connect start --worker muse/);
+  assert.match(run.stdout, /dalan connect --worker muse/);
   assert.equal(dalan('worker', 'add', 'muse').status === 0, false);
   run = dalan('worker', 'add', 'Bad_Name');
   assert.notEqual(run.status, 0); assert.match(run.stderr, /invalid worker name/);

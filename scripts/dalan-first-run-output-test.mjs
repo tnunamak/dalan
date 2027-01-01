@@ -175,7 +175,7 @@ test('the status screen says whether Dalan works, what waits and what to do', ()
 
   assert.match(first({ by_worker: {} }), /has no worker yet/);
   assert.match(first({ by_worker: { assistant: worker(null) } }), /no worker has connected yet/);
-  assert.match(doNow({ by_worker: { assistant: worker(null) } }), /^connect one: dalan connect start --worker assistant /);
+  assert.match(doNow({ by_worker: { assistant: worker(null) } }), /^connect one: dalan connect --worker assistant /);
   assert.match(first({ ...idle, paused: true, pause_reason: 'moving house' }), /paused, so no job is handed out \(moving house\)/);
   assert.equal(doNow({ ...idle, paused: true }), 'dalan resume');
   assert.equal(doNow({ ...idle, recovery_point: { code: 'recovery_point_unverified', message: 'held' } }), 'dalan backup');
@@ -184,7 +184,7 @@ test('the status screen says whether Dalan works, what waits and what to do', ()
   const queued = { by_worker: { assistant: worker(ago(300), { queued: 2 }) } };
   assert.equal(first({ ...queued, oldest_queue_age_ms: 60_000 }), 'Dalan is working.', 'a job that was just sent is not late');
   assert.equal(first({ ...queued, oldest_queue_age_ms: 20 * 60_000 }), 'Dalan is running, but 2 jobs wait for assistant, which has not come for work.');
-  assert.match(doNow({ ...queued, oldest_queue_age_ms: 20 * 60_000 }), /connect list.*dalan worker prompt assistant.*connect start --worker assistant/);
+  assert.match(doNow({ ...queued, oldest_queue_age_ms: 20 * 60_000 }), /connect list.*dalan worker prompt assistant.*connect --worker assistant/);
   // `dalan doctor --auth` calls as the worker, so "last seen" alone never proves that an agent is there.
   const checked = { by_worker: { assistant: worker(ago(1), { queued: 1 }) }, oldest_queue_age_ms: 60_000 };
   assert.match(doNow(checked), /^wait for assistant to take its job\. If it does not, start it: dalan worker run assistant -- COMMAND\. For an agent that you connected yourself, see: dalan connect list$/);
@@ -192,7 +192,7 @@ test('the status screen says whether Dalan works, what waits and what to do', ()
   // Dalan wakes this worker with a push, so a silent one needs no second agent under its name.
   const pushed = (last, status) => ({ by_worker: { assistant: { ...worker(last, { queued: 1 }), wake_mode: { evidenced_mode: 'push' } } }, ...status });
   const woken = doNow(pushed(ago(300), { oldest_queue_age_ms: 20 * 60_000 }));
-  assert.match(woken, /connect list.*dalan worker prompt assistant.*If not, connect one: dalan connect start --worker assistant$/);
+  assert.match(woken, /connect list.*dalan worker prompt assistant.*If not, connect one: dalan connect --worker assistant$/);
   assert.doesNotMatch(woken, /worker run/);
   assert.equal(doNow(pushed(ago(1), { oldest_queue_age_ms: 60_000 })), 'wait for assistant to take its job. If it does not, see if its agent is connected: dalan connect list');
   // The runner's end is known at once, however short ago its last call was.

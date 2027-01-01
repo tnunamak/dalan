@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { assertPrivateDir, isLoopbackCallback, untrusted, writeAtomic } from './as-files.mjs';
-import { normalizeCode, PAIRING_MINUTES, PAIRING_CODE_LENGTH } from './as-files.mjs';
+import { normalizeCode, PAIRING_MINUTES, isCodeLength } from './as-files.mjs';
 import { refusalText } from './requester-advice.mjs';
 import { humanSeam, requireHuman } from './human-confirmation.mjs';
 import { approveIfShown, pendingSummary, shownName } from './client-approval.mjs';
@@ -17,7 +17,7 @@ const WAKE_POLL_SECONDS = 60;
 
 // `dalan connect ...`: the owner's side of the built-in authorization server. Every call goes through the owner Unix
 // socket with the operator key; none of it exists on the public listener.
-const USAGE = 'usage: dalan connect add-client --redirect-uri URI [--name NAME] [--json] | clients [--json] | remove-client CLIENT_ID | start --worker NAME [--minutes N] [--mode push|poll|manual] | stop | reset | pending | approve CODE --worker NAME [--plan-digest DIGEST] [--confirm-redirect URI] [--replace] [--preview] [--json] | complete URL --worker NAME [--replace] [--json] | list | revoke NAME | allow-callback PATTERN | signal-token [--worker NAME] [--rotate] [--json] (pending, approve and complete take --verbose: all IDs)';
+const USAGE = 'usage: dalan connect --worker NAME [--replace] [--json] | agents [on|off] | add-client --redirect-uri URI [--name NAME] [--json] | clients [--json] | remove-client CLIENT_ID | start --worker NAME [--minutes N] [--mode push|poll|manual] | stop | reset | pending | approve CODE --worker NAME [--plan-digest DIGEST] [--confirm-redirect URI] [--replace] [--preview] [--json] | complete URL --worker NAME [--replace] [--json] | list | revoke NAME | allow-callback PATTERN | signal-token [--worker NAME] [--rotate] [--json] (pending, approve and complete take --verbose: all IDs)';
 
 // Terminal-safe text: vendor-supplied strings never reach the terminal as raw bytes.
 const q = value => JSON.stringify(String(value ?? '').replace(/[\p{C}\p{Z}]+/gu, ' ').trim());
@@ -55,6 +55,7 @@ export function formatPending(result, { verbose = false, command = dalanCommand(
   if (!result.window) return `No pairing window is open. Run: ${command} connect start --worker NAME`;
   const open = `Pairing window open for worker ${result.window.worker} until ${result.window.expires_at}`;
   const noRoom = result.window.full ? `\nThe window is full, so a new sign-in is refused. To drop the waiting ones and make room: ${command} connect reset` : '';
+  if (result.window.address && !result.pending.length) return `${open}\nAddress ${result.window.address}\n${result.waiting ? `${result.waiting} waiting. Anybody can find this address, so they are not listed.` : 'No sign-in is waiting.'} To see yours, use the code on your page: ${command} connect approve CODE --worker ${result.window.worker}${noRoom}`;
   if (!result.pending.length) return `${open}\nNo pending connections.${noRoom}`;
   const lines = [];
   for (const p of result.pending) {
@@ -267,12 +268,59 @@ const pairingPreviewMessages = {
   unknown: 'Dalan could not verify the pairing or connection state from the current reads. Do not assume this is a first link.',
 };
 
+// At the ordinary address the bridge lists no sign-in; it shows the one whose code it is given.
+async function readPending(request, headers, code) {
+  const view = await request('/connect/pending', 'GET', null, headers());
+  return view?.window?.address ? request('/connect/pending', 'POST', { code: normalizeCode(code) }, headers()) : view;
+}
+
+const pickupText = pairing => {
+  const app = pickupAppFor(pairing.known_client);
+  return app ? `\n\n${pickupLines(app, { trial: isTrialHome(process.env.DALAN_HOME) })}\nTo see this again: ${dalanCommand()} worker prompt ${pairing.worker} --for ${app}` : '';
+};
+
+// `dalan connect --worker NAME`: one address to paste into any agent, and the code from the page that its sign-in opens.
+async function connectAgent({ worker, replace: asked, minutes, json, request, headers, human }) {
+  const command = dalanCommand(), again = `${command} connect --worker ${worker}`;
+  const opened = await request('/connect/open', 'POST', { worker, replace: asked, ...(minutes ? { minutes } : {}) }, headers());
+  const replace = opened.replaces;
+  const until = new Date(opened.expires_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const approve = `${command} connect approve CODE --worker ${worker}${replace ? ' --replace' : ''}`;
+  const steps = [
+    `1. Give this address to the agent you want to connect. It holds no secret, so you can paste it into a chat:`, '', `   ${opened.address}`, '',
+    `   For example: Add a remote MCP server with OAuth. Name it Dalan. Address: ${opened.address}`,
+    `2. Open the sign-in link that the agent gives you. The page shows a code. This works until ${until}.`];
+  if (json || !human.interactive()) {
+    const byAgent = opened.agents_may_connect && !replace;
+    const next = byAgent ? `3. Ask the person for the code on that page. Then run: ${approve}` : `3. The person types the code on this computer, in a terminal: ${approve}`;
+    return json ? { result: { ...opened, next: approve, ...(byAgent ? {} : { needs_terminal: true }) } } : { result: [...steps, next].join('\n'), plain: true };
+  }
+  human.show(steps.join('\n'));
+  const over = () => new Error(`The ten minutes are over. Nothing was connected. Run ${again} again, then start the sign-in again in your agent.`);
+  for (;;) {
+    const typed = await human.ask('3. Type the code from the page: ');
+    if (typed === null) return { result: `Stopped. Nothing was connected. To start again: ${again}`, plain: true };
+    if (!normalizeCode(typed)) continue;
+    const view = await readPending(request, headers, typed);
+    if (view.window && (!view.window.address || view.window.worker !== worker)) throw new Error(`Another command now waits for a sign-in of worker ${view.window.worker}. Nothing was connected here. When that one is done, run ${again} again.`);
+    if (!view.window) throw over();
+    const [found] = view.pending;
+    if (!found) { human.show('No sign-in has this code. Look at the page again: it must be open and show the code now.'); continue; }
+    const { pairing } = await confirmAsShown(view, found, () => readPending(request, headers, typed), async (seen, item, notes) => {
+      const answer = await human.typed(`\n${[...notes, ...pendingSummary(item, { command })].join('\n')}\n\nConnect it? Type yes: `, 'yes');
+      if (String(answer ?? '').trim().toLowerCase() !== 'yes') throw new Error(`Nothing was connected. To start again: ${again}`);
+    });
+    const approval = await request('/connect/approve', 'POST', { code: pairing.code, worker, replace, plan_digest: pairing.plan_digest, ...(pairing.native ? { confirm_redirect: pairing.redirect_uri } : {}) }, headers());
+    return { result: `\nConnected as worker ${worker}. The page in your browser goes on by itself.${approval.replaced ? ' The earlier sign-in of this worker has ended.' : ''}${pickupText(pairing)}`, plain: true };
+  }
+}
+
 async function pairingPreview(code, worker, request, headers, found = {}) {
   const normalized = normalizeCode(code);
-  if (normalized.length !== PAIRING_CODE_LENGTH) return 'no_match_or_expired';
+  if (!isCodeLength(normalized)) return 'no_match_or_expired';
   try {
     const readStarted = Date.now();
-    const view = await request('/connect/pending', 'GET', null, headers());
+    const view = await readPending(request, headers, code);
     if (!Array.isArray(view?.pending)) return 'unknown';
     if (view.window === null) return 'no_match_or_expired';
     const window = view.window;
@@ -326,7 +374,7 @@ async function replayApproval({ code, worker, wanted, request, headers, human })
 }
 
 export async function connectCommand(args, { request, operator, option, json, signal, human = humanSeam }) {
-  const sub = args.shift();
+  const sub = args.length && !args[0].startsWith('--') ? args.shift() : undefined;
   const headers = () => ({ 'x-operator-key': operator() });
   const preview = args.includes('--preview');
   if (preview && sub !== 'approve') throw new Error('--preview is only valid for connect approve');
@@ -351,6 +399,25 @@ export async function connectCommand(args, { request, operator, option, json, si
   const worker = option('--worker');
   if (args.includes('--worker') && (!worker || worker.startsWith('--'))) throw new Error('--worker requires a name');
   switch (sub) {
+    case undefined: {
+      if (!worker || positional.length || args.some(arg => arg.startsWith('--') && !['--worker', '--replace', '--json', '--minutes'].includes(arg))) throw new Error(USAGE);
+      if (!validWorkerName(worker)) throw new Error(`${q(worker)} cannot be a worker name. Use lowercase letters, digits, - and _, and start with a letter`);
+      const minutes = option('--minutes');
+      if (args.includes('--minutes') && !/^\d+$/.test(minutes ?? '')) throw new Error('--minutes requires an integer');
+      return connectAgent({ worker, replace: args.includes('--replace'), minutes: Number(minutes) || null, json, request, headers, human });
+    }
+    case 'agents': {
+      const [word] = positional;
+      if (positional.length > 1 || (word && !['on', 'off'].includes(word)) || args.some(arg => arg.startsWith('--') && arg !== '--json')) throw new Error(USAGE);
+      // Turning it on is a wider yes, so a person gives it; turning it off needs nobody.
+      if (word === 'on') {
+        if (!human.interactive()) throw Object.assign(new Error(`${refusalText('human_confirmation_required')} Nothing was changed.`), { code: 'human_confirmation_required' });
+        const answer = await human.typed('An agent on this computer may then connect a new worker for you, with the code that you read on the sign-in page and give it. Dalan refuses this for a worker that was connected before or has a repository. That guards against mistakes, not against a program on this computer that means harm.\nType yes to allow it: ', 'yes');
+        if (String(answer ?? '').trim().toLowerCase() !== 'yes') throw new Error('Nothing was changed.');
+      }
+      const result = word ? await request('/connect/agents', 'POST', { on: word === 'on' }, headers()) : await request('/connect/agents', 'GET', null, headers());
+      return json ? { result } : { result: `Your agents may pass on the code of a new sign-in: ${result.agents_may_connect ? 'yes' : 'no'}.`, plain: true };
+    }
     case 'add-client': {
       const redirectUri = option('--redirect-uri'), name = option('--name');
       if (!redirectUri || positional.length || args.includes('--worker') || args.includes('--minutes') || args.includes('--replace')
@@ -403,7 +470,8 @@ export async function connectCommand(args, { request, operator, option, json, si
         const hint = plan ? `\n\n${plan}\n\nTo approve exactly this plan: ${dalanCommand()} connect approve CODE --worker ${worker} --plan-digest ${found.pairing.plan_digest_short}` : '';
         return json ? { result: { status, read_only: true, message, ...(plan ? { plan_digest: found.pairing.plan_digest, plan_digest_short: found.pairing.plan_digest_short, plan_facts: found.pairing.plan_facts } : {}) } } : { result: message + hint, plain: true };
       }
-      let view = await request('/connect/pending', 'GET', null, headers());
+      const read = () => readPending(request, headers, positional[0]);
+      let view = await read();
       const matches = view.pending.filter(item => normalizeCode(item.code) === normalizeCode(positional[0]));
       if (matches.length === 0) {
         // A lost reply: the first approval committed, so the same approval repeated returns that connection and commits nothing new.
@@ -413,11 +481,12 @@ export async function connectCommand(args, { request, operator, option, json, si
       if (matches.length !== 1) {
         if (!matches.length && !view.window) {
           const command = dalanCommand();
-          throw new Error(`No pairing window is open. Run ${command} connect start --worker ${validWorkerName(worker) ? worker : 'NAME'}. Then sign in again in the app with the same link and compare the new code with ${command} connect pending.`);
+          throw new Error(`No pairing window is open. Run ${command} connect --worker ${validWorkerName(worker) ? worker : 'NAME'} (or connect start, when the agent uses the private link). Then sign in again in the app.`);
         }
         const reason = matches.length ? `More than one pending pairing matches this code. Run ${dalanCommand()} connect pending and compare codes before approval.`
           : `No pending pairing matches this code. The attempt may have expired (attempts last ${PAIRING_MINUTES} minutes) or the code may be mistyped. Start the sign-in again in the client, then compare codes with ${dalanCommand()} connect pending before approval.`;
         // Error text can end up in a transcript or log, so it names no other pending code; dalan connect pending shows them to the owner.
+        if (view.window?.address) throw new Error('No sign-in has this code. Look at the page again: it must be open and show the code now. If the page says the time is over, run ' + `${dalanCommand()} connect --worker ${view.window.worker} again.`);
         throw new Error(matches.length ? `${reason}\n\n${shown({ ...view, pending: matches })}`
           : `${reason}${view.window ? ` ${view.pending.length} other attempt${view.pending.length === 1 ? ' is' : 's are'} pending for worker ${q(view.window.worker)}.` : ''}`);
       }
@@ -433,23 +502,24 @@ export async function connectCommand(args, { request, operator, option, json, si
       if (!digest) throw new Error(`The bridge could not compute the plan digest for this pairing, so nothing was approved. Check the worker repository policy, then run ${dalanCommand()} connect pending.`);
       const wantedHex = wanted?.replaceAll('-', '').toLowerCase();
       if (wanted !== null && !(/^[0-9a-f]{12,64}$/.test(wantedHex) && digest.startsWith(wantedHex))) throw new Error(`${refusalText('pairing_plan_changed', `The plan digest ${q(wanted)} does not match this pairing (now ${pairing.plan_digest_short}).`)} Nothing was approved.\n\n${shown({ ...view, pending: [pairing] })}`);
-      ({ view, pairing } = await confirmAsShown(view, pairing, () => request('/connect/pending', 'GET', null, headers()), (seen, item, notes) =>
+      // The owner allowed it, and the code came from the person: the bridge checks the setting and refuses a replacement.
+      const through = view.agents_may_connect && !human.interactive() && !args.includes('--replace') ? 'agent' : null;
+      if (!through) ({ view, pairing } = await confirmAsShown(view, pairing, read, (seen, item, notes) =>
         requireHuman({ digest, what: `approve worker ${q(item.worker)}`, human,
           preview: [...notes, shown({ ...seen, pending: [item] }), ...(seen.pending.length > 1 ? [severalWaiting(dalanCommand())] : [])].join('\n\n') })));
       let approval;
-      try { approval = await request('/connect/approve', 'POST', { code: positional[0], worker, replace: args.includes('--replace'), plan_digest: digest, ...(confirmRedirect !== null ? { confirm_redirect: confirmRedirect } : {}) }, headers()); }
+      try { approval = await request('/connect/approve', 'POST', { code: positional[0], worker, replace: args.includes('--replace'), plan_digest: digest, ...(through ? { through } : {}), ...(confirmRedirect !== null ? { confirm_redirect: confirmRedirect } : {}) }, headers()); }
       catch (error) {
         if (!/^pairing_plan_changed\b/.test(String(error?.message))) throw error;
         // The facts moved between the preview and the approval. Show the new preview; nothing was approved.
         let again = view;
-        try { again = await request('/connect/pending', 'GET', null, headers()); } catch { /* the first preview is shown */ }
+        try { again = await read(); } catch { /* the first preview is shown */ }
         const now = again.pending.find(item => normalizeCode(item.code) === normalizeCode(positional[0]));
         throw new Error(`${error.message}\n\n${now ? shown({ ...again, pending: [now] }) : `No current pending pairing matches this code. Start the sign-in again, then run ${dalanCommand()} connect pending.`}`);
       }
       const review = shown({ ...view, pending: [pairing] });
       // How this app gets its jobs from now on. The label comes from the redirect origin and only chooses the words.
-      const app = pickupAppFor(pairing.known_client);
-      const pickup = app ? `\n\n${pickupLines(app, { trial: isTrialHome(process.env.DALAN_HOME) })}\nTo see this again: ${dalanCommand()} worker prompt ${pairing.worker} --for ${app}` : '';
+      const pickup = pickupText(pairing);
       return json ? { result: approval, review } : { result: `${review}\n\nApproved ${q(pairing.code)} for worker ${q(pairing.worker)}.${approval.replaced ? ` Replaced connection ${q(approval.replaced)}: this client now gets every queued and future job for worker ${q(pairing.worker)}, including briefs approved before the switch.` : ''}${pickup}`, plain: true };
     }
     case 'list': if (positional.length) throw new Error(USAGE); return { result: await request('/connect/list', 'GET', null, headers()) };

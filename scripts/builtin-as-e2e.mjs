@@ -1050,7 +1050,7 @@ try {
     const rows = main.sql('SELECT worker,client_id FROM connections WHERE revoked_at IS NULL ORDER BY worker');
     assert.deepEqual(rows.map(r => r.worker), ['duet', 'lark']);
     // One active connection per worker is enforced by the database itself.
-    assert.throws(() => main.sql("INSERT INTO connections VALUES('dup','lark','grant-dup','c','https://x','r','dot-bridge.read',1,NULL,NULL)"), /UNIQUE/);
+    assert.throws(() => main.sql("INSERT INTO connections(connection_id,worker,grant_id,client_id,redirect_uri,resource,scopes,created_at,revoked_at,revoked_reason) VALUES('dup','lark','grant-dup','c','https://x','r','dot-bridge.read',1,NULL,NULL)"), /UNIQUE/);
     // A second approval for a worker that has a connection needs --replace.
     main.start_window('lark');
     const flow = await vendor.begin(); const refused = main.approve(flow.code, 'lark', false); assert.notEqual(refused.code, 0); assert.match(refused.stderr + refused.stdout, /--replace/); assert.match(refused.stderr + refused.stdout, /every queued and future job for worker lark, including briefs approved before the switch/);
@@ -1092,7 +1092,7 @@ try {
     assert.equal(main.stop_window().code, 0);
     const auth = await hit(vendor.authUrl({ challenge: pkce().challenge }), { jar: new Jar() }); assert.equal(auth.status, 403); assert.match(await auth.text(), /Not accepting connections/); assert.equal(auth.headers.get('location'), null);
     const page = await hit(main.pub + flow.loc, { jar: flow.jar }); assert.equal(page.status, 404); assert.match(await page.text(), /Connection attempt unavailable/);
-    const approve = main.approve(flow.code, 'lark'); assert.notEqual(approve.code, 0); assert.match(approve.stderr + approve.stdout, /No pairing window is open\. Run dalan connect start --worker lark\. Then sign in again in the app/);
+    const approve = main.approve(flow.code, 'lark'); assert.notEqual(approve.code, 0); assert.match(approve.stderr + approve.stdout, /No pairing window is open\. Run dalan connect --worker lark \(or connect start, when the agent uses the private link\)\. Then sign in again in the app/);
     assert.equal(main.pending().pending.length, 0, 'pending must be empty outside a window');
     // an expired window behaves like a closed one
     main.start_window('lark'); main.sql('UPDATE windows SET expires_at=?', Date.now() - 1000);

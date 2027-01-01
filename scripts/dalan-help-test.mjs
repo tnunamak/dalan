@@ -257,7 +257,7 @@ test('submit help states every default and shows the first-job sequence', () => 
 
 test('connect help has a short usage line, a subcommand list and a pairing example', () => {
   const text = dalan('connect', '--help').stdout;
-  assert.match(text, /^Usage: dalan connect <subcommand> \[options\]$/m);
+  assert.match(text, /^Usage: dalan connect --worker NAME \| dalan connect <subcommand> \[options\]$/m);
   for (const line of text.split('\n')) assert.ok(line.length <= 100, `line too long: ${line}`);
   const examples = text.slice(text.indexOf('Examples'));
   assert.ok(text.includes('Examples'));
