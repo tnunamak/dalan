@@ -428,7 +428,7 @@ test('M-070/M-096/M-252/M-327: clock, expired grants, a wrong-mode restore marke
   const expired=run({expired_grants:['fixture','Bad Name']});
   const tokens=find(expired,'token_expiry');
   assert.deepEqual(tokens.map(r=>[r.layer,r.status,r.reason]),[['origin_identity_role','blocked','worker_fixture_grant_expired']],'invalid names are dropped');
-  assert.match(tokens[0].remedy,/dalan connect start --worker fixture/);
+  assert.match(tokens[0].remedy,/dalan connect --worker fixture/);
   assert.equal(expired.first_blocking,'origin_identity_role');
   assert.deepEqual(find(run({expired_grants:undefined}),'token_expiry').map(r=>[r.status,r.reason]),[['unknown','token_expiry_not_observed']]);
   // M-252: a present marker with the wrong mode is still an unresolved restore, with its own remedy.

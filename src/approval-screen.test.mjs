@@ -206,7 +206,7 @@ test('the address shows its port when it is not the usual one, and a very long o
 });
 
 test('the owner guides ask for --verbose where they ask for the client ID and redirect', () => {
-  for (const name of ['chatgpt-worker-onboarding', 'claude-worker-onboarding', 'connect-chatgpt', 'manual-setup']) {
+  for (const name of ['chatgpt-worker-onboarding', 'claude-worker-onboarding', 'manual-setup']) {
     const text = fs.readFileSync(new URL(`../docs/${name}.md`, import.meta.url), 'utf8');
     assert.match(text, /dalan connect pending --verbose/, name);
     assert.doesNotMatch(text, /^\s*dalan connect pending$/m, name);

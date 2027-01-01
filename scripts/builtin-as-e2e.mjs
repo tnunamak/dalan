@@ -1092,7 +1092,7 @@ try {
     assert.equal(main.stop_window().code, 0);
     const auth = await hit(vendor.authUrl({ challenge: pkce().challenge }), { jar: new Jar() }); assert.equal(auth.status, 403); assert.match(await auth.text(), /Not accepting connections/); assert.equal(auth.headers.get('location'), null);
     const page = await hit(main.pub + flow.loc, { jar: flow.jar }); assert.equal(page.status, 404); assert.match(await page.text(), /Connection attempt unavailable/);
-    const approve = main.approve(flow.code, 'lark'); assert.notEqual(approve.code, 0); assert.match(approve.stderr + approve.stdout, /No pairing window is open\. Run dalan connect start --worker lark\. Then sign in again in the app/);
+    const approve = main.approve(flow.code, 'lark'); assert.notEqual(approve.code, 0); assert.match(approve.stderr + approve.stdout, /No pairing window is open\. Run dalan connect --worker lark \(or connect start, when the agent uses the private link\)\. Then sign in again in the app/);
     assert.equal(main.pending().pending.length, 0, 'pending must be empty outside a window');
     // an expired window behaves like a closed one
     main.start_window('lark'); main.sql('UPDATE windows SET expires_at=?', Date.now() - 1000);

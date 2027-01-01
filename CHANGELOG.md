@@ -9,7 +9,6 @@ You connect an agent with one address that holds no secret, and a short code.
 - **Connected agents stay connected.** Nothing changes for an agent that uses the private link. The new address answers only after you use the command for the first time. [What protects it](docs/design/ordinary-address.md).
 - **From your phone.** `dalan connect agents on` lets your own agent on that computer pass on the code that you read on the page. It is off until you turn it on in a terminal. An agent can never replace a connected worker in this way.
 - **When the time is over, the page says so** and names the command to run again.
-- **A break of one worker is shown at that worker.** Your agents go on sending jobs to the others.
 - **The guides begin at the computer where Dalan runs,** before you open the other app.
 
 The database keeps its number, 92. The list of tools that connected agents see stays the same.
