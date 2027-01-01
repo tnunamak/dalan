@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.154
+
+Somebody who starts from the README or from `npx @tnunamak/dalan try` now learns in time what they need and what they must do themselves.
+
+- **ChatGPT waits for your word, and Dalan says so at once.** When nothing shows that a worker looks for jobs, your coding agent is asked to tell you so as soon as it has sent the job, with the words to say. The README says it too.
+- **The right advice for a cloud agent.** That line names "Take the next Dalan job." first. `dalan worker run` is only for an agent on your own computer.
+- **What you need, before you install.** The README names the Tailscale account, its app and `sudo`, and where to look whether your ChatGPT account can add a connector. It also says how to repair npm's permissions error, and gives the steps for Codex CLI.
+- **The guide gives the command for ChatGPT under each one for Muse,** and says when to skip the second Dalan plugin.
+- **The trial fits Codex CLI.** It gives the line that lets Codex send the jobs, and says how to get opencode to do them.
+- **From the example to your own project.** The trial says that Claude Code needs its line again in each folder. At the end it says what stays behind and how to remove it, and its last link starts at the install. Closing its terminal window now stops it the way Ctrl-C does.
+- **A trial that cannot start names the error** before the details of the crash.
+- **When the trial is gone, the other terminal says so.** It tells you to start the trial again, not that nobody approved the sign-in. And before the trial asks whether an answer is right, it shows what the job asked for.
+- **On a Mac, use opencode 2.** opencode 1 may not finish its job there and can use many gigabytes of memory; the guides now say so.
+- **A helper agent leaves the main agent's results alone.** In Claude Code, the line about waiting results tells a subagent to leave them to the agent that started it.
+- **No second call for a job that was cancelled.** An agent that waits for several jobs is now told to read a cancelled one too.
+
+The database keeps its number, 92. The list of tools that connected agents see stays the same.
+
 ## 0.9.153
 
 Connecting a cloud agent now leads all the way to your first change, and the agent that gave away the work hears of more things by itself.

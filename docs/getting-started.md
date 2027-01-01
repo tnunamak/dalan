@@ -54,7 +54,7 @@ unset DALAN_HOME
 dalan try --local </dev/null
 ```
 
-Look for `✔ Self-check passed`, then `Stopped. Trial home kept at ~/.local/share/dalan-trial`. The bridge stops and the demo grant and files are removed, but that trial home and its job history stay. Dalan starts a private loopback bridge, submits a text job to its built-in demo worker, reads the finished report and stops. The check needs no agent account or public route. If Git and Python are available, it also checks a temporary synthetic repository; neither is needed for the text job. To keep the local bridge open for your own worker, omit `</dev/null` and stop it later with Ctrl-C.
+Look for `✔ Self-check passed`, then `Stopped. Trial home kept at ~/.local/share/dalan-trial`. The bridge stops and Dalan's own test files are removed, but that trial home and its job history stay. Dalan starts a private loopback bridge, submits a text job to its built-in demo worker, reads the finished report and stops. The check needs no agent account or public route. If Git and Python are available, it also checks a temporary synthetic repository; neither is needed for the text job. To keep the local bridge open for your own worker, omit `</dev/null` and stop it later with Ctrl-C.
 
 ### 2. Try it in one command
 
@@ -64,13 +64,13 @@ Step 2 is optional. Skip to step 3 for the lasting setup. To try Dalan with a ho
 dalan try --public
 ```
 
-To try it with an agent on this computer (Claude Code, Codex CLI, or opencode), with no public address:
+To try it with an agent on this computer (opencode or Claude Code), with no public address:
 
 ```sh
 dalan try --local
 ```
 
-With `--local`, leave that terminal running. Open a second terminal and run the `dalan worker run local -- ...` line it prints; for another agent, put that agent's command after the `--`. With `--public`, follow the terminal: add the connector it prints to your agent, approve only the sign-in code that matches, and paste the prompt it gives you into the agent's chat. Success is a report that comes back to your terminal.
+With `--local`, leave that terminal running. Open a second terminal and run the `dalan worker run local -- ...` line it prints; for another agent, put that agent's command after the `--`. Codex CLI can send the jobs of a trial, but that line cannot start it to do them, because it gets no sign-in there: [connect it by hand](worker-clients.md#native-cli-worker-codex-cli). With `--public`, follow the terminal: add the connector it prints to your agent, approve only the sign-in code that matches, and paste the prompt it gives you into the agent's chat. Success is a report that comes back to your terminal.
 
 A trial is temporary. It grants no access to your repositories, and the public trial ends after three hours at most. Keep private code and secrets out of it. Ctrl-C stops it. If you used `--home DIR`, rerun with the same `--home DIR` to clean up a route that did not close.
 
@@ -111,7 +111,7 @@ The second lets Dalan start your agent for each job. The agent can then run any 
 dalan worker run assistant -- claude -p --allowedTools Bash --permission-mode acceptEdits
 ```
 
-For opencode 2 the command after `--` is `opencode run --standalone --auto`; for opencode 1 leave out `--standalone`. After a restart of the computer, start the second command again; it does not ask again while its sign-in lasts. Then go on with [step 4](#send-jobs-from-your-local-agent).
+For opencode 2 the command after `--` is `opencode run --standalone --auto`; for opencode 1 leave out `--standalone`. **On a Mac, use opencode 2:** opencode 1 may not finish its job there, and can use many gigabytes of memory. After a restart of the computer, start the second command again; it does not ask again while its sign-in lasts. Then go on with [step 4](#send-jobs-from-your-local-agent).
 
 **If your agent is hosted** (ChatGPT, Claude, Muse), it reaches Dalan over a public HTTPS address:
 
@@ -313,18 +313,18 @@ dalan worker deny assistant OWNER/REPO
 
 You need:
 
-- **Claude Code**
+- **Claude Code,** signed in with your own account. Or use [only opencode](#only-opencode). Dalan itself needs no account
 - **macOS or Linux.** On Windows, use WSL.
 - **[Node.js](https://nodejs.org) 24 or newer, and Git**
 - **On Linux, `bubblewrap`,** which keeps opencode away from your other files. On Ubuntu: `sudo apt install bubblewrap`
 
-**1. Start Dalan** and leave it running. If npm asks whether to install it, type `y`.
+**1. Start Dalan** and leave it running. If npm asks whether to install it, type `y`. If you installed Dalan already, you can type `dalan` in place of `npx @tnunamak/dalan` in all these steps.
 
 ```sh
 npx @tnunamak/dalan try --local
 ```
 
-**2. In a second terminal, let opencode wait for jobs.** The first line installs it. An older executable may still be first on your PATH, even after a successful global install. Check `opencode --version` before using the worker command below: it is for opencode 2; for opencode 1, leave out `--standalone`.
+**2. In a second terminal, let opencode wait for jobs.** The first line installs it. An older executable may still be first on your PATH, even after a successful global install. Check `opencode --version` before using the worker command below: it is for opencode 2; for opencode 1, leave out `--standalone`. **On a Mac, use opencode 2:** opencode 1 may not finish its job there, and can use many gigabytes of memory.
 
 ```sh
 npm install -g --allow-scripts=@opencode/cli @opencode/cli
@@ -352,7 +352,9 @@ Then say:
 
 1. Press Ctrl-C in the first two terminals, and close Claude Code.
 2. In the example's folder, run `claude mcp remove dalan --scope local`.
-3. Delete the folder `~/.local/share/dalan-trial`.
+3. Delete the trial's folder: `rm -rf ~/.local/share/dalan-trial`
+
+**Do you want to keep using Dalan?** Remove the trial as above, then [set it up](../README.md#quickstart). The lasting one starts empty and takes nothing over from the trial.
 
 <details>
 <summary>Something looks different?</summary>
@@ -378,6 +380,8 @@ Without `--standalone`, Dalan cannot stop opencode 2.
 With `--auto`, opencode works without asking you. Dalan keeps it in its job's folder: it cannot change your other files or read your home folder. If your computer can't do that, Dalan says so and asks you before anything runs. opencode can still use the network, and servers on this computer. The provider of its free model can read the example. [More](worker-run.md#in-a-trial-the-agent-is-kept-in-its-jobs-folder)
 
 </details>
+
+<a id="only-opencode"></a>
 
 <details>
 <summary>You work in opencode, not in Claude Code?</summary>

@@ -59,7 +59,7 @@ git clone -q --bare "$SHOP" "$WORK/shop.git"; git -C "$SHOP" remote add origin h
 git -C "$SHOP" config core.abbrev 40; git -C "$SHOP" update-ref refs/remotes/origin/main HEAD
 
 t new-session -d -s bridge -x 160 -y 50 "env -u DALAN_HOME DALAN_GITHUB_REPO_URL_YOU_SSHOP='$WORK/shop.git' dalan try --local --port $PORT --home '$DALAN_HOME'"
-wait_for bridge 'Waiting for your worker' 60 'the trial to start'
+wait_for bridge 'Waiting for the agent' 60 'the trial to start'
 dalan worker allow local you/shop > /dev/null
 first=$(screen bridge | grep -oE 'req_[0-9a-f-]{36}' | head -1)
 

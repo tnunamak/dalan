@@ -422,6 +422,8 @@ export async function runWorker(options, deps = {}) {
     try { tokens = await pairing.tokens(); }
     catch (error) {
       if (stop.aborted) throw error;
+      // The service itself is gone: waiting was not the problem, and the same line alone cannot help.
+      if (/fetch failed|ECONNREFUSED|ECONNRESET/.test(error.message)) throw new Error(`Dalan stopped before the sign-in was approved. Start ${trial ? 'the trial' : 'Dalan'} again, then run the same line here again. (${error.message})`);
       throw new Error(`Nobody approved the sign-in in time, so this program has no access to your jobs. Run the same line again to sign in. (${error.message})`);
     } finally { clearTimeout(hint); }
     keep(tokens, { client_id: pairing.clientId, token_endpoint: pairing.tokenEndpoint, resource: pairing.resource });
@@ -464,7 +466,7 @@ export async function runWorker(options, deps = {}) {
         return reply;
       } catch (error) {
         if (error.refused || error.fatal || stop.aborted && tries >= 3) throw error;
-        if (tries === 1) report('Dalan does not answer. Trying again.');
+        if (tries === 1) report(`Dalan does not answer. Trying again.${trial ? ' If you closed the trial, press Ctrl-C here, start the trial again and then this line.' : ''}`);
         waits(error);
         await delay(timing.retryMs);
       }

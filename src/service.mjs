@@ -633,7 +633,7 @@ export const localNextLines = ({ worker, home, env = process.env }) => {
     'Then let the agent you work in send it jobs. For Claude Code:',
     // docs/clients/claude-code.md
     `  claude mcp add --scope user dalan ${other ? `--env ${other} ` : ''}-- ${npx ? 'npx -y @tnunamak/dalan' : '"$(command -v dalan)"'} mcp`,
-    '  If you added a trial of Dalan to Claude Code before, that entry still wins in its project. In that project, run:',
+    '  If you added a trial of Dalan to Claude Code before, that entry still wins in its project. In each folder where you added it, run:',
     '  claude mcp remove dalan --scope local',
     `  For another agent: ${dalan} setup --client NAME (names: dalan setup --help)`,
     `Codex CLI, or another agent that signs in to Dalan by itself, as the worker: ${docsUrl('docs/worker-clients.md')}`,

@@ -14,7 +14,7 @@ const cli = (run, ...args) => {
   assert.equal(done.status, 0, done.stderr);
 };
 const queued = async run => {
-  await Promise.race([run.until(/Waiting for your worker/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]);
+  await Promise.race([run.until(/Waiting for the agent/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]);
   return /Job (req_[-\w]+) is queued for your worker/.exec(run.fullOut)[1];
 };
 const letIn = async run => {
@@ -36,7 +36,7 @@ test('cancelled before a worker was let in: the example is there, the trial says
     await run.until(/Approved\.\n/);
     assert.equal(run.fullOut.match(/The trial goes on without it/g).length, 1);
     assert.equal(run.fullOut.match(/The bridge stays up/g).length, 1);
-    assert.doesNotMatch(run.fullOut, /Waiting for the worker to finish the job|Accept this result/);
+    assert.doesNotMatch(run.fullOut, /Waiting for the worker to finish the job|Is this answer right/);
   } finally { await run.close(); }
 });
 
@@ -48,7 +48,7 @@ test('cancelled while a worker had it: the trial ends its wait and shows what co
     cli(run, 'cancel', id);
     await run.until(STAYS_UP);
     assert.match(run.fullOut, new RegExp(`The test job ${id} was cancelled, so no worker does it\\. The trial goes on without it\\.\n`));
-    assert.doesNotMatch(run.fullOut, /Accept this result/);
+    assert.doesNotMatch(run.fullOut, /Is this answer right/);
   } finally { await run.close(); }
 });
 
@@ -78,6 +78,6 @@ test('finished without an answer: the trial shows the reason, asks for no accept
     await call('finish', { request_id: id, claim_id, outcome: 'blocked', summary: 'reason: other, the model is away', result: 'nothing' });
     await run.until(STAYS_UP);
     assert.match(run.fullOut, new RegExp(`Your worker did not complete ${id}\\. Outcome: blocked\\.`));
-    assert.doesNotMatch(run.fullOut, /Accept this result/);
+    assert.doesNotMatch(run.fullOut, /Is this answer right/);
   } finally { await run.close(); }
 });

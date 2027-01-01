@@ -167,7 +167,7 @@ test('a public trial outlives slow reads, a lost approval and a lost decision', 
     slow = 1;
     await workJob(url, token, requestId, { claimant: 'ChatGPT', report: phrase });
     await run.until(/Hosted worker completed the demo\./); // only with the connection that the lost approval made
-    await run.until(/Accept this result\? \[y\/N\] /);
+    await run.until(/Is this answer right\?[^\n]*\[y\/N\] /);
     run.input.write('y\n');
     await run.until(/Recorded as accepted\./);
     assert.equal(lose.size, 0, 'every change lost its answer once');
@@ -205,7 +205,7 @@ test('a local trial outlives slow reads and a lost approval', { timeout: 120_000
   } });
   try {
     const url = await tryUrl(run);
-    await run.until(/Waiting for your worker\. Ctrl-C/);
+    await run.until(/Waiting for the agent in your second terminal\. Ctrl-C/);
     const jobId = /Job (req_[-\w]+) is queued for your worker/.exec(run.fullOut)[1];
     markTestHuman(run.home);
     slow = 10; lose = true;

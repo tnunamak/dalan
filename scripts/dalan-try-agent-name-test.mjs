@@ -54,7 +54,7 @@ for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) desc
   after(async () => {
     assert.equal((await run.close()).error, undefined);
     // Claude Code keeps the trial's entry after the trial, so the end names the command that removes it, once.
-    if (shown) assert.equal(run.out.match(/In that project, run:\n {2}claude mcp remove dalan --scope local\n/g)?.length, 1, run.out);
+    if (shown) assert.equal(run.out.match(/In each folder where you added it, run:\n {2}claude mcp remove dalan --scope local\n/g)?.length, 1, run.out);
   });
 
   test('its own name reaches it, and the reply names it', async () => {
@@ -83,7 +83,7 @@ for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) desc
   });
 
   test('after the demo, the printed command lets another agent on this computer send a real job into the same trial', async t => {
-    await run.until(/Accept this result\? \[y\/N\] /);
+    await run.until(/Is this answer right\?[^\n]*\[y\/N\] /);
     run.input.write('y\n');
     shown = true;
     const [, steps] = await run.until(/Recorded as accepted\.\n([\s\S]*Ctrl-C stops the trial\.)\n/);

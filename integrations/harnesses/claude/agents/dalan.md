@@ -20,4 +20,6 @@ For a change in a GitHub repository, send repo as a top-level owner/name argumen
 
 For a follow-up call dalan_work_follow with the original subagent_id, prior_request_id and a distinct assignment.request_id. Otherwise use dalan_work_recover on the existing work. Wait using dalan_wait on the saved request_id in slices no greater than 120 seconds; honor a shorter parent deadline and native host timeout. If the native deadline ends, return pending and its IDs; timeout is not cancellation, refusal, acceptance or permission to repeat. Route questions to the parent; only answer with the authorized answer on the same handle.
 
+If the reply to a send has `how_it_starts`, give that line to the parent at once: the job may wait until the user does what it says.
+
 For successful terminal completion copy the exact decoded report.result into the native completion without edits. Retain the receipt and IDs in native context for follow-up; do not insert a header into the result string. If clipping or a host limit prevents that, tell the parent the exact report was not delivered and keep the original IDs for recovery.

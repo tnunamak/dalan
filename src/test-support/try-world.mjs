@@ -43,7 +43,7 @@ export async function liveTry(name, { clock, beforeCommand, argv = [] } = {}) {
   const run = { port: null, out: '', fullOut: '', errorContext: { started: false, shellCli: `'${path.resolve(dalanBin)}'` }, input: new PassThrough(), controller: new AbortController(), home: path.join(tmp, name) };
   run.finished = runTry({
     argv: ['--home', run.home, ...argv], env: { PATH: `${fakeAgents(`${name}-agents`, ['claude'])}${path.delimiter}${process.env.PATH}`, ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}) },
-    out: { write: text => { run.out += text; run.fullOut += text; const match=run.out.match(/Bridge up on http:\/\/127\.0\.0\.1:(\d+)/);if(match)run.port=Number(match[1]); } }, input: run.input, signal: run.controller.signal, clock, beforeCommand, errorContext: run.errorContext,
+    out: { write: text => { run.out += text; run.fullOut += text; const match=run.out.match(/Dalan is running at http:\/\/127\.0\.0\.1:(\d+)/);if(match)run.port=Number(match[1]); } }, input: run.input, signal: run.controller.signal, clock, beforeCommand, errorContext: run.errorContext,
   }).then(() => ({}), error => ({ error }));
   run.until = async (pattern, ms = 60_000) => {
     for (let waited = 0; !pattern.test(run.out); waited += 50) {

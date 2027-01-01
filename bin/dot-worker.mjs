@@ -1875,7 +1875,7 @@ async function main() {
         if(forChecks) throw new Error('--for-checks takes one request ID');
         const {exitCode,...summary}=await waitForSeveral(parsedArgs.positionals,option('--timeout'));
         result=summary; waitOutput=true; process.exitCode=exitCode;
-        endNote=`dalan: read each finished job with: ${cli} get ID${summary.open.length?`. Still open: ${cli} wait ${summary.open.join(' ')}`:''}`;
+        endNote=`dalan: read each finished or cancelled job with: ${cli} get ID${summary.open.length?`. Still open: ${cli} wait ${summary.open.join(' ')}`:''}`;
         break;
       }
       if(!id) throw Object.assign(new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);

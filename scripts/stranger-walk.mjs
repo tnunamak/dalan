@@ -279,7 +279,7 @@ function walker({ spec, home, commands, markdown, account }) {
       const run = dalan(readmeCommand(commands, 'dalan try --local'), { terminal: true });
       const [, urlFile] = await run.until(/MCP URL file: (.+)$/m, 120_000);
       const [, jobId] = await run.until(/Job (req_[-\w]+) is queued/, 30_000);
-      await run.until(/Waiting for your worker/, 30_000);
+      await run.until(/Waiting for the agent/, 30_000);
       // From here on this screen is a sign-in: it is never printed.
       run.private = true;
       const url = fs.readFileSync(urlFile.trim(), 'utf8').trim();
@@ -291,7 +291,7 @@ function walker({ spec, home, commands, markdown, account }) {
       run.type('y\r');
       const token = await pairing.complete();
       await workJob(url, token, jobId, { claimant: 'stranger-walk', report: REPORT, signal });
-      await run.until(new RegExp(`Your worker finished ${jobId}\\. Report:\\s+\\| ${REPORT}[\\s\\S]*Accept this result\\? \\[y/N\\] `), 60_000);
+      await run.until(new RegExp(`Your worker finished ${jobId}\\. Report:\\s+\\| ${REPORT}[\\s\\S]*Is this answer right\\?[^\\n]*\\[y/N\\] `), 60_000);
       run.type('y\r');
       await run.until(/Recorded as accepted\.[\s\S]*The bridge stays up[\s\S]*Leave this terminal/, 60_000);
       // The first real job that the terminal names: the example's failing tests. Dalan before 0.9.125 has no example.

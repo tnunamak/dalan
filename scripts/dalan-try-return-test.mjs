@@ -51,7 +51,7 @@ test('a trial that was closed while paused starts again, says so, and goes on wh
     assert.doesNotMatch(run.fullOut, /Self-check/);
     owner(run, 'resume');
     await run.until(/The pause is over\. The trial goes on\./);
-    await run.until(/Self-check passed[^]*Waiting for your worker/);
+    await run.until(/Self-check passed[^]*Waiting for the agent/);
   } finally { await run.close(); }
   // Ctrl-C while it waits is a normal stop.
   const third = await liveTry(name);
@@ -82,7 +82,7 @@ test('the trial waits only for a clock check that ends by itself, and not for ev
 
 test('a job left open by an earlier start does not stop the next one: the demo job is cancelled, the owner\'s own is kept', { timeout: 120_000 }, async () => {
   const name = 'left-open';
-  const start = async () => { const run = await liveTry(name); try { await Promise.race([run.until(/Waiting for your worker/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]); } catch (error) { await run.close(); throw error; } return run; };
+  const start = async () => { const run = await liveTry(name); try { await Promise.race([run.until(/Waiting for the agent/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]); } catch (error) { await run.close(); throw error; } return run; };
   // A worker takes the job of the first start, and everything stops before it has finished.
   const takenHalfway = async run => {
     const jobId = /Job (req_[-\w]+) is queued for your worker/.exec(run.fullOut)[1];
@@ -149,7 +149,7 @@ test('a first job that no worker took is withdrawn at the next start, so a worke
   for (let round = 0; round < 2; round++) {
     const run = await liveTry('first-job-left');
     try {
-      await Promise.race([run.until(/Waiting for your worker/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]);
+      await Promise.race([run.until(/Waiting for the agent/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]);
       ids.push(/Job (req_[-\w]+) is queued for your worker/.exec(run.fullOut.split('Dalan trial. Home:').at(-1))[1]);
       statuses = ids.map(id => JSON.parse(spawnSync(process.execPath, [dalanBin, 'get', id, '--consumer', 'owner-digest', '--json'],
         { env: { PATH: process.env.PATH, HOME: run.home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.port) }, cwd: runCwd, encoding: 'utf8' }).stdout).status);

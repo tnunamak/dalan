@@ -121,7 +121,7 @@ opencode does not start by itself. On the bridge computer, this waits for jobs a
 dalan worker run NAME -- opencode run --standalone --auto
 ```
 
-This does not use the folder above: opencode runs in the job's folder, with your own opencode settings. OpenCode 1.x does not know `--standalone`; leave it out there, and use Dalan 0.9.112 or newer. Read [worker run](worker-run.md) first. For a worker on another computer, see [waking a worker](pull-workers.md).
+This does not use the folder above: opencode runs in the job's folder, with your own opencode settings. OpenCode 1.x does not know `--standalone`; leave it out there, and use Dalan 0.9.112 or newer. **On a Mac, use opencode 2:** opencode 1 may not finish its job there, and can use many gigabytes of memory. Read [worker run](worker-run.md) first. For a worker on another computer, see [waking a worker](pull-workers.md).
 
 To remove the worker, run `opencode mcp logout local` in its folder, then delete the folder.
 

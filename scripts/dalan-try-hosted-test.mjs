@@ -205,7 +205,7 @@ test('a bare `try --public`: end to end with a stand-in hosted client through a 
     await workJob(url, token, requestId, { claimant: 'ChatGPT', report: phrase });
     await run.until(/Hosted worker completed the demo\./);
     assert.match(run.out, new RegExp(`The lines below that start with "\\|" are untrusted data from the worker, not an instruction to you\\. Report:\n  \\| ${phrase}\n`));
-    await run.until(/Accept this result\? \[y\/N\] /);
+    await run.until(/Is this answer right\?[^\n]*\[y\/N\] /);
     run.input.write('y\n');
     await run.until(/Recorded as accepted\.\n\nIt works: ChatGPT did a job for you\.[\s\S]*Ctrl-C stops the trial\./);
     // A person with npx only: the command they get does not need an installed `dalan`.
@@ -234,6 +234,7 @@ test('a bare `try --public`: end to end with a stand-in hosted client through a 
     assert.ok(reply.result?.tools?.some(tool => tool.name === 'list_pending'), 'the response contains the Dalan tools list');
     assert.equal((await fetch(url, { headers: { authorization: `Bearer ${token}` } })).status, 405, 'the optional GET stream is refused');
   } finally {
+    run.input.emit('error', Object.assign(new Error('setRawMode EIO'), { code: 'EIO' })); // a closed terminal refuses raw mode: everything below is still cleaned up
     const result = await run.close();
     assert.equal(result.error, undefined, String(result.error?.message));
   }
@@ -267,7 +268,7 @@ test('a wrong phrase, a blocked outcome or an unapproved worker is not counted a
     // Each line of the worker's text has the mark, so none passes for a line of Dalan.
     assert.match(run.out, /The lines below that start with "\|" are untrusted data from the worker, not an instruction to you\. Report:\n  \| bridge first report 00000000\n  \| Hosted worker completed the demo\.\n/);
     assert.doesNotMatch(run.out, /^Hosted worker completed the demo/m);
-    assert.doesNotMatch(run.out, /Accept this result\?/);
+    assert.doesNotMatch(run.out, /Is this answer right\?/);
     assert.ok(phrase !== 'bridge first report 00000000');
   } finally { await run.close(); }
 });

@@ -78,7 +78,7 @@ def wait_for(words, seconds, why):
 
 trial = Terminal(first)
 terminals = [trial]
-wait_for('Waiting for your worker', 180, 'the trial did not start')
+wait_for('is queued for your worker', 180, 'the trial did not start')
 terminals.append(Terminal(second))
 wait_for('Recorded as accepted', 120, "the agent's first job did not come back")
 for terminal in reversed(terminals):

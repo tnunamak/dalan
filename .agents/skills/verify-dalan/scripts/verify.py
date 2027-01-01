@@ -242,7 +242,7 @@ class Run:
         self.bridge=self.start("trial",self.cli,"try","--local","--home",str(self.trial),"--port",str(self.port))
         if pause:self.hold_server(pause)
         if meanwhile:meanwhile()
-        self.wait(lambda:"Self-check passed" in self.raw("trial") and "Waiting for your worker." in self.raw("trial"),
+        self.wait(lambda:"Self-check passed" in self.raw("trial") and "Waiting for the agent" in self.raw("trial"),
                   "trial self-check")
         m=re.search(r"Job (req_[0-9a-f-]+) is queued for your worker",self.raw("trial"))
         if not m:raise Failed("trial did not name its queued first job")

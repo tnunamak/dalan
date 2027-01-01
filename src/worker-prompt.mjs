@@ -7,7 +7,8 @@ import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 export const workerPrompt = requestId =>
   `Request ${requestId} is your only job: claim it with Dalan, do what its brief asks, report progress and finish it with the claim_id. Stop if it is missing or cancelled. Claim no other job.`;
 
-// How a queued job starts when its worker neither polls nor gets a push. One line for every send, so it lives here once.
+// How a queued job starts when its worker neither polls nor gets a push. The cloud comes first: `worker run` under the name of a
+// cloud agent would replace its sign-in. One line for every send, so it lives here once.
 // The service does not know how the reader runs Dalan, so the CLI names its own command (`ownStartLine`).
 const START = 'Start it: dalan worker run ';
 export const ownStartLine = (line, dalan) => line.replace(START, () => `Start it: ${dalan} worker run `);
@@ -15,7 +16,7 @@ const COMMAND = '-- COMMAND (for example: -- opencode run --standalone --auto).'
 // A `dalan worker run` that has ended takes nothing, and no agent sits behind its sign-in that could be told to.
 export const stoppedLine = worker => `The runner of ${worker} (dalan worker run) is not running, so nobody takes this job now. ${START}${worker} ${COMMAND}`;
 export const startLine = worker =>
-  `Nothing shows that ${worker} is waiting for jobs. ${START}${worker} ${COMMAND} Or tell the agent connected as ${worker}: "Take the next Dalan job."`;
+  `Nothing shows that ${worker} is waiting for jobs. If it is an agent in the cloud that does not check on a schedule, such as ChatGPT, tell it there: "Take the next Dalan job." If it is an agent on this computer: ${START}${worker} ${COMMAND}`;
 
 // This is a local scheduling ceiling, not a grant, a wake source, or a tool permission.
 export function standingWorkerPrompt({ maxConcurrent = 1 } = {}) {

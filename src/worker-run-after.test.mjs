@@ -481,7 +481,7 @@ async function trial(t, env = {}, beforeRunner) {
   const says = pattern => until(() => pattern.test(out()), childOutput(child), { timeoutMs: 90_000, label: String(pattern) })
     .catch(error => { throw new Error(`${error.message}\n${out()}${err()}`); });
   t.after(async () => { await stopChild(child, { signal: 'SIGINT', graceMs: 15_000 }); });
-  await says(/Waiting for your worker\./);
+  await says(/Waiting for the agent/);
   const before = await beforeRunner?.(home);
   // Kept in its job's folder, as for a person, where this computer can do that.
   const open = confinementRefusal(node, { dir: home, env: process.env, userHome: w.user }) ? ['--unconfined'] : [];
@@ -530,4 +530,12 @@ test('beside `dalan try --local`, an answer of n leaves the runner with no acces
   assert.equal(await both.exited, 1);
   assert.match(both.runErr(), /^dalan: Nobody approved the sign-in in time, so this program has no access to your jobs\..*\n$/);
   assert.equal(fs.existsSync(both.signIn), false);
+});
+
+test('a trial that closes before the approval is named as the cause, not a late approval', async t => {
+  const gone = await trial(t, { DALAN_TEST_WORKER_RUN_SIGN_IN_MS: '60000' });
+  await gone.runSays(OWN_CODE);
+  gone.child.kill('SIGINT');
+  assert.equal(await gone.exited, 1);
+  assert.match(gone.runErr(), /^dalan: Dalan stopped before the sign-in was approved\. Start the trial again, then run the same line here again\./);
 });
