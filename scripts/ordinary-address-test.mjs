@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, createHash } from 'node:crypto';
 import { fixtureListening, reservedPort } from '../src/test-support/port.mjs';
@@ -179,8 +180,10 @@ try {
     const quote = word => `'${word}'`;
     const terminal = spawn('script', ['-qefc', [process.execPath, 'bin/dot-worker.mjs', 'connect', '--worker', 'finch'].map(quote).join(' '), '/dev/null'], { cwd: repo, env, stdio: ['pipe', 'pipe', 'inherit'] });
     let out = '';
-    terminal.stdout.on('data', chunk => { out += chunk; });
-    const until = async words => { for (const end = Date.now() + 30_000; !out.includes(words);) { assert.ok(Date.now() < end && terminal.exitCode === null, `no "${words}" in:\n${out}`); await new Promise(resolve => setTimeout(resolve, 50)); } };
+    // Each piece of output is looked at as it comes; the end of the command or of the time limit ends the wait.
+    const gone = once(terminal, 'exit').then(() => { throw new Error(`the command ended:\n${out}`); });
+    gone.catch(() => {});
+    const until = words => Promise.race([gone, (async () => { while (!out.includes(words)) out += (await once(terminal.stdout, 'data', { signal: AbortSignal.timeout(30_000) }))[0]; })()]);
     try {
       await until('Type the code from the page:');
       assert.ok(out.includes(address) && !out.includes(secret));
