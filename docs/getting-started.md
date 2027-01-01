@@ -313,12 +313,12 @@ dalan worker deny assistant OWNER/REPO
 
 You need:
 
-- **Claude Code**
+- **Claude Code,** signed in with your own account. Dalan itself needs no account
 - **macOS or Linux.** On Windows, use WSL.
 - **[Node.js](https://nodejs.org) 24 or newer, and Git**
 - **On Linux, `bubblewrap`,** which keeps opencode away from your other files. On Ubuntu: `sudo apt install bubblewrap`
 
-**1. Start Dalan** and leave it running. If npm asks whether to install it, type `y`.
+**1. Start Dalan** and leave it running. If npm asks whether to install it, type `y`. If you installed Dalan already, you can type `dalan` in place of `npx @tnunamak/dalan` in all these steps.
 
 ```sh
 npx @tnunamak/dalan try --local

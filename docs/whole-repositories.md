@@ -136,6 +136,8 @@ claude plugin uninstall dalan
 npm uninstall -g @tnunamak/dalan
 ```
 
+With Codex CLI, use `codex plugin remove dalan@dalan-local` in place of the second line, and delete the Dalan line from `~/.codex/AGENTS.md`.
+
 <a id="from-a-terminal"></a>
 
 ## Ask from a terminal

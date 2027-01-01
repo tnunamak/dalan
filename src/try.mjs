@@ -257,6 +257,11 @@ export function fullWindowNotice(say, resetCommand) {
   };
 }
 
+// The end of a log. A crash of Node ends in details, so the line that names the error comes first when the end leaves it out.
+export function lastLines(logged) {
+  const lines = logged.split('\n'), end = lines.slice(-5), named = lines.findLast(line => /^\w*Error\b.*: /.test(line));
+  return (named && !end.includes(named) ? [named, ...end] : end).join('\n');
+}
 // A trial's own last lines: what stopping it does, in place of the sign-in lifetime.
 export const trialEnding = (limit = '') => [`It can reach Dalan only while this trial runs${limit}.`, 'Undo: stop the trial (Ctrl-C).'];
 // The grants an answer was given to. A trial reads them again after the answer and asks once more when they differ.
@@ -696,7 +701,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       startupTimings.push(`attempt ${attempt}: setup ${seconds(serverAt - attemptAt)}, server ${seconds(result.waitedMs)}`);
       if (result.ready) break;
       const logged = fs.readFileSync(logFile, 'utf8').trim();
-      const tail = logged.split('\n').slice(-5).join('\n');
+      const tail = lastLines(logged);
       const stopAt = clock.now();
       await stop();
       startupTimings[startupTimings.length - 1] += `, stop ${seconds(clock.now() - stopAt)}`;

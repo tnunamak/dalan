@@ -15,7 +15,7 @@ import { PassThrough } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { beginPairing, openSession, workJob } from '../src/demo-worker.mjs';
 import { checkPublicIdentity, verifyPublicReady } from '../src/try-exposure.mjs';
-import { connectAgent, finishedNotice, installedAgent, nextSteps, reviewFinishedJob, sendingAgent, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry, tryInternals } from '../src/try.mjs';
+import { connectAgent, finishedNotice, installedAgent, lastLines, nextSteps, reviewFinishedJob, sendingAgent, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry, tryInternals } from '../src/try.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { WORKER_INSTRUCTIONS } from '../src/worker-instructions.mjs';
 import { every, until } from '../src/test-support/until.mjs';
@@ -364,6 +364,12 @@ test('the agent that a person works in is connected with the command for that ag
   const steps = program => nextSteps({ agent: { program }, home: '/h', cli: 'dalan', ownCommand, example: runCwd });
   assert.match(steps('claude'), /exists already[\s\S]*one folder only[\s\S]*run the line of step 2 there too/);
   for (const program of ['codex', 'opencode']) assert.doesNotMatch(steps(program), /claude|Claude Code/);
+});
+
+test('a start that fails names the error, also when the crash ends in details', () => {
+  const end = ["  code: 'EPERM',", "  syscall: 'listen',", '  port: -1', '}', 'Node.js v24.24.0'];
+  assert.equal(lastLines(['Error: listen EPERM: operation not permitted', '    at Server.listen', ...end].join('\n')), ['Error: listen EPERM: operation not permitted', ...end].join('\n'));
+  assert.equal(lastLines('one\nError: two'), 'one\nError: two', 'said once');
 });
 
 test('option parsing is strict', () => {

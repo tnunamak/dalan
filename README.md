@@ -53,7 +53,7 @@ npm reports a permissions error, or `dalan` is not found? [Two lines repair it](
 **2. Connect a subagent.** Choose where it runs:
 
 - **In the cloud:** [Connect Muse, ChatGPT or another cloud agent and get your first change back](docs/whole-repositories.md). Finish there, including the steps for your repository and coding agent. After you paste one text, Muse looks for jobs every 15 minutes; a check can run late. ChatGPT takes a job only when you ask it: "Take the next Dalan job."
-- **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files and run commands without asking. With [opencode](https://opencode.ai) 2, once you have installed it and checked the version that runs in your shell:
+- **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files and run commands without asking. On Linux, run `systemctl --user status` first: if it fails, Dalan cannot stay running there, but [the trial](docs/getting-started.md#try-the-example) still can. With [opencode](https://opencode.ai) 2, once you have installed it and checked the version that runs in your shell:
 
   ```sh
   dalan service install --worker helper --local --enable-workspace
@@ -75,7 +75,7 @@ claude plugin install dalan --marketplace tnunamak/dalan
 
 > Make this library work in German, French, Spanish and Italian too. Each language gets its own grammar rules, a test file with at least 250 words, and a page in the docs.
 
-You don't have to mention Dalan. With ChatGPT, do mention it: "Use Dalan for one part of this." Then open ChatGPT, type `@`, choose **Dalan** and say "Take the next Dalan job." Until you do, the job waits.
+You don't have to mention Dalan. An agent on this computer takes each job by itself. With ChatGPT, do mention Dalan: "Use Dalan for one part of this." Then open ChatGPT, type `@`, choose **Dalan** and say "Take the next Dalan job." Until you do, the job waits.
 
 Your coding agent does small edits itself, hands out whole parts, and tells you when the work is back and [which tests ran](docs/whole-repositories.md#results). On Claude Code 2.1.332 or newer, [background jobs](docs/clients/claude-code.md#delegate-and-get-the-result) appear in `/tasks`.
 
