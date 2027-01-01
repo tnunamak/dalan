@@ -43,7 +43,7 @@ import { REFUSED_BEFORE_WRITE, publicationReasonHelp, shellWord } from './patch-
 import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
-import { serviceHomeFor } from './default-home.mjs';
+import { readDefaultHome, serviceHomeFor } from './default-home.mjs';
 import { submitIntent, senderIsDone, alreadySentNote } from './submit-intent.mjs';
 import { callerWakeDecision, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_NO_SESSION } from './wake.mjs';
 import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-recovery.mjs';
@@ -1798,7 +1798,9 @@ async function* inputFrames(input, limit) {
 export function unreadMessages({env=process.env,address=()=>null,waitMs=2_000,look=async()=>{
   const {session,thread}=sentBy(env), consumer=address()??session;
   const query=new URLSearchParams({messages:'1',...(consumer?{consumer}:{}),...(thread?{thread}:{})});
-  return (await ownerLink(env).call('/owner-inbox/turn?'+query,{timeoutMs:waitMs})).line;
+  // The same home as the tools, which run the CLI: a bridge can also live directly in the user's home.
+  const home=env.DALAN_HOME||readDefaultHome(env)||env.HOME||os.homedir();
+  return (await ownerLink({...env,DALAN_HOME:home}).call('/owner-inbox/turn?'+query,{timeoutMs:waitMs})).line;
 }}={}) {
   return method=>{
     const asked=!env[RUN_MARKER]&&(method==='tools/call'||!env.CLAUDE_PLUGIN_ROOT&&['initialize','server/discover'].includes(method));
