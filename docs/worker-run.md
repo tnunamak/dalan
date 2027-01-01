@@ -25,7 +25,7 @@ The check knows the settings of Claude Code, OpenCode, Codex, Gemini and Cursor 
 
 The code of a stranger's pull request can still do harm when your agent runs its tests. For such jobs, use a container or a separate account.
 
-Leave about 1.5 GB of memory free for each OpenCode that runs at the same time. When the computer runs out of memory, the system kills the command, and the runner says so.
+Leave about 1.5 GB of memory free for each OpenCode that runs at the same time. When the computer runs out of memory, the system kills the command, and the runner says so. Dalan [stops a job before that](#stop-limits-and-failures).
 
 ## In a trial, the agent is kept in its job's folder
 
@@ -49,7 +49,7 @@ In a folder that is kept, Git's settings and hooks get a new name with `.set-asi
 - The result. When you put the change into your project and run it or its tests, it runs with your rights. Read it first.
 - On a Mac, a program that the agent started can go on after the job. It stays shut in, but it keeps the network and the pass. When Dalan itself was cut off, it gives the job out again only after such a program has ended, and names its process number until then.
 - Names. On a Mac it can see that a file exists, and its size and date, but not what is in it.
-- How much memory, processor time and disk it uses.
+- How much processor time and disk it uses. For memory there is only [the limit that protects your computer](#stop-limits-and-failures).
 - Printing the list of processes: `ps` does not run in there on a Mac, and `mktemp` needs a file name there, because macOS gives it a folder that is closed.
 - A fault in the system's own protection. On Linux, with bubblewrap 0.8 or newer, the agent can also make no user namespace of its own, which leaves it less of the system's kernel to try. A sandbox that the agent or a browser brings along then does not start in there.
 
@@ -119,6 +119,8 @@ This stops mistakes, not a hostile agent. Outside a trial the command runs with 
 - **A command that ends at once with an error** (a used-up allowance, a missing sign-in), or that meets its usage limit in the first 30 s (a known message of Claude Code, Codex or OpenCode is all that it prints, or the last line before it ends with an error, or OpenCode's log says so), gives the job back, and the runner stops with what the command said. It takes no job until you start it again. The job stays with this worker, and whoever sent it is told at once what the command said, which other workers are free and how to use one. After a refusal of the job, that message gives no command. Changes the command made before it stopped are kept and are not sent; the next start names the folder again.
 - **Three jobs in a row that fail within 30 s** also stop the runner.
 - **A runner that was killed** stops what its command left running when you start it again, then puts that job back if it is still its own. If it cannot prove that the command has stopped, it says so and takes no job. On Linux that includes a program that may be the command's but does not show it, such as a key agent that the command started: the message gives its process number.
+
+**Too much memory.** Dalan stops a job in two cases: the agent and everything it started hold more than half of the computer's memory while the computer is running out (on Linux: less than a tenth of it and less than 4 GB left; on a Mac: the system calls it critical), or they hold more than the computer has. The sender then reads how much it was. A big build or test run on a computer with room goes on. This holds for every agent, also outside a trial.
 
 ## Not covered
 

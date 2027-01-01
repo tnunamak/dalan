@@ -48,6 +48,11 @@ if (mode === 'limiterror' || mode === 'limitlate') setTimeout(() => { console.er
 if (mode === 'quota') console.log('The free quota of this account is used up.');
 if (mode === 'fail') { console.error('You have used up your free quota.'); process.exit(3); }
 if (mode === 'killed') fs.writeSync(2, 'File not found\\n'), process.kill(process.pid, 'SIGKILL');
+// Two programs, each below half of the 400 MB that a test pretends, together above it.
+if (mode === 'heavy') {
+  const hold = 'const b = Buffer.alloc(130 * 1024 ** 2, 1); setInterval(() => b[0]++, 1000);';
+  spawn(process.execPath, ['-e', hold], { stdio: 'ignore' }); console.log('heavy work'); eval(hold);
+}
 if (mode === 'stubborn') { process.on('SIGTERM', () => {}); console.log('still here'); setInterval(() => {}, 1000); }
 if (mode === 'crash') setTimeout(() => { console.error('It broke half way.'); process.exit(3); }, 3500);
 // OpenCode 1 at its limit: a line in its log, no word, no end. 'loglimit' is that; in 'logon' its log then shows an answer. In 'loglate' the

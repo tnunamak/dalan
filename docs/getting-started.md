@@ -324,7 +324,7 @@ You need:
 npx @tnunamak/dalan try --local
 ```
 
-**2. In a second terminal, let opencode wait for jobs.** The first line installs it. An older executable may still be first on your PATH, even after a successful global install. Check `opencode --version` before using the worker command below: it is for opencode 2; for opencode 1, leave out `--standalone`. **On a Mac, use opencode 2:** opencode 1 may not finish its job there, and can use many gigabytes of memory.
+**2. In a second terminal, let opencode wait for jobs.** The first line installs it. An older executable may still be first on your PATH, even after a successful global install. Check `opencode --version` before using the worker command below: it is for opencode 2; for opencode 1, leave out `--standalone`.
 
 ```sh
 npm install -g --allow-scripts=@opencode/cli @opencode/cli

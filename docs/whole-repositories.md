@@ -13,7 +13,7 @@ The commands name the worker `muse`. The line for ChatGPT stands below each one 
 ## Install it
 
 - Already installed Dalan from the README? Skip `npm install -g @tnunamak/dalan`. Otherwise run it once. [Check where Dalan looks for Git and Python](getting-started.md#1-install).
-- On Linux, run `systemctl --user status` first. You need a running systemd user manager. On a Mac, install as your usual user and stay logged in while jobs run.
+- On Linux, run `systemctl --user --no-pager status` first. You need a running systemd user manager. On a Mac, install as your usual user and stay logged in while jobs run.
 - Have your repository on GitHub with your work committed and pushed. For a private repository, sign in with the [GitHub CLI](https://cli.github.com) on this computer using `gh auth login`.
 - If you did the public trial, [save any results you want](service-setup.md#move-from-a-trial-to-a-service), then [stop and remove it](connect-muse-or-chatgpt.md#stop). If you set `DALAN_HOME` for the trial, run `unset DALAN_HOME`.
 
@@ -97,7 +97,7 @@ claude plugin install dalan --marketplace tnunamak/dalan
 
 Did you already run `dalan service plugins on` and the Claude Code line it printed? Then skip this command: two Dalan plugins show every tool twice.
 
-For Codex CLI, run `dalan service plugins on`, then the `Codex:` line that it prints, and add the Dalan line to `~/.codex/AGENTS.md`. [More about Codex](clients/codex-cli.md#let-codex-hand-out-work-by-itself)
+For Codex CLI, run `dalan service plugins on`, then the `Codex:` line that it prints. To let Codex hand out work by itself, also add the Dalan line to `~/.codex/AGENTS.md`. [More about Codex](clients/codex-cli.md#let-codex-hand-out-work-by-itself)
 
 Start a new session of your coding agent in the repository. For [another coding agent](clients/README.md), follow its guide. For this example, substitute your worker and your test command.
 

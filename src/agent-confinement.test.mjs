@@ -89,6 +89,19 @@ test('a folder of the agent goes away also when it made a part of it read-only, 
   assert.deepEqual([fs.existsSync(home), fs.readdirSync(outside), fs.statSync(outside).mode & 0o777], [false, ['mine'], 0o755]);
 });
 
+test('on a Mac opencode cannot write in its settings folder, so that it installs nothing there; other agents get no such folder', () => {
+  for (const [name, closed] of [['opencode', true], ['claude', false]]) {
+    const folder = scratchDir('shut-settings-'), cwd = path.join(folder, 'work'), program = path.join(folder, name);
+    fs.mkdirSync(cwd); fs.writeFileSync(program, '#!/bin/sh\n', { mode: 0o755 });
+    const home = makeAgentHome(folder), settings = path.join(home, '.config', 'opencode');
+    try {
+      confined([program], { cwd, home, env: { PATH: '/usr/bin:/bin' }, userHome: folder, platform: 'darwin' });
+      assert.equal(fs.existsSync(settings), closed);
+      if (closed) assert.throws(() => fs.writeFileSync(path.join(settings, 'package.json'), '{}'), /EACCES/);
+    } finally { removeAgentFolder(home); }
+  }
+});
+
 test('Claude Code gets the short-lived pass of its own sign-in, and never a lasting key, also not the one in your terminal', () => {
   const user = scratchDir('shut-signin-'), file = path.join(user, '.claude', '.credentials.json'), now = 1_000_000, hour = 3_600_000;
   const signIn = (program, env = {}, run) => agentSignIn(program, env, user, { platform: run ? 'darwin' : 'linux', now, run });
