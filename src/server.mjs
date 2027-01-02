@@ -1,3 +1,4 @@
+import { safeGithubFailure } from './github-fetch-failure.mjs';
 import {createReadyLookWatch,formatReadyLook} from './ready-look-watch.mjs';
 import { keptFromCorrected, keptPathsNote, namesPaths, sentPaths } from './correction-repository.mjs';
 import { unknownJobHelp } from './unknown-job-help.mjs';
@@ -149,7 +150,7 @@ import { requesterLocalContextMaxBytes, withholdRequesterText } from './requeste
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
 import { preparationPause, preparationTry, tellPreparationFailed } from './destinations/preparation-wait.mjs';
 import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, followupAlertKey, refusedAssignment, refusalWords, startWaitsFor, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
-import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
+import { adviceFor, notStoredAdvice, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
 import { admitImplementation, unfinishedLook, untestedCheckNote } from './check-readiness.mjs';
@@ -5591,9 +5592,10 @@ const adminServer=http.createServer(async(req,res)=>{
     let notStored=false;
     if(infrastructure&&sentId!==null&&!mutationMayHaveCommitted&&preparing?.only())
       try { notStored=!store.hasAssignment(sentId)&&!store.pullQueue.row(sentId)&&!hasHeldFollowup(store.db,sentId); } catch { /* unreadable store: stay unconfirmed */ }
-    const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:notStored?[adviceFor('send_not_stored')]:adviceFromVerdict({verdict,reasons});
+    const githubFailure=notStored?safeGithubFailure(e.github_failure):null;
+    const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:notStored?[notStoredAdvice(githubFailure)]:adviceFromVerdict({verdict,reasons});
     json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(Number.isFinite(e.retry_after_seconds)&&reasons?{retry_after_seconds:e.retry_after_seconds}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
-      ...(rejected?{request_certainty:(infrastructure&&!notStored)||mutationMayHaveCommitted?'unconfirmed':'declined',...(notStored?{stored:false}:{})}:{}),...(!infrastructure&&rejected&&e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),error:notStored?adviceFor('send_not_stored').cause:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
+      ...(rejected?{request_certainty:(infrastructure&&!notStored)||mutationMayHaveCommitted?'unconfirmed':'declined',...(notStored?{stored:false,...(githubFailure?{github_failure:githubFailure}:{})}:{})}:{}),...(!infrastructure&&rejected&&e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),error:notStored?notStoredAdvice(githubFailure).cause:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
   } finally { preparing?.end(); endTurn?.(); if(tracked)admittedInFlight--; }
 });
 

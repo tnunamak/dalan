@@ -816,7 +816,18 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         if (!stillDenied) { const error = new Error(`a repository job for ${DENIED_REPO} was not refused after the grant; stopping`); error.tryKind = 'invariant'; throw error; }
         const repoId = `req_${randomUUID()}`;
         demoRun(repoId);
-        await submitRepo(DEMO_REPO, repoId);
+        // Dalan says "not stored" only when it is sure, so the same request can go once more.
+        const exampleReason = error => /"stored":false|send_not_stored/.test(error.message) ? /"reason":"((?:[^"\\]|\\.)*)"/.exec(error.message)?.[1] ?? 'no reason given' : null;
+        try { await submitRepo(DEMO_REPO, repoId); }
+        catch (first) {
+          if (exampleReason(first) === null) throw first;
+          fs.appendFileSync(logFile, `trial ${new Date().toISOString()}: the example repository was not ready: ${safeDiagnostic(first.message.replace(/\s+/g, ' '), 1000)}; trying once more\n`);
+          await clock.sleep(2000);
+          await submitRepo(DEMO_REPO, repoId).catch(error => {
+            const reason = exampleReason(error);
+            throw reason === null ? error : new Error(`A test agent did a job without a repository, but the check with a small example repository failed twice. The example is on this computer, so this is not about GitHub or your accounts. The reason: ${safeDiagnostic(reason, 400)}`);
+          });
+        }
         await workRepositoryJob(mcpUrl, token, repoId, { sha: demoRepo.sha, signal });
         const repoDone = await job(repoId);
         if (repoDone.status !== 'finished' || !repoDone.report?.result?.includes(DEMO_TITLE) || !repoDone.report.result.includes(demoRepo.sha)) throw new Error(`repository demo job did not finish as expected: ${repoDone.status}`);

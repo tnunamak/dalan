@@ -6,15 +6,16 @@ Muse, Meta's hosted agent, can claim Dalan jobs through a remote MCP server. It 
 
 **Start at the computer where Dalan runs, before you open Muse.**
 
-1. In a terminal there, run `dalan connect --worker muse`. It prints an address that ends in `/mcp`, and waits. The address holds no secret.
+1. In a terminal there, run `dalan connect --worker muse`. It prints an address that ends in `/mcp`, and waits. The address is no secret; the code of step 3 is one.
 2. In a Muse chat, ask: "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. The address is ADDRESS", with the printed address in place of `ADDRESS`. Press **Connect** on the card.
 3. A Dalan page opens and shows a code. Type it in the terminal. Read which app asks and what it may do, then type `yes`. If the time runs out, run the command again and start the sign-in again in the app. You have ten minutes.
-4. Submit a job with `--worker muse`, and ask Muse to claim and finish that request ID.
-5. So that you don't have to ask for each job, [let Muse check by itself](#let-muse-check-by-itself).
+4. Let it read a repository: `dalan worker allow muse OWNER/REPO`.
+5. Submit a job with `--worker muse`, and ask Muse to claim and finish that request ID.
+6. So that you don't have to ask for each job, [let Muse check by itself](#let-muse-check-by-itself).
 
 Full walk-through, from Codex CLI as the requester: [Codex CLI to Muse](../codex-to-muse.md).
 
-**A second Muse account?** Run `dalan connect --worker muse-two`, or any other name. Each account gets its own worker, and `dalan connect revoke NAME` removes one without the others.
+**A second Muse account?** Run `dalan connect --worker muse-two`, or any other name. Each account gets its own worker with its own repositories and its own text to paste, and `dalan connect revoke NAME` removes one without the others.
 
 **Not at the computer?** See [connect from your phone](README.md#connect-from-your-phone).
 

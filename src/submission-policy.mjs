@@ -1,3 +1,4 @@
+import { safeGithubFailure } from './github-fetch-failure.mjs';
 import { defaultPath } from './paths.mjs';
 import { serviceHomeFor } from './default-home.mjs';
 import { secretContent, secretContentRule, hasSecretContent, redactOutput, registerSecret, registeredSecrets } from './redaction.mjs';
@@ -743,7 +744,7 @@ function validateSubmissionChecked(assignment,options) {
 // The files of a pinned input and its change, from the bridge's own copy of the repository.
 function scanRepository(input,worker) {
   let mirror;
-  try { mirror=prepareGithubRepo(input,{worker}); } catch(error) { if(error.code==='DOT_BRIDGE_INVALID_INPUT'||error.repositoryDownload) throw error;throw infrastructureError(error.message); }
+  try { mirror=prepareGithubRepo(input,{worker}); } catch(error) { if(error.code==='DOT_BRIDGE_INVALID_INPUT'||error.repositoryDownload||safeGithubFailure(error.github_failure)) throw error;throw infrastructureError(error.message); }
   const revision=input.head_sha||input.base_sha;
   const tree=git(mirror,['ls-tree','-r','-z',revision]).split('\0').filter(Boolean).map(entry=>{const tab=entry.indexOf('\t');if(tab<0) throw infrastructureError('submission scope scanner failed');return {mode:entry.slice(0,6),path:entry.slice(tab+1)};});
   const files=tree.map(entry=>entry.path),symlinks=tree.filter(entry=>entry.mode==='120000').map(entry=>entry.path);
@@ -1386,7 +1387,7 @@ export function awaitSubmissionScanner(worker, assignment, options = {}) {
     // The worker holds a snapshot of the registry taken when it started. A secret registered later is checked here,
     // in the main thread, before any verdict is returned.
     const lateSecret=()=>{try{return hasSecretContent(renderAssignment(assignment));}catch{return false;}};
-    worker.once('message',message=>{replied=true;clearTimeout(timer);if(message.policy) options.onPolicy?.(message.policy); if(lateSecret()) { let refusal;try { refusal=secretTextRefusal(renderAssignment(assignment)); } catch { refusal=new Error('hard sensitive content exclusion'); }reject(refusal); }else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{},message.pinnedSourceUnavailable===true?{pinnedSourceUnavailable:true}:{},typeof message.sensitive_path==='string'?{sensitive_path:message.sensitive_path,sensitive_field:typeof message.sensitive_field==='string'?message.sensitive_field:null}:{},message.secret_place?{secret_place:message.secret_place}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
+    worker.once('message',message=>{replied=true;clearTimeout(timer);if(message.policy) options.onPolicy?.(message.policy); if(lateSecret()) { let refusal;try { refusal=secretTextRefusal(renderAssignment(assignment)); } catch { refusal=new Error('hard sensitive content exclusion'); }reject(refusal); }else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?Object.assign(infrastructureError(message.error),{github_failure:safeGithubFailure(message.github_failure)}):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{},message.pinnedSourceUnavailable===true?{pinnedSourceUnavailable:true}:{},typeof message.sensitive_path==='string'?{sensitive_path:message.sensitive_path,sensitive_field:typeof message.sensitive_field==='string'?message.sensitive_field:null}:{},message.secret_place?{secret_place:message.secret_place}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
     worker.once('error',error=>{clearTimeout(timer);reject(infrastructureError(error.message));});
     worker.once('exit',code=>{
       clearTimeout(timer);
@@ -1402,5 +1403,5 @@ if(!isMainThread&&workerData?.operation==='submission') setImmediate(()=>{
   for(const secret of workerData.secrets??[]) registerSecret(secret);
   let policy;
   try {const warnings=[];parentPort.postMessage({assignment:validateSubmission(workerData.assignment,{...workerData.options,warnings,onPolicy:value=>{policy=value;}}),warnings,policy});}
-  catch(error) {parentPort.postMessage({error:error.message,code:error.code,policy,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,sensitive_field:error.sensitive_field,secret_place:error.secret_place,expandedPayload:error.expandedPayload??null,pinnedSourceUnavailable:error.pinnedSourceUnavailable===true,repositoryDownload:error.repositoryDownload});}
+  catch(error) {parentPort.postMessage({error:error.message,code:error.code,policy,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,sensitive_field:error.sensitive_field,secret_place:error.secret_place,expandedPayload:error.expandedPayload??null,pinnedSourceUnavailable:error.pinnedSourceUnavailable===true,repositoryDownload:error.repositoryDownload,github_failure:safeGithubFailure(error.github_failure)});}
 });

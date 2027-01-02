@@ -1,3 +1,5 @@
+import { githubFetchFailure } from './github-fetch-failure.mjs';
+import { safeDiagnostic } from './diagnostic.mjs';
 import { defaultPath,workspaceRoot } from './paths.mjs';
 import { normalizeFirstPartyBuild } from './delegated-build-output-cache.mjs';
 import { readEnv } from './env.mjs';
@@ -88,8 +90,8 @@ function parseCheckMetadata(text) {
 }
 
 export function githubAuthRecovery(error) {
-  if (!/could not read (?:Username|Password)|authentication failed|terminal prompts disabled|repository not found|gh:\s*(?:not found|not installed)|not logged in|no oauth token|not authenticated/i.test(error?.message ?? '')) return null;
-  return Object.assign(new Error('GitHub authentication failed. Install GitHub CLI, run `gh auth login` as the bridge service user, or set GH_TOKEN in the bridge service environment; confirm `gh` is on the service PATH, then retry the job.'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
+  if (githubFetchFailure(error?.message) !== 'auth') return null;
+  return Object.assign(new Error('GitHub authentication failed or the repository is not visible to the bridge service. Run `gh auth status` and `gh auth login` as the bridge service user with access to the repository. If the service already uses GH_TOKEN, check that credential instead.'), { code: 'DOT_BRIDGE_INFRASTRUCTURE', github_failure:'auth' });
 }
 
 
@@ -370,7 +372,11 @@ export function prepareGithubRepo(input,{worker}={}) {
         'fetch writers still settling',
         'Mirror fetch requires Python 3.8+ on Linux or macOS',
       ].find(message => lines.some(line => line.includes(message)));
-      throw Object.assign(new Error(reason || 'GitHub mirror fetch failed. Check that the bridge service can read the repository and retry.'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
+      // A repository on this computer (the trial's example) has no provider whose output must stay private, so its reason is shown.
+      if (!reason && path.isAbsolute(url)) throw Object.assign(new Error(`The copy of the repository on this computer failed: ${safeDiagnostic(error.message.replace(/\s+/g, ' '), 400)}`), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
+      const githubFailure=githubFetchFailure(error.message);
+      const detail={rate_limit:'GitHub’s rate limit has been reached.',network:'The connection to GitHub failed.',unknown:'GitHub mirror fetch failed. Dalan cannot tell why from the download alone.'}[githubFailure];
+      throw Object.assign(new Error(reason || detail), { code: 'DOT_BRIDGE_INFRASTRUCTURE', ...(reason ? {} : {github_failure:githubFailure}) });
     }
     if(status) throw Object.assign(new Error(downloadText(status)),{code:'DOT_BRIDGE_INFRASTRUCTURE',repositoryDownload:safeDownload(status)});
   };

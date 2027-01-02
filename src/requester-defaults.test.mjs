@@ -35,7 +35,7 @@ function fallbackFixture(gitRows, ghReply = null, { ghStderr = '', gitStderr = '
     calls.push([file, ...args]);
     assert.ok(file === 'gh' || file === 'git');
     const reply = file === 'gh' ? (typeof ghReply === 'function' ? ghReply(args) : ghReply) : typeof gitRows === 'function' ? gitRows(args, _options) : gitRows;
-    callback(reply === null ? Object.assign(new Error('fixture command unavailable'), { killed }) : null, reply, file === 'gh' ? ghStderr : gitStderr);
+    callback(reply === null ? Object.assign(new Error('fixture command unavailable'), { killed }) : null, file === 'gh' && ghStderr.startsWith('HTTP/') ? ghStderr : reply, file === 'gh' ? ghStderr : gitStderr);
   };
   const { resolve, change } = runInNewContext(
     source.replace(envImports, '').replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(policyImport, '').replace(localImport, '').replace(/^export /gm, '') + '\n({ resolve: resolveGithubCommit, change: resolveGithubPullRequestChange });',
@@ -92,7 +92,7 @@ test('Git fallback resolves only the current exact pull head, never the pull mer
     const f = fallbackFixture(refs([ALT_SHA, 'refs/pull/42/merge'], [SHA, 'refs/pull/42/head']));
     assert.equal(await f.resolve('o/r', ref), SHA);
     assert.deepEqual(f.calls, [
-      ['gh', 'api', 'repos/o/r/pulls/42', '--jq', '.head.sha'],
+      ['gh', 'api', 'repos/o/r/pulls/42', '--include', '--jq', '.head.sha'],
       ['git', 'ls-remote', fallbackRemote, 'refs/pull/42/head'],
     ]);
   }
@@ -141,7 +141,7 @@ test('without internet the message blames the connection, not the name, and keep
 test('GitHub full-SHA response remains authoritative and invalid input starts neither command', async () => {
   const f = fallbackFixture(null, SHA.toUpperCase() + '\n');
   assert.equal(await f.resolve('o/r', 'deadbeef'), SHA);
-  assert.deepEqual(f.calls, [['gh', 'api', 'repos/o/r/commits/deadbeef', '--jq', '.sha']]);
+  assert.deepEqual(f.calls, [['gh', 'api', 'repos/o/r/commits/deadbeef', '--include', '--jq', '.sha']]);
   const invalid = fallbackFixture(null);
   await assert.rejects(invalid.resolve('invalid repo', 'main'), { code: 'invalid_repo' });
   await assert.rejects(invalid.resolve('o/r', '--danger'), { code: 'invalid_base' });
@@ -665,4 +665,52 @@ test('a short commit name that the network cannot complete is completed in the c
       assert.match(error.message, /send the full 40-character commit, or a branch name$/);
       return true;
     });
+});
+
+test('rate-limit and authentication errors survive the existing unsuccessful Git fallback', async () => {
+  const reset = Math.floor(Date.now()/1000) + 1200;
+  for (const [stderr, expected] of [
+    [`HTTP/2 403 Forbidden\nx-ratelimit-remaining: 0\nx-ratelimit-reset: ${reset}\n\n`, /limit.*resets at.*(?:GMT|UTC|CST|CDT|EST|EDT|PST|PDT)/i],
+    ['gh: API rate limit exceeded (HTTP 403)', /limit.*gh auth login/i],
+    ['gh: Bad credentials (HTTP 401)', /gh auth status.*gh auth login/i],
+    ['gh: Forbidden (HTTP 403)', /cannot tell/i],
+  ]) {
+    const f = fallbackFixture(null, null, { ghStderr: stderr, gitStderr: 'fatal: fixture failure' });
+    await assert.rejects(f.resolve('o/r','main'), e => e.code === 'base_unresolved' && expected.test(e.message));
+  }
+  await assert.rejects(fallbackFixture('', null, {ghStderr:'gh: Not Found (HTTP 404)'}).resolve('o/r','main'), {message:'could not resolve main of o/r to a pushed commit'});
+});
+
+test('fake gh and git processes: headers, fixed errors and missing ref at the real execFile boundary', async t => {
+  const {spawnSync}=await import('node:child_process');
+  const folder=mkdtempSync(join(tmpdir(),'dalan-gh-fixture-'));
+  t.after(()=>rmSync(folder,{recursive:true,force:true}));
+  writeFileSync(join(folder,'gh'),`#!/bin/sh
+case "$SCENARIO" in
+ reset) printf 'HTTP/2 403 Forbidden\\r\\nx-ratelimit-remaining: 0\\r\\nx-ratelimit-reset: %s\\r\\n\\r\\n' "$RESET"; printf 'gh: API rate limit exceeded (HTTP 403) fixture-secret\\n' >&2;;
+ noreset) printf 'gh: API rate limit exceeded (HTTP 403) fixture-secret\\n' >&2;;
+ auth) printf 'gh: Bad credentials (HTTP 401) fixture-secret\\n' >&2;;
+ missing) printf 'gh: Not Found (HTTP 404) fixture-secret\\n' >&2;;
+ network) printf 'error connecting to api.github.com fixture-secret\\n' >&2;;
+ *) printf 'gh: Forbidden (HTTP 403) fixture-secret\\n' >&2;;
+esac
+exit 1
+`,{mode:0o700});
+  writeFileSync(join(folder,'git'),`#!/bin/sh
+case "$SCENARIO" in
+ missing) exit 0;;
+ auth) printf 'fatal: Authentication failed for https://fixture-secret@github.com/o/r\\n' >&2;;
+ network) printf 'fatal: Could not resolve host: github.com fixture-secret\\n' >&2;;
+ *) printf 'fatal: unable to access repository: HTTP 403 fixture-secret\\n' >&2;;
+esac
+exit 1
+`,{mode:0o700});
+  const entry=new URL('./requester-defaults.mjs',import.meta.url).href;
+  for(const [SCENARIO,pattern] of [['reset',/resets at/],['noreset',/rate limit.*gh auth login/],['auth',/gh auth status.*gh auth login/],['missing',/^could not resolve main of o\/r to a pushed commit$/],['network',/could not reach GitHub/],['ambiguous',/cannot tell/]]) await t.test(SCENARIO,()=>{
+    const result=spawnSync(process.execPath,['--input-type=module','-e',`process.env.DALAN_TEST_NO_GITHUB='0'; const {resolveGithubCommit}=await import(${JSON.stringify(entry)}); try {await resolveGithubCommit('o/r','main');process.exitCode=2;} catch(e){console.log(JSON.stringify({code:e.code,message:e.message}));}`],{encoding:'utf8',env:{...process.env,SCENARIO,RESET:String(Math.floor(Date.now()/1000)+1200),PATH:folder+':'+process.env.PATH,NODE_OPTIONS:''}});
+    assert.equal(result.status,0,SCENARIO);
+    const value=JSON.parse(result.stdout);
+    assert.equal(value.code,'base_unresolved');assert.match(value.message,pattern,SCENARIO);
+    assert.doesNotMatch(result.stdout+result.stderr,/fixture-secret/);
+  });
 });

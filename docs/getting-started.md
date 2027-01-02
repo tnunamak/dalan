@@ -150,7 +150,7 @@ dalan connect approve CODE --worker assistant
 
 For a program on this computer, copy the command that `pending` prints after `APPROVE`: it also names the address the code goes back to, and the short form is refused. Type the six characters in parentheses at the prompt. See [local worker clients](worker-clients.md).
 
-Keep the connector URL and pairing codes private. Worker-specific steps are in the [worker guides](workers/README.md).
+Keep the code private, and the private link if you use one. The address that `dalan connect --worker NAME` prints is no secret. Worker-specific steps are in the [worker guides](workers/README.md).
 
 <a id="send-jobs-from-your-local-agent"></a>
 
@@ -322,11 +322,15 @@ You need:
 - **[Node.js](https://nodejs.org) 24 or newer, and Git**
 - **On Linux, `bubblewrap`,** which keeps opencode away from your other files. On Ubuntu: `sudo apt install bubblewrap`
 
+You need a second and a third terminal window. Do you only want to see Dalan run? Step 1 is enough, without Claude Code or opencode.
+
 **1. Start Dalan** and leave it running. If npm asks whether to install it, type `y`. If you installed Dalan already, you can type `dalan` in place of `npx @tnunamak/dalan` in all these steps.
 
 ```sh
 npx @tnunamak/dalan try --local
 ```
+
+After some seconds it says `✔ Self-check passed`: a small test agent took a job and brought it back. Then it waits for your agent. To stop here, press Ctrl-C and [remove the trial](#remove-the-trial).
 
 **2. In a second terminal, let opencode wait for jobs.** The first line installs it. An older executable may still be first on your PATH, even after a successful global install. Check `opencode --version` before using the worker command below: it is for opencode 2; for opencode 1, leave out `--standalone`.
 
@@ -352,10 +356,12 @@ Then say:
 
 **All three tests pass** when Claude Code has put the fix in.
 
+<a id="remove-the-trial"></a>
+
 **To remove the trial:**
 
 1. Press Ctrl-C in the first two terminals, and close Claude Code.
-2. In the example's folder, run `claude mcp remove dalan --scope local`.
+2. If you did step 3, go to the example's folder and run `claude mcp remove dalan --scope local`.
 3. Delete the trial's folder: `rm -rf ~/.local/share/dalan-trial`
 
 **Do you want to keep using Dalan?** Remove the trial as above, then [set it up](../README.md#quickstart). The lasting one starts empty and takes nothing over from the trial.

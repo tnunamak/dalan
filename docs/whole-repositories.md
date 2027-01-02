@@ -12,8 +12,11 @@ The commands name the worker `muse`. The line for ChatGPT stands below each one 
 
 ## Install it
 
+<a id="systemd"></a>
+
+- On Linux, run `systemctl --user --no-pager status` before you install. A list of services means that Dalan can stay running here. If it says that it cannot connect, log in to this computer as your usual user, not through `su` or `sudo -i`, and run it again. On WSL, [turn on systemd](https://learn.microsoft.com/windows/wsl/systemd). If it still fails, as in most containers, use another computer for a cloud agent. [The trial](getting-started.md#try-the-example) works here.
+- On a Mac, install as your usual user and stay logged in while jobs run.
 - Already installed Dalan from the README? Skip `npm install -g @tnunamak/dalan`. Otherwise run it once. [Check where Dalan looks for Git and Python](getting-started.md#1-install).
-- On Linux, run `systemctl --user --no-pager status` first. You need a running systemd user manager. On a Mac, install as your usual user and stay logged in while jobs run.
 - Have your repository on GitHub with your work committed and pushed. For a private repository, sign in with the [GitHub CLI](https://cli.github.com) on this computer using `gh auth login`.
 - If you did the public trial, [save any results you want](service-setup.md#move-from-a-trial-to-a-service), then [stop and remove it](connect-muse-or-chatgpt.md#stop). If you set `DALAN_HOME` for the trial, run `unset DALAN_HOME`.
 
@@ -40,7 +43,7 @@ dalan service install --worker muse --enable-workspace --public-url https://YOUR
 
 </details>
 
-Look for `Dalan is installed and running.` and the file path after `Connector URL (keep private)`.
+Look for `Dalan is installed and running.` It also names a file with a private link, for agents that cannot use the address of step 3. Leave that one closed.
 
 <a id="connect"></a>
 
@@ -52,7 +55,7 @@ dalan connect --worker muse
 
 For ChatGPT: `dalan connect --worker chatgpt`
 
-It prints an address that ends in `/mcp`, and waits. You have ten minutes. The address holds no secret, so you can paste it into a chat.
+It prints an address that ends in `/mcp`, and waits. You have ten minutes. The address is no secret, so you can paste it into a chat. The code is one: type it only into this terminal.
 
 - **Muse.** Ask in a chat, "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan. The address is ADDRESS", with the printed address in place of `ADDRESS`. When the card appears, press **Connect**.
 - **ChatGPT.** In [Plugins](https://chatgpt.com/plugins), choose **+ → Add custom MCP server**. Review the warning and choose **Create as a plugin**. Name it `Dalan`, paste the address and select **OAuth** if asked. [If you see Developer mode instead](connect-chatgpt.md#chatgpt-user-setup).
@@ -102,9 +105,9 @@ dalan get ID
 Look for `Worker:` and the job's state. `queued` means it is waiting, `claimed` means a worker took it, and `finished` means a report came back. [If it stays queued](cookbook/08-troubleshooting.md#a-job-nobody-picks-up), check the same ID again. If the report says `blocked` or `failed`, read the reason before going on.
 
 - **The worker's tests.** Read its report. If it sent the commands separately, look for `worker runs` and `output 1` below it. [See an example and how to read more output](features/reading-results.md#test-output).
-- **Tests on your computer.** On Linux you can [let Dalan run them too](features/tested-results.md). The `Tests:` line tells you what Dalan recorded for the patch. It can say `Dalan has no test result for this change` even when the worker ran tests. On a Mac, Dalan does not run these checks.
+- **Tests on your computer.** On Linux you can [let Dalan run them too](features/tested-results.md). The `Tests:` line tells you what Dalan recorded for the patch. This line is about tests that Dalan ran itself, not about the worker's. `Dalan has no test result for this change` is normal when you have not turned them on. On a Mac, Dalan does not run these checks.
 
-Review the patch. Ask your coding agent to apply it if you want it, or tell it to leave your files alone. Check `git diff` and run your project's tests after applying.
+Review the patch: `dalan apply ID --dry-run` names its files and the command that saves it for reading. Ask your coding agent to apply it if you want it, or run `dalan apply ID` yourself. Check `git diff` and run your project's tests after applying.
 
 **7. Let Muse take jobs by itself.** Paste the text from the approval once into the same chat. `dalan worker prompt muse --for muse` prints it again. Muse then looks for jobs every 15 minutes, and you no longer have to ask for each one. Each check uses some of your allowance even when there is no job. Checks can run late and continue [until you stop them](workers/muse.md#let-muse-check-by-itself). In ChatGPT, ask in the chat for each job.
 

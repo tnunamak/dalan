@@ -1,3 +1,4 @@
+import { safeGithubFailure } from './github-fetch-failure.mjs';
 import { safeDownload } from './first-download.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import {ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
@@ -33,7 +34,7 @@ function validAdminVerdict(value) {
 export function admissionRefusalEvidence(route,status,value,method='POST') {
   if(method!=='POST'||route!=='/submit'||value?.request_certainty!=='declined')return {};
   if(status===503&&value.code==='t3_metadata_timeout')return {code:value.code,action:'submit'};
-  if(status===503&&value.stored===false)return {code:'send_not_stored',action:'submit'};
+  if(status===503&&value.stored===false)return {code:'send_not_stored',action:'submit',...(safeGithubFailure(value.github_failure)?{github_failure:safeGithubFailure(value.github_failure)}:{})};
   if(status===409&&value.code==='admission_deferred'&&value.verdict==='defer') {
     const hint=safeDeferHint(value.retry_after_seconds);
     return {code:value.code,action:'submit',...(hint===undefined?{}:{retry_after_seconds:hint})};
