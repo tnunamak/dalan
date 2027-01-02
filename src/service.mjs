@@ -19,7 +19,7 @@ import { forgetWakeAddress, keepWakeAddress } from './signal.mjs';
 import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
 import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, setupNotTaken, sharedFolderRefusal } from './gozar-routes.mjs';
-import { cliCommand, NPM_INSTALL_DALAN, onlyThroughNpx, packageInNpxCache, shellQuote, typedCommand } from './cli-name.mjs';
+import { cliCommand, dalanOnPath, NPM_INSTALL_DALAN, onlyThroughNpx, packageInNpxCache, shellQuote, typedCommand } from './cli-name.mjs';
 import { ownCommands } from './connect-cli.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { routeCustodyPath } from './route-custody.mjs';
@@ -632,18 +632,24 @@ export const noLastingRouteMessage = (worker = 'assistant', lacksOnlySetup = [],
 // lines name the home when a plain `dalan` uses another one.
 export const localNextLines = ({ worker, home, env = process.env }) => {
   const other = readDefaultHome(env) === home ? '' : `DALAN_HOME=${SAFE_PATH.test(home) ? home : shellQuote(home)}`;
-  const dalan = other ? `${other} dalan` : 'dalan', npx = onlyThroughNpx(process.argv[1], env);
+  const dalan = other ? `${other} dalan` : 'dalan', npx = onlyThroughNpx(process.argv[1], env), found = dalanOnPath(env);
   return [
     'Next: start the agent that will do the jobs, and leave it running in a terminal.',
     `${agentMay(false)}`,
     `  ${dalan} worker run ${worker} -- ${AGENTS.find(agent => agent.program === 'claude').run}`,
     '  With opencode 2, put this after the two dashes: opencode run --standalone --auto (opencode 1: without --standalone)',
     '  The first time, it asks you to type six characters that it shows.',
-    'Then let the agent you work in send it jobs. For Claude Code:',
-    // docs/clients/claude-code.md
-    `  claude mcp add --scope user dalan ${other ? `--env ${other} ` : ''}-- ${npx ? 'npx -y @tnunamak/dalan' : '"$(command -v dalan)"'} mcp`,
-    '  If you added a trial of Dalan to Claude Code before, that entry still wins in its project. In each folder where you added it, run:',
-    '  claude mcp remove dalan --scope local',
+    // The plugin, as in the README: only with it does Claude Code hand out work by itself. It starts a plain `dalan`, so where
+    // that is not on the PATH, or means another home, Claude Code gets the tools alone.
+    ...(other || npx || !found ? ['Then let the agent you work in send it jobs. For Claude Code:',
+      `  claude mcp add --scope user dalan ${other ? `--env ${other} ` : ''}-- ${npx ? 'npx -y @tnunamak/dalan' : found ? '"$(command -v dalan)"' : cliCommand(process.argv[1], env)} mcp`,
+      '  If you added a trial of Dalan to Claude Code before, that entry still wins in its project. In each folder where you added it, run:',
+      '  claude mcp remove dalan --scope local',
+    ] : ['Then let the agent you work in hand out work by itself. For Claude Code:',
+      '  claude plugin install dalan --marketplace tnunamak/dalan',
+      '  If you added Dalan to Claude Code before with "claude mcp add", take that entry out, in the folder where you added it:',
+      '  claude mcp remove dalan',
+    ]),
     `  For another agent: ${dalan} setup --client NAME (names: dalan setup --help)`,
     `Codex CLI, or another agent that signs in to Dalan by itself, as the worker: ${docsUrl('docs/worker-clients.md')}`,
     `If something does not work: ${dalan} doctor`,
@@ -1357,7 +1363,8 @@ export async function serviceMain(argv, seams = {}) {
     for (const warning of result.warnings ?? []) out(`Warning: ${warning}`);
     if (result.started) {
       out(result.auto_update ? 'Updates: automatic, once a day' : `Dalan does not update itself. To turn that on: ${dalan} service auto-update on`);
-      print(`For a Claude Code or Codex plugin that follows Dalan updates, run ${dalan} service plugins on instead of adding a separate MCP entry.`);
+      // A local install names one way for Claude Code below, the one of the README.
+      if (!result.local) print(`For a Claude Code or Codex plugin that follows Dalan updates, run ${dalan} service plugins on instead of adding a separate MCP entry.`);
       const worker = o.workers?.[0] ?? result.workers?.[0] ?? 'WORKER';
       if (result.local) {
         for (const line of localNextLines({ worker, home: result.home, env })) print(line);

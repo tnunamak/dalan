@@ -126,6 +126,24 @@ export function buildDoctorLayers(facts) {
   return { layers, first_blocking, setup_readiness };
 }
 
+// Findings that no start of Dalan clears by itself: proofs that an owner collects for a managed installation. They say nothing
+// about whether jobs run, so the short text leaves them to `--all`.
+const PROOFS = new Set(['pinned_artifact', 'origin_assurance', 'worker_mcp', 'requester_mcp', 'restore_witness', 'independent_receipt', 'wake_chain']);
+// The short text: what stands in the way of jobs, and the step for each. Host checks are optional and have a line of their own.
+const silence = reason => reason.replace(/_(\d+)_min$/, (_, n) => n >= 2880 ? ` for ${Math.floor(n / 1440)} days` : n >= 120 ? ` for ${Math.floor(n / 60)} hours` : ` for ${n} minutes`);
+export function formatDoctorSummary({ layers, cli = 'dalan' }) {
+  const findings = layers.flatMap(entry => entry.findings).filter(f => f.status !== 'ok' && !PROOFS.has(f.id) && f.id !== 'host_executor_not_ready');
+  // Without an answer from the service nothing else could be read either.
+  const root = findings.find(f => ['no_bridge_home', 'service_not_running', 'snapshot_unavailable'].includes(f.id));
+  const shown = findings.filter(f => f.status === 'blocked' || f === root || !root);
+  // Jobs wait for as long as no worker has come for them, which is the usual state between the install and the first worker.
+  const seen = layers.find(entry => entry.name === 'w2_readiness')?.facts.workers, absent = Array.isArray(seen) ? seen.filter(row => row.last_activity_age_ms === null).map(row => row.name) : [];
+  const waiting = [...absent.map(name => `  worker ${name} has not come for a job yet: start it on this computer with ${cli} worker run ${name} -- COMMAND, or connect it with ${cli} connect --worker ${name}`),
+    ...(seen?.length === 0 ? [`  no worker yet: add one with ${cli} connect --worker NAME`] : [])];
+  if (!shown.length && !waiting.length) return [`No problem found on this computer. What waits for you, and your jobs: ${cli} status`];
+  return ['To do:', ...shown.map(f => `  ${silence(f.reason).replaceAll('_', ' ')}${f.status === 'unknown' ? ' (could not be read)' : ''}: ${f.remedy}`), ...waiting, ...(root ? [`  Then run ${cli} doctor again.`] : [])];
+}
+
 // Plain text: each layer, then one indented fix line (actor and remedy) under it for every finding that is not ok.
 export function formatDoctorLayers({ layers, first_blocking, setup_readiness }) {
   const ready=setup_readiness?[`Managed readiness: ${setup_readiness.managed_readiness}. Worker MCP: ${setup_readiness.worker_mcp}; requester MCP: ${setup_readiness.requester_mcp}.`,

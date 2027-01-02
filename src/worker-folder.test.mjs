@@ -829,7 +829,7 @@ test('what the repository ignores stays in the list of ignored files after a ren
   each.write('store/config', 'mine\n');
   const { tree } = await folderPatch(each.folder, each.start, env);
   for (let reading = 0; reading < 3; reading++)
-    assert.match(await each.settle({ have: tree, delivered: true }), /^Files that the repository ignores were not sent \((?:store\/, vendor\/|vendor\/, store\/)\)/, `reading ${reading}`);
+    assert.match(await each.settle({ have: tree, delivered: true }), /^Files that the repository ignores were not sent \((?:files in store\/, vendor\/|vendor\/, files in store\/)\)/, `reading ${reading}`);
   assert.deepEqual(['store/config', 'store/hooks', 'vendor/repo.git/config'].map(name => [fs.existsSync(each.at(name)), fs.existsSync(each.at(`${name}.set-aside-by-dalan`))]), Array(3).fill([false, true]));
   const tracked = await twice({ 'store/hooks/a.js': '//\n' }, { ignore: 'store/config\n' });
   tracked.write('store/config', 'one\n'); git(tracked.at(), 'add', '-f', 'store/config'); git(tracked.at(), 'commit', '-qm', 'two');

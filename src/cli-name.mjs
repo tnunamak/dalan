@@ -49,6 +49,9 @@ function firstDalan(folders) {
 // Any Dalan package on PATH hands over the same way as the one that started this run.
 const isDalan = file => { try { return JSON.parse(fs.readFileSync(path.join(path.dirname(file), '..', 'package.json'), 'utf8')).name === '@tnunamak/dalan'; } catch { return false; } };
 
+// Whether the person's own shell finds a `dalan`.
+export const dalanOnPath = (env = process.env) => firstDalan(ownPathFolders(env)) !== null;
+
 // Whether this person has Dalan through npx only: npx started it (or started the program that started it, such as the MCP server
 // of a coding agent), and no `dalan` is installed. A bare `dalan` is then a command that their shell does not find.
 export function onlyThroughNpx(argv1, env = process.env) {

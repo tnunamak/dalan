@@ -22,6 +22,7 @@ import { humanSeam } from './human-confirmation.mjs';
 import { defaultPath, hasInstallation } from './paths.mjs';
 import { shellWord } from './patch-apply.mjs';
 import { redactOutput, registerSecret } from './redaction.mjs';
+import { jobTitle } from './job-title.mjs';
 import { runnerClaimant } from './runner-claim.mjs';
 import { COMMAND_AT_LIMIT, COMMAND_MET_LIMIT, COMMAND_SAID, LIMIT_IN_LOG } from './release-end-context.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
@@ -174,6 +175,32 @@ const UNREAD_NOTE = 'A note arrived while the command was running; this worker r
 // Dalan also writes notes of its own to a job; those are not from the sender.
 const newNote = (notes, given) => !!notes?.some(note => !note.id.startsWith('note_bridge_') && !given.has(note.id));
 const firstLine = text => String(text).split('\n').find(line => line.trim())?.trim() ?? '';
+// The lines in which a test program counts its results, as pytest, Jest, Vitest and Cargo write them: "803 passed, 5 warnings in 2.81s".
+const TEST_COUNT = /^[=\s]*((?:(?:Test Suites|Test Files|Tests|Errors|test result: \w+\.):?\s+)?(?:\d[\d,]* (?:passed|failed|skipped|errors?|warnings?|total|todo|xfailed|xpassed|deselected|ignored|measured|filtered out)\b[ ,;|]*)+(?:\(\d+\)|(?:;? ?finished)? ?in [\d.]+ ?m?s(?: \([\d:]+\))?)?)[=\s]*$/;
+const FAILED = /[1-9][\d,]* (?:failed|errors?)\b/;
+// Jest and Vitest count files, tests and errors in lines of their own, one below the other, and a file can fail before its tests
+// run. So the last such lines that stand together are read as one, and one with a failure stands for all.
+export const testLine = text => {
+  const rows = stripVTControlCharacters(String(text)).split('\n').map((line, at) => ({ at, line: line.length < 300 ? TEST_COUNT.exec(line)?.[1].trim() : null }))
+    // A lone "5 errors" can come from any program; a test program also gives a second number, the time, or a heading.
+    .filter(({ line }) => line && /\d (?:passed|failed|errors?)\b/.test(line) && (line.match(/\d[\d.,:]*/g).length > 1 || /^Errors\s/.test(line)));
+  const heading = row => /^[A-Z][A-Za-z ]*?(?=:?\s+\d)/.exec(row.line)?.[0], last = [];
+  for (let i = rows.length - 1, seen = new Set(); i >= 0; i--) {
+    const name = heading(rows[i]);
+    if (last.length && (!name || seen.has(name) || rows[i].at < rows[i + 1].at - 1)) break;
+    last.unshift(rows[i].line); seen.add(name);
+  }
+  return last.find(line => FAILED.test(line)) ?? last.filter(line => !/^Test (?:Suites|Files)/.test(line)).at(-1) ?? last.at(-1) ?? null;
+};
+// What the window says about tests. It is the worker's word. The two outputs of a command do not say which came last, so a
+// failure is what the window shows, wherever it stands.
+export function testWords(output, errors) {
+  const both = [output, errors], tests = both.map(text => parseTestSummary(text).test_count), lines = both.map(testLine);
+  if (tests.some(test => test?.fail)) return 'the worker says: tests failed';
+  const failed = lines.find(line => line && FAILED.test(line)), line = failed ?? lines.find(Boolean);
+  if (!failed && tests.some(test => test?.pass)) return 'the worker says: tests passed';
+  return line ? `the worker's test run says: ${terminalSafeLine(line)}` : 'tests not reported by the agent';
+}
 const short = text => text.length <= 60 ? text : `${text.slice(0, 60).replace(/\s+\S*$/, '')}…`;
 const span = ms => ms < 120_000 ? `${Math.round(ms / 1000)} seconds` : `${Math.round(ms / 60_000)} minutes`;
 const cutNote = bytes => `\n\n[The middle was cut here: ${bytes} bytes.]\n\n`;
@@ -591,7 +618,7 @@ export async function runWorker(options, deps = {}) {
   // One job from the claim to the hand-back.
   const work = async job => {
     const { assignment } = job, input = repositoryOf(assignment), started = Date.now();
-    report(`${short(terminalSafeLine(firstLine(assignment.brief)))}${input ? ` (${input.github_repo})` : ''}  started`);
+    report(`${short(terminalSafeLine(jobTitle(assignment.brief)))}${input ? ` (${input.github_repo})` : ''}  started`);
     const text = jobText(assignment, job.owner_notes), bytes = Buffer.byteLength(text), limit = deps.argumentBytes ?? ARGUMENT_BYTES;
     if (text.endsWith(NUL_REMOVED)) report('NUL characters were removed from the text of this job.');
     if (bytes > limit) {
@@ -842,8 +869,7 @@ export async function runWorker(options, deps = {}) {
       if (reply.cancelled) { const status = await jobStatus(job) ?? 'stopped'; fate = { cancelled: status === 'cancelled' }; over(status, false); return; }
       fate = { have, delivered: passing, withheld };
       save({ confirmed: true });
-      const test = parseTestSummary(output).test_count;
-      const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed' : 'tests not reported by the agent';
+      const tests = testWords(output, errors);
       if (cause) {
         const why = firstLine(cause.summary.replace(/^reason: \w+, /, ''));
         report(`blocked: ${refusedForTools ? why.replace('dalan service workspace on', () => `${dalan} service workspace on`) : terminalSafeLine(why)}`);
@@ -856,7 +882,7 @@ export async function runWorker(options, deps = {}) {
         if (maybeLimit) say(`  ${MAYBE_LIMIT}`);
         // A command that succeeds can still warn there. It is for the person here, not part of the answer. Many agents
         // also write their name or progress there, which says nothing.
-        const warning = lastLine([errors.split('\n').filter(line => /warn|error|fail|deprecat|limit|quota|expire/i.test(line)).join('\n')]);
+        const warning = lastLine([errors.split('\n').filter(line => /warn|error|fail|deprecat|limit|quota|expire/i.test(line) && !testLine(line)).join('\n')]);
         if (warning && !quiet && !showOutput) say(`  It also warned: ${warning}`);
       }
       if (files.length) say(`  ${files.slice(0, 5).map(terminalSafeLine).join(', ')}${files.length > 5 ? `, and ${files.length - 5} more` : ''}`);

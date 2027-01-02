@@ -257,10 +257,20 @@ try {
     assert.ok(next.includes(`claude mcp add --scope user dalan --env DALAN_HOME=${word} -- `), next);
   }
 
+  // Without a `dalan` in the person's shell the plugin would start nothing: the tools alone, by the file that runs now.
+  {
+    const userHome = path.join(root, 'no-dalan-on-path'), home = path.join(userHome, 'service'), env = { HOME: userHome, PATH: '' };
+    fs.mkdirSync(path.join(home, '.config'), { recursive: true }); recordDefaultHome(home, env);
+    const next = localNextLines({ worker: 'assistant', home, env }).join('\n');
+    assert.match(next, /^ {2}claude mcp add --scope user dalan -- node '.+' mcp$/m); assert.doesNotMatch(next, /plugin install/);
+  }
+
   // ---- an agent on this computer: no route, no public address, on both systems ----------------------------------------------------------
   for (const platform of ['linux', 'darwin']) {
     const box = seamsFor(`${platform}-local`, platform);
     const lines = [], routeCalls = [];
+    // The plugin starts a plain `dalan`, so the person's shell has one here.
+    const ownBin = path.join(box.userHome, 'bin'); fs.mkdirSync(ownBin); fs.writeFileSync(path.join(ownBin, 'dalan'), '#!/bin/sh\n', { mode: 0o755 }); box.seams.env.PATH = `${ownBin}${path.delimiter}${box.seams.env.PATH}`;
     const gozar = new Proxy(box.gozar, { get: (target, name) => { routeCalls.push(name); return target[name]; } });
     const install = (...flags) => serviceMain(['install', '--accept-same-uid', '--worker', 'assistant', ...flags], { ...box.seams, gozar, out: line => lines.push(line) });
     const receiptAt = home => JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));
@@ -286,9 +296,11 @@ try {
     assert.match(text, /^Dalan is installed and running\.$/m, 'who is connected cannot be read here, so nothing is said about it');
     assert.match(text, /^Next: start the agent .*\nThe agent can then run any command on this computer as you, without asking, .*\n {2}dalan worker run assistant -- claude -p --allowedTools Bash --permission-mode acceptEdits$/m);
     assert.doesNotMatch(text, /connect start|connect approve|unqualified/);
-    assert.match(text, /^ {2}claude mcp add --scope user dalan -- "\$\(command -v dalan\)" mcp$/m);
-    // The entry of a trial, which Claude Code keeps for one project, comes before this one there.
-    assert.match(text, /that entry still wins in its project\. In each folder where you added it, run:\n {2}claude mcp remove dalan --scope local$/m);
+    // The same one way as in the README: with the tools alone, Claude Code would hand out no work by itself.
+    const [, inReadme] = /^(claude plugin install .+)$/m.exec(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8'));
+    assert.ok(text.includes(`hand out work by itself. For Claude Code:\n  ${inReadme}\n`), text);
+    assert.doesNotMatch(text, /^ *claude mcp add|service plugins on/m);
+    assert.match(text, /take that entry out, in the folder where you added it:\n {2}claude mcp remove dalan$/m);
     assert.doesNotMatch(text, /DALAN_HOME/, 'a plain dalan finds this home');
     // What the running service records about connections decides whether the screen says that nobody is connected.
     const signIns = new DatabaseSync(path.join(defaultPath(local.home, '.config/dot-bridge'), 'as.sqlite'));

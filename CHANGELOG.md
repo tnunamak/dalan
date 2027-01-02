@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.158
+
+Follow what the installer says, and Claude Code hands out work by itself.
+
+- **One way to connect Claude Code.** The last lines of `dalan service install` now name the same command as the README: `claude plugin install dalan --marketplace tnunamak/dalan`. Before, they named one that gives Claude Code Dalan's tools but not the habit of handing out work. Did you set up Dalan with that older line? Take the entry out with `claude mcp remove dalan`, then add the plugin.
+- **`dalan doctor` says what to do, or that there is nothing to do.** On a healthy new installation it no longer reads like a list of faults. `dalan doctor --all` prints every single reading, as before. `--json` stays the same.
+- **The worker's window agrees with itself.** When the agent's test program counted its results, the window shows that count, for example "803 passed", and no longer says that no tests were reported. It also names a job by what it asks for, not by the heading "Objective:".
+- **Files that stayed behind are named exactly.** For example `lib/__pycache__/`, not the whole folder `lib/`.
+
+The database keeps its number, 92. The list of tools that connected agents see stays the same.
+
 ## 0.9.157
 
 The first day with Dalan goes better: when something is in the way, you read what it is and what to do.
