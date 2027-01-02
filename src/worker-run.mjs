@@ -179,7 +179,16 @@ const firstLine = text => String(text).split('\n').find(line => line.trim())?.tr
 const TEST_COUNT = /^[=\s]*((?:(?:Tests:?|test result: \w+\.)\s+)?(?:\d[\d,]* (?:passed|failed|skipped|errors?|warnings?|total|todo|xfailed|xpassed|deselected|ignored|measured|filtered out)\b[ ,;|]*)+(?:\(\d+\)|(?:;? ?finished)? ?in [\d.]+ ?m?s(?: \([\d:]+\))?)?)[=\s]*$/;
 export const testLine = text => stripVTControlCharacters(String(text)).split('\n').map(line => line.length < 300 ? TEST_COUNT.exec(line)?.[1].trim() : null)
   // A lone "5 errors" can come from any program; a test program also gives a second number or the time.
-  .filter(line => line && /\d (?:passed|failed)\b/.test(line) && (line.match(/\d[\d.,:]*/g).length > 1)).at(-1) ?? null;
+  .filter(line => line && /\d (?:passed|failed|errors?)\b/.test(line) && (line.match(/\d[\d.,:]*/g).length > 1)).at(-1) ?? null;
+// What the window says about tests. It is the worker's word. The two outputs of a command do not say which came last, so a
+// count with a failure is the one to read, wherever it stands.
+export function testWords(output, errors) {
+  const test = parseTestSummary(output).test_count, counts = [testLine(output), testLine(errors)].filter(Boolean);
+  if (test?.fail) return 'the worker says: tests failed';
+  const failed = counts.find(line => /[1-9][\d,]* (?:failed|errors?)\b/.test(line));
+  if (test?.pass && !failed) return 'the worker says: tests passed';
+  return counts.length ? `the worker's test run says: ${terminalSafeLine(failed ?? counts[0])}` : 'tests not reported by the agent';
+}
 const short = text => text.length <= 60 ? text : `${text.slice(0, 60).replace(/\s+\S*$/, '')}…`;
 const span = ms => ms < 120_000 ? `${Math.round(ms / 1000)} seconds` : `${Math.round(ms / 60_000)} minutes`;
 const cutNote = bytes => `\n\n[The middle was cut here: ${bytes} bytes.]\n\n`;
@@ -848,11 +857,7 @@ export async function runWorker(options, deps = {}) {
       if (reply.cancelled) { const status = await jobStatus(job) ?? 'stopped'; fate = { cancelled: status === 'cancelled' }; over(status, false); return; }
       fate = { have, delivered: passing, withheld };
       save({ confirmed: true });
-      const test = parseTestSummary(output).test_count;
-      // The two streams do not say which came last, so a count with a failure is the one to read.
-      const counts = [testLine(output), testLine(errors)].filter(Boolean), counted = counts.find(line => /[1-9][\d,]* (?:failed|errors?)\b/.test(line)) ?? counts[0];
-      const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed'
-        : counted ? `the worker's test run says: ${terminalSafeLine(counted)}` : 'tests not reported by the agent';
+      const tests = testWords(output, errors);
       if (cause) {
         const why = firstLine(cause.summary.replace(/^reason: \w+, /, ''));
         report(`blocked: ${refusedForTools ? why.replace('dalan service workspace on', () => `${dalan} service workspace on`) : terminalSafeLine(why)}`);

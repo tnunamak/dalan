@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildDoctorLayers, formatDoctorSummary } from './doctor-layers.mjs';
 import { jobTitle } from './job-title.mjs';
-import { testLine } from './worker-run.mjs';
+import { testLine, testWords } from './worker-run.mjs';
 
 test('a job is named by what it asks for, not by the heading above it', () => {
   assert.equal(jobTitle('Objective:\nAdd a colour module.\n\nExact inputs:\n'), 'Add a colour module.');
@@ -25,6 +25,18 @@ test('the last count of a test program is found, and a sentence that only mentio
     'test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s');
   for (const text of ['', 'All tests passed.', '5 warnings', '5 errors', '12 passed', '3 failed', '12 passed, 1 failed in 2.00s and then prose', 'The 3 failed requests were retried', 'DEPRECATED-FLAG', `${'9 passed '.repeat(60)}`, `${'1 passed, '.repeat(28)}x`])
     assert.equal(testLine(text), null, text);
+});
+
+test('a failure is shown, whichever output it stands in', () => {
+  const good = '12 passed in 1.00s', node = '# tests 3\n# pass 3\n# fail 0\n# skipped 0\n';
+  for (const bad of ['5 errors in 2.00s', '1 failed, 11 passed in 2.00s', 'Tests: 1 failed, 11 passed, 12 total']) {
+    assert.equal(testWords(good, bad), `the worker's test run says: ${bad}`);
+    assert.equal(testWords(bad, good), `the worker's test run says: ${bad}`);
+    assert.equal(testWords(node, bad), `the worker's test run says: ${bad}`);
+  }
+  assert.equal(testWords('done', good), `the worker's test run says: ${good}`);
+  assert.equal(testWords(node, ''), 'the worker says: tests passed');
+  assert.equal(testWords('I changed it.', '5 errors'), 'tests not reported by the agent');
 });
 
 const healthy = { homeSelected: true, running: true, snapshotReason: null, diskFree: 1e12, resourceOrigin: 'http://127.0.0.1:8789', hostReady: false, hostReason: 'resource_limits_unavailable',
