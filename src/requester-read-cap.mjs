@@ -36,7 +36,7 @@ function workerSummary(worker) {
   if (!record(worker)) return worker;
   const kept=pick(worker,['last_call_at','queued_waiting','queued_live','active_claims']);
   if(record(worker.capacity)) kept.capacity=pick(worker.capacity,['free_lanes']);
-  if(record(worker.worker_break)) kept.worker_break=pick(worker.worker_break,['active']);
+  if(record(worker.worker_break)) kept.worker_break=pick(worker.worker_break,['active','source','since','holds_jobs']);
   return kept;
 }
 

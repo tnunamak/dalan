@@ -530,7 +530,7 @@ async function pickupOf(id,submitted) {
     const status=await request('/status'), view=status.by_worker?.[worker];
     if(submitted?.how_it_starts) return view?.wake_mode?.runner==='stopped'?{stopped:true}:null;
     const mode=view?.wake_mode?.evidenced_mode, silent=Date.now()-Date.parse(view?.last_call_at);
-    if(!['push','poll'].includes(mode)||!statusVerdict(status).workers_connected.includes(worker)||status.paused||view.worker_break) return null;
+    if(!['push','poll'].includes(mode)||!statusVerdict(status).workers_connected.includes(worker)||status.paused||view.worker_break?.source==='owner') return null;
     return {line:mode==='push'||silent<SILENT_MS?`${worker} is waiting for jobs and takes this job by itself.`:`${worker} was last seen ${age(silent)} ago. If it still runs, it takes this job by itself.`};
   } catch { return null; }
 }
@@ -591,7 +591,7 @@ async function howItStarts(id) {
     const job=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token});
     if(job.status!=='queued'||!job.target_worker) return null;
     const status=await request('/status'), view=status.by_worker?.[job.target_worker];
-    if(!view||status.paused||view.worker_break||view.wake_mode?.evidenced_mode==='push') return null;
+    if(!view||status.paused||view.worker_break?.source==='owner'||view.wake_mode?.evidenced_mode==='push') return null;
     const stopped=view.wake_mode?.runner==='stopped';
     if(!stopped&&Date.now()-Date.parse(view.last_call_at)<SILENT_MS) return null;
     return ownStartLine((stopped?stoppedLine:startLine)(job.target_worker),dalanCommand());

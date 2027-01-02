@@ -43,8 +43,9 @@ try {
   {
     const db=new DatabaseSync(join(root,'bridge.db'),{timeout:5000});
     db.prepare("INSERT INTO worker_breaks(since,reason,source,usage,created_at) VALUES(?,?,'inferred','{}',?)").run(new Date(Date.now()-3600000).toISOString(),'no worker tool call for 60 min',new Date().toISOString());
-    status=await ok('status','--json');assert(status.worker_break.active&&status.worker_break.source==='inferred','inferred break not active: '+JSON.stringify(status.worker_break));
-    assert.deepEqual((await adminPost('/owner-states',{items:[]})).refill,{held:null,paused:false,worker_break:false,break_active:true,throttled:false},'an inferred break held refill, or was not reported active');
+    status=await ok('status','--json');assert.equal(status.worker_break.active,false,'an inferred break was reported for the whole bridge');
+    assert.deepEqual([status.by_worker.dot.worker_break?.source,status.by_worker.dot.worker_break?.holds_jobs],['inferred',false],'the inferred break is not at its worker');
+    assert.deepEqual((await adminPost('/owner-states',{items:[]})).refill,{held:null,paused:false,worker_break:false,break_active:false,throttled:false},'an inferred break held refill, or was reported for the whole bridge');
     db.prepare('DELETE FROM worker_breaks').run();db.prepare("DELETE FROM sqlite_sequence WHERE name='worker_breaks'").run();db.close();
   }
 
