@@ -126,6 +126,20 @@ export function buildDoctorLayers(facts) {
   return { layers, first_blocking, setup_readiness };
 }
 
+// Findings that no start of Dalan clears by itself: proofs that an owner collects for a managed installation. They say nothing
+// about whether jobs run, so the short text leaves them to `--all`.
+const PROOFS = new Set(['pinned_artifact', 'origin_assurance', 'worker_mcp', 'requester_mcp', 'restore_witness', 'independent_receipt', 'wake_chain']);
+// The short text: what stands in the way of jobs, and the step for each. Host checks are optional and have a line of their own.
+const silence = reason => reason.replace(/_(\d+)_min$/, (_, n) => n >= 2880 ? ` for ${Math.floor(n / 1440)} days` : n >= 120 ? ` for ${Math.floor(n / 60)} hours` : ` for ${n} minutes`);
+export function formatDoctorSummary({ layers, cli = 'dalan' }) {
+  const findings = layers.flatMap(entry => entry.findings).filter(f => f.status !== 'ok' && !PROOFS.has(f.id) && f.id !== 'host_executor_not_ready');
+  // Without an answer from the service nothing else could be read either.
+  const root = findings.find(f => ['no_bridge_home', 'service_not_running', 'snapshot_unavailable'].includes(f.id));
+  const shown = findings.filter(f => f.status === 'blocked' || f === root || !root);
+  if (!shown.length) return [`No problem found. What waits for you, and your jobs: ${cli} status`];
+  return ['To do:', ...shown.map(f => `  ${silence(f.reason).replaceAll('_', ' ')}${f.status === 'unknown' ? ' (could not be read)' : ''}: ${f.remedy}`)];
+}
+
 // Plain text: each layer, then one indented fix line (actor and remedy) under it for every finding that is not ok.
 export function formatDoctorLayers({ layers, first_blocking, setup_readiness }) {
   const ready=setup_readiness?[`Managed readiness: ${setup_readiness.managed_readiness}. Worker MCP: ${setup_readiness.worker_mcp}; requester MCP: ${setup_readiness.requester_mcp}.`,

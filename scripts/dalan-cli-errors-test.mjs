@@ -213,7 +213,7 @@ test('an unknown option names the option and the help command', () => {
 
 test('doctor runs with no bridge home selected and reports that as one finding with the fix', () => {
   for (const extra of [{}, { DALAN_HOME: '' }]) {
-    const run = dalan(['doctor'], extra);
+    const run = dalan(['doctor', '--all'], extra);
     assert.equal(run.status, 0, run.stderr);
     assert.doesNotMatch(run.stderr, /DALAN_HOME is not set, so/);
     // The layer's indented fix line (M-096) is that finding's remedy, not a second finding.
@@ -230,7 +230,7 @@ test('doctor runs with no bridge home selected and reports that as one finding w
 });
 
 test('doctor reports disabled host checks as optional, not as a failure', { skip: process.platform !== 'linux' }, () => {
-  const run = dalan(['doctor'], { DALAN_HOME: '', DALAN_HOST_CHECKS: '' });
+  const run = dalan(['doctor', '--all'], { DALAN_HOME: '', DALAN_HOST_CHECKS: '' });
   assert.equal(run.status, 0, run.stderr);
   const line = run.stdout.split('\n').find(entry => /^host executor: /.test(entry));
   assert.match(line, /off \(optional: only jobs that run checks on this computer need it; a first job does not\)/);

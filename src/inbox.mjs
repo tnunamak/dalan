@@ -5,6 +5,7 @@ import {notReadWords} from './unread-return.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { verificationSummary } from './forge-verification.mjs';
+import { jobTitle } from './job-title.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { isSessionNoticeConsumer } from './consumer.mjs';
 import { quoted, REPORT_NOTICE } from './owner-report-return.mjs';
@@ -18,7 +19,7 @@ export const decideWordList=decideWords.replaceAll('|',', ').replace(/, (\w+)$/,
 // The command Dalan shows for a decision. WORD is the reader's own choice, and the line run as it is records nothing:
 // a list such as a|b pasted into a shell is a pipe, which records the first word.
 export const decideLine=(id,cli='dalan')=>`${cli} decide ${id} WORD  # WORD: ${decideWordList}`;
-const firstLine=text=>{ const line=String(text??'').split('\n').find(l=>l.trim())?.trim()??''; return line.length>100?line.slice(0,97)+'...':line; };
+const firstLine=text=>{ const line=jobTitle(text); return line.length>100?line.slice(0,97)+'...':line; };
 
 // A narrow terminal. Width is counted in terminal columns: a wide East Asian character or an emoji takes two, a mark none.
 const WIDE=/[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1f64f}\u{1f900}-\u{1faff}\u{20000}-\u{3fffd}]/u;

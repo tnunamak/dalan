@@ -22,6 +22,7 @@ import { humanSeam } from './human-confirmation.mjs';
 import { defaultPath, hasInstallation } from './paths.mjs';
 import { shellWord } from './patch-apply.mjs';
 import { redactOutput, registerSecret } from './redaction.mjs';
+import { jobTitle } from './job-title.mjs';
 import { runnerClaimant } from './runner-claim.mjs';
 import { COMMAND_AT_LIMIT, COMMAND_MET_LIMIT, COMMAND_SAID, LIMIT_IN_LOG } from './release-end-context.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
@@ -174,6 +175,10 @@ const UNREAD_NOTE = 'A note arrived while the command was running; this worker r
 // Dalan also writes notes of its own to a job; those are not from the sender.
 const newNote = (notes, given) => !!notes?.some(note => !note.id.startsWith('note_bridge_') && !given.has(note.id));
 const firstLine = text => String(text).split('\n').find(line => line.trim())?.trim() ?? '';
+// The last line in which a test program counts its results, as pytest, Jest, Vitest and Cargo write it: "803 passed, 5 warnings in 2.81s".
+const TEST_COUNT = /^[=\s]*((?:(?:Tests:?|test result: \w+\.)\s+)?(?:\d+ (?:passed|failed|skipped|errors?|warnings?|total|todo|xfailed|xpassed|deselected|ignored|measured|filtered out)\b[ ,;|]*)+(?:\(\d+\)|(?:;? ?finished)? ?in [\d.]+ ?m?s[^=]{0,20})?)[=\s]*$/;
+export const testLine = text => stripVTControlCharacters(String(text)).split('\n').map(line => line.length < 300 ? TEST_COUNT.exec(line)?.[1].trim() : null)
+  .filter(line => line && /\d+ (?:passed|failed|errors?)\b/.test(line)).at(-1) ?? null;
 const short = text => text.length <= 60 ? text : `${text.slice(0, 60).replace(/\s+\S*$/, '')}…`;
 const span = ms => ms < 120_000 ? `${Math.round(ms / 1000)} seconds` : `${Math.round(ms / 60_000)} minutes`;
 const cutNote = bytes => `\n\n[The middle was cut here: ${bytes} bytes.]\n\n`;
@@ -591,7 +596,7 @@ export async function runWorker(options, deps = {}) {
   // One job from the claim to the hand-back.
   const work = async job => {
     const { assignment } = job, input = repositoryOf(assignment), started = Date.now();
-    report(`${short(terminalSafeLine(firstLine(assignment.brief)))}${input ? ` (${input.github_repo})` : ''}  started`);
+    report(`${short(terminalSafeLine(jobTitle(assignment.brief)))}${input ? ` (${input.github_repo})` : ''}  started`);
     const text = jobText(assignment, job.owner_notes), bytes = Buffer.byteLength(text), limit = deps.argumentBytes ?? ARGUMENT_BYTES;
     if (text.endsWith(NUL_REMOVED)) report('NUL characters were removed from the text of this job.');
     if (bytes > limit) {
@@ -843,7 +848,9 @@ export async function runWorker(options, deps = {}) {
       fate = { have, delivered: passing, withheld };
       save({ confirmed: true });
       const test = parseTestSummary(output).test_count;
-      const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed' : 'tests not reported by the agent';
+      const counted = testLine(output) ?? testLine(errors);
+      const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed'
+        : counted ? `the worker's last test run says: ${terminalSafeLine(counted)}` : 'tests not reported by the agent';
       if (cause) {
         const why = firstLine(cause.summary.replace(/^reason: \w+, /, ''));
         report(`blocked: ${refusedForTools ? why.replace('dalan service workspace on', () => `${dalan} service workspace on`) : terminalSafeLine(why)}`);
@@ -856,7 +863,7 @@ export async function runWorker(options, deps = {}) {
         if (maybeLimit) say(`  ${MAYBE_LIMIT}`);
         // A command that succeeds can still warn there. It is for the person here, not part of the answer. Many agents
         // also write their name or progress there, which says nothing.
-        const warning = lastLine([errors.split('\n').filter(line => /warn|error|fail|deprecat|limit|quota|expire/i.test(line)).join('\n')]);
+        const warning = lastLine([errors.split('\n').filter(line => /warn|error|fail|deprecat|limit|quota|expire/i.test(line) && !testLine(line)).join('\n')]);
         if (warning && !quiet && !showOutput) say(`  It also warned: ${warning}`);
       }
       if (files.length) say(`  ${files.slice(0, 5).map(terminalSafeLine).join(', ')}${files.length > 5 ? `, and ${files.length - 5} more` : ''}`);

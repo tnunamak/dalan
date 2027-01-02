@@ -27,7 +27,7 @@ const tripwire='data:text/javascript,'+encodeURIComponent(`
     }
   });
 `);
-const args=['--import',tripwire,cli,'doctor','--json'], plainArgs=['--import',tripwire,cli,'doctor'];
+const args=['--import',tripwire,cli,'doctor','--json'], plainArgs=['--import',tripwire,cli,'doctor','--all'];
 function fixture(t) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'d-doc-'));
   t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
@@ -114,7 +114,7 @@ test('plain doctor reads a bounded operator snapshot; rejects stale versioned st
 
 test('doctor states that the T3 stop fence is check-then-send and automatic T3 continuation stays held',t=>{
   const f=fixture(t);
-  const plain=spawnSync(process.execPath,['--import',tripwire,cli,'doctor'],{env:f.env,encoding:'utf8',timeout:60000});
+  const plain=spawnSync(process.execPath,['--import',tripwire,cli,'doctor','--all'],{env:f.env,encoding:'utf8',timeout:60000});
   assert.equal(plain.status,0,plain.stderr);
   const line='T3 stop fence: a check, then a send, not atomic; a stopped then resumed T3 parent can look eligible, so automatic T3 continuation stays held.';
   assert.equal(plain.stdout.split('\n').filter(row=>row===line).length,1);

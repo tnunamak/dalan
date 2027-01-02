@@ -118,7 +118,13 @@ test('doctor names the selected bridge home on its first line and whether its br
   const made = fresh('doctor-made');
   const init = dalan(['init', '--worker', 'local', '--public-url', 'http://127.0.0.1:8799'], fresh('doctor-real'), { DALAN_HOME: made, DALAN_LOOPBACK: '1' });
   assert.equal(init.status, 0, init.stderr);
-  const out = dalan(['doctor'], fresh('doctor-real'), { DALAN_HOME: made });
+  // The short text: where, what to do, and no proof that only a managed installation needs.
+  const brief = dalan(['doctor'], fresh('doctor-real'), { DALAN_HOME: made }).stdout;
+  assert.match(brief, /^bridge home: .* \(bridge, not running\)\nTo do:\n {2}service not running: start the service for this home /);
+  assert.match(brief, /^worker "local" has no repository grants yet, which is normal/m);
+  assert.match(brief, /^Every single reading, for a report: .*dalan\S* doctor --all$/m);
+  assert.doesNotMatch(brief, /unqualified|blocking layer|fix \(owner\)|receipt|witness|WARNING/);
+  const out = dalan(['doctor', '--all'], fresh('doctor-real'), { DALAN_HOME: made });
   assert.equal(out.stdout.split('\n')[0], `bridge home: ${made} (bridge, not running)`);
   assert.doesNotMatch(out.stdout, /DALAN_HOME is not set/);
   assert.doesNotMatch(out.stdout, /"dot"|\bdot:/);

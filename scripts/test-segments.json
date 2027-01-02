@@ -1128,6 +1128,7 @@
   "node --test src/no-work-notice.test.mjs",
   "node --test src/stale-wait-question.test.mjs",
   "node --test src/try-startup-wait.test.mjs",
+  "node --test src/first-day-words.test.mjs",
   "node --test src/try-example-retry.test.mjs",
   "node --test src/github-fetch-failure.test.mjs",
   "node --test scripts/held-wake-release-test.mjs",

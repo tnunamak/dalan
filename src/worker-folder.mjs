@@ -300,7 +300,7 @@ function movedNow(work, names) {
 }
 
 // What in the folder differs from the start and is not in `have`, the tree of the files that Dalan has (null: none).
-// `kept` says it in words; `ignored` names the files that the repository ignores, by their first folder.
+// `kept` says it in words; `ignored` names the files that the repository ignores a folder that is ignored as a whole by its name, single files by their first folder.
 export async function folderLeft(folder, start, have, env) {
   const { work, text, list, theirs, commitsOf, now } = await checker(folder, env, have !== null);
   const { head, refs, stash: stashed } = theirs;
@@ -335,7 +335,7 @@ export async function folderLeft(folder, start, have, env) {
   }
   const ignored = [...new Set((await list(['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--no-empty-directory', '-z']))
     .filter(name => !moved.some(([, to]) => under(name, to))).concat(below) // the files below those are in the tree or in this list
-    .map(name => name.includes('/') ? `${name.slice(0, name.indexOf('/'))}/` : name))];
+    .map(name => name.includes('/') && !name.endsWith('/') ? `files in ${name.slice(0, name.indexOf('/'))}/` : name))];
   return { kept, ignored: ignored.length ? few(ignored) : '' };
 
   async function tookBack() {

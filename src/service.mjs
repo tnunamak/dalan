@@ -639,11 +639,17 @@ export const localNextLines = ({ worker, home, env = process.env }) => {
     `  ${dalan} worker run ${worker} -- ${AGENTS.find(agent => agent.program === 'claude').run}`,
     '  With opencode 2, put this after the two dashes: opencode run --standalone --auto (opencode 1: without --standalone)',
     '  The first time, it asks you to type six characters that it shows.',
-    'Then let the agent you work in send it jobs. For Claude Code:',
-    // docs/clients/claude-code.md
-    `  claude mcp add --scope user dalan ${other ? `--env ${other} ` : ''}-- ${npx ? 'npx -y @tnunamak/dalan' : '"$(command -v dalan)"'} mcp`,
-    '  If you added a trial of Dalan to Claude Code before, that entry still wins in its project. In each folder where you added it, run:',
-    '  claude mcp remove dalan --scope local',
+    // The plugin, as in the README: only with it does Claude Code hand out work by itself. It starts a plain `dalan`, so where
+    // that is not on the PATH, or means another home, Claude Code gets the tools alone.
+    ...(other || npx ? ['Then let the agent you work in send it jobs. For Claude Code:',
+      `  claude mcp add --scope user dalan ${other ? `--env ${other} ` : ''}-- ${npx ? 'npx -y @tnunamak/dalan' : '"$(command -v dalan)"'} mcp`,
+      '  If you added a trial of Dalan to Claude Code before, that entry still wins in its project. In each folder where you added it, run:',
+      '  claude mcp remove dalan --scope local',
+    ] : ['Then let the agent you work in hand out work by itself. For Claude Code:',
+      '  claude plugin install dalan --marketplace tnunamak/dalan',
+      '  If you added Dalan to Claude Code before with "claude mcp add", take that entry out, in the folder where you added it:',
+      '  claude mcp remove dalan',
+    ]),
     `  For another agent: ${dalan} setup --client NAME (names: dalan setup --help)`,
     `Codex CLI, or another agent that signs in to Dalan by itself, as the worker: ${docsUrl('docs/worker-clients.md')}`,
     `If something does not work: ${dalan} doctor`,
