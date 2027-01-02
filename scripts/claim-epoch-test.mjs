@@ -478,6 +478,35 @@ try {
   }
   pass('queued count excludes the worker\'s own idle claim');
 
+  // ---- a worker that repeats one note keeps its job past the silence limit, and loses it one lease after its last work
+  {
+    const id='req_repeated_sign',s=open('repeated-sign',{limits:{...limits,workerClaimSilenceMs:{dot:10*MIN}}});
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE);
+    assert.equal(s.progress(id,grant.claim_id,'working on it','subject_a').repeated_note,undefined,'the first note is no repeat');
+    for(let minute=3;minute<LEASE/MIN;minute+=3) {
+      now=began+minute*MIN;
+      const reply=s.progress(id,grant.claim_id,'working on it','subject_a');
+      assert.equal(reply.repeated_note?.counts_as_work,false);
+      assert.match(reply.repeated_note.next_step,/60 minutes after your last work/);
+      assert.deepEqual(s.sweepStaleLeases(),[],`lost after ${minute} minutes with a sign just sent`);
+    }
+    now=began+LEASE+MIN;
+    assert.deepEqual(s.sweepStaleLeases(),[id],'repeated notes alone held the job longer than one lease');
+    s.db.close();
+  }
+  // The signs stop: one silence limit later the job is free, long before the lease ends.
+  {
+    const id='req_sign_stops',s=open('sign-stops',{limits:{...limits,workerClaimSilenceMs:{dot:10*MIN}}});
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE);
+    for(const minute of [0,8]) { now=began+minute*MIN; s.progress(id,grant.claim_id,'working on it','subject_a'); }
+    now=began+17*MIN; assert.deepEqual(s.sweepStaleLeases(),[]);
+    now=began+18*MIN; assert.deepEqual(s.sweepStaleLeases(),[id]);
+    s.db.close();
+  }
+  pass('a repeated note holds a job for one more silence limit, never past one lease after the last work');
+
   // ---- work-renewed lease (a): work, then only reads/heartbeats, loses the slot after the short interval
   {
     const id='req_work_renewed_a',s=open('work-renewed-a',{limits:{...limits,workerClaimSilenceMs:{dot:10*MIN}}});
@@ -540,13 +569,15 @@ try {
     const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE);
     now=began+5*MIN;
     s.progress(id,grant.claim_id,'implemented the parser and ran its tests','subject_a');
-    now=began+9*MIN; // repeated and blank notes are not work
+    now=began+9*MIN; // repeated and blank notes are not work: the lease ends when it did before
+    const leaseEnd=s.get(id).claim.lease_deadline_at;
     s.progress(id,grant.claim_id,'implemented the parser and ran its tests','subject_a');
-    s.progress(id,grant.claim_id,'   ','subject_a');
+    now=began+12*MIN; s.progress(id,grant.claim_id,'   ','subject_a');
+    assert.equal(s.get(id).claim.lease_deadline_at,leaseEnd,'repeated/blank progress renewed a work-only lease');
     now=began+14*MIN; // 9min after the substantive note: still inside the interval
     assert.deepEqual(s.sweepStaleLeases(),[],'changed substantive progress did not renew the lease');
-    now=began+16*MIN; // 11min after it; the +9min repeats must not have renewed
-    assert.deepEqual(s.sweepStaleLeases(),[id],'repeated/blank progress renewed a work-only lease');
+    now=began+19*MIN; // one limit after the +9min repeat; the blank note at +12min holds nothing
+    assert.deepEqual(s.sweepStaleLeases(),[id],'a blank note held the job');
     s.db.close();
   }
   pass('work-renewed lease: changed substantive progress renews; repeated/blank does not');

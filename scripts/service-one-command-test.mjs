@@ -17,6 +17,7 @@ import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 import { servicePlist, updatePlist, controlLaunchd, launchdLabels, MARKER } from '../src/service-launchd.mjs';
 import { homePointerPath, readDefaultHome, recordDefaultHome, serviceHomeFor } from '../src/default-home.mjs';
 import { followTarget } from '../src/follow-current.mjs';
+import net from 'node:net';
 import { controlService } from '../src/service-update-runtime.mjs';
 
 // BEGIN retained-route removal fixture
@@ -99,6 +100,18 @@ const seamsFor = (name, platform, extra = {}) => {
 const options = (box, extra = {}) => ({ home: path.join(box.userHome, '.local/share/dalan-service'), auto: true, origin: null, port: null, target: null, lanPort: null,
   enableWorkspace: false, enableT3: false, workers: ['muse'], verifyCmd: null, route: 'work', autoUpdate: undefined, writeUnitsOnly: false, json: false, ...extra });
 
+// A port that another program holds stops the install before anything is started or kept.
+{
+  const held = net.createServer(); await new Promise(resolve => held.listen(0, '127.0.0.1', resolve));
+  const port = held.address().port, box = seamsFor('port-taken', 'linux'), before = systemctlCalls.length;
+  const own = { auto: false, route: null, origin: 'https://own.example.test', port, target: { host: '127.0.0.1', port, value: `127.0.0.1:${port}` } };
+  const busy = candidate => new Promise(resolve => { const probe = net.createServer(); probe.once('error', () => resolve(true)); probe.listen(candidate, '127.0.0.1', () => probe.close(() => resolve(false))); });
+  await assert.rejects(installService(options(box, own), { ...box.seams, portIsTaken: busy }), new RegExp(`another program on this computer uses port ${port}, so nothing was installed`));
+  assert.ok(!systemctlCalls.slice(before).some(call => call.includes('enable')), 'a service was started on a port in use');
+  await new Promise(resolve => held.close(resolve));
+  assert.equal((await installService(options(box, own), { ...box.seams, portIsTaken: busy })).started, true, 'the same command works once the port is free');
+  console.log('PASS a port in use stops the install, and the same command works once it is free');
+}
 {
   const box=seamsFor('route-stop-before-close','darwin');
   const installed=await installService(options(box),box.seams);

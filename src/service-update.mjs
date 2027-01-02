@@ -1335,6 +1335,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
       }
     }
   }
+  // Without an installed service there is nothing to update, and a file left here would make a later install refuse this home.
+  if (![path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), path.join(home, 'update-transaction.json'), path.join(home, 'update-backup')].some(file => present(file))) readReceipt(home);
   privateDir(home);
   const releaseLock = acquireUpdateLock(home);
   const resultFile = path.join(home, 'update-result.json');

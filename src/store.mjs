@@ -5120,6 +5120,7 @@ export class Store {
   // progress, which stamps last_substantive_progress_at) is older than the limit. Reads, heartbeats and blank/repeated progress do
   // not renew. Applies only to a worker with a configured limits.json worker_claim_silence_ms entry; no entry means no
   // work-silence expiry (no default), so a deployment sets the limit per worker deliberately.
+  // A repeated note holds the claim for one more limit at a time, up to one lease after the newest work (see silence()).
   // Exempt, as the lease path is: a pending handoff start (its own start window), protocol jobs (renew_claim), a claim with its own
   // run timeout, and a running check (one long call). A bridge start counts as activity, so a restart never expires a claim by itself.
   // Also exempt: a call still running (callsInFlight, kept by the server), and a claim whose current epoch has a question the
@@ -5150,13 +5151,26 @@ export class Store {
     const age=this.nowMs()-newest;
     // Preserve the configured limit's existing exact-deadline rule.
     if(age<limitMs) return null;
+    // A repeated note is no work, but somebody sent it: it keeps the job one more limit, and never longer than one lease after the
+    // last work, so that a script which outlives its agent still loses the job.
+    const sign=Date.parse(this.db.prepare(`SELECT max(created_at) at FROM progress WHERE request_id=? AND worker=? AND created_at>=?
+      AND source IS NULL AND trim(note)<>'' AND note NOT LIKE 'dispatched_at=%'`).get(row.request_id,row.worker,row.claimed_at).at);
+    const cap=Math.min(row.lease_ms??0,Number.isFinite(configuredRunCap)?configuredRunCap:Infinity);
+    const until=newest+Math.max(limitMs,Math.min(cap,sign>newest?sign-newest+limitMs:0));
+    if(this.nowMs()<until) return null;
     // The limit Dalan chose is there to pass the job on. With nobody to take it now, a quiet worker is left to its lease, as
     // before there was any such limit. A limit the owner set counts in every case.
     if(this.limits.claimSilenceDefault&&!Object.hasOwn(this.limits.workerClaimSilenceMs??{},claim.worker)&&!sameJobAttempts.mayMove(this,row,'worker_dark')) return null;
     if(this.hasSupervisedCheck(row)) return null;
     if(this.hasWorkingLentClaim(row)) return null;
     if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=? AND consumed_at IS NULL').get(row.request_id,row.claim_id,row.epoch)) return null;
-    return {at:newest+limitMs,limitMs};
+    return {at:until,limitMs};
+  }
+  // What a worker reads when its note was the same as the last one: null unless a silence limit governs this claim.
+  repeatedNoteAdvice(claim) {
+    const limitMs=this.configuredSilenceMs(claim.worker);
+    if(!limitMs||!claim.lease_ms||claim.lease_ms<=limitMs||claim.run_timeout_ms!=null) return null;
+    return {counts_as_work:false,next_step:`This note says the same as your last one, so it does not count as work. It shows that you are there, but Dalan gives the job to another run at the latest ${Math.round(claim.lease_ms/60_000)} minutes after your last work. Say in the next note what is done and what you do now, or save a checkpoint.`};
   }
   // The server marks a call in flight from its start to its end (a long patch, clone or finish makes no other call meanwhile).
   // Only a claim that is live at the start is marked, so a refused call cannot revive an expired claim.
@@ -9564,7 +9578,8 @@ export class Store {
     if(isBlocker) this.enqueueProgressBlocker(id,claimId,claim,note,question);
     const ackResults=noteAcks.length?noteAcksInTransaction(this.db,{requestId:id,claimId,epoch:claim.epoch,status:a.status,live:ackWasLive,at},noteAcks):null;
     const parked=parks?parkQuestionInTransaction(this,claim,question):null;
-    return {recorded:true,blocker_forwarded:isBlocker,...(question?{question_id:question.questionId,duplicate:false}:{}),...(parked?{parked}:{}),...(ackResults?{ack_results:ackResults}:{})};
+    const repeated=fingerprint!==null&&!changed?this.repeatedNoteAdvice(claim):null;
+    return {recorded:true,blocker_forwarded:isBlocker,...(repeated?{repeated_note:repeated}:{}),...(question?{question_id:question.questionId,duplicate:false}:{}),...(parked?{parked}:{}),...(ackResults?{ack_results:ackResults}:{})};
   }
   // Owner-only projection. An unanswered park is independent of the old lease and the queued wire state.
   waitingOnOwnerAnswers(id,questionId=null) {

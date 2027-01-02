@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.157
+
+The first day with Dalan goes better: when something is in the way, you read what it is and what to do.
+
+- **The trial explains itself.** If its small example is not ready, the trial tries once more, and then says the real reason in words. The guide says what the trial needs, and how to stop after the first look.
+- **GitHub problems have their own words.** When GitHub's hourly limit is used up, Dalan says so, and until when. When the GitHub sign-in on your computer has run out, it says that, and no longer calls it a wrong branch.
+- **Two traps in the setup are gone.** `dalan service install` stops before it changes anything when another program uses the port. `dalan service update` without an installed service leaves nothing behind that would stop a later install.
+- **You see when a cloud agent has stopped answering.** `dalan status` and the answer to a new job say since when, and which sentence to write in its app. Dalan then wakes it less often, and at once for a new job.
+- **An agent that says "still working" keeps its job.** The same words again hold it for up to one lease (one hour, unless you changed it) after the last real work. Before, a worker with a silence limit lost it after that limit. Dalan tells the agent that the same words are no work.
+- **A busy answer says that it is busy,** how many test runs may be active at once, and when to try again.
+- **Connecting a second agent** has its own last step in the guide, and `dalan connect --help` begins with the three steps. One rule stands everywhere: the address is no secret, the code is.
+
+The database keeps its number, 92. The list of tools that connected agents see stays the same.
+
 ## 0.9.156
 
 You connect an agent with one address that holds no secret, and a short code.

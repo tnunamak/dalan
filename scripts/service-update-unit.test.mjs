@@ -24,6 +24,15 @@ test('the daily update starts recovery only when a transaction is still open', (
   assert.equal(run(), '--user --no-block start dalan-unit.service');
 });
 
+test('an update without an installed service changes nothing in the home, so that an install still takes it', async () => {
+  const home = path.join(root, 'no-service');
+  await assert.rejects(updateService({ home }, {}), /no Dalan service is installed/);
+  assert.equal(fs.existsSync(home), false);
+  fs.mkdirSync(home, { mode: 0o700 });
+  await assert.rejects(updateService({ home }, {}), /no Dalan service is installed/);
+  assert.deepEqual(fs.readdirSync(home), []);
+});
+
 test('only enabling the timer replaces an older unit and refreshes its fingerprint', async () => {
   for (const minutes of [18,20]) {
     const f = updateFixture(root), name = 'dalan-unit-update.service', file = path.join(f.unitDir,name);

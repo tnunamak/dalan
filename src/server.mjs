@@ -5214,7 +5214,9 @@ const adminServer=http.createServer(async(req,res)=>{
         if(open&&open.door!=='open') throw new Error(`a pairing window for ${open.worker} is open until ${new Date(open.expires_at).toISOString()}; wait, or close it with dalan connect stop`);
         as.ops.assertMayOpen(body.minutes!==undefined?{minutes:body.minutes}:{});
         // The file decides: a worker may have been added or removed there since this service started.
-        const added=addWorker(workersFile,name,{},names=>{keepWakeAddress(configDir,names.filter(other=>!lent.has(other)));forgetWakeAddress(configDir,name);});
+        // A worker that exists is only connected again, and that must not depend on the record of repository permissions.
+        const known=Object.hasOwn(JSON.parse(fs.readFileSync(workersFile,'utf8')).workers??{},name);
+        const added=!known&&addWorker(workersFile,name,{},names=>{keepWakeAddress(configDir,names.filter(other=>!lent.has(other)));forgetWakeAddress(configDir,name);});
         if(added||!workers.workers.has(name)) {
           workers.workers.set(name,loadWorkers(workersFile,{builtin:true,auditGrants:true}).workers.get(name));
           registerWorkerTools([name]);
