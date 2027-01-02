@@ -1851,6 +1851,8 @@ const EVERY_ATTEMPT={
 
   'a recent self-reported disk measurement belongs to its authenticated worker, not to the current attempt of any job': [
     ['worker-commands','SELECT created_at,note AS body FROM progress WHERE worker=?']],
+  'the time limit already holds only the notes of the current claim':[
+    ['store','SELECT max(created_at) at FROM progress WHERE request_id=? AND worker=? AND created_at>=?']],
   'something of it may still run, have acted or be unproved, whichever attempt started it':[
     ['catalog-switch-inventory','SELECT id,request_id AS job,check_id'],['host-lent-stop-observer','SELECT 1 FROM check_jobs'],
     ['read-api','SELECT COUNT(*) AS total'],['same-job-attempts','SELECT 1 FROM check_jobs k'],['store','SELECT id,status,stop_verified,stop_evidence FROM check_jobs'],

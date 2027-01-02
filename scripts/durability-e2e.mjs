@@ -294,7 +294,9 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   markDelivered('req_redeliver');
   const redeliveryIds=()=>redeliveryStore.db.prepare("SELECT id FROM notifications WHERE kind='event' AND request_id='req_redeliver' ORDER BY created_at").all().map(x=>x.id);
   // flat cadence: one wake every queue_rewake_ms after the last delivered one, no backoff
+  // This worker calls and leaves the job alone; one that never calls gets a slower repeat (src/worker-rewake.test.mjs).
   for(let i=0;i<8;i++) {
+    redeliveryStore.recordWorkerCall('fixture','progress','dot');
     fakeNow+=89999;assert(redeliveryStore.reannounceQueued(redeliveryLimits).announced===0,`re-woke early ${i}`);
     fakeNow+=1;assert(redeliveryStore.reannounceQueued(redeliveryLimits).announced===1,`re-wake ${i}`);
     markDelivered('req_redeliver');
@@ -302,7 +304,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const ids=redeliveryIds();
   assert(ids.length===9&&new Set(ids).size===9,'re-wakes did not use fresh event ids');
   // past the two-hour window the item backs off to one re-wake per rewakeStaleMs (default 20 min), no longer 90 s
-  fakeNow+=2*3600000;assert(redeliveryStore.reannounceQueued(redeliveryLimits).announced===1,'no re-wake past the window after rewakeStaleMs');
+  fakeNow+=2*3600000;redeliveryStore.recordWorkerCall('fixture','progress','dot');assert(redeliveryStore.reannounceQueued(redeliveryLimits).announced===1,'no re-wake past the window after rewakeStaleMs');
   markDelivered('req_redeliver');
   fakeNow+=1200000-90000;assert(redeliveryStore.reannounceQueued(redeliveryLimits).announced===0,'re-woke a stale item inside rewakeStaleMs');
   // The fair queue order grants only the head job, so the re-wake job leaves the queue first.
@@ -326,7 +328,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   fakeNow+=90000;assert(redeliveryStore.reannounceQueued(redeliveryLimits).announced===0,'paused bridge reannounced');
   // the stale req_redeliver is back on its backoff cadence and may hold a pending re-wake: settle it, then resume
   redeliveryStore.db.prepare("UPDATE notifications SET state='delivered' WHERE kind='event' AND state='pending'").run();fakeNow+=90000;
-  redeliveryStore.setPause(null);assert(redeliveryStore.reannounceQueued(redeliveryLimits).announced===1,'no re-wake after resume');
+  redeliveryStore.setPause(null);redeliveryStore.recordWorkerCall('fixture','progress','dot');assert(redeliveryStore.reannounceQueued(redeliveryLimits).announced===1,'no re-wake after resume');
   redeliveryStore.db.close();
   log('queued assignment re-wake uses fake clock, fresh event IDs, a flat cadence, the window and suppressions');
 

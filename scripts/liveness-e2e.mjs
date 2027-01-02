@@ -115,15 +115,17 @@ try {
     const pending=s.db.prepare("SELECT request_id,body FROM notifications WHERE kind='event' AND state='pending'").all();
     assert(pending.length===1&&pending[0].request_id==='q1'&&JSON.parse(pending[0].body).data.title==='3 assignments queued (2 free lanes); claim oldest first via list_pending: liveness test','not one event titled by the first item');
     now+=30*MIN;assert(s.reannounceQueued().announced===0,'woke while an availability event was pending');
+    // This worker calls and leaves the jobs alone; one that never calls gets a slower repeat (src/worker-rewake.test.mjs).
+    const calls=()=>s.recordWorkerCall('local-principal','get');
     const settle=()=>s.db.prepare("UPDATE notifications SET state='delivered',attempt_started_at=? WHERE kind='event' AND state='pending'").run(s.stamp());
     settle();assert(s.reannounceQueued().announced===0,'woke right after a delivered wake');
-    now+=90*1000;assert(s.reannounceQueued().announced===1,'no wake queue_rewake_ms after the last one');settle();
+    now+=90*1000;calls();assert(s.reannounceQueued().announced===1,'no wake queue_rewake_ms after the last one');settle();
     // Changed deliberately for the backoff: past the window items are re-woken, at most once per queue_rewake_stale_ms (20 min).
-    now+=2*3600000;assert(s.reannounceQueued().announced===1,'stale items not re-woken once rewakeStaleMs passed');settle();
+    now+=2*3600000;calls();assert(s.reannounceQueued().announced===1,'stale items not re-woken once rewakeStaleMs passed');settle();
     // each stale item has its own backoff: q2 and q3 were never woken past the window, so they follow q1 at the 90 s cadence
-    for(const id of ['q2','q3']){now+=90*1000;assert(s.reannounceQueued().announced===1,`stale ${id} not re-woken`);settle();}
-    now+=90*1000;assert(s.reannounceQueued().announced===0,'woke a stale item inside rewakeStaleMs');
-    now+=20*MIN;assert(s.reannounceQueued().announced===1,'q1 not re-woken after rewakeStaleMs');settle();
+    for(const id of ['q2','q3']){now+=90*1000;calls();assert(s.reannounceQueued().announced===1,`stale ${id} not re-woken`);settle();}
+    now+=90*1000;calls();assert(s.reannounceQueued().announced===0,'woke a stale item inside rewakeStaleMs');
+    now+=20*MIN;calls();assert(s.reannounceQueued().announced===1,'q1 not re-woken after rewakeStaleMs');settle();
     assert(s.status().unclaimed_after_reannounce.count===3,'items past the window not reported unclaimed');
     // no free lane for the subscription principal
     const c=fresh('suppress');
