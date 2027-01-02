@@ -5798,7 +5798,7 @@ export class Store {
   // "Delivered" only says that the address took the message, never that an agent started.
   // A worker with a job in its hands may work without a call; the limits of its claim watch over that.
   unansweredWakes(worker,{count=true}={}) {
-    if(this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.state='active' AND a.status='claimed'`).all(worker)
+    if(this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c ON c.request_id=a.request_id WHERE a.status='claimed' AND c.state='active' AND c.worker=?`).all(worker)
       .some(claim=>!this.leaseExpired(claim))) return null;
     const since=this.db.prepare('SELECT max(last_call_at) at FROM worker_activity WHERE worker=?').get(worker).at??'';
     let first=null,total=0;
