@@ -69,7 +69,7 @@ import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { initAsFiles, rotateKeys, writeAtomic } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
-import { configuredStandingWorkerPrompt, isTrialHome, ownStartLine, pickupLines, pickupPrompt, startLine, stoppedLine, workerPrompt } from '../src/worker-prompt.mjs';
+import { configuredStandingWorkerPrompt, isTrialHome, ownStartLine, pickupLines, pickupPrompt, silentWakesLine, startLine, stoppedLine, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine, afterJobFields, afterJobNote } from '../src/get-summary.mjs';
 import { matchingFinishedReply } from '../src/after-job-cost.mjs';
@@ -585,13 +585,14 @@ async function waitForSeveral(ids,timeout) {
 }
 // A wait ended and the job still stands in the queue. `dalan worker run` calls every few seconds, so a worker that has not
 // called for two minutes is most likely not running: the line that starts it. A worker that gets a push never calls while it
-// is idle. Any doubt, or a read that fails, is null.
+// is idle, so only wakes without an answer count against it. Any doubt, or a read that fails, is null.
 async function howItStarts(id) {
   try {
     const job=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token});
     if(job.status!=='queued'||!job.target_worker) return null;
     const status=await request('/status'), view=status.by_worker?.[job.target_worker];
-    if(!view||status.paused||view.worker_break?.source==='owner'||view.wake_mode?.evidenced_mode==='push') return null;
+    if(!view||status.paused||view.worker_break?.source==='owner') return null;
+    if(view.wake_mode?.evidenced_mode==='push') return view.unanswered_wakes?silentWakesLine(job.target_worker,view.unanswered_wakes):null;
     const stopped=view.wake_mode?.runner==='stopped';
     if(!stopped&&Date.now()-Date.parse(view.last_call_at)<SILENT_MS) return null;
     return ownStartLine((stopped?stoppedLine:startLine)(job.target_worker),dalanCommand());

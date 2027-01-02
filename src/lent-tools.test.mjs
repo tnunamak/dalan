@@ -8,8 +8,8 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { Store, HANDOFF_START_MS } from './store.mjs';
-import { createToolRegistry, RegistryError } from './tool-registry.mjs';
-import { createLentRuns, createSystemd, TERMINAL } from './lent-run.mjs';
+import { createToolRegistry, registryMcpErrorResult, RegistryError } from './tool-registry.mjs';
+import { CAPS, createLentRuns, createSystemd, TERMINAL } from './lent-run.mjs';
 import { createLentEnvironments, maskBuffer } from './lent-env.mjs';
 import { createLentSource } from './lent-source.mjs';
 import { createLentTools, cutWindow, readChunk, FOLLOW } from './lent-tools.mjs';
@@ -586,4 +586,27 @@ test('commands cannot be registered as read tools', () => {
   try {
     assert.throws(() => f.registry.prepare({ ...spec(), class:'read' }), { code:'invalid_tool' });
   } finally { f.cleanup(); }
+});
+
+test('a run refused because too many run now says so, with the limit and a time, and names no other worker', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec({ handler: { kind: 'command', environment: 'live', argv: [node, '-e', 'setTimeout(()=>{},20000)'] } }));
+    const runs = [];
+    for (let i = 0; i < CAPS.perWorker; i++) runs.push((await f.call('dot', 'show_args', { text: String(i) }, 'write')).run_id);
+    for (let i = 0; i < 200 && !runs.every(id => f.lent.row(id).state === 'working'); i++) await new Promise(r => setTimeout(r, 100));
+    const error = await f.call('dot', 'show_args', { text: 'one more' }, 'write').then(() => assert.fail('expected a refusal'), e => e);
+    const reply = registryMcpErrorResult(error);
+    assert.equal(reply.isError, true);
+    assert.deepEqual(reply.structuredContent, { code: 'busy', retry_after_seconds: 5 });
+    assert.equal(reply.content[0].text, 'busy: nothing was started, and your permission is fine; at most 3 runs of yours may be active at once. Try again after 5 s or when a run has ended, with the same idempotency_key');
+  } finally { f.cleanup(); }
+});
+
+test('the busy answer never repeats the internal message, and a hidden tool stays hidden', () => {
+  const busy = limit => registryMcpErrorResult(Object.assign(new RegistryError('busy', 'oldest running: r1 (other-worker, since now)'), limit ? { busy: limit } : {})).content[0].text;
+  assert.match(busy({ limit: 'bridge', max: 6 }), /at most 6 runs of all workers together/);
+  assert.match(busy({ limit: 'queue', max: 8 }), /at most 8 runs may wait to start/);
+  for (const text of [busy(), busy({ limit: 'bridge', max: 6 }), busy({ limit: 'toString', max: 1 })]) assert.doesNotMatch(text, /other-worker|r1/);
+  for (const code of ['tool_unavailable', 'no_active_claim', 'unheard_of']) assert.equal(registryMcpErrorResult(new RegistryError(code, 'private detail')).content[0].text, 'tool_unavailable: tool unavailable');
 });

@@ -797,6 +797,11 @@ export const RECENT_NAMED_WAKES_SQL=`SELECT count(DISTINCT n.request_id) n FROM 
   WHERE n.subscription_id=? AND n.state='delivered' AND n.wake_kind IN ('submit','rewake')
     AND n.wake_kind IN ('submit','rewake','owner_note')
     AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`;
+// Over three days a worker that runs took a job within 70 s of a wake in 99 of 100 cases, and after at most 21 wakes. Ten minutes
+// without any call is outside that. Fifteen minutes is the longest that a worker waits which comes back by a wake alone.
+export const QUIET_AFTER_MS=600_000, QUIET_REWAKE_MAX_MS=900_000;
+const UNANSWERED_WAKES=`subscription_id=? AND state='delivered' AND wake_kind IN ('submit','rewake')
+  AND wake_kind IN ('submit','rewake','owner_note') AND COALESCE(attempt_started_at,created_at)>?`;
 const STOP_UNPROVED_PLACE='until the stop of its run is proved', HOST_CHECK_PLACE='until its host check is stopped';
 // Every claim row with the facts that sort it (Store.chargeBucket). ?1: one worker, or null for all.
 const CHARGE_ROWS=`SELECT c.*,a.status job_status,h.resolution hold_resolution,h.resolved_at hold_resolved_at,h.request_id hold_id
@@ -5775,6 +5780,33 @@ export class Store {
         AND EXISTS(SELECT 1 FROM assignments a WHERE a.status<>'queued' AND a.request_id IN
           (notifications.request_id,CASE WHEN json_valid(notifications.body) THEN json_extract(notifications.body,'$.data.request_id') END))`).run(unsentWakeRetired,subscriptionId).changes;
   }
+  // Delivered wakes since this worker's last call: when the first was sent and how many there were, or null when it answered.
+  // "Delivered" only says that the address took the message, never that an agent started.
+  unansweredWakes(worker,{count=true}={}) {
+    const since=this.db.prepare('SELECT max(last_call_at) at FROM worker_activity WHERE worker=?').get(worker).at??'';
+    let first=null,total=0;
+    for(const {id} of this.db.prepare('SELECT id FROM subscriptions WHERE worker=?').all(worker)) {
+      // One subscription at a time, and the repeated wake_kind term, so that notifications_wake_time serves it on every tick.
+      const at=this.db.prepare(`SELECT COALESCE(attempt_started_at,created_at) at FROM notifications WHERE ${UNANSWERED_WAKES} ORDER BY COALESCE(attempt_started_at,created_at) LIMIT 1`).get(id,since)?.at;
+      if(!at)continue;
+      if(!first||at<first)first=at;
+      if(count)total+=this.db.prepare(`SELECT count(*) n FROM notifications WHERE ${UNANSWERED_WAKES}`).get(id,since).n;
+    }
+    return first?{since:first,...(count?{count:total}:{})}:null;
+  }
+  // The same, once the first of them is old enough to have been answered.
+  quietWorker(worker,now=this.nowMs()) {
+    const open=this.unansweredWakes(worker);
+    return open&&now-Date.parse(open.since)>=QUIET_AFTER_MS?open:null;
+  }
+  // How long to wait between two re-wakes of a worker that does not answer. Null: the usual cadence. The gap grows with the
+  // silence and stops growing at QUIET_REWAKE_MAX_MS, so that a worker that only a wake can bring back is never left alone.
+  // Its next call ends the silence, and a new job still sends its own wake at once.
+  quietRewakeGap(worker,now=this.nowMs(),rewakeMs=this.limits.rewakeMs??defaultRedeliveryLimits.rewakeMs) {
+    const since=this.unansweredWakes(worker,{count:false})?.since;
+    const silence=since?now-Date.parse(since):0;
+    return silence<QUIET_AFTER_MS?null:Math.max(rewakeMs,Math.min(QUIET_REWAKE_MAX_MS,silence/4));
+  }
   // Each cadence can offer one distinct job per free lane on a named callback
   // route, or one queue-head notification on other routes. In-flight sends
   // count toward the wave. Re-wakes still require each job's prior delivery
@@ -5807,7 +5839,10 @@ export class Store {
       const named=this.namedWakeSubscription(sub)&&!brk;
       let issued=outstanding.get(sub.id).n;
       const reservedId=this.admissionReservation(sub.worker)?.request_id??null;
-      const waveCredit=named?this.ordinaryWakeCredit(sub,reservedId,limits):1;
+      // A worker that does not answer gets one re-wake for all its jobs, at growing gaps (a freed lane does not waive them).
+      const quietGap=brk?null:this.quietRewakeGap(sub.worker,now,limits.rewakeMs);
+      if(quietGap){const last=lastWake.get(sub.id).at;if(last&&now-Date.parse(last)<quietGap)continue;}
+      const waveCredit=Math.min(quietGap?1:Infinity,named?this.ordinaryWakeCredit(sub,reservedId,limits):1);
       if(named) {
         // A callback for another job must not reset the entire worker's refill window.
         // Already-delivered, still-queued wakes consume one opportunity until their cadence expires.
@@ -11836,7 +11871,8 @@ export class Store {
         lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker),
         signalPoll:!!this.signalPollSubject?.(worker)});
       const noCommands=this.cannotRunCommands(worker);
-      return [worker,{scope:'worker',...deadlines,pickup_alert:pickupAlerts[worker]??null,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},wake_mode:this.workerMode(worker),...(stoppedAsking.get('worker_silent:'+worker)?{stopped_asking:true}:{}),...(noCommands?{cannot_run_commands:noCommands}:{}),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(breakView?{worker_break:breakView}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
+      const quiet=liveQueued.length?this.quietWorker(worker,statusNow):null;
+      return [worker,{scope:'worker',...deadlines,pickup_alert:pickupAlerts[worker]??null,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},wake_mode:this.workerMode(worker),...(stoppedAsking.get('worker_silent:'+worker)?{stopped_asking:true}:{}),...(quiet?{unanswered_wakes:quiet}:{}),...(noCommands?{cannot_run_commands:noCommands}:{}),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(breakView?{worker_break:breakView}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
     }));
     // rel91: name a worker that leaves claimable work unclaimed past the threshold with lanes free.
     const stallMs=this.workerStallMs(limits);

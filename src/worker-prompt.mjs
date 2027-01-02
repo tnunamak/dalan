@@ -18,6 +18,13 @@ export const stoppedLine = worker => `The runner of ${worker} (dalan worker run)
 export const startLine = worker =>
   `Nothing shows that ${worker} is waiting for jobs. If it is an agent in the cloud that does not check on a schedule, such as ChatGPT, tell it there: "Take the next Dalan job." If it is an agent on this computer: ${START}${worker} ${COMMAND}`;
 
+// A worker whose address takes the wakes while no agent calls back. Only a person can look into the app where it runs.
+export const silentWakesLine = (worker, { since, count }, now = Date.now()) => {
+  const minutes = Math.max(1, Math.floor((now - Date.parse(since)) / 60_000)), hours = Math.floor(minutes / 60);
+  const ago = hours ? `${hours} ${hours === 1 ? 'hour' : 'hours'}` : `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+  return `${worker} does not answer: Dalan has woken it ${count === 1 ? 'once' : `${count} times`} in the last ${ago}, and it has not called back. Open the app where ${worker} runs and write there: "${MANUAL_LINE}"`;
+};
+
 // This is a local scheduling ceiling, not a grant, a wake source, or a tool permission.
 export function standingWorkerPrompt({ maxConcurrent = 1 } = {}) {
   if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 8) {

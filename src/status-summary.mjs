@@ -13,6 +13,7 @@ import { trustLines } from './service-trust.mjs';
 import { callerRouteLines } from './caller-route-status.mjs';
 import { emptyLookReason } from './worker-empty-look.mjs';
 import { namedWaitLines } from './named-wait.mjs';
+import { silentWakesLine } from './worker-prompt.mjs';
 
 const CONNECT_URL = docsUrl('README.md', 'connect-your-own-worker');
 
@@ -366,7 +367,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
       sinceCall: Number.isFinite(last) ? Math.max(0, now - last) : null, stalled: w.stall?.state === 'stalled',
       waitingTurn:w.pickup?.waiting_turn??0,
       capacityFull:w.pickup?.capacity_full===true,
-      push: w.wake_mode?.evidenced_mode === 'push', stopped: w.wake_mode?.runner === 'stopped', silent: w.stopped_asking === true, noCommands: w.cannot_run_commands ?? null,
+      push: w.wake_mode?.evidenced_mode === 'push', stopped: w.wake_mode?.runner === 'stopped', silent: w.stopped_asking === true, unanswered: w.unanswered_wakes ?? null, noCommands: w.cannot_run_commands ?? null,
       sinceAsk: now - Date.parse(w.last_list_pending_at ?? ''), sinceJob: now - Date.parse(w.stall?.last_claim_at ?? '') };
   });
   const paused = status?.paused === true, holding = status?.recovery_point?.code === 'recovery_point_unverified' && status.recovery_point.enforced !== false;
@@ -389,6 +390,12 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
     todo = `start it again: ${elsewhere} worker run ${down[0].name} -- COMMAND`;
     // The runner would take the job whose command failed again, so the person sees first why it failed.
     if (status?.owner_attention?.unseen?.counts?.failed_commands > 0) todo = `see why the command failed: ${cli} inbox --all. Then ${todo}`;
+  }
+  // More is known than that the jobs wait: the wakes arrive, and no agent answers them.
+  else if (waiting.some(w => w.unanswered)) {
+    const quiet = waiting.filter(w => w.unanswered), n = quiet.reduce((sum, w) => sum + w.queued, 0);
+    state = `Dalan is running, but ${plural(n, 'job')} wait${n === 1 ? 's' : ''} for ${quiet.map(w => w.name).join(', ')}, which ${quiet.length === 1 ? 'does' : 'do'} not answer.`;
+    todo = silentWakesLine(quiet[0].name, quiet[0].unanswered, now);
   }
   else if (late.length) {
     const names = late.map(w => w.name).join(', ');

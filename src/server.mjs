@@ -89,7 +89,7 @@ import { sweepAnswerJournalRetention } from './answer-journal-retention.mjs';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { parseDeclaredMode, declareWorkerMode, runnerState } from './worker-mode.mjs';
-import { startLine, stoppedLine } from './worker-prompt.mjs';
+import { silentWakesLine, startLine, stoppedLine } from './worker-prompt.mjs';
 import { agentOf, agentStartLine, shownAgent, shownEarlierAgent, trialWorkerFor } from './trial-agent.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { approvalAccess } from './client-approval.mjs';
@@ -4256,6 +4256,10 @@ const adminServer=http.createServer(async(req,res)=>{
       let howItStarts=null;
       if(!retry&&!continuingSelection&&!routingBinding&&!['push','poll'].includes(pickupEvidence?.mode.evidenced_mode))
         howItStarts=pickupEvidence?.mode.runner==='stopped'?stoppedLine(effectiveTarget):agent?.worker===effectiveTarget?agentStartLine(agent):startLine(effectiveTarget);
+      // A worker that Dalan wakes counts as waiting for jobs until its wakes stay without an answer.
+      else if(!retry&&pickupEvidence?.mode.evidenced_mode==='push') {
+        try {const quiet=store.quietWorker(effectiveTarget); if(quiet) howItStarts=silentWakesLine(effectiveTarget,quiet,store.nowMs());}catch{} // advice only: it never stops a send
+      }
       if(!retry) { for(const name of [target??'dot',...payload.attempts?.allow??[]]) assertTarget(workers,name); refuseStatedMinutes(target??'dot',statedMinutes,payload); }
       if(existingRequest) {
         assertRepoAllowed(storedTarget,existingRequest.assignment);

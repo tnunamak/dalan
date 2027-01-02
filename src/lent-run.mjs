@@ -412,7 +412,9 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   }
   const busy = (what, who) => {
     const holder = db.prepare(`SELECT id,worker,created_at FROM lent_runs WHERE state IN (${marks}) ORDER BY created_at LIMIT 1`).get(...ACTIVE);
-    return new LentError('busy', `too many runs (${what}${who ? ` ${who}` : ''}); ${holder ? `oldest running: ${holder.id} (${holder.worker}, since ${holder.created_at})` : 'retry later'}`);
+    const error = new LentError('busy', `too many runs (${what}${who ? ` ${who}` : ''}); ${holder ? `oldest running: ${holder.id} (${holder.worker}, since ${holder.created_at})` : 'retry later'}`);
+    // The message names another worker and its run, so a worker never reads it: only which limit was full.
+    return Object.assign(error, { busy: { limit: what, max: { worker: CAPS.perWorker, bridge: CAPS.perBridge, queue: CAPS.queueDepth }[what] } });
   };
   const launching = new Set(); // runs whose launch() is in flight in this process: reconcile leaves them alone
   const pending = new Map(); // id -> {sources, stillCurrent}: in-memory, lost on restart (then the run is requeued only if it never launched)
