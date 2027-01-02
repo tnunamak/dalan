@@ -5154,7 +5154,7 @@ export class Store {
     // A repeated note is no work, but somebody sent it: it keeps the job one more limit, and never longer than one lease after the
     // last work, so that a script which outlives its agent still loses the job.
     const sign=Date.parse(this.db.prepare(`SELECT max(created_at) at FROM progress WHERE request_id=? AND worker=? AND created_at>=?
-      AND source IS NULL AND trim(note)<>'' AND note NOT LIKE 'dispatched_at=%'`).get(row.request_id,row.worker,row.claimed_at).at);
+      AND source IS NULL AND trim(note,char(9,10,13,32))<>'' AND trim(note,char(9,10,13,32)) NOT LIKE 'dispatched_at=%'`).get(row.request_id,row.worker,row.claimed_at).at);
     const cap=Math.min(row.lease_ms??0,Number.isFinite(configuredRunCap)?configuredRunCap:Infinity);
     const until=newest+Math.max(limitMs,Math.min(cap,sign>newest?sign-newest+limitMs:0));
     if(this.nowMs()<until) return null;
@@ -5796,7 +5796,10 @@ export class Store {
   }
   // Delivered wakes since this worker's last call: when the first was sent and how many there were, or null when it answered.
   // "Delivered" only says that the address took the message, never that an agent started.
+  // A worker with a job in its hands may work without a call; the limits of its claim watch over that.
   unansweredWakes(worker,{count=true}={}) {
+    if(this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.state='active' AND a.status='claimed'`).all(worker)
+      .some(claim=>!this.leaseExpired(claim))) return null;
     const since=this.db.prepare('SELECT max(last_call_at) at FROM worker_activity WHERE worker=?').get(worker).at??'';
     let first=null,total=0;
     for(const {id} of this.db.prepare('SELECT id FROM subscriptions WHERE worker=?').all(worker)) {
@@ -5837,7 +5840,7 @@ export class Store {
     if (this.paused()||!this.db.prepare("SELECT 1 FROM assignments WHERE status='queued'").get()) return {announced:0};
     const now=this.nowMs(), rewakeMs=dispatchNow?0:limits.rewakeMs??defaultRedeliveryLimits.rewakeMs;
     // During an owner-confirmed usage break the only re-wake is one probe every breakProbeMs (first one breakProbeMs after
-    // since). An inferred break is silence, not evidence, so it does not pace re-wakes.
+    // since). An inferred break is silence, not evidence, so it holds nothing; quietRewakeGap slows the repeats of a worker that does not answer.
     const probed=new Set();
     let probe=false,heldBreak=false,heldCapacity=false;
     const outstanding=this.db.prepare("SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN ('pending','sending','failed') AND wake_kind IN ('submit','rewake')");

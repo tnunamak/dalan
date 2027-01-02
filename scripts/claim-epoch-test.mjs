@@ -572,7 +572,7 @@ try {
     now=began+9*MIN; // repeated and blank notes are not work: the lease ends when it did before
     const leaseEnd=s.get(id).claim.lease_deadline_at;
     s.progress(id,grant.claim_id,'implemented the parser and ran its tests','subject_a');
-    now=began+12*MIN; s.progress(id,grant.claim_id,'   ','subject_a');
+    now=began+12*MIN; for(const blank of ['   ','\n','\t','\n dispatched_at=fixture']) s.progress(id,grant.claim_id,blank,'subject_a');
     assert.equal(s.get(id).claim.lease_deadline_at,leaseEnd,'repeated/blank progress renewed a work-only lease');
     now=began+14*MIN; // 9min after the substantive note: still inside the interval
     assert.deepEqual(s.sweepStaleLeases(),[],'changed substantive progress did not renew the lease');

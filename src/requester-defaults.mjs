@@ -248,10 +248,10 @@ export async function resolveGithubCommit(repo, ref, { cwd } = {}) {
   }
   const knownFailure = () => {
     if (checkedMissing) return null;
-    const cause = apiFailure?.kind === 'rate' ? apiFailure : failures.cause?.kind === 'auth' || apiFailure?.kind === 'auth' ? {kind:'auth'} : null;
+    const cause = apiFailure?.kind === 'rate' ? apiFailure : failures.cause?.kind === 'auth' || !unreachable && apiFailure?.kind === 'auth' ? {kind:'auth'} : null;
     if (cause?.kind === 'rate') {
       const when = cause.reset ? ` It resets at ${new Date(cause.reset * 1000).toLocaleString(undefined, {timeZoneName:'short'})}.` : '';
-      return unresolved(`GitHub's rate limit has been reached for ${repo}.${when} Run \`gh auth login\` for a higher limit.`);
+      return unresolved(`GitHub's rate limit has been reached for ${repo}.${when} ${cause.reset ? 'Send the job again after that.' : 'It resets within an hour; send the job again then.'}`);
     }
     if (cause?.kind === 'auth') return Object.assign(unresolved(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit: GitHub did not accept the sign-in or cannot show the repository. Run \`gh auth status\` and \`gh auth login\`. Check the repository name if it is public.`), {sign_in:true});
     return null;

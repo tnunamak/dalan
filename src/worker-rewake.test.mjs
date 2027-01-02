@@ -532,6 +532,15 @@ test('the first call of a silent worker brings the usual wakes back, and a new j
   assert.equal(f.store.status().by_worker.dot.unanswered_wakes,undefined);
   assert(run(4).length>=2,'after a call the usual repeat is back');
 });
+test('a worker that holds a job may work without a call: it is not said to be silent, and its wakes keep their pace',t=>{
+  const {f,run}=silentFixture(t);
+  f.submit('fixture_second_job');
+  f.store.claim(request,'fixture-claimant',subject,6,null,'dot','fixture-acq',60*60_000,null,connection);
+  f.advance(1000);
+  assert(run(20).length>=8,'the second job is announced at the usual pace');
+  assert.equal(f.store.status().by_worker.dot.unanswered_wakes,undefined);
+  assert.equal(f.store.quietWorker('dot'),null);
+});
 test('the status screen and the sender read the same plain sentence, with what to do',()=>{
   const now=Date.parse('2027-01-02T02:37:00.000Z'), unanswered_wakes={since:'2027-01-01T08:08:00.000Z',count:96};
   const line='finch does not answer: Dalan has woken it 96 times in the last 18 hours, and it has not called back. Open the app where finch runs and write there: "Take the next Dalan job."';

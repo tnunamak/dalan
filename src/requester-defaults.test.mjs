@@ -127,6 +127,8 @@ test('without internet the message blames the connection, not the name, and keep
       return true;
     });
   }
+  // gh that is not signed in says so without the network; git then shows that there is none.
+  await assert.rejects(fallbackFixture(null, null, { ...offline, ghStderr: 'To get started with GitHub CLI, please run:  gh auth login' }).resolve('o/r', 'main'), { unreachable: true }, 'not signed in and offline');
   await assert.rejects(fallbackFixture(null, null, { killed: true }).resolve('o/r', 'main'), { unreachable: true }, 'a lookup that ran out of time');
   // GitHub answered: the name is the problem, whatever the other command said.
   for (const [rows, stderr] of [['', offline], [null, { ...offline, gitStderr: 'remote: Repository not found.' }]]) {
@@ -671,7 +673,7 @@ test('rate-limit and authentication errors survive the existing unsuccessful Git
   const reset = Math.floor(Date.now()/1000) + 1200;
   for (const [stderr, expected] of [
     [`HTTP/2 403 Forbidden\nx-ratelimit-remaining: 0\nx-ratelimit-reset: ${reset}\n\n`, /limit.*resets at.*(?:GMT|UTC|CST|CDT|EST|EDT|PST|PDT)/i],
-    ['gh: API rate limit exceeded (HTTP 403)', /limit.*gh auth login/i],
+    ['gh: API rate limit exceeded (HTTP 403)', /limit.*resets within an hour/i],
     ['gh: Bad credentials (HTTP 401)', /gh auth status.*gh auth login/i],
     ['gh: Forbidden (HTTP 403)', /cannot tell/i],
   ]) {
@@ -706,7 +708,7 @@ esac
 exit 1
 `,{mode:0o700});
   const entry=new URL('./requester-defaults.mjs',import.meta.url).href;
-  for(const [SCENARIO,pattern] of [['reset',/resets at/],['noreset',/rate limit.*gh auth login/],['auth',/gh auth status.*gh auth login/],['missing',/^could not resolve main of o\/r to a pushed commit$/],['network',/could not reach GitHub/],['ambiguous',/cannot tell/]]) await t.test(SCENARIO,()=>{
+  for(const [SCENARIO,pattern] of [['reset',/resets at/],['noreset',/rate limit.*resets within an hour/],['auth',/gh auth status.*gh auth login/],['missing',/^could not resolve main of o\/r to a pushed commit$/],['network',/could not reach GitHub/],['ambiguous',/cannot tell/]]) await t.test(SCENARIO,()=>{
     const result=spawnSync(process.execPath,['--input-type=module','-e',`process.env.DALAN_TEST_NO_GITHUB='0'; const {resolveGithubCommit}=await import(${JSON.stringify(entry)}); try {await resolveGithubCommit('o/r','main');process.exitCode=2;} catch(e){console.log(JSON.stringify({code:e.code,message:e.message}));}`],{encoding:'utf8',env:{...process.env,SCENARIO,RESET:String(Math.floor(Date.now()/1000)+1200),PATH:folder+':'+process.env.PATH,NODE_OPTIONS:''}});
     assert.equal(result.status,0,SCENARIO);
     const value=JSON.parse(result.stdout);
