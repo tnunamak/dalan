@@ -534,10 +534,10 @@ test('the first call of a silent worker brings the usual wakes back, and a new j
 });
 test('the status screen and the sender read the same plain sentence, with what to do',()=>{
   const now=Date.parse('2027-01-02T02:37:00.000Z'), unanswered_wakes={since:'2027-01-01T08:08:00.000Z',count:96};
-  const line='dot does not answer: Dalan has woken it 96 times in the last 18 hours, and it has not called back. Open the app where dot runs and write there: "Take the next Dalan job."';
-  assert.equal(silentWakesLine('dot',unanswered_wakes,now),line);
-  assert.match(silentWakesLine('dot',{since:new Date(now-61_000).toISOString(),count:1},now),/woken it once in the last 1 minute,/);
-  const screen=formatStatusScreen({oldest_queue_age_ms:60_000,by_worker:{dot:{counts:[{status:'queued',count:3}],last_call_at:'2027-01-01T08:08:00.000Z',wake_mode:{evidenced_mode:'push'},unanswered_wakes}}},{home:'/fixture',now});
-  assert(screen.includes('Dalan is running, but 3 jobs wait for dot, which does not answer.'),screen);
+  const line='finch does not answer: Dalan has woken it 96 times in the last 18 hours, and it has not called back. Open the app where finch runs and write there: "Take the next Dalan job."';
+  assert.equal(silentWakesLine('finch',unanswered_wakes,now),line);
+  assert.match(silentWakesLine('finch',{since:new Date(now-61_000).toISOString(),count:1},now),/woken it once in the last 1 minute,/);
+  const screen=formatStatusScreen({oldest_queue_age_ms:60_000,by_worker:{finch:{counts:[{status:'queued',count:3}],last_call_at:'2027-01-01T08:08:00.000Z',wake_mode:{evidenced_mode:'push'},unanswered_wakes}}},{home:'/fixture',now});
+  assert(screen.includes('Dalan is running, but 3 jobs wait for finch, which does not answer.'),screen);
   assert(screen.replace(/\s+/g,' ').includes(line),screen);
 });

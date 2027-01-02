@@ -63,6 +63,9 @@ const spec = (over = {}) => ({
   handler: { kind: 'command', environment: 'live', argv: [node, '-e', 'console.log(JSON.stringify(process.argv.slice(1)));require("fs").writeFileSync(process.env.DALAN_RUN_OUT+"/result.json",JSON.stringify({ok:true,LIVE:process.env.LIVE}))', { param: 'text' }, { out: true }], wall_ms: 60000 },
   ...over,
 });
+const working = async (f, runs) => {
+  for (let i = 0; i < 200 && !runs.every(id => f.lent.row(id).state === 'working'); i++) await new Promise(r => setTimeout(r, 100));
+};
 const finished = async (f, worker, run_id) => {
   for (let i = 0; i < 200; i++) { const r = await f.call(worker, 'run_follow', { run_id, wait_ms: 1000 }); if (TERMINAL.has(r.state)) return r; }
   assert.fail('run did not end');
@@ -316,7 +319,7 @@ test('cancel through the verb stops a running command', { skip }, async () => {
   try {
     await f.attach(spec({ name: 'sleeper', handler: { kind: 'command', argv: [node, '-e', 'setTimeout(()=>{},60000)'] }, inputSchema: { type: 'object', properties: {}, additionalProperties: false } }));
     const { run_id } = await f.call('dot', 'sleeper', {}, 'write');
-    for (let i = 0; i < 50 && (await f.call('dot', 'run_follow', { run_id })).state !== 'working'; i++) await new Promise(r => setTimeout(r, 100));
+    await working(f, [run_id]);
     assert.equal((await f.call('dot', 'run_cancel', { run_id }, 'write')).state, 'stopping');
     assert.equal((await finished(f, 'dot', run_id)).state, 'cancelled');
   } finally { f.cleanup(); }
@@ -594,7 +597,7 @@ test('a run refused because too many run now says so, with the limit and a time,
     await f.attach(spec({ handler: { kind: 'command', environment: 'live', argv: [node, '-e', 'setTimeout(()=>{},20000)'] } }));
     const runs = [];
     for (let i = 0; i < CAPS.perWorker; i++) runs.push((await f.call('dot', 'show_args', { text: String(i) }, 'write')).run_id);
-    for (let i = 0; i < 200 && !runs.every(id => f.lent.row(id).state === 'working'); i++) await new Promise(r => setTimeout(r, 100));
+    await working(f, runs);
     const error = await f.call('dot', 'show_args', { text: 'one more' }, 'write').then(() => assert.fail('expected a refusal'), e => e);
     const reply = registryMcpErrorResult(error);
     assert.equal(reply.isError, true);
