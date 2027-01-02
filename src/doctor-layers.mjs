@@ -136,8 +136,12 @@ export function formatDoctorSummary({ layers, cli = 'dalan' }) {
   // Without an answer from the service nothing else could be read either.
   const root = findings.find(f => ['no_bridge_home', 'service_not_running', 'snapshot_unavailable'].includes(f.id));
   const shown = findings.filter(f => f.status === 'blocked' || f === root || !root);
-  if (!shown.length) return [`No problem found. What waits for you, and your jobs: ${cli} status`];
-  return ['To do:', ...shown.map(f => `  ${silence(f.reason).replaceAll('_', ' ')}${f.status === 'unknown' ? ' (could not be read)' : ''}: ${f.remedy}`)];
+  // Jobs wait for as long as no worker has come for them, which is the usual state between the install and the first worker.
+  const seen = layers.find(entry => entry.name === 'w2_readiness')?.facts.workers, absent = Array.isArray(seen) ? seen.filter(row => row.last_activity_age_ms === null).map(row => row.name) : [];
+  const waiting = [...absent.map(name => `  worker ${name} has not come for a job yet: start it on this computer with ${cli} worker run ${name} -- COMMAND, or connect it with ${cli} connect --worker ${name}`),
+    ...(seen?.length === 0 ? [`  no worker yet: add one with ${cli} connect --worker NAME`] : [])];
+  if (!shown.length && !waiting.length) return [`No problem found on this computer. What waits for you, and your jobs: ${cli} status`];
+  return ['To do:', ...shown.map(f => `  ${silence(f.reason).replaceAll('_', ' ')}${f.status === 'unknown' ? ' (could not be read)' : ''}: ${f.remedy}`), ...waiting, ...(root ? [`  Then run ${cli} doctor again.`] : [])];
 }
 
 // Plain text: each layer, then one indented fix line (actor and remedy) under it for every finding that is not ok.

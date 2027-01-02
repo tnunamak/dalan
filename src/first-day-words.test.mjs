@@ -19,10 +19,11 @@ test('the last count of a test program is found, and a sentence that only mentio
   assert.equal(testLine(`==== 2 failed, 801 passed in 3.00s ====\nfixing\n${pytest}\ndone`), '803 passed, 5 warnings in 2.81s');
   assert.equal(testLine('\u001b[32m=== 12 passed in 0.10s ===\u001b[0m'), '12 passed in 0.10s');
   assert.equal(testLine('Tests:       1 failed, 11 passed, 12 total'), 'Tests:       1 failed, 11 passed, 12 total');
+  assert.equal(testLine('1,024 passed in 63.00s (0:01:03)'), '1,024 passed in 63.00s (0:01:03)');
   assert.equal(testLine('      Tests  34 passed (34)'), 'Tests  34 passed (34)');
   assert.equal(testLine('test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'),
     'test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s');
-  for (const text of ['', 'All tests passed.', '5 warnings', 'The 3 failed requests were retried', 'DEPRECATED-FLAG', `${'9 passed '.repeat(60)}`, `${'1 passed, '.repeat(28)}x`])
+  for (const text of ['', 'All tests passed.', '5 warnings', '5 errors', '12 passed', '3 failed', '12 passed, 1 failed in 2.00s and then prose', 'The 3 failed requests were retried', 'DEPRECATED-FLAG', `${'9 passed '.repeat(60)}`, `${'1 passed, '.repeat(28)}x`])
     assert.equal(testLine(text), null, text);
 });
 
@@ -31,7 +32,7 @@ const healthy = { homeSelected: true, running: true, snapshotReason: null, diskF
   snapshot: { clock: { status: 'verified' }, expired_grants: [], port_bound: true, setup_readiness: { artifact: 'unverified', origin: 'unverified' } } };
 const summary = (facts = {}) => formatDoctorSummary(buildDoctorLayers({ ...healthy, ...facts })).join('\n');
 test('the self-check of a healthy new installation finds no problem, and a real one is named with its step', () => {
-  assert.equal(summary(), 'No problem found. What waits for you, and your jobs: dalan status');
+  assert.equal(summary(), 'No problem found on this computer. What waits for you, and your jobs: dalan status');
   const silent = minutes => summary({ workers: [{ name: 'helper', last_activity_age_ms: minutes * 60_000 }] });
   assert.match(silent(30), / {2}worker helper silent for 30 minutes: start or reconnect /);
   assert.match(silent(300), /silent for 5 hours: /); assert.match(silent(26474), /silent for 18 days: /);
@@ -39,6 +40,8 @@ test('the self-check of a healthy new installation finds no problem, and a real 
   assert.match(summary({ snapshot: { ...healthy.snapshot, expired_grants: ['helper'] } }), /^To do:\n {2}worker helper grant expired: .*pair it again: dalan connect --worker helper/);
   assert.match(summary({ snapshot: { ...healthy.snapshot, clock: undefined } }), /clock not observed \(could not be read\): /, 'what could not be read is not passed over');
   // A service that does not answer is one problem, not one for each thing that it would have said.
-  assert.match(summary({ running: false, snapshot: null, serviceSchema: null, workers: null }), /^To do:\n {2}service not running: [^\n]*$/);
-  assert.match(summary({ snapshot: null, snapshotReason: 'snapshot_timed_out', serviceSchema: null, workers: null }), /^To do:\n {2}snapshot timed out \(could not be read\): [^\n]*$/);
+  assert.match(summary({ running: false, snapshot: null, serviceSchema: null, workers: null }), /^To do:\n {2}service not running: [^\n]*\n {2}Then run dalan doctor again\.$/);
+  assert.match(summary({ snapshot: null, snapshotReason: 'snapshot_timed_out', serviceSchema: null, workers: null }), /^To do:\n {2}snapshot timed out \(could not be read\): [^\n]*\n {2}Then run dalan doctor again\.$/);
+  assert.match(summary({ workers: [{ name: 'helper', last_activity_age_ms: null }] }), /^To do:\n {2}worker helper has not come for a job yet: start it on this computer with dalan worker run helper -- COMMAND, or /);
+  assert.match(summary({ workers: [] }), /^To do:\n {2}no worker yet: /);
 });

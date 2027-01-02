@@ -176,9 +176,10 @@ const UNREAD_NOTE = 'A note arrived while the command was running; this worker r
 const newNote = (notes, given) => !!notes?.some(note => !note.id.startsWith('note_bridge_') && !given.has(note.id));
 const firstLine = text => String(text).split('\n').find(line => line.trim())?.trim() ?? '';
 // The last line in which a test program counts its results, as pytest, Jest, Vitest and Cargo write it: "803 passed, 5 warnings in 2.81s".
-const TEST_COUNT = /^[=\s]*((?:(?:Tests:?|test result: \w+\.)\s+)?(?:\d+ (?:passed|failed|skipped|errors?|warnings?|total|todo|xfailed|xpassed|deselected|ignored|measured|filtered out)\b[ ,;|]*)+(?:\(\d+\)|(?:;? ?finished)? ?in [\d.]+ ?m?s[^=]{0,20})?)[=\s]*$/;
+const TEST_COUNT = /^[=\s]*((?:(?:Tests:?|test result: \w+\.)\s+)?(?:\d[\d,]* (?:passed|failed|skipped|errors?|warnings?|total|todo|xfailed|xpassed|deselected|ignored|measured|filtered out)\b[ ,;|]*)+(?:\(\d+\)|(?:;? ?finished)? ?in [\d.]+ ?m?s(?: \([\d:]+\))?)?)[=\s]*$/;
 export const testLine = text => stripVTControlCharacters(String(text)).split('\n').map(line => line.length < 300 ? TEST_COUNT.exec(line)?.[1].trim() : null)
-  .filter(line => line && /\d+ (?:passed|failed|errors?)\b/.test(line)).at(-1) ?? null;
+  // A lone "5 errors" can come from any program; a test program also gives a second number or the time.
+  .filter(line => line && /\d (?:passed|failed)\b/.test(line) && (line.match(/\d[\d.,:]*/g).length > 1)).at(-1) ?? null;
 const short = text => text.length <= 60 ? text : `${text.slice(0, 60).replace(/\s+\S*$/, '')}…`;
 const span = ms => ms < 120_000 ? `${Math.round(ms / 1000)} seconds` : `${Math.round(ms / 60_000)} minutes`;
 const cutNote = bytes => `\n\n[The middle was cut here: ${bytes} bytes.]\n\n`;
@@ -848,9 +849,10 @@ export async function runWorker(options, deps = {}) {
       fate = { have, delivered: passing, withheld };
       save({ confirmed: true });
       const test = parseTestSummary(output).test_count;
-      const counted = testLine(output) ?? testLine(errors);
+      // The two streams do not say which came last, so a count with a failure is the one to read.
+      const counts = [testLine(output), testLine(errors)].filter(Boolean), counted = counts.find(line => /[1-9][\d,]* (?:failed|errors?)\b/.test(line)) ?? counts[0];
       const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed'
-        : counted ? `the worker's last test run says: ${terminalSafeLine(counted)}` : 'tests not reported by the agent';
+        : counted ? `the worker's test run says: ${terminalSafeLine(counted)}` : 'tests not reported by the agent';
       if (cause) {
         const why = firstLine(cause.summary.replace(/^reason: \w+, /, ''));
         report(`blocked: ${refusedForTools ? why.replace('dalan service workspace on', () => `${dalan} service workspace on`) : terminalSafeLine(why)}`);

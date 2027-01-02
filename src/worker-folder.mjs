@@ -333,9 +333,10 @@ export async function folderLeft(folder, start, have, env) {
     const there = path.join(work, renamed(name, moved));
     if (fs.lstatSync(there, { throwIfNoEntry: false })?.isDirectory() && fs.readdirSync(there).length) kept.push(`files in the submodule folder ${name}`);
   }
-  const ignored = [...new Set((await list(['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--no-empty-directory', '-z']))
+  const names = [...new Set((await list(['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--no-empty-directory', '-z']))
     .filter(name => !moved.some(([, to]) => under(name, to))).concat(below) // the files below those are in the tree or in this list
     .map(name => name.includes('/') && !name.endsWith('/') ? `files in ${name.slice(0, name.indexOf('/'))}/` : name))];
+  const ignored = names.filter(name => !(name.startsWith('files in ') && names.includes(name.slice('files in '.length))));
   return { kept, ignored: ignored.length ? few(ignored) : '' };
 
   async function tookBack() {
