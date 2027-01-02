@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "independent reading 2027-01-02 in two rounds, final verdict for e122760db8: P1 0, P2 0, P3 0",
-    "head_sha": "e122760db8cf8c21ec49179dabf956a44536f984",
+    "review_id": "independent reading 2027-01-02 in three rounds, final verdict for 75b86c2e49: P1 0, P2 0, P3 0",
+    "head_sha": "75b86c2e49c4b58365d900d42d377b4cf74e7b4d",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.157",
     "release_id": "v0.9.157",
-    "commit": "e122760db8cf8c21ec49179dabf956a44536f984"
+    "commit": "75b86c2e49c4b58365d900d42d377b4cf74e7b4d"
   },
   "rollback_proof": {
     "status": "not_observed",
