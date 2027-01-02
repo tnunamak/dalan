@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { requesterErrorFields, adviceFor } from './requester-advice.mjs';
 import { retryWord } from './refusal-acceptability.mjs';
-import { adminRequest } from './admin-http-client.mjs';
+import { adminRequest, admissionRefusalEvidence } from './admin-http-client.mjs';
 import { applyNext, handleFrame } from './mcp-stdio.mjs';
 
 function adviceCodeEndingIn(ending) {
@@ -220,4 +220,17 @@ test('a send refused for a cause without its own code still says the cause, unde
   assert.match(reply.requester_advice[0].fix, /^Wait 90 seconds, then make the same request, with the same request_id/);
   assert.doesNotMatch(reply.requester_advice[0].fix, retryWord);
   assert.doesNotMatch(JSON.stringify(reply), /raw bridge text/);
+});
+
+
+test('a proven pre-store GitHub failure carries closed facts through HTTP, not upstream prose', async t => {
+  for(const [github_failure,pattern] of [['rate_limit',/rate limit.*gh auth login/i],['auth',/gh auth status.*gh auth login/i],['network',/connection/i],['unknown',/cannot tell/i]]) await t.test(github_failure,()=>{
+    const evidence=admissionRefusalEvidence('/submit',503,{stored:false,request_certainty:'declined',github_failure});
+    const said=requesterErrorFields({kind:'http',http_status:503,request_certainty:'declined',...evidence},{mutationSent:true,action:'submit'});
+    assert.equal(said.code,'send_not_stored');
+    assert.equal(said.request_certainty,'declined');
+    assert.match(`${said.error} ${said.requester_advice[0].fix}`,pattern);
+  });
+  assert.equal(admissionRefusalEvidence('/submit',503,{stored:false,request_certainty:'declined',github_failure:'fixture-private-text'}).github_failure,undefined);
+  assert.deepEqual(admissionRefusalEvidence('/submit',503,{stored:false,request_certainty:'unconfirmed',github_failure:'rate_limit'}),{});
 });

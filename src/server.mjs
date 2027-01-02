@@ -1,3 +1,4 @@
+import { safeGithubFailure } from './github-fetch-failure.mjs';
 import {createReadyLookWatch,formatReadyLook} from './ready-look-watch.mjs';
 import { keptFromCorrected, keptPathsNote, namesPaths, sentPaths } from './correction-repository.mjs';
 import { unknownJobHelp } from './unknown-job-help.mjs';
@@ -89,7 +90,7 @@ import { sweepAnswerJournalRetention } from './answer-journal-retention.mjs';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { parseDeclaredMode, declareWorkerMode, runnerState } from './worker-mode.mjs';
-import { startLine, stoppedLine } from './worker-prompt.mjs';
+import { silentWakesLine, startLine, stoppedLine } from './worker-prompt.mjs';
 import { agentOf, agentStartLine, shownAgent, shownEarlierAgent, trialWorkerFor } from './trial-agent.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { approvalAccess } from './client-approval.mjs';
@@ -149,7 +150,7 @@ import { requesterLocalContextMaxBytes, withholdRequesterText } from './requeste
 import { createSendsInPreparation } from './sends-in-preparation.mjs';
 import { preparationPause, preparationTry, tellPreparationFailed } from './destinations/preparation-wait.mjs';
 import { anyHeld, assertHeldRetryContent, deferHeldFollowup, dueFollowups, endsByItself, followupAlertKey, refusedAssignment, refusalWords, startWaitsFor, followupDeferralLog, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
-import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
+import { adviceFor, notStoredAdvice, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
 import { admitImplementation, unfinishedLook, untestedCheckNote } from './check-readiness.mjs';
@@ -1485,14 +1486,14 @@ function artifactIdsFor(requestId, report) {
   for(const check of evidence?.checks??[]) if(check?.output_artifact_id) ids.add(check.output_artifact_id);
   return [...ids];
 }
-function breakWaitReply(breakId,requestIds,note) {
-  return {status:'worker_break',requester_advice:[adviceFor('worker_break')],break_id:breakId,report_summary:null,blocker_text:null,notice:maskText(note),
+function breakWaitReply(breakId,requestIds,note,worker) {
+  return {status:'worker_break',worker,requester_advice:[adviceFor('worker_break')],break_id:breakId,report_summary:null,blocker_text:null,notice:maskText(note),
     request_ids:requestIds,artifact_ids:[],...store.breakForecast(breakId)};
 }
 function activeBreakWait(row,{includeQuestions=false}={}) {
   if(!row||!['queued','claimed'].includes(row.status)) return null;
-  const active=store.holdingBreak(row.target_worker??'dot');
-  return active?{...breakWaitReply(active.id,[row.request_id],'The worker is on a usage break.'),request_id:row.request_id,...(includeQuestions?store.ownerQuestionFields(row.request_id):{}),...store.continuingAttribution(row.request_id)}:null;
+  const worker=row.target_worker??'dot', active=store.holdingBreak(worker);
+  return active?{...breakWaitReply(active.id,[row.request_id],`Worker ${worker} is on a usage break.`,worker),request_id:row.request_id,...(includeQuestions?store.ownerQuestionFields(row.request_id):{}),...store.continuingAttribution(row.request_id)}:null;
 }
 // Only the sealed report snapshot can identify the delivered diff. A job's
 // launch or post-run digest cannot stand in for the check phase's actual input.
@@ -1549,7 +1550,7 @@ function waitSummary(requestId, attention=null) {
   const row=store.get(requestId);
   const body=attention?.body?JSON.parse(attention.body):null, note=body?.note??null;
   // A usage-break notice: the request stays queued; the owner may do it elsewhere or wait again.
-  if(body?.break_id) return {...breakWaitReply(body.break_id,body.request_ids,note),request_id:requestId,...store.continuingAttribution(requestId)};
+  if(body?.break_id) return {...breakWaitReply(body.break_id,body.request_ids,note,row.target_worker??'dot'),request_id:requestId,...store.continuingAttribution(requestId)};
   const {status,checking,report}=requesterWaitDisposition(store,row,note);
   const failure=checking?{failure_type:null,failure_type_source:null}:store.failureFields(requestId);
   const refusal = report?.refusal_notice ? {...(report.outcome===PROVIDER_REFUSAL?{outcome:PROVIDER_REFUSAL}:{}),refusal_notice:report.refusal_notice} : {};
@@ -4256,6 +4257,10 @@ const adminServer=http.createServer(async(req,res)=>{
       let howItStarts=null;
       if(!retry&&!continuingSelection&&!routingBinding&&!['push','poll'].includes(pickupEvidence?.mode.evidenced_mode))
         howItStarts=pickupEvidence?.mode.runner==='stopped'?stoppedLine(effectiveTarget):agent?.worker===effectiveTarget?agentStartLine(agent):startLine(effectiveTarget);
+      // A worker that Dalan wakes counts as waiting for jobs until its wakes stay without an answer.
+      else if(!retry&&pickupEvidence?.mode.evidenced_mode==='push') {
+        try {const quiet=store.quietWorker(effectiveTarget); if(quiet) howItStarts=silentWakesLine(effectiveTarget,quiet,store.nowMs());}catch{} // advice only: it never stops a send
+      }
       if(!retry) { for(const name of [target??'dot',...payload.attempts?.allow??[]]) assertTarget(workers,name); refuseStatedMinutes(target??'dot',statedMinutes,payload); }
       if(existingRequest) {
         assertRepoAllowed(storedTarget,existingRequest.assignment);
@@ -4848,9 +4853,10 @@ const adminServer=http.createServer(async(req,res)=>{
         if(Object.keys(body).every(key=>key==='items')) for(const state of states.slice(-20)) if(!state.error) agentCalls.elsewhere(state.request_id);
       }
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.
+      // break_active is for the whole bridge too, so a break inferred from one worker's silence is not active here.
       const paused=store.paused(), dotBreak=!!store.holdingBreak();
       const held=paused?'paused':dotBreak?'worker_break':null;
-      return json(res,200,{states,refill:{held,paused,worker_break:dotBreak,break_active:!!store.activeBreak(),throttled:false}});
+      return json(res,200,{states,refill:{held,paused,worker_break:dotBreak,break_active:dotBreak,throttled:false}});
     }
     // The owner's own view of lent runs (dalan run ...): the same run a worker follows, outside any worker path.
     if(url.pathname==='/runs'||url.pathname.startsWith('/runs/')) {
@@ -5208,7 +5214,9 @@ const adminServer=http.createServer(async(req,res)=>{
         if(open&&open.door!=='open') throw new Error(`a pairing window for ${open.worker} is open until ${new Date(open.expires_at).toISOString()}; wait, or close it with dalan connect stop`);
         as.ops.assertMayOpen(body.minutes!==undefined?{minutes:body.minutes}:{});
         // The file decides: a worker may have been added or removed there since this service started.
-        const added=addWorker(workersFile,name,{},names=>{keepWakeAddress(configDir,names.filter(other=>!lent.has(other)));forgetWakeAddress(configDir,name);});
+        // A worker that exists is only connected again, and that must not depend on the record of repository permissions.
+        const known=Object.hasOwn(JSON.parse(fs.readFileSync(workersFile,'utf8')).workers??{},name);
+        const added=!known&&addWorker(workersFile,name,{},names=>{keepWakeAddress(configDir,names.filter(other=>!lent.has(other)));forgetWakeAddress(configDir,name);});
         if(added||!workers.workers.has(name)) {
           workers.workers.set(name,loadWorkers(workersFile,{builtin:true,auditGrants:true}).workers.get(name));
           registerWorkerTools([name]);
@@ -5586,9 +5594,10 @@ const adminServer=http.createServer(async(req,res)=>{
     let notStored=false;
     if(infrastructure&&sentId!==null&&!mutationMayHaveCommitted&&preparing?.only())
       try { notStored=!store.hasAssignment(sentId)&&!store.pullQueue.row(sentId)&&!hasHeldFollowup(store.db,sentId); } catch { /* unreadable store: stay unconfirmed */ }
-    const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:notStored?[adviceFor('send_not_stored')]:adviceFromVerdict({verdict,reasons});
+    const githubFailure=notStored?safeGithubFailure(e.github_failure):null;
+    const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:notStored?[notStoredAdvice(githubFailure)]:adviceFromVerdict({verdict,reasons});
     json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(Number.isFinite(e.retry_after_seconds)&&reasons?{retry_after_seconds:e.retry_after_seconds}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
-      ...(rejected?{request_certainty:(infrastructure&&!notStored)||mutationMayHaveCommitted?'unconfirmed':'declined',...(notStored?{stored:false}:{})}:{}),...(!infrastructure&&rejected&&e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),error:notStored?adviceFor('send_not_stored').cause:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
+      ...(rejected?{request_certainty:(infrastructure&&!notStored)||mutationMayHaveCommitted?'unconfirmed':'declined',...(notStored?{stored:false,...(githubFailure?{github_failure:githubFailure}:{})}:{})}:{}),...(!infrastructure&&rejected&&e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),error:notStored?notStoredAdvice(githubFailure).cause:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
   } finally { preparing?.end(); endTurn?.(); if(tracked)admittedInFlight--; }
 });
 

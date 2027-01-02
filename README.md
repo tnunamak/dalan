@@ -40,7 +40,7 @@ For a subagent in the cloud, check two things first. For one on this computer, s
 - **Your cloud account can add a custom MCP connector.** In ChatGPT, open [Plugins](https://chatgpt.com/plugins) and look for **+ → Add custom MCP server**. [Not there?](docs/whole-repositories.md#check-first)
 - **You can use Tailscale, or already run a public HTTPS address.** The cloud agent reaches your computer through that address. The installer can set one up with Tailscale, free for personal use. You need a Tailscale account, its app on this computer and, on Linux, `sudo` once. In a company's Tailscale network, an administrator must allow it.
 
-**1. Install Dalan.**
+**1. Install Dalan.** On Linux, run `systemctl --user --no-pager status` first. It must show a list of services. [An error instead?](docs/whole-repositories.md#systemd)
 
 ```sh
 npm install -g @tnunamak/dalan
@@ -50,7 +50,7 @@ npm reports a permissions error, or `dalan` is not found? [Two lines repair it](
 
 <a id="connect-your-own-worker"></a><a id="next-steps"></a>
 
-**2. Connect a subagent.** On Linux, run `systemctl --user --no-pager status` first. If it fails, Dalan cannot stay running there; use [the trial](docs/getting-started.md#try-the-example) instead. Choose where the subagent runs:
+**2. Connect a subagent.** Choose where the subagent runs:
 
 - **In the cloud:** [Connect Muse, ChatGPT or another cloud agent and get your first change back](docs/whole-repositories.md). Finish there, including the steps for your repository and coding agent. After you paste one text, Muse looks for jobs every 15 minutes; a check can run late. ChatGPT takes a job only when you ask it: "Take the next Dalan job."
 - **On this computer:** Dalan starts an agent for each job. **It works with your rights,** like any program that you start, so it can read and change your files and run commands without asking. With [opencode](https://opencode.ai) 2, once you have installed it and checked the version that runs in your shell (on a Mac, opencode 1 may not finish a job and can use many gigabytes of memory):
@@ -62,7 +62,7 @@ npm reports a permissions error, or `dalan` is not found? [Two lines repair it](
 
   The first command asks you to accept that programs on this computer can use Dalan as you: type `y`. The second one asks for six characters that it shows, then says `Waiting for jobs`. Leave it running. It takes each job by itself. [Other agents, and what they may do](docs/worker-run.md)
 
-**3. Choose a repository** that is on GitHub, with your latest work pushed, and add Dalan to Claude Code. A remote agent sees the allowed repository snapshots on GitHub and the job inputs you send; it does not see unpushed changes unless you include them in the job. Use the name of your subagent in place of `helper`. A private repository also needs the [GitHub CLI](https://cli.github.com), signed in.
+**3. Choose a repository.** Did you follow the guide for a cloud agent? Then this is done: go to step 4. Otherwise choose one that is on GitHub, with your latest work pushed, and add Dalan to Claude Code. A remote agent sees the allowed repository snapshots on GitHub and the job inputs you send; it does not see unpushed changes unless you include them in the job. Use the name of your subagent in place of `helper`. A private repository also needs the [GitHub CLI](https://cli.github.com), signed in.
 
 ```sh
 dalan worker allow helper OWNER/REPO

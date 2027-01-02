@@ -84,7 +84,9 @@ try {
   assert.equal(JSON.parse(await dalan(['breaks', '--json'])).worker_break.id, usageBreak.id);
   await assert.rejects(dalan(['wait', requestId, '--timeout', '2', '--json']), err => {
     assert.equal(err.code, 5, 'a queued assistant job sees the documented break exit');
-    assert.equal(JSON.parse(err.stdout).status, 'worker_break');
+    const reply = JSON.parse(err.stdout);
+    assert.deepEqual([reply.status, reply.worker], ['worker_break', WORKER]);
+    assert.match(reply.notice, /^Worker assistant is on a usage break/);
     return true;
   });
   const cleared = JSON.parse(await dalan(['break', '--clear', '--json']));
@@ -163,6 +165,17 @@ try {
   await assert.rejects(dalan(['break', '--clear']), ambiguous);
   assert.equal(JSON.parse(await dalan(['breaks', '--worker', WORKER, '--json'])).worker_break.id, chosen.id);
   assert.equal(JSON.parse(await dalan(['breaks', '--worker', 'reviewer', '--json'])).worker_break.active, false);
+  // A wait says the break, with the name, only for a job of the worker on break.
+  const waitOn = async worker => {
+    const id = `req_${randomUUID()}`;
+    fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: id, brief: 'Report one fixture phrase.', inputs: [], expected_output: 'Text report.', execution_scope: 'read-only' }));
+    await dalan(['submit', '--worker', worker, '--execution', 'none', '--deliver', 'none', '--file', file, '--json']);
+    return dalan(['wait', id, '--timeout', '2', '--json']).then(() => assert.fail('the job cannot finish'), err => ({ code: err.code, ...JSON.parse(err.stdout) }));
+  };
+  const held = await waitOn(WORKER), free = await waitOn('reviewer');
+  assert.deepEqual([held.code, held.status, held.worker], [5, 'worker_break', WORKER]);
+  assert.deepEqual([free.code, free.status], [124, 'timeout']);
+  assert.doesNotMatch(JSON.stringify(free), /usage break|worker_break/, 'a job of the other worker is told of a break');
   assert.equal(JSON.parse(await dalan(['break', '--clear', '--worker', WORKER, '--json'])).id, chosen.id);
   console.log('PASS multi-worker profile: break and clear require a named worker and affect only that worker');
 } finally {

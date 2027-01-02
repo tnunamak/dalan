@@ -797,6 +797,11 @@ export const RECENT_NAMED_WAKES_SQL=`SELECT count(DISTINCT n.request_id) n FROM 
   WHERE n.subscription_id=? AND n.state='delivered' AND n.wake_kind IN ('submit','rewake')
     AND n.wake_kind IN ('submit','rewake','owner_note')
     AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`;
+// Over three days a worker that runs took a job within 70 s of a wake in 99 of 100 cases, and after at most 21 wakes. Ten minutes
+// without any call is outside that. Fifteen minutes is the longest that a worker waits which comes back by a wake alone.
+export const QUIET_AFTER_MS=600_000, QUIET_REWAKE_MAX_MS=900_000;
+const UNANSWERED_WAKES=`subscription_id=? AND state='delivered' AND wake_kind IN ('submit','rewake')
+  AND wake_kind IN ('submit','rewake','owner_note') AND COALESCE(attempt_started_at,created_at)>?`;
 const STOP_UNPROVED_PLACE='until the stop of its run is proved', HOST_CHECK_PLACE='until its host check is stopped';
 // Every claim row with the facts that sort it (Store.chargeBucket). ?1: one worker, or null for all.
 const CHARGE_ROWS=`SELECT c.*,a.status job_status,h.resolution hold_resolution,h.resolved_at hold_resolved_at,h.request_id hold_id
@@ -4352,6 +4357,19 @@ export class Store {
     return {active:true,id:b.id,since:b.since,reason:b.reason,source:b.source,duration_ms:now-Date.parse(b.since),...(b.worker?{worker:b.worker}:{}),
       last_probe_at:b.last_probe_at,...(forecast?.until?forecast:{})};
   }
+  // The whole bridge's word in the status: only the owner's break of the default worker, with that worker's name. A break inferred
+  // from one worker's silence says nothing about the others, so it stands at that worker only (workerBreakView).
+  bridgeBreakState() {
+    const state=this.breakState();
+    return state.source==='owner'?{...state,worker:'dot'}:{active:false,since:null,reason:null,source:null,duration_ms:null};
+  }
+  // One worker's break in the status, or null. An inferred one is a guess and holds no job back; holds_jobs:false says so to a reader.
+  workerBreakView(worker) {
+    const b=this.activeBreak(worker);
+    if(!b) return null;
+    return b.source==='owner'?{active:true,source:b.source,since:b.since,...this.breakForecast(b.id)}:
+      {active:true,source:b.source,since:b.since,reason:b.reason,holds_jobs:false};
+  }
   breaks() {
     return this.db.prepare('SELECT * FROM worker_breaks ORDER BY id').all().map(b=>({id:b.id,since:b.since,until:b.until,reason:b.reason,source:b.source,end_source:b.end_source,
       duration_ms:(b.until?Date.parse(b.until):this.nowMs())-Date.parse(b.since),usage_before:JSON.parse(b.usage),last_probe_at:b.last_probe_at}));
@@ -5102,6 +5120,7 @@ export class Store {
   // progress, which stamps last_substantive_progress_at) is older than the limit. Reads, heartbeats and blank/repeated progress do
   // not renew. Applies only to a worker with a configured limits.json worker_claim_silence_ms entry; no entry means no
   // work-silence expiry (no default), so a deployment sets the limit per worker deliberately.
+  // A repeated note holds the claim for one more limit at a time, up to one lease after the newest work (see silence()).
   // Exempt, as the lease path is: a pending handoff start (its own start window), protocol jobs (renew_claim), a claim with its own
   // run timeout, and a running check (one long call). A bridge start counts as activity, so a restart never expires a claim by itself.
   // Also exempt: a call still running (callsInFlight, kept by the server), and a claim whose current epoch has a question the
@@ -5132,13 +5151,26 @@ export class Store {
     const age=this.nowMs()-newest;
     // Preserve the configured limit's existing exact-deadline rule.
     if(age<limitMs) return null;
+    // A repeated note is no work, but somebody sent it: it keeps the job one more limit, and never longer than one lease after the
+    // last work, so that a script which outlives its agent still loses the job.
+    const sign=Date.parse(this.db.prepare(`SELECT max(created_at) at FROM progress WHERE request_id=? AND worker=? AND created_at>=?
+      AND source IS NULL AND trim(note,char(9,10,13,32))<>'' AND trim(note,char(9,10,13,32)) NOT LIKE 'dispatched_at=%'`).get(row.request_id,row.worker,row.claimed_at).at);
+    const cap=Math.min(row.lease_ms??0,Number.isFinite(configuredRunCap)?configuredRunCap:Infinity);
+    const until=newest+Math.max(limitMs,Math.min(cap,sign>newest?sign-newest+limitMs:0));
+    if(this.nowMs()<until) return null;
     // The limit Dalan chose is there to pass the job on. With nobody to take it now, a quiet worker is left to its lease, as
     // before there was any such limit. A limit the owner set counts in every case.
     if(this.limits.claimSilenceDefault&&!Object.hasOwn(this.limits.workerClaimSilenceMs??{},claim.worker)&&!sameJobAttempts.mayMove(this,row,'worker_dark')) return null;
     if(this.hasSupervisedCheck(row)) return null;
     if(this.hasWorkingLentClaim(row)) return null;
     if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=? AND consumed_at IS NULL').get(row.request_id,row.claim_id,row.epoch)) return null;
-    return {at:newest+limitMs,limitMs};
+    return {at:until,limitMs};
+  }
+  // What a worker reads when its note was the same as the last one: null unless a silence limit governs this claim.
+  repeatedNoteAdvice(claim) {
+    const limitMs=this.configuredSilenceMs(claim.worker);
+    if(!limitMs||!claim.lease_ms||claim.lease_ms<=limitMs||claim.run_timeout_ms!=null) return null;
+    return {counts_as_work:false,next_step:`This note says the same as your last one, so it does not count as work. It shows that you are there, but Dalan gives the job to another run at the latest ${Math.round(claim.lease_ms/60_000)} minutes after your last work. Say in the next note what is done and what you do now, or save a checkpoint.`};
   }
   // The server marks a call in flight from its start to its end (a long patch, clone or finish makes no other call meanwhile).
   // Only a claim that is live at the start is marked, so a refused call cannot revive an expired claim.
@@ -5762,6 +5794,36 @@ export class Store {
         AND EXISTS(SELECT 1 FROM assignments a WHERE a.status<>'queued' AND a.request_id IN
           (notifications.request_id,CASE WHEN json_valid(notifications.body) THEN json_extract(notifications.body,'$.data.request_id') END))`).run(unsentWakeRetired,subscriptionId).changes;
   }
+  // Delivered wakes since this worker's last call: when the first was sent and how many there were, or null when it answered.
+  // "Delivered" only says that the address took the message, never that an agent started.
+  // A worker with a job in its hands may work without a call; the limits of its claim watch over that.
+  unansweredWakes(worker,{count=true}={}) {
+    if(this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c ON c.request_id=a.request_id WHERE a.status='claimed' AND c.state='active' AND c.worker=?`).all(worker)
+      .some(claim=>!this.leaseExpired(claim))) return null;
+    const since=this.db.prepare('SELECT max(last_call_at) at FROM worker_activity WHERE worker=?').get(worker).at??'';
+    let first=null,total=0;
+    for(const {id} of this.db.prepare('SELECT id FROM subscriptions WHERE worker=?').all(worker)) {
+      // One subscription at a time, and the repeated wake_kind term, so that notifications_wake_time serves it on every tick.
+      const at=this.db.prepare(`SELECT COALESCE(attempt_started_at,created_at) at FROM notifications WHERE ${UNANSWERED_WAKES} ORDER BY COALESCE(attempt_started_at,created_at) LIMIT 1`).get(id,since)?.at;
+      if(!at)continue;
+      if(!first||at<first)first=at;
+      if(count)total+=this.db.prepare(`SELECT count(*) n FROM notifications WHERE ${UNANSWERED_WAKES}`).get(id,since).n;
+    }
+    return first?{since:first,...(count?{count:total}:{})}:null;
+  }
+  // The same, once the first of them is old enough to have been answered.
+  quietWorker(worker,now=this.nowMs()) {
+    const open=this.unansweredWakes(worker);
+    return open&&now-Date.parse(open.since)>=QUIET_AFTER_MS?open:null;
+  }
+  // How long to wait between two re-wakes of a worker that does not answer. Null: the usual cadence. The gap grows with the
+  // silence and stops growing at QUIET_REWAKE_MAX_MS, so that a worker that only a wake can bring back is never left alone.
+  // Its next call ends the silence, and a new job still sends its own wake at once.
+  quietRewakeGap(worker,now=this.nowMs(),rewakeMs=this.limits.rewakeMs??defaultRedeliveryLimits.rewakeMs) {
+    const since=this.unansweredWakes(worker,{count:false})?.since;
+    const silence=since?now-Date.parse(since):0;
+    return silence<QUIET_AFTER_MS?null:Math.max(rewakeMs,Math.min(QUIET_REWAKE_MAX_MS,silence/4));
+  }
   // Each cadence can offer one distinct job per free lane on a named callback
   // route, or one queue-head notification on other routes. In-flight sends
   // count toward the wave. Re-wakes still require each job's prior delivery
@@ -5778,7 +5840,7 @@ export class Store {
     if (this.paused()||!this.db.prepare("SELECT 1 FROM assignments WHERE status='queued'").get()) return {announced:0};
     const now=this.nowMs(), rewakeMs=dispatchNow?0:limits.rewakeMs??defaultRedeliveryLimits.rewakeMs;
     // During an owner-confirmed usage break the only re-wake is one probe every breakProbeMs (first one breakProbeMs after
-    // since). An inferred break is silence, not evidence, so it does not pace re-wakes.
+    // since). An inferred break is silence, not evidence, so it holds nothing; quietRewakeGap slows the repeats of a worker that does not answer.
     const probed=new Set();
     let probe=false,heldBreak=false,heldCapacity=false;
     const outstanding=this.db.prepare("SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN ('pending','sending','failed') AND wake_kind IN ('submit','rewake')");
@@ -5794,7 +5856,10 @@ export class Store {
       const named=this.namedWakeSubscription(sub)&&!brk;
       let issued=outstanding.get(sub.id).n;
       const reservedId=this.admissionReservation(sub.worker)?.request_id??null;
-      const waveCredit=named?this.ordinaryWakeCredit(sub,reservedId,limits):1;
+      // A worker that does not answer gets one re-wake for all its jobs, at growing gaps (a freed lane does not waive them).
+      const quietGap=brk?null:this.quietRewakeGap(sub.worker,now,limits.rewakeMs);
+      if(quietGap){const last=lastWake.get(sub.id).at;if(last&&now-Date.parse(last)<quietGap)continue;}
+      const waveCredit=Math.min(quietGap?1:Infinity,named?this.ordinaryWakeCredit(sub,reservedId,limits):1);
       if(named) {
         // A callback for another job must not reset the entire worker's refill window.
         // Already-delivered, still-queued wakes consume one opportunity until their cadence expires.
@@ -9516,7 +9581,8 @@ export class Store {
     if(isBlocker) this.enqueueProgressBlocker(id,claimId,claim,note,question);
     const ackResults=noteAcks.length?noteAcksInTransaction(this.db,{requestId:id,claimId,epoch:claim.epoch,status:a.status,live:ackWasLive,at},noteAcks):null;
     const parked=parks?parkQuestionInTransaction(this,claim,question):null;
-    return {recorded:true,blocker_forwarded:isBlocker,...(question?{question_id:question.questionId,duplicate:false}:{}),...(parked?{parked}:{}),...(ackResults?{ack_results:ackResults}:{})};
+    const repeated=fingerprint!==null&&!changed?this.repeatedNoteAdvice(claim):null;
+    return {recorded:true,blocker_forwarded:isBlocker,...(repeated?{repeated_note:repeated}:{}),...(question?{question_id:question.questionId,duplicate:false}:{}),...(parked?{parked}:{}),...(ackResults?{ack_results:ackResults}:{})};
   }
   // Owner-only projection. An unanswered park is independent of the old lease and the queued wire state.
   waitingOnOwnerAnswers(id,questionId=null) {
@@ -11773,7 +11839,7 @@ export class Store {
       const workerCounts=readStatusAssignmentCounts(this.db,canBeTaken,worker);
       const liveQueued=liveQueuedRows.filter(row=>row.target_worker===worker);
       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
-      const hold=this.holdingBreak(worker);
+      const breakView=this.workerBreakView(worker), hold=breakView?.source==='owner';
       const workerCapacity=this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity,
         workerSubscriptions.length||this.signalPollSubject?.(worker)?stopsFor(worker):null);
       // Say what is wrong, not only that its free places are unknown.
@@ -11823,20 +11889,21 @@ export class Store {
         lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker),
         signalPoll:!!this.signalPollSubject?.(worker)});
       const noCommands=this.cannotRunCommands(worker);
-      return [worker,{scope:'worker',...deadlines,pickup_alert:pickupAlerts[worker]??null,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},wake_mode:this.workerMode(worker),...(stoppedAsking.get('worker_silent:'+worker)?{stopped_asking:true}:{}),...(noCommands?{cannot_run_commands:noCommands}:{}),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
+      const quiet=liveQueued.length?this.quietWorker(worker,statusNow):null;
+      return [worker,{scope:'worker',...deadlines,pickup_alert:pickupAlerts[worker]??null,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},wake_mode:this.workerMode(worker),...(stoppedAsking.get('worker_silent:'+worker)?{stopped_asking:true}:{}),...(quiet?{unanswered_wakes:quiet}:{}),...(noCommands?{cannot_run_commands:noCommands}:{}),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(breakView?{worker_break:breakView}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
     }));
     // rel91: name a worker that leaves claimable work unclaimed past the threshold with lanes free.
     const stallMs=this.workerStallMs(limits);
     const stallCoverage=this.db.prepare('SELECT state,start_ms,end_ms FROM worker_starvation_intervals WHERE worker=? ORDER BY start_ms DESC LIMIT 1');
     for(const [worker,view] of Object.entries(by_worker)) view.stall=Store.workerStall({eligible:stallEligibleByWorker.get(worker),coverage:stallCoverage.get(worker),
       lastClaimAt:this.claimHistoryTime(worker,true),lastPollAt:view.last_list_pending_at,freeLanes:view.capacity?.free_lanes,
-      paused:!!pause,onBreak:!!view.worker_break,now:statusNow,thresholdMs:stallMs});
+      paused:!!pause,onBreak:view.worker_break?.source==='owner',now:statusNow,thresholdMs:stallMs});
     dispatch.by_worker=Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const evidence=by_worker[worker].capacity;
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {release_fill:this.releaseFillEvidence(iso(statusNow)),...(limits.dotLivenessLadder?{dot_liveness:dotLivenessStatus(this.db)}:{}),lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.heldWakes(),dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,named_job_waits:namedJobWaits,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause,pause_reason:pause?.reason??null,paused_until:pause?.until?iso(pause.until):null,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
+    return {release_fill:this.releaseFillEvidence(iso(statusNow)),...(limits.dotLivenessLadder?{dot_liveness:dotLivenessStatus(this.db)}:{}),lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.heldWakes(),dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,named_job_waits:namedJobWaits,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause,pause_reason:pause?.reason??null,paused_until:pause?.until?iso(pause.until):null,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.bridgeBreakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
   }
   // Where the reserved-lane count starts: at `windowStart`, or at the worker's first recorded event when that is later
   // (a claim it held, an event, or the first job ever queued for it); null when nothing is recorded. One record before

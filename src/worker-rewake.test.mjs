@@ -6,6 +6,8 @@ import {test} from 'node:test';
 import {Store} from './store.mjs';
 import {workerWakeBodyRefusal} from './webhook-events.mjs';
 import {parseWorkers} from './workers.mjs';
+import {formatStatusScreen} from './status-summary.mjs';
+import {silentWakesLine} from './worker-prompt.mjs';
 
 const connection='socket-fixture-connection', subject='fixture-subject', request='fixture_ordinary_job', sub='fixture-subscription';
 const workers=parseWorkers({workers:{['dot']:{unmediated_effects:false}}},{builtin:true,builtinConnectionIds:()=>[connection]});
@@ -490,4 +492,61 @@ test('never-sent submit wake does not ring after sole job was claimed by polling
   assert.equal(f.tick(),0);
   assert.equal(f.store.startAttempt(initial.id,null),null);
   const row=f.list()[0];assert.equal(row.state,'suppressed');assert.equal(row.attempts,0);assert.equal(row.last_error,"job left the queue before this wake was sent");
+});
+
+// A worker whose address accepts every wake while no agent starts: 1,903 wakes went out in one such day, and nobody was told.
+function silentFixture(t) {
+  const f=fixture(t,{},3*86_400_000);
+  f.store.recordWorkerCall(subject,'progress','dot');
+  f.advance(1000);
+  const sent=[];
+  const deliver=()=>{for(const row of f.store.db.prepare("SELECT id FROM notifications WHERE state='pending' AND kind='event' ORDER BY rowid").all()) {
+    const started=f.store.startAttempt(row.id,null);
+    if(started) {f.store.finishAttempt(row.id,started.attempt_id,'delivered');sent.push(f.store.nowMs());}
+  }};
+  const run=minutes=>{const from=sent.length;for(let i=0;i<minutes*2;i++){deliver();f.advance(30_000);f.tick();}return sent.slice(from);};
+  return {f,run,sent,deliver};
+}
+test('wakes that nobody answers slow down for the whole worker, never stop, and the status names them',t=>{
+  const {f,run}=silentFixture(t);
+  for(let i=2;i<=6;i++) f.submit(`fixture_waiting_job_${i}`);
+  run(5);
+  assert.equal(f.store.status().by_worker.dot.unanswered_wakes,undefined,'a few minutes without a call are usual');
+  const day=run(24*60);
+  assert(day.length<150,`${day.length} wakes in a day`);
+  const late=run(3*60), gaps=late.slice(1).map((at,i)=>at-late[i]);
+  assert(late.length>=11,'the repeat goes on as long as a job waits');
+  assert(gaps.every(gap=>gap<=16*60_000),'never left alone for longer than a quarter of an hour');
+  assert(gaps.every(gap=>gap>=14*60_000),'one repeat for the worker, not one for each job');
+  const quiet=f.store.status().by_worker.dot.unanswered_wakes;
+  assert.equal(quiet.since,'2026-12-05T17:00:01.000Z');
+  assert(quiet.count>=100&&quiet.count<250,`${quiet.count} counted`);
+});
+test('the first call of a silent worker brings the usual wakes back, and a new job never waits for the slow repeat',t=>{
+  const {f,run,sent,deliver}=silentFixture(t);
+  run(6*60);
+  const before=sent.length;
+  f.submit('fixture_new_job');deliver();
+  assert.equal(sent.length,before+1,'a new job sends its own wake at once');
+  f.store.recordWorkerCall(subject,'list_pending','dot');
+  assert.equal(f.store.status().by_worker.dot.unanswered_wakes,undefined);
+  assert(run(4).length>=2,'after a call the usual repeat is back');
+});
+test('a worker that holds a job may work without a call: it is not said to be silent, and its wakes keep their pace',t=>{
+  const {f,run}=silentFixture(t);
+  f.submit('fixture_second_job');
+  f.store.claim(request,'fixture-claimant',subject,6,null,'dot','fixture-acq',60*60_000,null,connection);
+  f.advance(1000);
+  assert(run(20).length>=8,'the second job is announced at the usual pace');
+  assert.equal(f.store.status().by_worker.dot.unanswered_wakes,undefined);
+  assert.equal(f.store.quietWorker('dot'),null);
+});
+test('the status screen and the sender read the same plain sentence, with what to do',()=>{
+  const now=Date.parse('2027-01-02T02:37:00.000Z'), unanswered_wakes={since:'2027-01-01T08:08:00.000Z',count:96};
+  const line='finch does not answer: Dalan has woken it 96 times in the last 18 hours, and it has not called back. Open the app where finch runs and write there: "Take the next Dalan job."';
+  assert.equal(silentWakesLine('finch',unanswered_wakes,now),line);
+  assert.match(silentWakesLine('finch',{since:new Date(now-61_000).toISOString(),count:1},now),/woken it once in the last 1 minute,/);
+  const screen=formatStatusScreen({oldest_queue_age_ms:60_000,by_worker:{finch:{counts:[{status:'queued',count:3}],last_call_at:'2027-01-01T08:08:00.000Z',wake_mode:{evidenced_mode:'push'},unanswered_wakes}}},{home:'/fixture',now});
+  assert(screen.includes('Dalan is running, but 3 jobs wait for finch, which does not answer.'),screen);
+  assert(screen.replace(/\s+/g,' ').includes(line),screen);
 });

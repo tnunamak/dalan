@@ -21,7 +21,7 @@ The ordinary address needs no secret. Both addresses lead to the same workers an
 
 **The code.** It has 8 characters from 32, so 40 bits, for at most 30 open sign-ins and ten minutes. It is no password: the public side never accepts one. It is looked up only on the owner's local socket, which needs the operator key. A stranger who guesses a code gains nothing.
 
-**Tokens.** They are random, stored encrypted, and bound to one address, one app and one worker. A token or a code that comes to the sign-in of the other address is refused there and stays good at its own, so a client that took the wrong one after a network error keeps its connection. An access token lasts an hour. A used refresh token is replaced; for five minutes the one before it still gets an access token, for an app that runs twice. A sign-in ends after 30 days without use, and after 90 days in any case. Who steals a token can use it until then or until you revoke the connection. PKCE with S256 is required, and the return address must be exactly the one that the app registered; only the port of an app on the same computer may differ.
+**Tokens.** They are random, stored encrypted, and bound to one address, one app and one worker. A token or a code that comes to the sign-in of the other address is refused there and stays good at its own, so a client that took the wrong one after a network error keeps its connection. An access token lasts an hour. A used refresh token is replaced; for five minutes the one before it still gets an access token and the current refresh token, for an app that runs twice. A sign-in ends after 30 days without use, and after 90 days in any case. Who steals a token can use it until then or until you revoke the connection. PKCE with S256 is required, and the return address must be exactly the one that the app registered; only the port of an app on the same computer may differ.
 
 **One worker, one sign-in.** Each connection has its own grant. `dalan connect revoke NAME` ends one and leaves the others. A second account of the same product is a second worker with its own name. Without `--replace`, Dalan refuses a new sign-in for a connected worker.
 
@@ -42,7 +42,7 @@ No, not at first: a person types the code in a terminal. An agent that runs `dal
 
 The owner can allow more with `dalan connect agents on`, which asks a person at a terminal. Then an agent on the owner's computer may pass on the code that the person reads on the page and gives to it. This is for a person who is at their phone and not at the computer.
 
-- Dalan never shows an agent a code. `dalan connect pending` gives only the number of open sign-ins at this address. So the code still comes from a person who sees the page.
+- At this address, Dalan never shows an agent a code. `dalan connect pending` gives only the number of open sign-ins at this address. So the code still comes from a person who sees the page.
 - It works for a new worker at the ordinary address only: one that never had a connection and may use no repository. Dalan refuses it with `--replace`, for the private address, and for a worker whose connection was ended before.
 - The connection is recorded as `approved_through: agent`, in `dalan connect list` and in the log.
 - `dalan connect agents off` ends it at once. Connections made before stay until they are revoked.

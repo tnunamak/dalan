@@ -31,6 +31,7 @@ const tick=s=>s.reannounceQueued(limits).announced;
   for(let i=0;i<(latency ? 100000 : 1000);i++) n.run(`evt_old${i}`,i%5?'event':'t3',i%4===3?null:i%2?`perf${i%100}`:`old${i%1000}`,i%5?'sub_a':null,old,old,i%5?['submit','rewake','owner_note','message'][i%4]:null);
   s.db.exec('COMMIT');
   deliverAll(s);
+  s.recordWorkerCall('fixture','progress','dot'); // a worker that never calls gets a slower repeat
   const prepare=s.db.prepare.bind(s.db), statements=[], candidates=[];
   const originalCandidates=s.rewakeCandidates.bind(s);
   if(profile) {

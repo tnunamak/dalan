@@ -72,6 +72,6 @@ test('without a sign-in the refusal says so in words, and no window opens', asyn
   const said = JSON.parse((await lookup(d)).out);
   assert.equal(said.code, 'base_unresolved');
   assert.equal(said.sign_in, true);
-  assert.match(said.message, /^could not resolve the default branch of o\/private to a pushed commit, because GitHub does not show .* sign in here with `gh auth login`/);
+  assert.match(said.message, /^could not resolve the default branch of o\/private to a pushed commit: GitHub did not accept the sign-in or cannot show the repository\. Run `gh auth status` and `gh auth login`/);
   assert.equal(d.asked(), '');
 });

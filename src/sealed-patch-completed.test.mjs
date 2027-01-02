@@ -68,7 +68,7 @@ test('blocked finishes without a sealed patch, or for a reason no patch can fix,
 test('guidance tells implementation workers that completed means the whole brief', ()=>{
   assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/"completed" means everything the brief asked for is done\. If only a part is done, go on; if you cannot go on, finish blocked, with the patch and a list of what is left\./);
   assert.equal(IMPLEMENTATION_PATCH_GUIDANCE.split('means everything the brief asked for').length,2,'the rule is said once');
-  assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/The bridge seals the patch itself: when you finish, it saves the exact workspace diff\. Do not copy, upload, export or hash the patch/);
+  assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/The bridge seals the patch itself: when you finish, it saves the exact workspace diff\. Do not copy, upload, export or hash that sealed patch/);
   assert.equal(hasSealedWorkspacePatch(sealed),true);
   assert.equal(hasSealedWorkspacePatch(empty),false);
   assert.equal(hasSealedWorkspacePatch({...sealed,diff_bytes:sealed.diff_bytes+1}),false);
@@ -90,11 +90,11 @@ test('the claim of a change job says plainly what its worker may do, for the mod
     assert.match(text,/output_paths .*if it is empty or missing, you may still add new files inside scope_paths/);
     assert.match(text,/delivery none, that only means that Dalan sends no notice/);
   }
-  assert.ok(none.includes("execution none only means that Dalan runs nothing on the owner's computer. On a computer of your own you may clone the repository, change files and run tests, unless the brief forbids it. An untested patch is accepted: finish completed and say what did not run."));
-  assert.ok(worker.includes("execution worker means that you may clone the repository, change files and run commands and tests on your own machine; Dalan runs none on the owner's computer. If you cannot run them, an untested patch is still accepted: finish completed and say what did not run."));
-  assert.doesNotMatch(host,/execution (?:none|worker)/);
+  assert.ok(none.includes("execution none only means that Dalan runs nothing on the owner's computer. On a computer of your own you may clone the repository, change files and run tests, unless the brief forbids it. To hand in a change made there, give apply_patch one unified diff against the pinned base commit, with new files in it, and look at it with workspace_result. apply_patch is for the change, artifact_chunk for any other file, finish for the report. An untested patch is accepted: finish completed and say what did not run."));
+  assert.ok(worker.includes("execution worker means that you may clone the repository, change files and run commands and tests on your own machine; Dalan runs none on the owner's computer. To hand in a change made there, give apply_patch one unified diff against the pinned base commit, with new files in it, and look at it with workspace_result. apply_patch is for the change, artifact_chunk for any other file, finish for the report. If you cannot run them, an untested patch is still accepted: finish completed and say what did not run."));
+  assert.doesNotMatch(host,/execution (?:none|worker)|change made there/);
   // Every change job says where to do it and what to do when that place is read-only, once.
-  assert.equal(PLACE_TO_WORK_GUIDANCE,'Do this job in your main agent, not in a helper agent that cannot write. Before you say that your place is read-only, try to write one new file there: an earlier refusal proves nothing. If that fails and the brief needs tests that only you can run, release the job at once, with the exact error in the note.');
+  assert.equal(PLACE_TO_WORK_GUIDANCE,'Do this job in your main agent, not in a helper agent that cannot write. Before you say that your place is read-only, try once to write one new file there: that it was read-only in an earlier job does not show that it is now. This is about the folder only; a step that a safety check refused stays refused. If that fails and the brief needs tests that only you can run, release the job at once, with the exact error in the note.');
   for(const text of [none,worker,host]) assert.equal(text.split(PLACE_TO_WORK_GUIDANCE).length,2);
   for(const text of [claimed('rights-place-01','none',{scope:'read-only'}),claimed('rights-place-02','worker',{scope:'read-only'}),claimed('rights-place-03','none',{review:true})])
     assert.doesNotMatch(text,/main agent|execution (?:none|worker)/);

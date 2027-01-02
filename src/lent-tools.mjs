@@ -50,7 +50,7 @@ export function attachedReferenceNames(prepared, requestId) {
 }
 
 const attachedKind = kind => kind === 'command' || kind === 'snapshot_read';
-const asRegistryError = error => error instanceof LentError ? new RegistryError(error.code, error.message) : error;
+const asRegistryError = error => error instanceof LentError ? Object.assign(new RegistryError(error.code, error.message), error.busy ? { busy: error.busy } : {}) : error;
 
 // ---- reading bytes ---------------------------------------------------------------------------------------------------------
 // Cuts a buffer to at most `max` bytes ending on a line boundary when the window holds one, else on a character boundary.

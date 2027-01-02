@@ -254,7 +254,8 @@ try {
     const s=fresh('window');
     const created=now;s.submit(payload('stuck','do not leak this brief'),'t','e','owner');deliverAll(s);
     let wakes=0;
-    while(now+90*SEC<created+2*HOUR){now+=90*SEC;wakes+=tick(s);deliverAll(s);}
+    // This worker calls and leaves the job alone. One that never calls gets a slower repeat (src/worker-rewake.test.mjs).
+    while(now+90*SEC<created+2*HOUR){now+=90*SEC;s.recordWorkerCall('t','progress','dot');wakes+=tick(s);deliverAll(s);}
     assert(wakes===Math.floor((2*HOUR-1)/(90*SEC)),`wakes inside the window: ${wakes}`);
     assert(s.status({limits}).unclaimed_after_reannounce.count===0,'unclaimed inside the window');
     await checkTestAlerts(s,()=>{});
@@ -288,7 +289,7 @@ try {
     // requeue after abandon resets the window: claimed late, abandoned, woken again, no longer unclaimed
     s.claim('stuck','dot','local-principal',6);
     assert(s.status({limits}).unclaimed_after_reannounce.count===0,'claimed item counted as unclaimed');
-    now+=HOUR;s.abandon('stuck');deliverAll(s);
+    now+=HOUR;s.abandon('stuck');s.recordWorkerCall('t','progress','dot');deliverAll(s);
     assert(s.status({limits}).unclaimed_after_reannounce.count===0,'requeued item counted as unclaimed');
     // With W1 live a claim of stuck meets allocation_order while unsure (an uncertain delivery, never offered) is still queued ahead.
     now+=90*SEC;if(w1Live()) assert(tick(s)===0,'woke for a job whose claim W1 would refuse');
@@ -305,7 +306,7 @@ try {
     const s=fresh('stale');
     submit(s,'old1');deliverAll(s);
     // old1 turns stale at +2 h with its last wake long past; mid arrives inside its own window
-    now+=3*HOUR;submit(s,'mid');deliverAll(s);now+=90*SEC;
+    now+=3*HOUR;s.recordWorkerCall('t','progress','dot');submit(s,'mid');deliverAll(s);now+=90*SEC;
     assert(tick(s)===1,'no wake with a due stale item and a fresh one');
     let p=pending(s);
     assert(p.length===1&&p[0].request_id==='old1'&&p[0].title==='2 assignments queued (6 free lanes); claim oldest first via list_pending: wake test old1','oldest head and lane count: '+JSON.stringify(p));

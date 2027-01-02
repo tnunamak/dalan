@@ -240,6 +240,16 @@ try {
       assert.equal((await call(address, (await finch.finish()).access_token)).status, 200);
     } finally { terminal.stdin.end(); terminal.kill(); }
   });
+  await check('a worker that exists is connected again although the record of repository permissions is damaged; a new one is refused', async () => {
+    const audit = path.join(config, 'workers-audit.jsonl'), before = fs.readFileSync(audit);
+    agent('stop');
+    fs.appendFileSync(audit, '{"unfinished');
+    try {
+      assert.equal(agent('--worker', 'muse', '--replace').added, false);
+      agent('stop');
+      assert.notEqual(run('--worker', 'bittern').status, 0, 'a worker was added beside a damaged record');
+    } finally { fs.writeFileSync(audit, before); }
+  });
   await check('nothing that came back from the ordinary address holds the private path', async () => {
     assert.ok(seen.length > 60);
     assert.ok(!seen.some(text => text.includes(secret)), 'the private path was sent to a stranger');

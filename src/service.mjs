@@ -216,6 +216,15 @@ function firstFreePort(start) {
   });
 }
 
+// A new service on a port that another program holds would start, fail and start again for ever.
+function portIsTaken(port) {
+  return new Promise(resolve => {
+    const probe = net.createServer();
+    probe.once('error', error => resolve(error.code === 'EADDRINUSE'));
+    probe.listen(port, '127.0.0.1', () => probe.close(() => resolve(false)));
+  });
+}
+
 export function unitName(home) { return `dalan-${createHash('sha256').update(home).digest('hex').slice(0, 10)}`; }
 
 function unitFiles(o, { home, repo = REPO, node = nodePath(process.execPath), proxy = null, recover = true } = {}) {
@@ -794,6 +803,9 @@ async function installServiceLocked(o, seams) {
     try { runCommand('systemctl', ['--user', 'show-environment'], { env, spawn }); }
     catch (error) { fail(`the user systemd manager is not reachable (${error.message}). Run \`systemctl --user status\` to see why; a login session or \`loginctl enable-linger\` may be needed.`); }
   }
+  // An installed service holds its own port. A test that replaces the service manager starts no service, so it needs no port.
+  if (!previous && await (seams.portIsTaken ?? (seams.spawn ? async () => false : portIsTaken))(o.port))
+    fail(`another program on this computer uses port ${o.port}, so nothing was installed. Stop that program (on Linux, \`ss -ltnp\` names it; a trial of Dalan ends with Ctrl-C), or choose another port with --port, and in --target and your own server if you set them.`);
   if (!mac) { const linger = lingerWarning(env, spawn); if (linger) warnings.push(linger); }
   const routeHome = o.useGozar ? previous?.gozar_home ?? pending?.home ?? gozarHome : null;
   const custody = o.useGozar ? previous?.route_custody ?? routeCustodyPath({ HOME: os.homedir(), ...env }, routeHome) : null;
@@ -926,7 +938,7 @@ async function installServiceLocked(o, seams) {
   }
   const dataDir = defaultPath(o.home, '.local/share/dot-bridge');
   const ready = await (seams.waitForSocket ?? socketIsReady)(adminSocketPath(dataDir), seams.socketTimeoutMs ?? 30000);
-  if (!ready) fail(`Dalan did not start on its admin socket; the service and home remain for inspection: ${mac ? `tail ${path.join(o.home, 'logs', 'bridge.err.log')}` : `systemctl --user status ${name}.service`}`);
+  if (!ready) fail(`Dalan did not start on its admin socket; the service and home remain for inspection (if its log says EADDRINUSE, another program uses port ${o.port}): ${mac ? `tail ${path.join(o.home, 'logs', 'bridge.err.log')}` : `systemctl --user status ${name}.service`}`);
   checkedReceipt();
   let routeReply;
   const existingHandle = allocated ?? previous?.route_handle;

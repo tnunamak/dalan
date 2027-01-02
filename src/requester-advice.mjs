@@ -1,3 +1,4 @@
+import { safeGithubFailure } from './github-fetch-failure.mjs';
 import { NO_WORK_YET } from './worker-signs.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { ownerActionProblem } from './owner-http-problems.mjs';
@@ -8,6 +9,18 @@ import { acceptabilityOf, retryWord, withAcceptability } from './refusal-accepta
 import { safeHiddenLabel, taskHiddenFix, taskHiddenMessage } from './hidden-text.mjs';
 
 export const HOST_CHECK_SCOPE_FIX = 'For a tested change with a narrow scope, ask the owner to set check_read_scope "repository" for this repository in checks.json; its checks then read the whole repository. Or set scope_paths to ["."] and name the allowed edits in the brief. Do not switch to --execution worker or none to get past this: neither runs the owner\'s checks.';
+// The code and certainty stay unchanged. The detail is a closed fact, never provider prose.
+export function notStoredAdvice(failure) {
+  const item=adviceFor('send_not_stored');
+  const detail={
+    rate_limit:["GitHub's rate limit has been reached.", 'Run `gh auth login` as the bridge service user for a higher limit, or wait until the limit resets.'],
+    auth:['GitHub did not accept the sign-in or cannot show this repository.', 'Run `gh auth status` and `gh auth login` as the bridge service user with access.'],
+    network:['The connection to GitHub failed.', 'Check the bridge service computer’s internet connection, then send the same request_id.'],
+    unknown:['GitHub did not provide the code. Dalan cannot tell whether the repository is inaccessible or the download failed.', 'Check access and the connection on the bridge service computer before trying again.'],
+  }[safeGithubFailure(failure)];
+  if(!detail) return item;
+  return {...item,cause:`Dalan could not get this job ready, so nothing was sent and no job exists. ${detail[0]}`,fix:detail[1]};
+}
 // Safe requester presentation, not a grant or proof that a mutation did not run.
 // Reconstruct text from closed codes; never copy upstream strings, paths or payloads.
 const facts = new Map(Object.entries({
@@ -107,7 +120,7 @@ const facts = new Map(Object.entries({
   owner_response_unavailable:['response','Dalan did not answer, so this request changed nothing.','Call dalan_status. If that fails too, tell your user that Dalan does not answer.'],
   dalan_not_running:['response','Dalan is not running on this computer, so nothing was sent.','If you use the trial, it was stopped: ask your user to start it again in its own terminal (`npx @tnunamak/dalan try --local`). For an installed service, look with `dalan service status`. If neither is there, tell your user; do not install it yourself. Try again when Dalan runs.'],
   owner_result_unconfirmed:['response','Dalan did not confirm this request. It may have arrived.','Look with dalan_result and the same request_id, or with dalan_jobs, before you send anything.'],
-  send_not_stored:['response','Dalan could not get this job ready, so nothing was sent and no job exists. Most often GitHub did not answer.','Wait a minute, then send the same job with the same request_id. If it fails three times, tell your user.'],
+  send_not_stored:['response','Dalan could not get this job ready, so nothing was sent and no job exists. Dalan cannot tell what prevented the job from being prepared.','Wait a minute, then send the same job with the same request_id. If it fails three times, tell your user.'],
   owner_request_refused:['response','Dalan refused this request and gave no reason that can be shown.','If this was about a job, read it with dalan_result (or `dalan get ID`). If that does not explain it, tell your user and show them `dalan status`.'],
   action_required:['admission','This job does not say what its consumer will do with the result.','Add a one-line action (top-level `action` in the tool call, or --action TEXT) and submit again.'],
   invalid_action:['admission','The action is not 1 to 280 characters of non-blank plain text.','Send a one-line, non-blank plain-text action of at most 280 characters, with no control characters.'],
@@ -353,7 +366,7 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     const metadata=error.http_status===503&&['t3_metadata_timeout','send_not_stored'].includes(error.code);
     const deferred=error.http_status===409&&error.code==='admission_deferred'&&error.verdict==='defer';
     if(metadata||deferred) {
-      const item=adviceFor(error.code);
+      const item=error.code==='send_not_stored'?notStoredAdvice(error.github_failure):adviceFor(error.code);
       const hint=deferred?safeDeferHint(error.retry_after_seconds):undefined;
       return {code:item.code,cause_code:item.code,request_certainty:'declined',error:item.cause,
         requester_advice:[item],...(deferred?{verdict:'defer'}:{}),...(hint===undefined?{}:{retry_after_seconds:hint})};

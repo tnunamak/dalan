@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { safeGithubFailure } from '../src/github-fetch-failure.mjs';
+import { notStoredAdvice } from '../src/requester-advice.mjs';
 import {applySubmitAttemptFlags} from '../src/assignment-attempt-controls.mjs';
 import {assertBridgeDatabaseOpen,openBridgeDatabaseIfPresent,provisionEmptyBridgeDatabase} from '../src/restore-start-fence.mjs';
 import {parsedCommandOptions,SUBMIT_OPTIONS,unknownOptionMessage} from '../src/cli-options.mjs';
@@ -69,7 +71,7 @@ import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { initAsFiles, rotateKeys, writeAtomic } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
-import { configuredStandingWorkerPrompt, isTrialHome, ownStartLine, pickupLines, pickupPrompt, startLine, stoppedLine, workerPrompt } from '../src/worker-prompt.mjs';
+import { configuredStandingWorkerPrompt, isTrialHome, ownStartLine, pickupLines, pickupPrompt, silentWakesLine, startLine, stoppedLine, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine, afterJobFields, afterJobNote } from '../src/get-summary.mjs';
 import { matchingFinishedReply } from '../src/after-job-cost.mjs';
@@ -356,7 +358,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
             ...(certainty===undefined?{}:{request_certainty:certainty}),
             fix:[certainty==='declined'?ownerAction.fix:'Read the original request and its current state before trying again.']}));
         }
-        if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,...patchEvidenceHttpFields(res.statusCode,value),...forgeObservationHttpErrorFields(res.statusCode,value),...(successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{}),requester_advice:safeRequesterAdvice(value?.requester_advice),...(res.statusCode===503&&value?.stored===false&&value.request_certainty==='declined'?{refusal_code:'send_not_stored'}:{}),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(value?.code==='deleted'||route.startsWith('/wait?')&&['bridge_quiescing','service_updating'].includes(value?.code)?{code:value.code}:{}),...(res.statusCode===400&&value?.code===INVALID_SUBMIT_CONTROLS&&['/submit','/submit-preview','/owner/v1/job/submit-w2','/owner/v1/job/preview-w2'].includes(route)?{local_code:INVALID_SUBMIT_CONTROLS}:{}),...(value?.code==='settlement_capacity_full'?{code:value.code,...(value.subreason?{subreason:value.subreason}:{}),...(value.scope?{scope:value.scope}:{})}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(['consumer_required','consumer_unreachable'].includes(value?.code)&&Array.isArray(value?.fix)?{code:value.code,fix:value.fix}:{}),...(value?.code==='assignment_version_unsupported'?{local_code:value.code,version_refusal:{supported_versions:value.supported_versions,sent_version:value.sent_version,dalan_version:value.dalan_version},fix:[value.fix]}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
+        if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,...patchEvidenceHttpFields(res.statusCode,value),...forgeObservationHttpErrorFields(res.statusCode,value),...(successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{}),requester_advice:safeRequesterAdvice(value?.requester_advice),...(res.statusCode===503&&value?.stored===false&&value.request_certainty==='declined'?{refusal_code:'send_not_stored',github_failure:safeGithubFailure(value.github_failure)}:{}),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(value?.code==='deleted'||route.startsWith('/wait?')&&['bridge_quiescing','service_updating'].includes(value?.code)?{code:value.code}:{}),...(res.statusCode===400&&value?.code===INVALID_SUBMIT_CONTROLS&&['/submit','/submit-preview','/owner/v1/job/submit-w2','/owner/v1/job/preview-w2'].includes(route)?{local_code:INVALID_SUBMIT_CONTROLS}:{}),...(value?.code==='settlement_capacity_full'?{code:value.code,...(value.subreason?{subreason:value.subreason}:{}),...(value.scope?{scope:value.scope}:{})}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(['consumer_required','consumer_unreachable'].includes(value?.code)&&Array.isArray(value?.fix)?{code:value.code,fix:value.fix}:{}),...(value?.code==='assignment_version_unsupported'?{local_code:value.code,version_refusal:{supported_versions:value.supported_versions,sent_version:value.sent_version,dalan_version:value.dalan_version},fix:[value.fix]}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
         else resolve(value);
       });
     });
@@ -530,7 +532,7 @@ async function pickupOf(id,submitted) {
     const status=await request('/status'), view=status.by_worker?.[worker];
     if(submitted?.how_it_starts) return view?.wake_mode?.runner==='stopped'?{stopped:true}:null;
     const mode=view?.wake_mode?.evidenced_mode, silent=Date.now()-Date.parse(view?.last_call_at);
-    if(!['push','poll'].includes(mode)||!statusVerdict(status).workers_connected.includes(worker)||status.paused||view.worker_break) return null;
+    if(!['push','poll'].includes(mode)||!statusVerdict(status).workers_connected.includes(worker)||status.paused||view.worker_break?.source==='owner') return null;
     return {line:mode==='push'||silent<SILENT_MS?`${worker} is waiting for jobs and takes this job by itself.`:`${worker} was last seen ${age(silent)} ago. If it still runs, it takes this job by itself.`};
   } catch { return null; }
 }
@@ -585,13 +587,14 @@ async function waitForSeveral(ids,timeout) {
 }
 // A wait ended and the job still stands in the queue. `dalan worker run` calls every few seconds, so a worker that has not
 // called for two minutes is most likely not running: the line that starts it. A worker that gets a push never calls while it
-// is idle. Any doubt, or a read that fails, is null.
+// is idle, so only wakes without an answer count against it. Any doubt, or a read that fails, is null.
 async function howItStarts(id) {
   try {
     const job=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token});
     if(job.status!=='queued'||!job.target_worker) return null;
     const status=await request('/status'), view=status.by_worker?.[job.target_worker];
-    if(!view||status.paused||view.worker_break||view.wake_mode?.evidenced_mode==='push') return null;
+    if(!view||status.paused||view.worker_break?.source==='owner') return null;
+    if(view.wake_mode?.evidenced_mode==='push') return view.unanswered_wakes?silentWakesLine(job.target_worker,view.unanswered_wakes):null;
     const stopped=view.wake_mode?.runner==='stopped';
     if(!stopped&&Date.now()-Date.parse(view.last_call_at)<SILENT_MS) return null;
     return ownStartLine((stopped?stoppedLine:startLine)(job.target_worker),dalanCommand());
@@ -1564,7 +1567,7 @@ async function main() {
         if(error.repository_download) error.fix=['run the same command again; the download goes on meanwhile and keeps what it has'];
         if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
         if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
-        if(!dryRun&&!activeW2&&error.refusal_code==='send_not_stored') { error.local_code='send_not_stored';error.fix=['wait a minute, then run the same dalan submit command again; if it fails three times, look with dalan doctor']; }
+        if(!dryRun&&!activeW2&&error.refusal_code==='send_not_stored') { error.local_code='send_not_stored';if(error.github_failure) error.requester_advice=[notStoredAdvice(error.github_failure)];error.fix=[error.github_failure?notStoredAdvice(error.github_failure).fix:'wait a minute, then run the same dalan submit command again; if it fails three times, look with dalan doctor']; }
         else if(!dryRun&&!activeW2&&error.arrived===true) {
           delete error.request_certainty;
           Object.assign(error,{message:`The job was sent and Dalan has it, as ${id}. Only its reply was lost.`,fix:[`do not send it again; read it with: ${cli} get ${id}`]});

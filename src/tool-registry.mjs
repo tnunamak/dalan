@@ -42,15 +42,29 @@ const mcpGuidance = new Map([
   ['t3_send_not_attempted', 'the original send was refused before dispatch; renew exact owner approval before retrying the same request'],
   ['read_only_not_enforced', 'this declaration cannot run; ask the owner for an approved snapshot'],
   ['owner_notes_pending', 'read the owner notes with get, then retry with the same idempotency_key'],
+  ['run_not_found', 'you have no run with this run_id; call run_follow without one to list yours'],
   ['worker_authority_revoked', 'worker authority was revoked'],
   ['worker_authority_unconfirmed', 'worker authority could not be confirmed'],
 ]);
+
+// A run was refused only because too many run now. It is decided after the permission check, so it tells nobody that a tool exists.
+const BUSY_RETRY_SECONDS = 5;
+const busyLimit = {
+  worker: max => `at most ${max} runs of yours may be active at once`,
+  bridge: max => `at most ${max} runs of all workers together may be active at once`,
+  queue: max => `at most ${max} runs may wait to start`,
+};
+function busyText({ limit, max } = {}) {
+  const which = Object.hasOwn(busyLimit, limit ?? '') && Number.isInteger(max) ? busyLimit[limit](max) : 'too many runs are active';
+  return `busy: nothing was started, and your permission is fine; ${which}. Try again after ${BUSY_RETRY_SECONDS} s or when a run has ended, with the same idempotency_key`;
+}
 
 // The MCP call-result boundary emits only fixed guidance and allowlisted data, never the
 // handler's message or extra fields. Private absence and unavailability are indistinguishable.
 export function registryMcpErrorResult(error) {
   if (!(error instanceof RegistryError)) return null;
   const code = error.code;
+  if (code === 'busy') return { content: [{ type: 'text', text: busyText(error.busy) }], structuredContent: { code, retry_after_seconds: BUSY_RETRY_SECONDS }, isError: true };
   const guidance = addressedArchiveRevocations.has(error)
     ? 'the addressed archive input was revoked; ask the owner for a newly approved input'
     : uncertainLocalPosts.has(error)?UNCERTAIN_POST:mcpGuidance.get(code);

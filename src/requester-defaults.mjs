@@ -22,6 +22,25 @@ const REF = /^(?:#\d{1,9}|[A-Za-z0-9_][A-Za-z0-9._\/+@#-]{0,199})$/;
 const NO_NETWORK = /could not resolve host|error connecting to|failed to connect|couldn't connect|connection (?:refused|reset|timed out)|network is unreachable|no route to host|temporary failure in name resolution|no such host/i;
 // What git prints when GitHub shows nothing without a sign-in: a private repository, or a name that does not exist.
 const NO_SIGN_IN = /could not read (?:username|password)|authentication failed|repository\b.*\bnot found/i;
+// gh --include exposes response headers on the same request. Never carry provider text outside this callback.
+function rateLimit(stdout, stderr) {
+  const headers = String(stdout || '').split(/\r?\n\r?\n/, 1)[0];
+  const shownHeaders = /^HTTP\/\S+ (?:403|429)\b/m.test(headers) ? headers : '';
+  const explicit = /API rate limit exceeded.*\(HTTP (?:403|429)\)/i.test(stderr);
+  if (!explicit && !/^x-ratelimit-remaining:\s*0\s*$/im.test(shownHeaders)) return null;
+  const reset = Number(/^x-ratelimit-reset:\s*(\d{1,10})\s*$/im.exec(shownHeaders)?.[1]);
+  return Number.isSafeInteger(reset) && reset * 1000 > Date.now() && reset * 1000 < Date.now() + 86400000 ? reset : 0;
+}
+function lookupFailure(file, stdout, stderr) {
+  const words = String(stderr ?? '');
+  if (file === 'gh') {
+    const reset = rateLimit(stdout, words);
+    if (reset !== null) return { kind: 'rate', reset };
+    if (/\(HTTP 401\)|bad credentials|not logged in|gh auth login/i.test(words)) return { kind: 'auth' };
+  }
+  if (NO_SIGN_IN.test(words)) return { kind: 'auth' };
+  return { kind: 'unknown' };
+}
 // These lookups are the caller's own. `dalan` runs with the service's home, where neither gh nor git knows the caller's sign-in,
 // so they get the caller's home, unless a login was chosen for the service.
 function lookupEnv(file) {
@@ -30,12 +49,12 @@ function lookupEnv(file) {
   // Repositories are always those of github.com: a GH_HOST of the caller must not get their names.
   return neverAsk({ ...env, ...(own ? { HOME: own } : {}), GH_PROMPT_DISABLED: '1', GH_HOST: 'github.com' });
 }
-// `failures` collects, per command, whether the network failed; `failures.signIn` says that the last one lacked a sign-in.
+// `failures` collects network failures, with only a closed cause for the last command.
 function run(file, args, failures = [], timeout = 20000) {
   return new Promise(resolve => {
     execFile(file, args, { timeout, encoding: 'utf8', maxBuffer: 1024 * 1024, env: lookupEnv(file) },
       (error, stdout, stderr) => {
-        if (error) { failures.push(error.killed === true || NO_NETWORK.test(String(stderr ?? ''))); failures.signIn = NO_SIGN_IN.test(String(stderr ?? '')); }
+        if (error) { failures.push(error.killed === true || NO_NETWORK.test(String(stderr ?? ''))); failures.cause = lookupFailure(file, stdout, stderr); }
         resolve(error ? null : String(stdout));
       });
   });
@@ -210,10 +229,11 @@ export async function resolveGithubCommit(repo, ref, { cwd } = {}) {
   const pr = /^(?:#|pull\/)(\d{1,9})$/.exec(ref ?? '')?.[1] ??
     /^refs\/pull\/(\d{1,9})\/head$/.exec(ref ?? '')?.[1];
   // The last lookup decides: git still answers where gh is missing, not signed in or blocked.
-  let failures = [], unreachable = false;
+  let failures = [], apiFailure, unreachable = false, checkedMissing = false;
   if (!offline) {
-    const viaApi = await run('gh', pr ? ['api', `repos/${repo}/pulls/${pr}`, '--jq', '.head.sha'] : ['api', `repos/${repo}/commits/${(ref ?? 'HEAD').replaceAll('#', '%23')}`, '--jq', '.sha'], failures);
-    const sha = viaApi?.trim();
+    const viaApi = await run('gh', pr ? ['api', `repos/${repo}/pulls/${pr}`, '--include', '--jq', '.head.sha'] : ['api', `repos/${repo}/commits/${(ref ?? 'HEAD').replaceAll('#', '%23')}`, '--include', '--jq', '.sha'], failures);
+    const sha = viaApi?.trim().split(/\r?\n/).at(-1);
+    apiFailure = failures.cause;
     if (fullShaAnyCase(sha)) return sha.toLowerCase();
     const targets = gitFallbackTargets(ref, pr);
     if (targets) {
@@ -222,18 +242,33 @@ export async function resolveGithubCommit(repo, ref, { cwd } = {}) {
       const remote = await run('git', ['ls-remote', `https://github.com/${repo}.git`, ...patterns], failures = []);
       const found = exactGitRef(remote, targets);
       if (found !== null) return found;
+      checkedMissing = remote !== null;
     }
     unreachable = failures.at(-1) === true;
   }
+  const knownFailure = () => {
+    if (checkedMissing) return null;
+    const cause = apiFailure?.kind === 'rate' ? apiFailure : failures.cause?.kind === 'auth' || !unreachable && apiFailure?.kind === 'auth' ? {kind:'auth'} : null;
+    if (cause?.kind === 'rate') {
+      const when = cause.reset ? ` It resets at ${new Date(cause.reset * 1000).toLocaleString(undefined, {timeZoneName:'short'})}.` : '';
+      return unresolved(`GitHub's rate limit has been reached for ${repo}.${when} ${cause.reset ? 'Send the job again after that.' : 'It resets within an hour; send the job again then.'}`);
+    }
+    if (cause?.kind === 'auth') return Object.assign(unresolved(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit: GitHub did not accept the sign-in or cannot show the repository. Run \`gh auth status\` and \`gh auth login\`. Check the repository name if it is public.`), {sign_in:true});
+    return null;
+  };
   if (short) {
     // Plain git cannot complete a short name over the network; the sender's own checkout of this repository can.
     const local = await completeShortCommit(repo, ref, { cwd });
     if (local?.sha) return local.sha;
+    const failure=knownFailure();
+    if (failure) throw failure;
     if (unreachable) throw offlineError(ref, repo);
     throw unresolved(`could not resolve ${ref} of ${repo} to a pushed commit${local?.problem ? ` (${local.problem})` : ''}: send the full 40-character commit, or a branch name`);
   }
+  const failure=knownFailure();
+  if (failure) throw failure;
   if (unreachable) throw offlineError(ref, repo);
-  if (failures.signIn) throw Object.assign(unresolved(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit, because GitHub does not show this repository to this computer. If it is private, sign in here with \`gh auth login\`, using an account that can read it. Otherwise check the name`), { sign_in: true });
+  if (!offline && !checkedMissing) throw unresolved(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit. Dalan cannot tell whether GitHub refused access, the name is wrong, or the lookup failed.`);
   throw unresolved(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit`);
 }
 

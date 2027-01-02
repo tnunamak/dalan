@@ -27,13 +27,15 @@ Hosted chat agents, coding CLIs and your own programs all qualify. Dalan does no
 dalan connect --worker NAME
 ```
 
-It adds a worker of that name if there is none, prints an address that ends in `/mcp`, and waits. The address holds no secret, so you can paste it into a chat.
+It adds a worker of that name if there is none, prints an address that ends in `/mcp`, and waits. The address is no secret, so you can paste it into a chat. The code of step 3 is one.
 
 **2. Give the address to your agent.** In its settings, add a custom MCP server (some apps call it a connector) with OAuth. Or ask in a chat: "Add a remote MCP server with OAuth. Name it Dalan. The address is ADDRESS."
 
 **3. Type the code.** The agent opens a Dalan page that shows a code. Type it in the terminal. Dalan shows which app asks and what it may do. Type `yes` if you started this sign-in. You have ten minutes. If the time runs out, run the command again and start the sign-in again in the app.
 
-Use another name for a second account of the same product. To disconnect one worker, run `dalan connect revoke NAME`; the others stay connected.
+**4. Let it work.** A new worker sees no repository until you allow one, also when your first agent already may: `dalan worker allow NAME OWNER/REPO`. Then [tell it how to find work](#how-a-worker-finds-work). For Muse, paste the text that the command printed.
+
+Agents that are connected already go on working meanwhile, and nothing needs a restart. In another account, the connector can have the name Dalan too. Use another name for a second account of the same product. To disconnect one worker, run `dalan connect revoke NAME`; the others stay connected.
 
 Workers that were connected with the private link (`https://HOST/<secret>/mcp`) go on working. You don't need to connect them again. [What protects the address](../design/ordinary-address.md).
 
@@ -55,7 +57,9 @@ Then ask that agent: "Connect my Muse to Dalan as worker muse-two." It gives you
 dalan worker add NAME
 ```
 
-Names are lowercase letters, digits, `-` and `_`, up to 32 characters, starting with a letter. The command adds `NAME` to `workers.json` with no repository access, keeps the previous file as `workers.json.bak`, writes an audit line, and prints the one command that restarts your service so it takes effect (`systemctl --user restart UNIT.service` on Linux, a `launchctl kickstart -k` command on macOS). After the restart, connect it with the steps above. `dalan connect --worker NAME` adds the worker too, without a restart. Grant repositories with `dalan worker allow NAME OWNER/REPO`.
+If you connect it right away, you don't need this: `dalan connect --worker NAME` adds the worker too, without a restart.
+
+Names are lowercase letters, digits, `-` and `_`, up to 32 characters, starting with a letter. The command adds `NAME` to `workers.json` with no repository access, keeps the previous file as `workers.json.bak`, writes an audit line, and prints the one command that restarts your service so it takes effect (`systemctl --user restart UNIT.service` on Linux, a `launchctl kickstart -k` command on macOS). After the restart, connect it with the steps above. Grant repositories with `dalan worker allow NAME OWNER/REPO`.
 
 `dalan service install --worker a --worker b` on an existing home also adds names that are missing. It refuses a worker set that leaves one out, because that would drop the worker and its repository grants.
 

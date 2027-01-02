@@ -17,6 +17,8 @@ const hook = resolve('integrations/harnesses/claude/listen.sh');
 const uuid = '00000000-0000-7000-8000-000000000001';
 const opencode = 'ses_0123456789abcdef';
 const bell = { id: 'bell_1', line_cli: 'Dalan: dalan get amsg_1 $(false) "one"', line_tools: 'Dalan: dalan_result amsg_1' };
+// The hook may be writing the file at this moment; an unfinished one is not there yet.
+const readerPid = pipe => { try { return JSON.parse(fs.readFileSync(pipe + '.reader', 'utf8')).pid; } catch { return null; } };
 const waitFor = async check => {
   for (let i = 0; i < 500; i++) {
     const value = check();
@@ -289,7 +291,7 @@ test('Claude hook stays private and unique, can die before or after a bell, and 
   await waiting.done;
   assert.throws(() => fs.openSync(pipe, fs.constants.O_NONBLOCK | fs.constants.O_WRONLY), { code: 'ENXIO' });
   const active = f.hook();
-  await waitFor(() => JSON.parse(fs.readFileSync(pipe + '.reader')).pid === active.child.pid);
+  await waitFor(() => readerPid(pipe) === active.child.pid);
   const host = f.host('claude');
   const door = await waitFor(() => f.doors[0]);
   assert.equal(door.payload.can_ring, true);
@@ -306,7 +308,7 @@ test('Claude hook stays private and unique, can die before or after a bell, and 
   assert.equal(f.requests.find(r => r.route === '/owner-agents/seen').payload.typed, true);
   assert.equal(f.doors[1].payload.can_ring, false, 'the killed reader cannot take a second bell');
   const again = f.hook();
-  await waitFor(() => JSON.parse(fs.readFileSync(pipe + '.reader')).pid === again.child.pid);
+  await waitFor(() => readerPid(pipe) === again.child.pid);
   const renewed = await waitFor(() => f.doors.find(d => !d.res.destroyed && !d.res.writableEnded && d.payload.can_ring));
   renewed.send({ bell: { ...bell, id: 'bell_2' } });
   await waitFor(() => again.child.exitCode !== null);
