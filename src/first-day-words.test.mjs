@@ -34,6 +34,14 @@ test('a failure is shown, whichever output it stands in', () => {
     assert.equal(testWords(bad, good), `the worker's test run says: ${bad}`);
     assert.equal(testWords(node, bad), `the worker's test run says: ${bad}`);
   }
+  // A file that fails before its tests run, and an error outside every test, stand in lines of their own.
+  for (const [rows, bad] of [['Test Suites: 1 failed, 1 passed, 2 total\nTests:       4 passed, 4 total\nSnapshots:   0 total', 'Test Suites: 1 failed, 1 passed, 2 total'],
+    [' Test Files  1 failed | 1 passed (2)\n      Tests  4 passed (4)', 'Test Files  1 failed | 1 passed (2)'], [' Test Files  1 passed (1)\n      Tests  4 passed (4)\n     Errors  1 error', 'Errors  1 error']]) {
+    assert.equal(testWords(rows, ''), `the worker's test run says: ${bad}`);
+    assert.equal(testWords(`${rows}\n\nfixing it\n\n\n Test Files  2 passed (2)\n      Tests  8 passed (8)`, ''), "the worker's test run says: Tests  8 passed (8)", 'a later run counts');
+  }
+  const broken = 'ℹ tests 2\nℹ pass 1\nℹ fail 1\nℹ skipped 0\n';
+  for (const other of ['', good, node]) assert.equal(testWords(other, broken), 'the worker says: tests failed');
   assert.equal(testWords('done', good), `the worker's test run says: ${good}`);
   assert.equal(testWords(node, ''), 'the worker says: tests passed');
   assert.equal(testWords('I changed it.', '5 errors'), 'tests not reported by the agent');

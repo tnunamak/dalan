@@ -175,19 +175,31 @@ const UNREAD_NOTE = 'A note arrived while the command was running; this worker r
 // Dalan also writes notes of its own to a job; those are not from the sender.
 const newNote = (notes, given) => !!notes?.some(note => !note.id.startsWith('note_bridge_') && !given.has(note.id));
 const firstLine = text => String(text).split('\n').find(line => line.trim())?.trim() ?? '';
-// The last line in which a test program counts its results, as pytest, Jest, Vitest and Cargo write it: "803 passed, 5 warnings in 2.81s".
-const TEST_COUNT = /^[=\s]*((?:(?:Tests:?|test result: \w+\.)\s+)?(?:\d[\d,]* (?:passed|failed|skipped|errors?|warnings?|total|todo|xfailed|xpassed|deselected|ignored|measured|filtered out)\b[ ,;|]*)+(?:\(\d+\)|(?:;? ?finished)? ?in [\d.]+ ?m?s(?: \([\d:]+\))?)?)[=\s]*$/;
-export const testLine = text => stripVTControlCharacters(String(text)).split('\n').map(line => line.length < 300 ? TEST_COUNT.exec(line)?.[1].trim() : null)
-  // A lone "5 errors" can come from any program; a test program also gives a second number or the time.
-  .filter(line => line && /\d (?:passed|failed|errors?)\b/.test(line) && (line.match(/\d[\d.,:]*/g).length > 1)).at(-1) ?? null;
+// The lines in which a test program counts its results, as pytest, Jest, Vitest and Cargo write them: "803 passed, 5 warnings in 2.81s".
+const TEST_COUNT = /^[=\s]*((?:(?:Test Suites|Test Files|Tests|Errors|test result: \w+\.):?\s+)?(?:\d[\d,]* (?:passed|failed|skipped|errors?|warnings?|total|todo|xfailed|xpassed|deselected|ignored|measured|filtered out)\b[ ,;|]*)+(?:\(\d+\)|(?:;? ?finished)? ?in [\d.]+ ?m?s(?: \([\d:]+\))?)?)[=\s]*$/;
+const FAILED = /[1-9][\d,]* (?:failed|errors?)\b/;
+// Jest and Vitest count files, tests and errors in lines of their own, one below the other, and a file can fail before its tests
+// run. So the last such lines that stand together are read as one, and one with a failure stands for all.
+export const testLine = text => {
+  const rows = stripVTControlCharacters(String(text)).split('\n').map((line, at) => ({ at, line: line.length < 300 ? TEST_COUNT.exec(line)?.[1].trim() : null }))
+    // A lone "5 errors" can come from any program; a test program also gives a second number, the time, or a heading.
+    .filter(({ line }) => line && /\d (?:passed|failed|errors?)\b/.test(line) && (line.match(/\d[\d.,:]*/g).length > 1 || /^Errors\s/.test(line)));
+  const heading = row => /^[A-Z][A-Za-z ]*?(?=:?\s+\d)/.exec(row.line)?.[0], last = [];
+  for (let i = rows.length - 1, seen = new Set(); i >= 0; i--) {
+    const name = heading(rows[i]);
+    if (last.length && (!name || seen.has(name) || rows[i].at < rows[i + 1].at - 1)) break;
+    last.unshift(rows[i].line); seen.add(name);
+  }
+  return last.find(line => FAILED.test(line)) ?? last.filter(line => !/^Test (?:Suites|Files)/.test(line)).at(-1) ?? last.at(-1) ?? null;
+};
 // What the window says about tests. It is the worker's word. The two outputs of a command do not say which came last, so a
-// count with a failure is the one to read, wherever it stands.
+// failure is what the window shows, wherever it stands.
 export function testWords(output, errors) {
-  const test = parseTestSummary(output).test_count, counts = [testLine(output), testLine(errors)].filter(Boolean);
-  if (test?.fail) return 'the worker says: tests failed';
-  const failed = counts.find(line => /[1-9][\d,]* (?:failed|errors?)\b/.test(line));
-  if (test?.pass && !failed) return 'the worker says: tests passed';
-  return counts.length ? `the worker's test run says: ${terminalSafeLine(failed ?? counts[0])}` : 'tests not reported by the agent';
+  const both = [output, errors], tests = both.map(text => parseTestSummary(text).test_count), lines = both.map(testLine);
+  if (tests.some(test => test?.fail)) return 'the worker says: tests failed';
+  const failed = lines.find(line => line && FAILED.test(line)), line = failed ?? lines.find(Boolean);
+  if (!failed && tests.some(test => test?.pass)) return 'the worker says: tests passed';
+  return line ? `the worker's test run says: ${terminalSafeLine(line)}` : 'tests not reported by the agent';
 }
 const short = text => text.length <= 60 ? text : `${text.slice(0, 60).replace(/\s+\S*$/, '')}…`;
 const span = ms => ms < 120_000 ? `${Math.round(ms / 1000)} seconds` : `${Math.round(ms / 60_000)} minutes`;
